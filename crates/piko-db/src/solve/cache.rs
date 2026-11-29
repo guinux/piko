@@ -26,6 +26,15 @@ use alpm_types::PackageFileName;
 pub trait PackageCache: std::fmt::Debug {
     /// Whether `file_name` can be used from the cache without downloading it.
     fn is_cached(&self, file_name: &PackageFileName) -> bool;
+
+    /// How many bytes of `file_name` an interrupted download already left in the cache.
+    ///
+    /// A download resumes after these bytes, so they do not cross the network again. libalpm
+    /// subtracts the size of `<filename>.part` the same way (`sync.c:334-348`). The default
+    /// answers `0`: the whole file is counted, an upper bound.
+    fn partial_len(&self, _file_name: &PackageFileName) -> u64 {
+        0
+    }
 }
 
 /// A cache that holds nothing: every candidate counts as a full download.
@@ -44,5 +53,9 @@ impl PackageCache for NoCache {
 impl<T: PackageCache + ?Sized> PackageCache for &T {
     fn is_cached(&self, file_name: &PackageFileName) -> bool {
         (**self).is_cached(file_name)
+    }
+
+    fn partial_len(&self, file_name: &PackageFileName) -> u64 {
+        (**self).partial_len(file_name)
     }
 }

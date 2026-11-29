@@ -13,6 +13,7 @@ dbw-error-io-sync = impossible d'écrire sur le disque { $path }
 dbw-error-database-locked = impossible de verrouiller la base { $path }{" "}; si aucun gestionnaire de paquets n'est en cours, supprimez-le
 dbw-error-wrong-lock = le verrou { $lock } n'appartient pas à la base { $dbpath }
 dbw-error-temporary-replaced = { $path } a été remplacé par un autre fichier avant de pouvoir être renommé
+dbw-error-partial-in-use = { $path } est utilisé par un autre processus
 dbw-error-record = impossible de représenter { $path } pour le réécrire
 dbw-error-invalid-member-name = { $name } ne désigne pas un fichier dans une entrée de la base
 

@@ -343,7 +343,7 @@ impl Plan {
 /// How many bytes `candidate` would actually pull over the network.
 ///
 /// `compute_download_size` (`sync.c:310`): a package already in the cache costs nothing,
-/// whatever its `%CSIZE%` says.
+/// whatever its `%CSIZE%` says, and a package partly downloaded costs what it still lacks.
 ///
 /// Three details are easy to miss on a first reading:
 ///
@@ -363,11 +363,13 @@ fn pending_download(candidate: &Solvable<'_>, cache: &dyn PackageCache) -> u64 {
     let Some(size) = candidate.download_size() else {
         return 0;
     };
-    let cached = candidate
-        .as_repository()
-        .and_then(|package| package.desc().ok())
-        .is_some_and(|desc| cache.is_cached(desc.file_name()));
-    if cached { 0 } else { size }
+    let Some(desc) = candidate.as_repository().and_then(|package| package.desc().ok()) else {
+        return size;
+    };
+    if cache.is_cached(desc.file_name()) {
+        return 0;
+    }
+    size.saturating_sub(cache.partial_len(desc.file_name()))
 }
 
 /// Orders `members` so that every package follows the packages it depends on.
@@ -803,6 +805,36 @@ mod tests {
         let (names, plan) = plan_names_with(&scenario, "app", &cache);
         assert_eq!(plan.download_size(), 0, "nothing to fetch when everything is on disk");
         assert_eq!(names, ["lib", "app"], "the steps are the same either way");
+    }
+
+    /// A cache that holds nothing whole, and 120 bytes of every file a download left behind.
+    #[derive(Debug)]
+    struct PartialCache;
+
+    impl PackageCache for PartialCache {
+        fn is_cached(&self, _file_name: &alpm_types::PackageFileName) -> bool {
+            false
+        }
+
+        fn partial_len(&self, _file_name: &alpm_types::PackageFileName) -> u64 {
+            120
+        }
+    }
+
+    #[test]
+    fn a_partial_download_costs_only_what_it_lacks() {
+        let scenario = Scenario::new()
+            .repo(
+                "core",
+                [
+                    PackageSpec::new("app", "1.0.0-1").depends(["lib"]).compressed_size(300),
+                    PackageSpec::new("lib", "1.0.0-1").compressed_size(100),
+                ],
+            )
+            .build();
+
+        let (_, plan) = plan_names_with(&scenario, "app", &PartialCache);
+        assert_eq!(plan.download_size(), 180, "180 bytes of app remain, and nothing of lib");
     }
 
     #[test]

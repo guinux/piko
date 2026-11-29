@@ -547,6 +547,35 @@ impl piko_db::solve::PackageCache for CacheDirSource {
     fn is_cached(&self, file_name: &PackageFileName) -> bool {
         self.contains(file_name)
     }
+
+    /// The partial file in the first directory that holds one. A download goes into the first
+    /// usable directory, which is the first one in a usual configuration.
+    fn partial_len(&self, file_name: &PackageFileName) -> u64 {
+        self.directories
+            .iter()
+            .map(|directory| partial_len_in(directory, file_name))
+            .find(|len| *len > 0)
+            .unwrap_or(0)
+    }
+}
+
+/// How many bytes of `file_name` a download into `directory` would resume from, or `0`.
+///
+/// It counts only a partial file that `piko_db_write::ResumableFile` continues: a regular file,
+/// with one link, owned by the effective user. Anything else is removed when the download starts,
+/// so all of its bytes cross the network again. Only the metadata is read, never the file.
+fn partial_len_in(directory: &Path, file_name: &PackageFileName) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let part = piko_db_write::part_path(&directory.join(file_name.to_string()));
+    std::fs::symlink_metadata(part)
+        .ok()
+        .filter(|metadata| {
+            metadata.file_type().is_file()
+                && metadata.nlink() == 1
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+        })
+        .map_or(0, |metadata| metadata.len())
 }
 
 /// Serves the package files named on the command line, and delegates everything else.
@@ -1012,13 +1041,16 @@ impl PackageSource for DownloadingSource {
 
         // Before the first byte is written, over exactly the files that will really be
         // fetched. A package already in the cache never reaches `wanted`. libalpm reaches the
-        // same set through `find_dl_candidates`, and discounts a partial `.part` file on top.
-        // piko never resumes a download, so a file that is not cached costs its whole
-        // `%CSIZE%`.
+        // same set through `find_dl_candidates`, and discounts a partial `.part` file on top,
+        // because the download resumes after it. So does this.
         if self.check_space {
+            let directory = self.download_dir.path();
             crate::space::check_download(
-                self.download_dir.path(),
-                wanted.iter().filter_map(|fetch| fetch.size),
+                directory,
+                wanted.iter().filter_map(|fetch| {
+                    let size = fetch.size?;
+                    Some(size.saturating_sub(partial_len_in(directory, fetch.file_name)))
+                }),
             )?;
         }
 
@@ -1474,6 +1506,25 @@ mod tests {
         assert_eq!(location.size(), 20);
         assert!(location.skipped().is_empty());
         assert!(source.contains(&file_name()));
+    }
+
+    /// A download resumes after the bytes of a partial file, so those bytes are not counted
+    /// again. A partial file the download would not continue counts nothing.
+    #[test]
+    fn a_partial_file_reduces_the_download_size() {
+        use piko_db::solve::PackageCache as _;
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        write(second.path(), &format!("{PACKAGE}.part"), &[0_u8; 120]);
+        let source =
+            CacheDirSource::new([first.path().to_path_buf(), second.path().to_path_buf()]).unwrap();
+        assert_eq!(source.partial_len(&file_name()), 120);
+        assert_eq!(partial_len_in(first.path(), &file_name()), 0);
+
+        let target = write(first.path(), "elsewhere", &[0_u8; 50]);
+        std::os::unix::fs::symlink(target, first.path().join(format!("{PACKAGE}.part"))).unwrap();
+        assert_eq!(partial_len_in(first.path(), &file_name()), 0, "a link was counted");
     }
 
     #[test]

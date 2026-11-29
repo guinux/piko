@@ -240,7 +240,7 @@ help-install-long-about =
 
     Resolves a target naming a package exactly as `piko plan` does, through the configured repositories. It tries a literal name or dependency string (`foo`, `foo>=1.0`) first, then a `%GROUPS%` member expansion. A target naming a package file is read from that file. It then plans the full transitive closure of dependencies, conflicts, and replacements before installing any of it. `piko install foo` is `piko plan foo` turned into a transaction.
 
-    A package already in a cache directory is used as-is. A missing one is downloaded from its own repository's configured servers, verified, and cached before installing. This is the same sequential, unresumed download `piko refresh` already does for a database.
+    A package already in a cache directory is used as-is. A missing one is downloaded from its own repository's configured servers, verified, and cached before installing. This is the download `piko refresh` already does for a database. A package download that stops keeps its bytes, and the next attempt continues from them.
 
     With no `--root`, this resolves `RootDir` from the parsed pacman.conf instead. See `--config`. It falls back to `/` with a warning if that cannot be read.
 

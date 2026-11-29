@@ -113,6 +113,16 @@ pub enum Error {
         path: PathBuf,
     },
 
+    /// Another process holds the partial file of a resumable download open.
+    ///
+    /// Two processes appending to one partial file would interleave their bytes. The second one
+    /// stops instead, and the partial file is left to the first.
+    #[error("{} is in use by another process", path.display())]
+    PartialInUse {
+        /// The partial file's path.
+        path: PathBuf,
+    },
+
     /// A `desc` or `files` file is not a well-formed list of `%SECTION%` blocks.
     ///
     /// Only the writer produces this. The reader is deliberately more permissive. It tolerates

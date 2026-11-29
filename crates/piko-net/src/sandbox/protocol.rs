@@ -19,12 +19,12 @@ use std::io::{self, Read, Write};
 use crate::error::{printable, without_credentials};
 
 /// The first line of a request. It changes whenever the format does.
-const REQUEST_MAGIC: &str = "piko-fetch 2";
+const REQUEST_MAGIC: &str = "piko-fetch 3";
 
 /// The largest request the helper reads. A URL is the only part that can grow.
 pub(crate) const MAX_REQUEST: u64 = 16 * 1024;
 
-/// The largest header frame. It carries three short lines.
+/// The largest header frame. It carries four short lines.
 const MAX_HEADER: u32 = 4096;
 
 /// The largest failure message. A longer one is truncated by the helper.
@@ -88,6 +88,8 @@ pub(crate) struct Request {
     pub(crate) url: String,
     /// The `If-Modified-Since` value, if the request is conditional.
     pub(crate) if_modified_since: Option<String>,
+    /// The first byte of a `Range` request, if the request resumes a partial download.
+    pub(crate) range_start: Option<u64>,
     /// How long the response may take to begin after the connection, in milliseconds.
     pub(crate) response_timeout_millis: u64,
     /// The connect timeout, in milliseconds.
@@ -107,8 +109,9 @@ impl Request {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
         let stall = self.stall_timeout_millis.map(|millis| millis.to_string()).unwrap_or_default();
+        let range = self.range_start.map(|start| start.to_string()).unwrap_or_default();
         format!(
-            "{REQUEST_MAGIC}\n{}\n{}\n{}\n{}\n{stall}\n{}\n{}\n{}\n",
+            "{REQUEST_MAGIC}\n{}\n{}\n{range}\n{}\n{}\n{stall}\n{}\n{}\n{}\n",
             self.url,
             self.if_modified_since.as_deref().unwrap_or_default(),
             self.response_timeout_millis,
@@ -150,6 +153,9 @@ impl Request {
         }
         let since = next("If-Modified-Since line")?;
         let if_modified_since = (!since.is_empty()).then(|| since.to_owned());
+        let range = next("range line")?;
+        let range_start =
+            if range.is_empty() { None } else { Some(parse_number(range, "range start")?) };
         let response_timeout_millis = parse_number(next("response timeout")?, "response timeout")?;
         let connect_timeout_millis = parse_number(next("connect timeout")?, "connect timeout")?;
         let stall = next("stall timeout line")?;
@@ -170,6 +176,7 @@ impl Request {
         Ok(Self {
             url,
             if_modified_since,
+            range_start,
             response_timeout_millis,
             connect_timeout_millis,
             stall_timeout_millis,
@@ -201,15 +208,18 @@ pub(crate) struct Header {
     pub(crate) last_modified: Option<String>,
     /// The `Content-Length` header, parsed.
     pub(crate) content_length: Option<u64>,
+    /// The `Content-Range` header, verbatim.
+    pub(crate) content_range: Option<String>,
 }
 
 impl Header {
     fn encode(&self) -> Vec<u8> {
         let length = self.content_length.map(|length| length.to_string()).unwrap_or_default();
         format!(
-            "{}\n{}\n{length}\n",
+            "{}\n{}\n{length}\n{}\n",
             self.status,
-            self.last_modified.as_deref().unwrap_or_default()
+            self.last_modified.as_deref().unwrap_or_default(),
+            self.content_range.as_deref().unwrap_or_default(),
         )
         .into_bytes()
     }
@@ -224,7 +234,8 @@ impl Header {
             .ok_or_else(|| invalid("a header with no status"))?;
         let last_modified = lines.next().filter(|value| !value.is_empty()).map(str::to_owned);
         let content_length = lines.next().and_then(|value| value.parse::<u64>().ok());
-        Ok(Self { status, last_modified, content_length })
+        let content_range = lines.next().filter(|value| !value.is_empty()).map(str::to_owned);
+        Ok(Self { status, last_modified, content_length, content_range })
     }
 }
 
@@ -395,6 +406,7 @@ mod tests {
         Request {
             url: "https://mirror.example/core/os/x86_64/core.db".to_owned(),
             if_modified_since: Some("Sat, 26 Sep 2026 10:00:00 GMT".to_owned()),
+            range_start: Some(4096),
             response_timeout_millis: 60_000,
             connect_timeout_millis: 10_000,
             stall_timeout_millis: Some(10_000),
@@ -411,6 +423,7 @@ mod tests {
 
         let bare = Request {
             if_modified_since: None,
+            range_start: None,
             stall_timeout_millis: None,
             ports: Vec::new(),
             ..request
@@ -422,12 +435,13 @@ mod tests {
     fn a_malformed_request_is_refused() {
         let text = String::from_utf8(request().encode()).unwrap();
         for bad in [
-            text.replace("piko-fetch 2", "piko-fetch 1"),
+            text.replace("piko-fetch 3", "piko-fetch 2"),
+            text.replace("\n4096\n", "\n-1\n"),
             text.replace("\n60000\n", "\nsixty\n"),
             text.replace("53,443", "53,70000"),
             text.replace('\n', "\r\n"),
             text.replace("GMT", "GMT\r"),
-            "piko-fetch 2\n".to_owned(),
+            "piko-fetch 3\n".to_owned(),
             "x".repeat((MAX_REQUEST as usize).saturating_add(1)),
         ] {
             assert!(Request::decode(bad.as_bytes()).is_err(), "{bad:?}");
@@ -449,6 +463,7 @@ mod tests {
             status: 200,
             last_modified: Some("Sat, 26 Sep 2026 10:00:00 GMT".to_owned()),
             content_length: Some(200_000),
+            content_range: Some("bytes 0-199999/200000".to_owned()),
         };
         let body: Vec<u8> = (0..200_000_u32).map(|n| n.to_le_bytes()[0]).collect();
 
@@ -465,7 +480,8 @@ mod tests {
     /// A helper that dies half-way must not look like a complete, shorter body.
     #[test]
     fn a_body_with_no_end_frame_is_an_error() {
-        let header = Header { status: 200, last_modified: None, content_length: None };
+        let header =
+            Header { status: 200, last_modified: None, content_length: None, content_range: None };
         let mut bytes = answer(&header, b"some bytes");
         bytes.truncate(bytes.len().saturating_sub(5));
 
@@ -480,7 +496,8 @@ mod tests {
     fn an_oversized_frame_is_refused_before_it_is_read() {
         let mut bytes = vec![b'D'];
         bytes.extend_from_slice(&MAX_DATA.saturating_add(1).to_be_bytes());
-        let header = Header { status: 200, last_modified: None, content_length: None };
+        let header =
+            Header { status: 200, last_modified: None, content_length: None, content_range: None };
         let mut stream = answer(&header, b"");
         stream.truncate(stream.len().saturating_sub(5));
         stream.extend_from_slice(&bytes);
@@ -496,7 +513,14 @@ mod tests {
     fn a_failure_during_the_body_carries_its_message() {
         let mut out = Vec::new();
         let mut writer = Writer::new(&mut out);
-        writer.header(&Header { status: 200, last_modified: None, content_length: None }).unwrap();
+        writer
+            .header(&Header {
+                status: 200,
+                last_modified: None,
+                content_length: None,
+                content_range: None,
+            })
+            .unwrap();
         writer.message(Tag::Failure, "connection reset").unwrap();
 
         let mut reader = Reader::new(out.as_slice());
@@ -528,7 +552,14 @@ mod tests {
 
         let mut header = Vec::new();
         let mut writer = Writer::new(&mut header);
-        writer.header(&Header { status: 200, last_modified: None, content_length: None }).unwrap();
+        writer
+            .header(&Header {
+                status: 200,
+                last_modified: None,
+                content_length: None,
+                content_range: None,
+            })
+            .unwrap();
         writer.message(Tag::Failure, "late\u{1b}[2J").unwrap();
         let mut reader = Reader::new(header.as_slice());
         reader.opening().unwrap();

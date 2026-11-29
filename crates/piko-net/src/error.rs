@@ -116,9 +116,9 @@ pub enum Error {
 
     /// A batch was asked to fetch the same file twice.
     ///
-    /// Refused rather than deduplicated. `<destination>.new` is derived from the destination
-    /// alone. So two transfers to one destination would race to write the same atomic-write
-    /// temporary from two threads.
+    /// Refused rather than deduplicated. The temporary (`<destination>.new` for a database,
+    /// `<destination>.part` for a package) is derived from the destination alone. So two
+    /// transfers to one destination would race for the same temporary from two threads.
     /// Silently collapsing the duplicate would hide a caller bug that only shows up as a
     /// corrupted download under load.
     #[error("{file} was listed more than once in a single batch")]

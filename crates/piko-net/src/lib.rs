@@ -130,8 +130,10 @@
 //!
 //! # What is deliberately not here
 //!
-//! - **Resumed or segmented downloads.** pacman does the first. Neither changes correctness,
-//!   and both add failure modes to a path that must be trustworthy before it is fast.
+//! - **Segmented downloads**, one file over several connections. pacman does not do this
+//!   either. It does not change correctness, and it adds failure modes to a path that must be
+//!   trustworthy before it is fast. A package download that stops is resumed, as pacman
+//!   resumes it: see [`Refresher::fetch_package_with_progress`].
 //! - **A disk-space check.** `CheckSpace` is answered a layer up, by `piko_txn`'s `space`
 //!   module: the batch this crate is handed has already been weighed against the destination
 //!   filesystem. Nothing here inspects free space on its own.

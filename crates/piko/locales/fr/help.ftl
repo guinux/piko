@@ -240,7 +240,7 @@ help-install-long-about =
 
     Résout une cible qui nomme un paquet exactement comme `piko plan`, dans les dépôts configurés. La commande essaie d'abord un nom littéral ou une chaîne de dépendance (`foo`, `foo>=1.0`), puis les membres d'un `%GROUPS%`. Une cible qui nomme un fichier de paquet est lue dans ce fichier. La commande planifie ensuite toutes les dépendances, de proche en proche, avec les conflits et les remplacements, avant d'en installer quoi que ce soit. `piko install foo`, c'est `piko plan foo` transformé en transaction.
 
-    Un paquet déjà dans un répertoire de cache est utilisé tel quel. Un paquet manquant est téléchargé depuis les serveurs configurés de son propre dépôt, vérifié et mis en cache avant l'installation. C'est le même téléchargement séquentiel, sans reprise, que `piko refresh` fait déjà pour une base.
+    Un paquet déjà dans un répertoire de cache est utilisé tel quel. Un paquet manquant est téléchargé depuis les serveurs configurés de son propre dépôt, vérifié et mis en cache avant l'installation. C'est le téléchargement que `piko refresh` fait déjà pour une base. Un téléchargement de paquet interrompu garde ses octets, et la tentative suivante reprend à partir d'eux.
 
     Sans `--root`, la commande résout le `RootDir` du pacman.conf lu. Voir `--config`. À défaut, elle prend `/`, avec un avertissement, s'il ne peut pas être lu.
 

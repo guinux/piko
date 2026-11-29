@@ -357,7 +357,7 @@ fn a_body_of_exactly_its_declared_size_downloads() {
 }
 
 /// A cancellation requested before the transfer starts stops it immediately, leaving nothing
-/// behind. The temporary file is unlinked on drop, since it was never committed.
+/// behind. The partial file holds no byte, so it is removed on drop.
 ///
 /// The server here is deliberately not joined. `Cancel` is checked before the request is
 /// issued, not only inside the stream. A run cancelled this early never opens a connection, so
@@ -377,6 +377,7 @@ fn a_cancelled_download_leaves_nothing_behind() {
     assert!(matches!(error, piko_net::Error::Cancelled), "{error:?}");
     assert!(error.to_string().contains("cancelled"), "{error}");
     assert!(!dir.path().join(NAME).exists(), "a cancelled download left a file behind");
+    assert!(!dir.path().join(format!("{NAME}.part")).exists(), "an empty partial file was kept");
     assert!(!server.is_finished(), "the server should still be waiting for a call that never came");
 }
 

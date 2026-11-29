@@ -11,6 +11,7 @@ dbw-error-io-sync = failed to flush to disk { $path }
 dbw-error-database-locked = unable to lock the database at { $path }; if no package manager is running, remove it
 dbw-error-wrong-lock = the lock at { $lock } does not belong to the database at { $dbpath }
 dbw-error-temporary-replaced = { $path } was replaced by another file before it could be renamed
+dbw-error-partial-in-use = { $path } is in use by another process
 dbw-error-record = failed to represent { $path } for rewriting
 # $name is quoted, as Rust quotes a string.
 dbw-error-invalid-member-name = { $name } does not name a file inside a database entry

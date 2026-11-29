@@ -8,7 +8,7 @@ use std::{
 
 use alpm_types::PackageFileName;
 use piko_db::repo::freshness::{self as dating, Publication, Staleness};
-use piko_db_write::{AtomicFile, DbLock};
+use piko_db_write::{AtomicFile, DbLock, ResumableFile};
 use piko_sig::{Checked, Keyring, Policy, Verdict};
 
 use crate::{
@@ -180,8 +180,6 @@ enum Signature {
 }
 
 /// What the local copy of a database says about a download, before its body is read.
-///
-/// A package download has no local copy, and uses [`LocalCopy::NONE`].
 #[derive(Clone, Copy)]
 struct LocalCopy<'a> {
     /// The `If-Modified-Since` value, or `None` for an unconditional request.
@@ -195,26 +193,13 @@ struct LocalCopy<'a> {
     older_is_behind: bool,
     /// The latest `Last-Modified` stamped onto the download, in seconds since the Unix epoch.
     ///
-    /// `Some` for a database, whose file time is the next refresh's `stamp`. Every file time
-    /// must then be a date a server issued, because the next refresh passes over a server whose
+    /// The database's file time is the next refresh's `stamp`. Every file time must then be a
+    /// date a server issued, because the next refresh passes over a server whose
     /// `Last-Modified` is older. A later one than this, a missing one, and one that does not
     /// parse all stamp the epoch instead, which [`local_stamp`] reads as no stamp at all. The
     /// time the file was written would pass over every server that published before it, and a
     /// date in the future every server until the clock reached it.
-    ///
-    /// `None` for a package, whose file time nothing reads. It gets the server's date when there
-    /// is one, and keeps the time it was written otherwise.
-    latest_stamp: Option<u64>,
-}
-
-impl LocalCopy<'_> {
-    const NONE: Self = Self {
-        since: None,
-        stamp: None,
-        equal_is_current: false,
-        older_is_behind: false,
-        latest_stamp: None,
-    };
+    latest_stamp: u64,
 }
 
 /// What a request produced.
@@ -799,7 +784,7 @@ impl Refresher {
             // `force` does not turn this off. Only `accept_older` does, because it is the one
             // option that says an older database is wanted.
             older_is_behind: !accept_older,
-            latest_stamp: Some(latest_stamp),
+            latest_stamp,
         };
 
         let database = match self.fetch(
@@ -912,7 +897,7 @@ impl Refresher {
         if cancel.is_requested() {
             return Err(Error::Cancelled);
         }
-        let response = match self.transport.get(url, local.since, cancel) {
+        let response = match self.transport.get(url, local.since, None, cancel) {
             Ok(response) => response,
             Err(_) if cancel.is_requested() => return Err(Error::Cancelled),
             Err(Failure::Sandbox(reason)) => return Err(Error::Sandbox { reason }),
@@ -986,7 +971,7 @@ impl Refresher {
             progress(Event::Progress { kind, bytes });
         })?;
 
-        // A repository database or a package archive is a compressed tarball, so it is never
+        // A repository database is a compressed tarball, so it is never
         // legitimately empty. Even an empty tarball carries a gzip header. This is defense in
         // depth behind the status check above. What it guards against is a silently truncated
         // live database, not a visible error.
@@ -999,19 +984,132 @@ impl Refresher {
         // conditional request effective. See the note at the `If-Modified-Since` call site.
         let served =
             stamp.and_then(|secs| std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
-        match local.latest_stamp {
-            Some(latest) => file.set_modified(
-                served
-                    .filter(|_| stamp.is_some_and(|secs| secs <= latest))
-                    .unwrap_or(std::time::UNIX_EPOCH),
-            ),
-            None => {
-                if let Some(time) = served {
-                    file.set_modified(time);
+        file.set_modified(
+            served
+                .filter(|_| stamp.is_some_and(|secs| secs <= local.latest_stamp))
+                .unwrap_or(std::time::UNIX_EPOCH),
+        );
+        Ok(Fetched::Body(file))
+    }
+
+    /// Downloads `url` into `part`, after the bytes it already holds.
+    ///
+    /// A package is the only file downloaded this way. A database is fetched whole every time,
+    /// through [`Self::fetch`], because a newer database replaces it at the same name, and the
+    /// bytes left from an earlier attempt can belong to another version.
+    ///
+    /// The request asks for the bytes from `part.len()` on, with a `Range` header, and each
+    /// answer is read for what it is:
+    ///
+    /// - `206` continues the file, if its `Content-Range` starts at the requested byte. Bytes that
+    ///   start anywhere else would join two parts that do not meet, so this server fails instead,
+    ///   and the partial file stays as it is.
+    /// - `200` is the whole file: the server ignored the range. The partial file starts again.
+    /// - `416` says the range starts at or past the end of the server's file. The partial file
+    ///   is then not a prefix of it, so it starts again, and the same server is asked once more
+    ///   for the whole file. A package downloaded by URL has one server only.
+    ///
+    /// A partial file as large as the package's `%CSIZE%` is complete. Nothing is requested.
+    ///
+    /// On an error, the bytes received stay in `part`, for the next server or the next run to
+    /// continue. The bytes are not trusted: the caller verifies the complete package, as it does
+    /// one downloaded in a single attempt.
+    fn fetch_resumable(
+        &self,
+        url: &str,
+        part: &mut ResumableFile,
+        name: &str,
+        bound: Bound,
+        controls: Controls<'_>,
+    ) -> Result<()> {
+        let kind = Kind::Package;
+        let Controls { cancel, progress } = controls;
+        if cancel.is_requested() {
+            return Err(Error::Cancelled);
+        }
+        let mut existing = part.len()?;
+        // More than the package can hold is not a prefix of it.
+        if existing > bound.bytes() {
+            part.truncate(0)?;
+            existing = 0;
+        }
+        if existing > 0 && matches!(bound, Bound::Declared(size) if size == existing) {
+            progress(Event::Started { file: name.to_owned(), kind, total: Some(existing) });
+            progress(Event::Progress { kind, bytes: existing });
+            progress(Event::Downloaded { file: name.to_owned(), kind });
+            return Ok(());
+        }
+
+        let range_start = (existing > 0).then_some(existing);
+        let response = match self.transport.get(url, None, range_start, cancel) {
+            Ok(response) => response,
+            Err(_) if cancel.is_requested() => return Err(Error::Cancelled),
+            Err(Failure::Sandbox(reason)) => return Err(Error::Sandbox { reason }),
+            Err(Failure::Request(reason)) => {
+                return Err(server_failure(url, reason));
+            }
+        };
+        match (response.status, range_start) {
+            (200, _) => {
+                if existing > 0 {
+                    part.truncate(0)?;
+                    existing = 0;
                 }
             }
+            (206, Some(start)) => {
+                if response.content_range.as_deref().and_then(content_range_start) != Some(start) {
+                    return Err(server_failure(
+                        url,
+                        format!("the server did not resume the download at byte {start}"),
+                    ));
+                }
+            }
+            (416, Some(_)) => {
+                // The body of a `416` is an error page. It is dropped unread with the response.
+                drop(response);
+                part.truncate(0)?;
+                return self.fetch_resumable(url, part, name, bound, controls);
+            }
+            (other, _) => {
+                return Err(server_failure(url, format!("unexpected HTTP status {other}")));
+            }
         }
-        Ok(Fetched::Body(file))
+
+        let stamp = response.last_modified.as_deref().and_then(parse_http_date);
+        // Display-only, as in `fetch`. Never fed into `bound`. For a `206` it counts the bytes
+        // still to come, so the bytes already present are added.
+        let total = response.content_length.map(|length| length.saturating_add(existing));
+        progress(Event::Started { file: name.to_owned(), kind, total });
+        if existing > 0 {
+            progress(Event::Progress { kind, bytes: existing });
+        }
+
+        let mut reader = response.body;
+        let written =
+            stream_bounded_from(&mut reader, part, bound, existing, name, cancel, |bytes| {
+                progress(Event::Progress { kind, bytes });
+            });
+        let written = match written {
+            Ok(written) => written,
+            // Bytes past the package's size are not part of it, nor are the bytes before them.
+            Err(error @ (Error::TooLarge { .. } | Error::LargerThanDeclared { .. })) => {
+                part.truncate(0)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if written == 0 {
+            return Err(Error::EmptyDownload { file: name.to_owned() });
+        }
+        progress(Event::Downloaded { file: name.to_owned(), kind });
+
+        // A package's file time is read by nothing, so the server's date is kept as it is.
+        if let Some(time) =
+            stamp.and_then(|secs| std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
+        {
+            part.set_modified(time);
+        }
+        Ok(())
     }
 
     /// Downloads the detached signature for a database or package, when the policy will use
@@ -1038,7 +1136,7 @@ impl Refresher {
             return Err(Error::Cancelled);
         }
 
-        let response = match self.transport.get(&url, None, cancel) {
+        let response = match self.transport.get(&url, None, None, cancel) {
             Ok(response) => response,
             Err(_) if cancel.is_requested() => return Err(Error::Cancelled),
             Err(Failure::Sandbox(reason)) => return Err(Error::Sandbox { reason }),
@@ -1198,11 +1296,18 @@ impl Refresher {
     /// `Keyring::check`. It runs against the policy that actually applies to this package, which
     /// can differ per repository, unlike a database's single `SigLevel`.
     ///
+    /// The download goes through `<cache_dir>/<file_name>.part`, the name pacman uses, and an
+    /// interrupted one is resumed: by the next server after a server fails, and by the next call
+    /// after a cancellation or a crash. Each request asks for the bytes the partial file does not
+    /// hold yet. See [`piko_db_write::ResumableFile`] for which partial file is continued.
+    ///
     /// # Errors
     ///
     /// Returns [`Error`] if no server could supply the package, if it exceeded its declared
     /// [`PackageFetch::size`] or [`Limits::max_package_bytes`], or if the download was
-    /// cancelled. In every case nothing is left in `cache_dir`.
+    /// cancelled. Nothing reaches `<cache_dir>/<file_name>`. The bytes received stay in the
+    /// partial file, for a later call to continue, except after a size overrun, which empties
+    /// it.
     pub fn fetch_package_with_progress(
         &self,
         cache_dir: &Path,
@@ -1245,6 +1350,10 @@ impl Refresher {
         let name = file_name.to_string();
         let destination = cache_dir.join(&name);
         let controls = Controls { cancel, progress };
+        let bound = Bound::package(size, self.limits.max_package_bytes);
+        // One partial file for every server: what one server delivered before it failed, the
+        // next one continues.
+        let mut part = ResumableFile::open(&destination)?;
 
         let mut attempts = Vec::new();
         // Every worker asks every cache first, in the configured order. Only the mirrors are
@@ -1257,29 +1366,8 @@ impl Refresher {
                     .push((without_credentials(&url).into_owned(), health::skipped_reason(server)));
                 continue;
             }
-            match self.fetch(
-                &url,
-                &destination,
-                LocalCopy::NONE,
-                &name,
-                Target {
-                    kind: Kind::Package,
-                    bound: Bound::package(size, self.limits.max_package_bytes),
-                },
-                controls,
-            ) {
-                // `LocalCopy::NONE` sends no `If-Modified-Since` and has no time to compare, so
-                // `fetch` returns neither of these for a package. Each one is a failure of this
-                // server all the same, rather than a success with nothing downloaded.
-                Ok(Fetched::NotModified | Fetched::Behind { .. }) => {
-                    failed(server);
-                    attempts.push((
-                        without_credentials(&url).into_owned(),
-                        "the server answered \"not modified\" to an unconditional request"
-                            .to_owned(),
-                    ));
-                }
-                Ok(Fetched::Body(file)) => {
+            match self.fetch_resumable(&url, &mut part, &name, bound, controls) {
+                Ok(()) => {
                     let sig_destination = cache_dir.join(format!("{name}.sig"));
                     let signature = match self.fetch_signature(
                         &url,
@@ -1291,10 +1379,11 @@ impl Refresher {
                     ) {
                         Ok(signature) => signature,
                         Err(error) if error.stops_every_server() => return Err(error),
-                        // As in `refresh_one`. The pair has to come from one server. So a
-                        // server that served the package but could not be asked for its
-                        // signature loses both halves to the next server. `file` is dropped
-                        // uncommitted, so nothing reaches the cache.
+                        // As in `refresh_one`, the next server is asked for the signature. The
+                        // complete package stays in `part`, and the next server sends no bytes
+                        // of it again when its `%CSIZE%` is known. A package's bytes never change
+                        // under its name, so a signature from another server vouches for the
+                        // same file, as a `.sig` left from an earlier download does.
                         Err(error) => {
                             failed(server);
                             let reason = attempt_reason(&url, &error);
@@ -1303,7 +1392,7 @@ impl Refresher {
                         }
                     };
                     // Nothing below talks to a server, so a failure here is local and final.
-                    file.commit()?;
+                    part.commit()?;
                     // Unlike a database, a package archive's name encodes its version, so the
                     // bytes under a given file name never change. A `.sig` left from an
                     // earlier download still vouches for exactly this file, so there is
@@ -1467,10 +1556,28 @@ fn stream_bounded(
     bound: Bound,
     name: &str,
     cancel: &Cancel,
+    on_chunk: impl FnMut(u64),
+) -> Result<u64> {
+    stream_bounded_from(reader, writer, bound, 0, name, cancel, on_chunk)
+}
+
+/// [`stream_bounded`], for a file that already holds `start` bytes.
+///
+/// `bound` applies to `start` and the bytes read together, as libalpm's progress callback checks
+/// `initial_size + dlnow` against the package's size (`dload.c`). A resumed download can then
+/// never grow past what one download in a single attempt could. The return value counts
+/// `start` too.
+fn stream_bounded_from(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    bound: Bound,
+    start: u64,
+    name: &str,
+    cancel: &Cancel,
     mut on_chunk: impl FnMut(u64),
 ) -> Result<u64> {
     let mut buffer = vec![0_u8; 64 * 1024];
-    let mut total = 0_u64;
+    let mut total = start;
     loop {
         if cancel.is_requested() {
             return Err(Error::Cancelled);
@@ -1495,6 +1602,40 @@ fn stream_bounded(
         })?;
         on_chunk(read as u64);
     }
+}
+
+/// The failure of one request to `url`, which the next server may not share.
+fn server_failure(url: &str, reason: impl Into<String>) -> Error {
+    Error::Io {
+        path: PathBuf::from(&*without_credentials(url)),
+        action: IoAction::Download,
+        source: std::io::Error::other(reason.into()),
+    }
+}
+
+/// The first byte a `Content-Range` value covers, if the value is well formed.
+///
+/// The grammar is `bytes <first>-<last>/<length>`, with `*` for an unknown length (RFC 9110
+/// §14.4). A value with `last` before `first`, or anything else in it, is refused whole. The
+/// helper's header is hostile input, and a lenient read here would join a body at the wrong
+/// byte.
+fn content_range_start(value: &str) -> Option<u64> {
+    let digits = |text: &str| {
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    let range = value.trim().strip_prefix("bytes ")?;
+    let (span, length) = range.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let (first, last) = (digits(first)?, digits(last)?);
+    if last < first {
+        return None;
+    }
+    if length != "*" && digits(length)? <= last {
+        return None;
+    }
+    Some(first)
 }
 
 /// The existing database's mtime in seconds since the Unix epoch.
@@ -1637,6 +1778,25 @@ mod tests {
         for seconds in [0_u64, 1_000_000_000, 1_755_000_000, 1_709_164_800, 1_787_133_475] {
             let rendered = http_date(seconds);
             assert_eq!(parse_http_date(&rendered), Some(seconds), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn a_content_range_is_read_strictly() {
+        assert_eq!(content_range_start("bytes 1000-4095/4096"), Some(1000));
+        assert_eq!(content_range_start("bytes 0-0/*"), Some(0));
+        for bad in [
+            "bytes 1000-999/4096",
+            "bytes 1000-4096/4096",
+            "bytes +1000-4095/4096",
+            "bytes -4095/4096",
+            "bytes 1000-/4096",
+            "bytes */4096",
+            "items 1000-4095/4096",
+            "bytes 1000-4095",
+            "bytes 1000-4095/4096/1",
+        ] {
+            assert_eq!(content_range_start(bad), None, "{bad:?}");
         }
     }
 

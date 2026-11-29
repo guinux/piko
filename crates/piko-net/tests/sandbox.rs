@@ -60,6 +60,7 @@ fn main() -> ExitCode {
 
     let tests: &[(&str, fn())] = &[
         ("a_package_arrives_byte_for_byte_through_the_helper", arrives_byte_for_byte),
+        ("a_package_resumes_byte_for_byte_through_the_helper", resumes_byte_for_byte),
         ("a_failing_server_falls_through_to_the_next", failing_server_falls_through),
         ("the_helper_refuses_an_inherited_descriptor", refuses_an_inherited_descriptor),
         ("the_helper_runs_in_a_pid_namespace_under_the_hosts_proc", runs_in_a_pid_namespace),
@@ -340,6 +341,30 @@ fn arrives_byte_for_byte() {
     // Several data frames, and a last one that is not full.
     let body: Vec<u8> = (0..300_001_u32).map(|n| n.to_le_bytes()[0] ^ 0x5a).collect();
     let (url, server) = serve(vec![ok_response(&body)]);
+
+    let path = fetch(&sandboxed(), dir.path(), &[url], unsigned(), &Cancel::new()).unwrap();
+
+    assert_eq!(std::fs::read(path).unwrap(), body);
+    drop(server.join());
+}
+
+/// The helper carries the `Range` request and the `Content-Range` answer. The parent continues
+/// the partial file, which the helper never sees.
+fn resumes_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: Vec<u8> = (0..300_001_u32).map(|n| n.to_le_bytes()[0] ^ 0xa5).collect();
+    let start = 100_000_usize;
+    std::fs::write(dir.path().join(format!("{NAME}.part")), body.get(..start).unwrap()).unwrap();
+    let rest = body.get(start..).unwrap();
+    let mut response = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\n\r\n",
+        rest.len(),
+        body.len().saturating_sub(1),
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(rest);
+    let (url, server) = serve(vec![response]);
 
     let path = fetch(&sandboxed(), dir.path(), &[url], unsigned(), &Cancel::new()).unwrap();
 

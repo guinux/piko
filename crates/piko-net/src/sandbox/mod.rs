@@ -202,11 +202,12 @@ impl Sandbox {
         &self,
         url: &str,
         if_modified_since: Option<&str>,
+        range_start: Option<u64>,
         timeouts: Timeouts,
         cancel: &Cancel,
     ) -> Option<Result<(Header, Fetch), Failure>> {
         let enabled = self.enabled.as_ref()?;
-        Some(enabled.fetch(url, if_modified_since, timeouts, cancel))
+        Some(enabled.fetch(url, if_modified_since, range_start, timeouts, cancel))
     }
 }
 
@@ -273,6 +274,7 @@ impl Enabled {
         &self,
         url: &str,
         if_modified_since: Option<&str>,
+        range_start: Option<u64>,
         timeouts: Timeouts,
         cancel: &Cancel,
     ) -> Result<(Header, Fetch), Failure> {
@@ -287,6 +289,7 @@ impl Enabled {
         let request = Request {
             url: url.to_owned(),
             if_modified_since: if_modified_since.map(str::to_owned),
+            range_start,
             response_timeout_millis: millis(timeouts.response),
             connect_timeout_millis: millis(timeouts.connect),
             stall_timeout_millis: timeouts.stall.map(millis),
@@ -612,8 +615,12 @@ fn helper_main() -> ExitCode {
         response: Duration::from_millis(request.response_timeout_millis),
         stall: request.stall_timeout_millis.map(Duration::from_millis),
     });
-    let call =
-        crate::transport::request(&agent, &request.url, request.if_modified_since.as_deref());
+    let call = crate::transport::request(
+        &agent,
+        &request.url,
+        request.if_modified_since.as_deref(),
+        request.range_start,
+    );
     let response = match call.call() {
         Ok(response) => response,
         Err(error) => {

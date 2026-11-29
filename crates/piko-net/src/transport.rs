@@ -26,6 +26,7 @@ pub(crate) struct Response {
     pub(crate) status: u16,
     pub(crate) last_modified: Option<String>,
     pub(crate) content_length: Option<u64>,
+    pub(crate) content_range: Option<String>,
     pub(crate) body: Body,
 }
 
@@ -57,10 +58,13 @@ impl Transport {
     }
 
     /// Sends one `GET`. Every status is a response, so the caller decides what each one means.
+    ///
+    /// `range_start` asks for the body from that byte on, to resume a partial download.
     pub(crate) fn get(
         &self,
         url: &str,
         if_modified_since: Option<&str>,
+        range_start: Option<u64>,
         cancel: &Cancel,
     ) -> Result<Response, Failure> {
         if !is_permitted(url) {
@@ -72,16 +76,17 @@ impl Transport {
         }
         match self {
             Self::Direct(agent) => {
-                let response = request(agent, url, if_modified_since).call().map_err(|error| {
-                    Failure::Request(printable(&without_credentials(&error.to_string())))
-                })?;
-                let Header { status, last_modified, content_length } = header(&response);
+                let response = request(agent, url, if_modified_since, range_start).call().map_err(
+                    |error| Failure::Request(printable(&without_credentials(&error.to_string()))),
+                )?;
+                let Header { status, last_modified, content_length, content_range } =
+                    header(&response);
                 let body = Body::Direct(response.into_body().into_reader());
-                Ok(Response { status, last_modified, content_length, body })
+                Ok(Response { status, last_modified, content_length, content_range, body })
             }
             Self::Sandboxed { sandbox, timeouts } => {
                 let fetched = sandbox
-                    .fetch(url, if_modified_since, *timeouts, cancel)
+                    .fetch(url, if_modified_since, range_start, *timeouts, cancel)
                     .ok_or_else(|| Failure::Sandbox("the sandbox is disabled".to_owned()))?;
                 // The helper's own messages lose their credentials where they are read, in
                 // `protocol`. This covers what the parent says about the helper.
@@ -91,8 +96,14 @@ impl Transport {
                     }
                     other @ Failure::Sandbox(_) => other,
                 })?;
-                let Header { status, last_modified, content_length } = header;
-                Ok(Response { status, last_modified, content_length, body: Body::Sandboxed(fetch) })
+                let Header { status, last_modified, content_length, content_range } = header;
+                Ok(Response {
+                    status,
+                    last_modified,
+                    content_length,
+                    content_range,
+                    body: Body::Sandboxed(fetch),
+                })
             }
         }
     }
@@ -105,10 +116,15 @@ impl Transport {
 /// A repository database is usually unsigned, and then TLS is all that authenticates it. An
 /// `http` URL, which [`is_permitted`] allows only on the loopback, follows no redirect at all:
 /// one could lead off the machine, and ureq cannot limit it to the loopback.
+///
+/// `range_start` adds `Range: bytes=<start>-`, the request libcurl's `CURLOPT_RESUME_FROM_LARGE`
+/// sends for pacman. A server can ignore it and answer `200` with the whole body; the caller
+/// reads the status to know which it got.
 pub(crate) fn request(
     agent: &ureq::Agent,
     url: &str,
     if_modified_since: Option<&str>,
+    range_start: Option<u64>,
 ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     let mut request = agent.get(url);
     if is_https(url) {
@@ -118,6 +134,9 @@ pub(crate) fn request(
     }
     if let Some(value) = if_modified_since {
         request = request.header("If-Modified-Since", value);
+    }
+    if let Some(start) = range_start {
+        request = request.header("Range", format!("bytes={start}-"));
     }
     request
 }
@@ -192,7 +211,7 @@ pub(crate) fn agent(timeouts: Timeouts) -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-/// The status and the two headers `refresh` reads.
+/// The status and the three headers `refresh` reads.
 pub(crate) fn header(response: &ureq::http::Response<ureq::Body>) -> Header {
     let headers = response.headers();
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
@@ -200,6 +219,7 @@ pub(crate) fn header(response: &ureq::http::Response<ureq::Body>) -> Header {
         status: response.status().as_u16(),
         last_modified: text("last-modified").map(str::to_owned),
         content_length: text("content-length").and_then(|value| value.parse::<u64>().ok()),
+        content_range: text("content-range").map(str::to_owned),
     }
 }
 

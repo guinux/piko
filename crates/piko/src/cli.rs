@@ -482,7 +482,8 @@ pub enum Command {
     ///
     /// A package already in a cache directory is used as-is. A missing one is downloaded from
     /// its own repository's configured servers, verified, and cached before installing. This
-    /// is the same sequential, unresumed download `piko refresh` already does for a database.
+    /// is the download `piko refresh` already does for a database. A package download that
+    /// stops keeps its bytes, and the next attempt continues from them.
     ///
     /// With no `--root`, this resolves `RootDir` from the parsed pacman.conf instead. See
     /// `--config`. It falls back to `/` with a warning if that cannot be read.

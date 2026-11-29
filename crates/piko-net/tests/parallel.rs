@@ -364,8 +364,8 @@ fn a_cancelled_batch_stops_and_reports_what_it_never_claimed() {
         results.iter().filter(|result| matches!(result, Err(piko_net::Error::Cancelled))).count();
     assert!(cancelled > 0, "a cancelled batch must report the work it abandoned");
 
-    // Nothing half-written is left behind. A cancelled transfer's temporary file is unlinked
-    // on drop.
+    // No atomic-write temporary is left behind. A package goes through a partial file, which a
+    // cancellation keeps for the next run, and never through a `.new`.
     let leftovers: Vec<_> = std::fs::read_dir(cache.path())
         .unwrap()
         .filter_map(|entry| entry.ok())

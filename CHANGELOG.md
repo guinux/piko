@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A package download that stops resumes. The bytes go into `<package>.part` in the cache
+  directory, the name pacman uses. The next server, or the next run, asks only for the bytes
+  the file does not hold yet. A `.part` left by pacman is resumed too, and pacman resumes one
+  piko left. A database is still downloaded whole.
+- The download size of a plan, and the `CheckSpace` check, count only the bytes a `.part` does
+  not hold yet.
+
 ## [1.0.0-rc.2] - 2026-11-24
 
 ### Added

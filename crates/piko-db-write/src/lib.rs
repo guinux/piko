@@ -73,9 +73,11 @@ mod error_message;
 mod local;
 mod lock;
 mod record;
+mod resumable;
 
 pub use atomic::AtomicFile;
 pub use error::{Error, IoAction, Result};
 pub use local::{EntryWrite, LocalDbWriter};
 pub use lock::{DbLock, LOCK_FILE};
 pub use record::{Record, RecordError, RecordKind, Section, Unrepresentable};
+pub use resumable::{ResumableFile, part_path};

@@ -34,6 +34,9 @@ impl Localize for Error {
             Self::TemporaryReplaced { path } => {
                 Message::new("dbw-error-temporary-replaced").arg("path", path.display().to_string())
             }
+            Self::PartialInUse { path } => {
+                Message::new("dbw-error-partial-in-use").arg("path", path.display().to_string())
+            }
             Self::Record { path, .. } => {
                 Message::new("dbw-error-record").arg("path", path.display().to_string())
             }
@@ -134,6 +137,7 @@ mod tests {
             Error::DatabaseLocked { path: PathBuf::from("/var/lib/pacman/db.lck") },
             Error::WrongLock { lock: PathBuf::from("/a/db.lck"), dbpath: PathBuf::from("/b") },
             Error::TemporaryReplaced { path: path() },
+            Error::PartialInUse { path: path() },
             Error::Record {
                 path: path(),
                 source: RecordError::DuplicateSection { keyword: "NAME".to_owned(), line: 5 },
@@ -149,6 +153,7 @@ mod tests {
                 | Error::DatabaseLocked { .. }
                 | Error::WrongLock { .. }
                 | Error::TemporaryReplaced { .. }
+                | Error::PartialInUse { .. }
                 | Error::Record { .. }
                 | Error::InvalidMemberName { .. }
                 | Error::Read(_) => {}
