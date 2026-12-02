@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Installed as /usr/share/polkit-1/actions/org.manjaro.Piko1.policy.
+
+     One action per kind of change. Each asks for an administrator's password. The answer is
+     kept a short time for the active session, so a user who confirms an install does not type
+     the password again for the next one. -->
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>piko</vendor>
+
+  <action id="org.manjaro.Piko1.install">
+    <description>Install packages</description>
+    <message>Authentication is required to install packages</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.manjaro.Piko1.remove">
+    <description>Remove packages</description>
+    <message>Authentication is required to remove packages</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.manjaro.Piko1.upgrade">
+    <description>Upgrade the system</description>
+    <message>Authentication is required to upgrade the system</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.manjaro.Piko1.refresh">
+    <description>Download the package databases</description>
+    <message>Authentication is required to download the package databases</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

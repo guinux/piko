@@ -1,0 +1,24 @@
+# Installed as /usr/lib/systemd/system/piko-daemon.service.
+#
+# D-Bus activation starts the service; nothing enables it. It writes to the whole root and runs
+# the scriptlets and hooks of packages, so most of systemd's file-system sandboxing does not
+# apply to it.
+[Unit]
+Description=piko package management service
+
+[Service]
+Type=dbus
+BusName=org.manjaro.Piko1
+ExecStart=/usr/lib/piko/piko-daemon
+# /run/piko-daemon, mode 0700: where a transaction copies the package files a caller passes.
+RuntimeDirectory=piko-daemon
+RuntimeDirectoryMode=0700
+# A terminate request goes to the service alone. It cancels the transaction that runs, which
+# stops between two steps, and the service exits once it has ended. A scriptlet or a download
+# that runs is not interrupted by the request.
+KillMode=mixed
+# A step can take minutes: a large package, or a scriptlet that builds an initramfs. A stop that
+# came sooner would kill the service in the middle of a package.
+TimeoutStopSec=15min
+# pacman runs with this mask, and a scriptlet expects it.
+UMask=0022

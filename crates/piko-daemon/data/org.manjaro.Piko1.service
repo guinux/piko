@@ -1,0 +1,8 @@
+# Installed as /usr/share/dbus-1/system-services/org.manjaro.Piko1.service.
+#
+# The bus starts the service on the first call, through the systemd unit.
+[D-BUS Service]
+Name=org.manjaro.Piko1
+Exec=/usr/lib/piko/piko-daemon
+User=root
+SystemdService=piko-daemon.service

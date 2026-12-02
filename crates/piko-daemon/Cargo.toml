@@ -1,0 +1,37 @@
+[package]
+name = "piko-daemon"
+version.workspace = true
+description = "The piko service: package management over D-Bus, authorized by polkit"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+piko-db.workspace = true
+# The errors a copy of a package file is reported with.
+piko-db-write.workspace = true
+piko-dbus.workspace = true
+piko-i18n.workspace = true
+piko-net.workspace = true
+piko-txn.workspace = true
+# A terminate request stops the transaction that runs between two steps, then the service.
+signal-hook.workspace = true
+# `geteuid`: the service refuses to start as anything but root.
+rustix = { workspace = true, features = ["process"] }
+# `proxy` for polkit's authority, `service` for the objects this process serves.
+zbus = { workspace = true, features = ["proxy", "service"] }
+zbus_polkit.workspace = true
+
+[dev-dependencies]
+# The tests serve the interface over a socket pair, with no bus daemon.
+zbus = { workspace = true, features = ["p2p"] }
+# A pipe, for a descriptor that is not a regular file.
+rustix = { workspace = true, features = ["pipe"] }
+piko-db = { workspace = true, features = ["fixture"] }
+tar.workspace = true
+tempfile.workspace = true

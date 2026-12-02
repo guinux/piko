@@ -1,0 +1,23 @@
+[package]
+name = "piko-dbus"
+version.workspace = true
+description = "The D-Bus interface of the piko service: its names, its errors and its client proxies"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `Message` only, without the catalog: the service sends messages, and a frontend that renders
+# them turns the catalog on itself.
+piko-i18n.workspace = true
+# The client half only. The service half is `piko-daemon`'s.
+zbus = { workspace = true, features = ["proxy"] }
+
+[dev-dependencies]
+# The example client renders the service's messages.
+piko-i18n = { workspace = true, features = ["catalog"] }
