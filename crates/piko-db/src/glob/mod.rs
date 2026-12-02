@@ -8,7 +8,7 @@
 //! 2. **Does this *list* of patterns select this string?** [`crate::resolve::PatternList`],
 //!    which is libalpm's `_alpm_fnmatch_patterns` (`util.c:1528`): a backwards scan where a
 //!    leading `!` de-selects.
-//! 3. **Does `HoldPkg` name this package?** `cmd::removal::is_held`, in the `piko` crate. It
+//! 3. **Does `HoldPkg` name this package?** `piko_txn::session::held`, in the `piko-txn` crate. It
 //!    is pacman's bare `fnmatch` inside a forward `alpm_list_find` (`remove.c:33`), with no
 //!    inversion at all.
 //!
@@ -239,7 +239,7 @@ mod tests {
     }
 
     /// Rule 1 has no inversion. `crate::resolve::matching_pattern` strips the sigil before it
-    /// gets here, and `cmd::removal::is_held` never strips one at all.
+    /// gets here, and `piko_txn::session::held` never strips one at all.
     #[test]
     fn a_leading_bang_is_an_ordinary_character() {
         assert!(!matches("!foo", "foo"));

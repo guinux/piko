@@ -14,6 +14,7 @@ mod cache;
 mod clause;
 mod encode;
 mod explain;
+mod failure_message;
 mod file;
 mod glob;
 mod install;

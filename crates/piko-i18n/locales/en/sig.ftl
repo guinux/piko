@@ -7,6 +7,9 @@ sig-error-no-master-key = the keyring at { $home } has no piko master key; run `
 sig-error-key-not-found = the key { $keyid } is not in the keyring at { $home }
 sig-error-secret-key-refused = the key { $keyid } in the keyring at { $home } has a secret key; pass --secret to delete it too
 sig-error-populate-file = failed to use keyring file { $path }: { $reason }
+# $reason is a sig-rejection message.
+sig-error-database-rejected = the signature on { $archive } was rejected: { $reason }
+sig-error-database-uncheckable = cannot check the signature on { $archive }
 
 # Why a signature is refused. $key is a fingerprint, or sig-unnamed-key.
 sig-unnamed-key = an unnamed key

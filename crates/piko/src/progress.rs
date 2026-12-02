@@ -552,12 +552,15 @@ impl<'a, W: std::io::Write> VerifyDriver<'a, W> {
     /// Closes off whatever row is still open once `verify_with_progress` has returned, success
     /// or failure alike. A row left spinning after the call it belonged to ended would be a
     /// lie either way.
-    pub(crate) fn finish(mut self) {
+    ///
+    /// Returns the writer, so the next phase's driver can take it.
+    pub(crate) fn finish(mut self) -> &'a mut W {
         self.finish_download();
         self.settle_signature();
         self.settle_verify();
         self.settle_conflict();
         self.settle_space();
+        self.out
     }
 }
 
@@ -716,9 +719,12 @@ impl<'a, W: std::io::Write> CommitDriver<'a, W> {
     /// not expected in the ordinary case. Every `*Started` this module opens is matched by a
     /// `*Finished` it closes live from inside `handle`. But a row left spinning after the call it
     /// belonged to ended would be a lie either way.
-    pub(crate) fn finish(mut self) {
+    ///
+    /// Returns the writer, as [`VerifyDriver::finish`] does.
+    pub(crate) fn finish(mut self) -> &'a mut W {
         self.close(|driver| &mut driver.scriptlet);
         self.close(|driver| &mut driver.current);
+        self.out
     }
 }
 

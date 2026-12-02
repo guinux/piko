@@ -35,3 +35,18 @@ solve-remedy-drop-target = drop { $package } from the transaction
 solve-remedy-allow-removal = let { $package } be removed
 solve-remedy-choose-other = take { $provider } for { $relation } instead
 solve-remedy-unignore = allow { $package }, which { $reason } covers
+
+## Target and pattern failures: why a target the user named resolved to nothing.
+
+solve-target-invalid = { $target } is not a valid dependency string
+solve-target-not-found = no package satisfying { $target } was found in any configured repository
+solve-target-not-found-nearest = no package satisfying { $target } was found in any configured repository; the closest candidate is { $nearest }
+solve-target-ignored = every package satisfying { $target } is ignored
+solve-pattern-not-found = no package or group matching { $pattern } was found in any configured repository
+solve-pattern-not-installed = no installed package or group matches { $pattern }
+solve-pattern-too-broad = { $pattern } matches more than { $limit } packages
+solve-pattern-ignored = every package matching { $pattern } is ignored
+solve-pattern-versioned = { $target } is a glob pattern with a version requirement
+solve-not-installed = no installed package or group named { $name }
+solve-package-not-installed = package { $name } is not installed
+solve-lost-file-candidate = the universe lost a package file candidate

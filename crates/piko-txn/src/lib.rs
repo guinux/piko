@@ -27,6 +27,10 @@
 //!   dropping the transaction leaves the system untouched.
 //! - committing consumes `Staged` and mutates.
 //!
+//! [`session::execute`] drives that sequence for a frontend. It takes `db.lck` and releases it,
+//! reads the cancel flag once more before the journal is written, and says what a failed commit
+//! left on disk.
+//!
 //! libalpm enforces the same sequence with a runtime `ASSERT` on `trans->state`, returning
 //! `ALPM_ERR_TRANS_NOT_INITIALIZED` when a caller gets it wrong (`trans.c`). Here it does not
 //! compile.
@@ -150,6 +154,7 @@ pub mod record;
 mod remove;
 pub mod rootfs;
 pub mod scriptlet;
+pub mod session;
 mod source;
 pub mod space;
 mod target;

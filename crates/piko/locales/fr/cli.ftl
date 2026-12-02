@@ -138,7 +138,6 @@ context-config-unavailable = impossible de lire { $path }{"\u00A0"}: { $reason }
 
 error-invalid-repo-name = { $name } n'est pas un nom de dépôt valide
 error-signature-rejected = la signature de { $archive } a été refusée{"\u00A0"}: { $reason }
-error-signature-uncheckable = impossible de vérifier la signature de { $archive }
 error-not-root = piko { $command } doit être lancé en root pour modifier { $path }. Lancez-le en root, ou utilisez { $flags } pour désigner des chemins qui vous appartiennent
 
 ## La grille de piko info. Les étiquettes sont alignées sur la plus longue de la langue.

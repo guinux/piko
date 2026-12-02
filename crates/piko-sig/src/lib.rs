@@ -84,11 +84,13 @@
 //! that only needs to verify (`piko-txn`) should not gain the ability to mutate a keyring
 //! merely by linking this one.
 
+mod database;
 mod decision;
 mod error;
 mod error_message;
 mod keyring;
 
+pub use database::{DatabaseRefusal, database_check};
 pub use decision::{Policy, Rejection, SignatureOutcome, Status, Trust, Verdict, decide};
 pub use error::{Error, Operation, Result};
 pub use keyring::{

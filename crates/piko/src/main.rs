@@ -31,10 +31,10 @@ use piko_txn::CacheDirSource;
 
 use crate::cli::{Cli, Command};
 use crate::context::{
-    ConfigCache, cache_dirs, hold_pkg, hook_dirs, ignore_lists, open_all_repos, open_local_db,
-    open_repo_by_name, open_repo_db, open_repos_for_packages, parse_repo_arg, path_patterns,
-    recording, require_pacman_config, resolve_dbpath, resolve_gpg_dir, resolve_log_file,
-    resolve_root_dir, signing_policy,
+    ConfigCache, cache_dirs, ignore_lists, open_all_repos, open_local_db, open_repo_by_name,
+    open_repo_db, open_repos_for_packages, parse_repo_arg, path_patterns, recording,
+    recording_into, require_pacman_config, resolve_dbpath, resolve_gpg_dir, resolve_log_file,
+    resolve_root_dir, transaction_settings,
 };
 use crate::error::Error;
 use crate::output::report;
@@ -308,23 +308,22 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             max_age,
         } => {
             let parsed = require_pacman_config(cli, &config)?;
+            // A preview writes into no root. The root only places the hook directories and the
+            // log, which a preview never reads.
+            let settings = transaction_settings(cli, parsed, &resolve_root_dir(cli, &config), &[]);
             let local = open_local_db(cli, &config)?;
             let opened = open_all_repos(cli, &config)?;
             if *sysupgrade {
                 report_stale_repos(opened.iter().map(|(_, db)| db), *max_age, zone);
             }
-            let ignores = IgnoreList::new(&parsed.options.ignore_pkg, &parsed.options.ignore_group);
+            let ignores = IgnoreList::new(&settings.ignore_pkg, &settings.ignore_group);
             let format = if *names { cmd::plan::Format::Names } else { cmd::plan::Format::Full };
             if targets.is_empty() && !*sysupgrade {
                 crate::i18n::print_error!("main-no-targets");
                 return Ok(ExitCode::FAILURE);
             }
             let mode = if *remove {
-                cmd::plan::Mode::Remove {
-                    recursive: *recursive,
-                    cascade: *cascade,
-                    hold_pkg: &parsed.options.hold_pkg,
-                }
+                cmd::plan::Mode::Remove { recursive: *recursive, cascade: *cascade }
             } else {
                 cmd::plan::Mode::Install {
                     needed: *needed,
@@ -333,26 +332,23 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 }
             };
             // A plan's download size reports what `piko install` would really fetch. So this
-            // command needs the same `CacheDir` list that `install` uses. `cache_dirs` never
-            // returns an empty list, so `CacheDirSource::new` cannot fail here. `NoCache` is
-            // the honest fallback; it is not a reason to refuse to plan.
-            let cache = CacheDirSource::new(cache_dirs(&config, cli)).ok();
+            // command needs the same `CacheDir` list that `install` uses. That list is never
+            // empty, so `CacheDirSource::new` cannot fail here. `NoCache` is the honest
+            // fallback; it is not a reason to refuse to plan.
+            let cache = CacheDirSource::new(settings.cache_dirs.clone()).ok();
             let cache: &dyn PackageCache = match &cache {
                 Some(cache) => cache,
                 None => &NoCache,
             };
-            cmd::plan::plan(
-                &local,
-                &opened,
-                &ignores,
-                targets,
-                mode,
-                format,
-                cache,
-                &parsed.options.architecture,
-                *explain,
-                &mut out,
-            )
+            let registered: Vec<_> = parsed.registered_repositories().cloned().collect();
+            let repos: Vec<_> = opened.iter().map(|(usage, db)| (*usage, db)).collect();
+            let catalog = piko_txn::session::Catalog {
+                local: &local,
+                repos: &repos,
+                ignores: &ignores,
+                configs: &registered,
+            };
+            cmd::plan::plan(catalog, &settings, targets, mode, format, cache, *explain, &mut out)
         }
         Command::Why { package } => cmd::why::why(&open_local_db(cli, &config)?, package, &mut out),
         Command::Install {
@@ -449,31 +445,27 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             // `HoldPkg`, `NoUpgrade`, `HookDir` and `LogFile` from the config. With their empty
             // fallbacks, a broken config would remove a held package without asking, as pacman,
             // which refuses to run at all, never does.
-            require_pacman_config(cli, &config)?;
-            let record = recording(cli, &config, &resolve_dbpath(cli, &config), zone);
+            let parsed = require_pacman_config(cli, &config)?;
+            let settings = transaction_settings(cli, parsed, &root, hookdir);
+            let dbpath = resolve_dbpath(cli, &config);
+            let record = recording_into(settings.log_file.clone(), &dbpath, zone);
             cmd::txn::note(
                 &record,
                 &format!("Running '{}'", record.command.as_deref().unwrap_or("piko")),
             );
             cmd::txn::remove(
                 &root,
-                &resolve_dbpath(cli, &config),
-                cache_dirs(&config, cli),
+                &dbpath,
                 packages,
+                settings,
                 cmd::txn::RemoveOptions {
                     no_save: *nosave,
                     recursive: *recursive,
                     cascade: *cascade,
                     nodeps: *nodeps,
-                    patterns: path_patterns(cli, &config),
-                    hold_pkg: hold_pkg(cli, &config),
                     noconfirm: *noconfirm,
                 },
-                cmd::txn::SideEffects {
-                    scriptlets: !*noscriptlet,
-                    hook_dirs: hook_dirs(cli, &config, hookdir, &root),
-                    recording: record,
-                },
+                cmd::txn::SideEffects { scriptlets: !*noscriptlet, recording: record },
                 &mut out,
             )
         }
@@ -546,7 +538,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     mergeprog: mergeprog.clone(),
                     threeway: *threeway,
                     selection,
-                    signing: context::signing_policy_if_readable(cli, &config),
+                    signing: context::signing_if_readable(cli, &config),
                 },
                 &mut out,
             )
@@ -611,7 +603,7 @@ const fn reason_policy(as_deps: bool, as_explicit: bool) -> piko_txn::ReasonPoli
 /// sysupgrade pass, refreshes by default, and can force that refresh. Every other flag
 /// matches in name, meaning, and default. This struct gathers them so [`sync`] keeps a
 /// readable signature, the same idiom
-/// `cmd::txn::InstallOptions` and `cmd::txn::Catalog` use one layer down.
+/// `cmd::txn::InstallOptions` and `piko_txn::session::Catalog` use one layer down.
 ///
 /// `cli.rs` keeps two separate sets of clap fields on purpose. The flags match, but the help
 /// text does not. `install` documents each flag in full, and `update` restates it in one
@@ -705,9 +697,10 @@ fn sync(
     out: &mut impl io::Write,
 ) -> Result<ExitCode, Error> {
     let parsed = require_pacman_config(cli, config)?;
+    let settings = transaction_settings(cli, parsed, args.root, args.hookdir);
     let local = open_local_db(cli, config)?;
     let dbpath = resolve_dbpath(cli, config);
-    let record = recording(cli, config, &dbpath, args.zone);
+    let record = recording_into(settings.log_file.clone(), &dbpath, args.zone);
     // pacman's frontend logs the same two lines, in the same order and at the same points
     // (`Running '…'` at startup, `starting full system upgrade` for `-u`).
     cmd::txn::note(&record, &format!("Running '{}'", record.command.as_deref().unwrap_or("piko")));
@@ -736,41 +729,31 @@ fn sync(
     if !args.refresh && args.sysupgrade.is_some() {
         report_stale_repos(opened.iter().map(|(_, db)| db), args.max_age, args.zone);
     }
-    let ignores = IgnoreList::new(&parsed.options.ignore_pkg, &parsed.options.ignore_group);
-    let signing = signing_policy(parsed);
+    let ignores = IgnoreList::new(&settings.ignore_pkg, &settings.ignore_group);
     let registered: Vec<_> = parsed.registered_repositories().cloned().collect();
+    let repos: Vec<_> = opened.iter().map(|(usage, db)| (*usage, db)).collect();
     Ok(cmd::txn::install(
         args.root,
         &dbpath,
-        cache_dirs(config, cli),
-        cmd::txn::Catalog {
+        piko_txn::session::Catalog {
             local: &local,
-            repos: &opened,
+            repos: &repos,
             ignores: &ignores,
             configs: &registered,
         },
         args.targets,
+        settings,
         cmd::txn::InstallOptions {
             reasons: args.reasons,
             needed: args.needed,
             overwrite: args.overwrite.to_vec(),
-            gpg_dir: signing.gpg_dir,
-            sig_level: signing.sig_level,
-            local_file_sig_level: signing.local_file_sig_level,
-            remote_file_sig_level: signing.remote_file_sig_level,
-            architecture: parsed.options.architecture.clone(),
             side_effects: cmd::txn::SideEffects {
                 scriptlets: !args.noscriptlet,
-                hook_dirs: hook_dirs(cli, config, args.hookdir, args.root),
                 recording: record,
             },
-            patterns: path_patterns(cli, config),
             noconfirm: args.noconfirm,
             sysupgrade: args.sysupgrade,
             download_only: args.download_only,
-            parallel_downloads: parsed.options.parallel_downloads,
-            check_space: parsed.options.check_space,
-            downloads: piko_net::DownloadSettings::from_options(&parsed.options),
             pre_cancel,
         },
         out,

@@ -31,3 +31,18 @@ solve-remedy-drop-target = retirer { $package } de la transaction
 solve-remedy-allow-removal = accepter la suppression de { $package }
 solve-remedy-choose-other = prendre { $provider } pour { $relation } à la place
 solve-remedy-unignore = autoriser { $package }, que { $reason } exclut
+
+## Échecs de cible et de motif : pourquoi une cible nommée ne désigne rien.
+
+solve-target-invalid = { $target } n'est pas une chaîne de dépendance valide
+solve-target-not-found = aucun paquet satisfaisant { $target } n'a été trouvé dans les dépôts configurés
+solve-target-not-found-nearest = aucun paquet satisfaisant { $target } n'a été trouvé dans les dépôts configurés ; le candidat le plus proche est { $nearest }
+solve-target-ignored = tous les paquets satisfaisant { $target } sont ignorés
+solve-pattern-not-found = aucun paquet ni groupe correspondant à { $pattern } n'a été trouvé dans les dépôts configurés
+solve-pattern-not-installed = aucun paquet ni groupe installé ne correspond à { $pattern }
+solve-pattern-too-broad = { $pattern } correspond à plus de { $limit } paquets
+solve-pattern-ignored = tous les paquets correspondant à { $pattern } sont ignorés
+solve-pattern-versioned = { $target } est un motif glob avec une contrainte de version
+solve-not-installed = aucun paquet ni groupe installé ne s'appelle { $name }
+solve-package-not-installed = le paquet { $name } n'est pas installé
+solve-lost-file-candidate = l'univers a perdu un fichier de paquet candidat

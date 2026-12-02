@@ -1,35 +1,18 @@
-//! `HoldPkg`, the one part of removal planning that stays CLI-only.
+//! The `HoldPkg` prompt, and how a refused removal is reported: the parts of removal that stay
+//! CLI-only.
 //!
-//! The planning algorithm itself is implemented in [`piko_db::solve`]
-//! (`RemovalOptions`/`RemovalFailure`/`plan_removal`/`removal_names`). So any frontend gets the
-//! same plan `piko plan -R` is diffed against, not just this CLI. What is left here is
-//! genuinely frontend-only.
+//! The planning algorithm itself is [`piko_txn::session::prepare_removal`], over
+//! [`piko_db::solve`]'s `plan_removal`. Which packages `HoldPkg` covers is
+//! [`piko_txn::session::held`]. So any frontend gets the same plan, and the same held names, as
+//! `piko plan -R` and `piko remove`. What is left here is genuinely frontend-only.
 
 use piko_db::solve::RemovalFailure;
 
-/// Whether `name` is designated by one of `pacman.conf`'s `HoldPkg` patterns.
+/// pacman's `HoldPkg` guard: whether a removal that takes away the `held` packages may go
+/// ahead.
 ///
-/// # Not [`piko_db::resolve::PatternList`], deliberately
-///
-/// The two implement different functions. `PatternList` is libalpm's `_alpm_fnmatch_patterns`
-/// (`util.c:1528`). It scans backwards, and a leading `!` inverts the match. pacman's
-/// `HoldPkg` check is `alpm_list_find(config->holdpkg, name, fnmatch_cmp)` (`remove.c:137`),
-/// and `fnmatch_cmp` is a bare `fnmatch(pattern, string, 0)` (`remove.c:33`): a forward scan
-/// with no sigil handling at all.
-///
-/// The difference is reachable. `HoldPkg = !foo` holds a package literally named `!foo` under
-/// pacman's rule, and holds nothing under libalpm's. That is an odd thing to write. But the
-/// direction it fails in is the dangerous one. `PatternList` would decide a held package is
-/// not held. Treating the two rules as interchangeable is therefore unsafe.
-///
-/// Only the scan differs. Whether one pattern covers one name is `piko_db::glob::matches`,
-/// which `PatternList` calls too. So the two rules differ in the way they are meant to, and in
-/// no other way. That shared rule is glibc's `fnmatch` grammar, which pacman's check calls.
-fn is_held(name: &str, hold_pkg: &[String]) -> bool {
-    hold_pkg.iter().any(|pattern| piko_db::glob::matches(pattern, name))
-}
-
-/// pacman's `HoldPkg` guard: whether a removal of `names` may go ahead.
+/// `held` is what [`piko_txn::session::held`] found among the packages removed. Which names a
+/// pattern covers is that function's rule, pacman's, not this prompt's.
 ///
 /// Transcribed from `pacman_remove` (`remove.c:133-145`). That function warns once per held
 /// package, then asks a single `noyes` question, a prompt whose default is no.
@@ -57,13 +40,7 @@ fn is_held(name: &str, hold_pkg: &[String]) -> bool {
 /// happen is how a script concludes the package is gone. pacman returns 1 for both.
 ///
 /// [`ExitCode::FAILURE`]: std::process::ExitCode::FAILURE
-pub fn hold_pkg_allows(
-    names: &[String],
-    hold_pkg: &[String],
-    noconfirm: bool,
-    out: &mut impl std::io::Write,
-) -> bool {
-    let held: Vec<&String> = names.iter().filter(|name| is_held(name, hold_pkg)).collect();
+pub fn hold_allows(held: &[String], noconfirm: bool, out: &mut impl std::io::Write) -> bool {
     if held.is_empty() {
         return true;
     }
@@ -99,72 +76,10 @@ pub fn report(failure: &RemovalFailure) {
 
 #[cfg(test)]
 mod tests {
-    use piko_db::resolve::PatternList;
-
-    use super::{hold_pkg_allows, is_held};
+    use super::hold_allows;
 
     fn patterns(entries: &[&str]) -> Vec<String> {
         entries.iter().map(|entry| (*entry).to_owned()).collect()
-    }
-
-    /// The overwhelmingly common shape: `HoldPkg = pacman glibc`, plain names.
-    #[test]
-    fn a_plain_name_is_matched_exactly() {
-        let held = patterns(&["pacman", "glibc"]);
-        assert!(is_held("pacman", &held));
-        assert!(is_held("glibc", &held));
-        assert!(!is_held("pacman-contrib", &held), "a prefix is not a match");
-        assert!(!is_held("libglibc", &held), "a suffix is not a match");
-        assert!(!is_held("pacman", &[]), "an empty list holds nothing");
-    }
-
-    /// `pacman.conf(5)` documents `HoldPkg` as taking shell globs, and `fnmatch_cmp`
-    /// (`remove.c:33`) is what implements it.
-    #[test]
-    fn a_glob_pattern_is_matched_as_a_glob() {
-        let held = patterns(&["linux*"]);
-        assert!(is_held("linux", &held));
-        assert!(is_held("linux-firmware", &held));
-        assert!(!is_held("util-linux", &held));
-    }
-
-    /// The whole reason [`is_held`] exists instead of a `piko_db::resolve::PatternList`:
-    /// pacman's `HoldPkg` check is a bare `fnmatch`, with no `!` inversion. `PatternList` would
-    /// read this entry as "everything except `foo`" and
-    /// answer `false`, deciding a held package is not held. That is the dangerous direction.
-    #[test]
-    fn a_leading_bang_is_a_literal_character_not_an_inversion() {
-        let held = patterns(&["!foo"]);
-        assert!(is_held("!foo", &held), "pacman's fnmatch matches it literally");
-        assert!(!is_held("foo", &held), "and it does not hold `foo` itself");
-        assert!(
-            !PatternList::new(held).matches("!foo"),
-            "the libalpm rule really does disagree here; if this ever starts passing, \
-             `is_held` may be collapsible into `PatternList`"
-        );
-    }
-
-    /// Two entries where the later one overrides the earlier under libalpm's
-    /// backwards-with-inversion scan. pacman's forward `alpm_list_find` has no such rule, so
-    /// the earlier entry still holds.
-    #[test]
-    fn a_later_entry_does_not_override_an_earlier_one() {
-        let held = patterns(&["glibc", "!glibc"]);
-        assert!(is_held("glibc", &held));
-        assert!(
-            !PatternList::new(held).matches("glibc"),
-            "under libalpm's scan the later `!glibc` wins, which is the rule `is_held` refuses"
-        );
-    }
-
-    /// A `[` with no closing `]` is an ordinary character, as `fnmatch` reads it, so it must not
-    /// swallow every name.
-    #[test]
-    fn an_unclosed_bracket_is_an_ordinary_character() {
-        let held = patterns(&["foo[bar"]);
-        assert!(is_held("foo[bar", &held));
-        assert!(!is_held("foob", &held));
-        assert!(!is_held("anything-else", &held));
     }
 
     /// A removal that touches nothing held must not prompt at all, so `out` stays empty. This
@@ -172,12 +87,7 @@ mod tests {
     #[test]
     fn nothing_held_means_no_prompt_and_no_output() {
         let mut out = Vec::new();
-        assert!(hold_pkg_allows(
-            &patterns(&["foo", "bar"]),
-            &patterns(&["pacman"]),
-            false,
-            &mut out
-        ));
+        assert!(hold_allows(&[], false, &mut out));
         assert!(out.is_empty(), "a prompt was written when nothing was held");
     }
 
@@ -187,12 +97,7 @@ mod tests {
     #[test]
     fn noconfirm_refuses_rather_than_accepting() {
         let mut out = Vec::new();
-        assert!(!hold_pkg_allows(
-            &patterns(&["foo", "pacman"]),
-            &patterns(&["pacman"]),
-            true,
-            &mut out
-        ));
+        assert!(!hold_allows(&patterns(&["pacman"]), true, &mut out));
         assert!(out.is_empty(), "a question was asked despite there being nobody to answer it");
     }
 }

@@ -59,7 +59,7 @@ pub struct Options {
     /// The global `SigLevel` a cached build must satisfy to serve as a merge base, and the
     /// keyring it is checked against. `None` when the configuration cannot be read: every
     /// merge is then two-way.
-    pub signing: Option<crate::context::SigningPolicy>,
+    pub signing: Option<piko_txn::session::Signing>,
 }
 
 /// The programs a run may start, already split into words.

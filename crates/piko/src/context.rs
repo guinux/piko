@@ -4,16 +4,13 @@
 //! database path it names, and how to open a local or repository database. Databases open with the
 //! options the global flags requested. Each scan diagnostic is printed exactly once.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
 
 use piko_db::{
     config::DEFAULT_DB_PATH, config::DEFAULT_GPG_DIR, config::DEFAULT_LOG_FILE,
-    config::DEFAULT_ROOT_DIR, config::DbUsage, config::PacmanConfig, config::SigLevel,
-    local::LocalDatabase, local::OpenOptions, repo::ArchiveCheck, repo::RepoDatabase,
-    repo::RepoName, repo::RepoOpenOptions,
+    config::DEFAULT_ROOT_DIR, config::DbUsage, config::PacmanConfig, local::LocalDatabase,
+    local::OpenOptions, repo::ArchiveCheck, repo::RepoDatabase, repo::RepoName,
+    repo::RepoOpenOptions,
 };
 
 use crate::cli::Cli;
@@ -70,108 +67,46 @@ impl ConfigCache {
     }
 }
 
-/// The `CacheDir` list: every `--cachedir` first, then the parsed config's, else pacman's
-/// default if the config cannot be read.
+/// The `CacheDir` list, by [`piko_txn::session::cache_dirs`]'s rule: every `--cachedir` first,
+/// then the parsed config's, else pacman's default.
 ///
-/// `--cachedir` prepends; it does not replace. This is measured, not assumed. `pacman -Sc`
-/// with `--cachedir /tmp/CLI1 --cachedir /tmp/CLI2` over a config naming `/tmp/FROMCONF`
-/// reports all three, in that order. `--hookdir` is the flag that replaces its list
-/// ([`hook_dirs`]), so the two flags differ here on purpose.
+/// A configuration that cannot be read lists no directory, and the default applies. So
+/// `piko plan` and `piko merge` still find a cached package without one.
 ///
-/// The order carries the behavior. A package downloads into the first *usable* directory
-/// (`piko_txn::select_download_dir`), while every directory is searched for an existing file.
-/// So `piko install --root /mnt --cachedir /mnt/var/cache/pacman/pkg` writes into the new
-/// root and still reads the host cache, which is what pacman does.
-///
-/// A package source needs at least one directory. An empty list would report every package
-/// missing, with an error naming nowhere it looked. So a failure falls back rather than produce
-/// one.
+/// The order carries the behavior. `piko install --root /mnt --cachedir /mnt/var/cache/pacman/pkg`
+/// writes into the new root and still reads the host cache, which is what pacman does.
 pub fn cache_dirs(config: &ConfigCache, cli: &Cli) -> Vec<PathBuf> {
-    let mut dirs = cli.cache_dir.clone();
-
-    if let Ok(config) = config.get(cli) {
-        dirs.extend(config.options.cache_dirs.iter().cloned());
-    }
-
-    if dirs.is_empty() {
-        dirs.push(PathBuf::from(piko_db::config::DEFAULT_CACHE_DIR));
-    }
-    dirs
+    let configured = config.get(cli).map(|parsed| parsed.options.cache_dirs.as_slice());
+    piko_txn::session::cache_dirs(&cli.cache_dir, configured.unwrap_or_default())
 }
 
-/// The keyring directory, and the three `SigLevel` directives a transaction can hold a
-/// package to.
+/// What `pacman.conf` decides about a transaction into `root`, with this command line applied.
 ///
-/// Which one applies is decided per package, not per transaction, because pacman decides it
-/// per package. See [`signing_policy`].
-#[derive(Clone, Debug)]
-pub struct SigningPolicy {
-    /// `GPGDir`: where the keyring lives.
-    pub gpg_dir: PathBuf,
-    /// `SigLevel`: what a repository with no `SigLevel` of its own inherits.
-    pub sig_level: piko_db::config::SigLevel,
-    /// `LocalFileSigLevel`: for a package file named by path on the command line.
-    pub local_file_sig_level: piko_db::config::SigLevel,
-    /// `RemoteFileSigLevel`: for a package file named by URL on the command line.
-    pub remote_file_sig_level: piko_db::config::SigLevel,
+/// [`piko_txn::session::Settings::from_config`] reads the configuration, and applies
+/// `--cachedir`, `--hookdir`, `--logfile` and `--root` by pacman's rules. A transaction runs only
+/// with a readable configuration, so there is no fallback here.
+pub fn transaction_settings(
+    cli: &Cli,
+    parsed: &PacmanConfig,
+    root: &Path,
+    hookdir: &[PathBuf],
+) -> piko_txn::session::Settings {
+    let overrides = piko_txn::session::Overrides {
+        root_named: cli.root().is_some(),
+        cache_dirs: cli.cache_dir.clone(),
+        hook_dirs: hookdir.to_vec(),
+        log_file: cli.log_file.clone(),
+    };
+    piko_txn::session::Settings::from_config(parsed, root, overrides)
 }
 
-/// Resolves the keyring directory and every `SigLevel` a transaction may need.
-///
-/// Three directives, three kinds of target, and pacman picks between them by how the target
-/// was written:
-///
-/// - A package resolved through a repository is held to *that repository's* own `SigLevel`
-///   (`piko_db::config::RepositoryConfig::effective_sig_level`), which inherits
-///   [`SigningPolicy::sig_level`] when the section sets none. `piko_txn::TransactionPlan::new`
-///   resolves it per candidate. A package from a repository no section configures is refused
-///   there, never held to [`SigningPolicy::sig_level`] instead, which may check nothing.
-/// - A package file named by path is held to `LocalFileSigLevel`.
-/// - A package file named by URL is held to `RemoteFileSigLevel`.
-///
-/// Each of the last two inherits [`SigningPolicy::sig_level`] when no directive sets it
-/// (`piko_db::config::Options::effective_local_file_sig_level` and its remote counterpart).
-/// The parsed field then holds only a sentinel, which states no policy of its own.
-///
-/// The split between the last two is `pacman -U`'s: `upgrade.c` partitions its targets on
-/// `strstr(i->data, "://")` and loads each half under its own directive. `piko_txn::classify`
-/// makes the same split.
-///
-/// It takes a parsed config, and has no fallback for one that cannot be read. A transaction
-/// refuses to run without a readable config, as pacman does: with no config there is no
-/// signature policy, and "verify nothing" is not a policy to default to.
-pub fn signing_policy(parsed: &PacmanConfig) -> SigningPolicy {
-    SigningPolicy {
-        gpg_dir: parsed.options.gpg_dir.clone(),
-        sig_level: parsed.options.sig_level,
-        local_file_sig_level: parsed.options.effective_local_file_sig_level(),
-        remote_file_sig_level: parsed.options.effective_remote_file_sig_level(),
-    }
-}
-
-/// [`signing_policy`], when the configuration can be read.
+/// The keyring and the `SigLevel` directives, when the configuration can be read.
 ///
 /// For a command whose signature check guards something optional rather than the command
 /// itself: `piko merge` checks a three-way base with it, and without a configuration offers no
 /// base rather than an unchecked one.
-pub fn signing_policy_if_readable(cli: &Cli, config: &ConfigCache) -> Option<SigningPolicy> {
-    config.get(cli).ok().map(signing_policy)
-}
-
-/// The directories hooks are read from, in increasing priority: `--hookdir` if given, else the
-/// system directory inside `root` followed by every configured `HookDir`.
-///
-/// [`piko_txn::hook::directories`] decides the list, and why the system directory is joined
-/// onto the root while a `HookDir` is not. This only reads `HookDir`, and reads none from a
-/// configuration that cannot be read, the fallback every directive here takes.
-pub fn hook_dirs(
-    cli: &Cli,
-    config: &ConfigCache,
-    override_dirs: &[PathBuf],
-    root: &Path,
-) -> Vec<PathBuf> {
-    let configured = config.get(cli).map(|parsed| parsed.options.hook_dirs.as_slice());
-    piko_txn::hook::directories(root, configured.unwrap_or_default(), override_dirs)
+pub fn signing_if_readable(cli: &Cli, config: &ConfigCache) -> Option<piko_txn::session::Signing> {
+    config.get(cli).ok().map(piko_txn::session::Signing::from_config)
 }
 
 /// The `NoExtract` and `NoUpgrade` patterns from the parsed `pacman.conf`.
@@ -190,24 +125,12 @@ pub fn path_patterns(cli: &Cli, config: &ConfigCache) -> piko_txn::Patterns {
     }
 }
 
-/// `pacman.conf`'s `HoldPkg` list — the packages a removal must ask about before taking away.
-///
-/// Empty when the config cannot be read, which holds nothing. That is the permissive direction. It
-/// is the same fallback [`path_patterns`] takes for `NoUpgrade`, and for the same reason. A config
-/// piko cannot read has already produced a warning from [`resolve_dbpath`]. And every directive
-/// going quiet together is easier to reason about than one of them going strict. `HoldPkg` is also
-/// a guard over a prompt rather than over data. So the cost of it being absent is one question not
-/// asked, not a file destroyed.
-pub fn hold_pkg(cli: &Cli, config: &ConfigCache) -> Vec<String> {
-    config.get(cli).map(|parsed| parsed.options.hold_pkg.clone()).unwrap_or_default()
-}
-
 /// Resolves `IgnorePkg` and `IgnoreGroup`, as the two lists
 /// [`piko_db::resolve::IgnoreList::new`] pairs.
 ///
-/// The same lenient fallback [`hold_pkg`] takes, and for the same reason. A config piko cannot
-/// read has already warned through [`resolve_dbpath`]. And two empty lists ignore nothing, which
-/// is what an absent `IgnorePkg` directive means anyway.
+/// Empty when the config cannot be read. A config piko cannot read has already warned through
+/// [`resolve_dbpath`]. And two empty lists ignore nothing, which is what an absent `IgnorePkg`
+/// directive means anyway.
 pub fn ignore_lists(cli: &Cli, config: &ConfigCache) -> (Vec<String>, Vec<String>) {
     config
         .get(cli)
@@ -265,9 +188,9 @@ pub fn dbpath_is_named(cli: &Cli, config: &ConfigCache) -> bool {
 /// Resolves the keyring `piko key` administers, in three steps. `--gpgdir` if given, else
 /// `GPGDir` from the parsed pacman.conf, else the hardcoded default with a warning.
 ///
-/// The same three-step resolution [`resolve_dbpath`] uses. [`signing_policy`] falls back
-/// without a warning, because a transaction states its weakened verification on its own. An
-/// administration command has no such line, so it says here which keyring it changes.
+/// The same three-step resolution [`resolve_dbpath`] uses. A transaction reads `GPGDir` through
+/// [`piko_txn::session::Signing::from_config`], from a configuration it requires. An
+/// administration command can run without one, so it says here which keyring it changes.
 pub fn resolve_gpg_dir(gpgdir: Option<&Path>, cli: &Cli, config: &ConfigCache) -> PathBuf {
     configured_path(gpgdir, cli, config, |options| &options.gpg_dir, DEFAULT_GPG_DIR)
 }
@@ -353,8 +276,16 @@ pub fn recording(
     dbpath: &Path,
     zone: piko_txn::history::LocalZone,
 ) -> piko_txn::history::Recording {
-    piko_txn::history::Recording::new(dbpath, Some(resolve_log_file(cli, config)), zone)
-        .command(self::command_line())
+    recording_into(resolve_log_file(cli, config), dbpath, zone)
+}
+
+/// [`recording`], into `log_file`: a transaction's [`piko_txn::session::Settings::log_file`].
+pub fn recording_into(
+    log_file: PathBuf,
+    dbpath: &Path,
+    zone: piko_txn::history::LocalZone,
+) -> piko_txn::history::Recording {
+    piko_txn::history::Recording::new(dbpath, Some(log_file), zone).command(self::command_line())
 }
 
 /// This invocation's command line, as one line.
@@ -442,7 +373,7 @@ pub fn parse_repo_arg(repo: &str) -> Result<RepoName, Error> {
 ///
 /// Each archive's signature is checked against the repository's effective `SigLevel` before any
 /// of it is read: the archive opened, and a sibling `<repo>.files` when its file lists are first
-/// asked for. So no caller can use an unverified one. See [`archive_check`].
+/// asked for. So no caller can use an unverified one. See [`piko_sig::database_check`].
 ///
 /// # Errors
 ///
@@ -458,111 +389,38 @@ pub fn open_repo_by_name(
     if let Some(check) = archive_check(repo, config, cli) {
         options = options.check(check);
     }
-    let db =
-        RepoDatabase::open_repo_with(dbpath.join(SYNC_DB_DIR), repo, options).map_err(|error| {
-            match error {
-                // The refusal is this module's own error, boxed to cross the library. Unbox it, so
-                // the caller sees the verdict and not a wrapper around it.
-                piko_db::Error::ArchiveRefused { source } => match source.downcast::<Error>() {
-                    Ok(refusal) => *refusal,
-                    Err(source) => Error::Db(piko_db::Error::ArchiveRefused { source }),
-                },
-                other => Error::Db(other),
-            }
-        })?;
+    let db = RepoDatabase::open_repo_with(dbpath.join(SYNC_DB_DIR), repo, options)
+        .map_err(repository_error)?;
     print_repo_diagnostics(&db);
     Ok(db)
 }
 
-/// The check of a repository archive against the `SigLevel` configured for that repository.
+/// The check of a repository archive against the `SigLevel` configured for that repository:
+/// [`piko_sig::database_check`], which holds the rule and its reasons.
 ///
-/// # This is what libalpm does, measured rather than assumed
-///
-/// piko had this check, then removed it on the grounds that libalpm verifies a database only
-/// at download. That ground was wrong, so the check is back. `sync_db_validate`
-/// (`be_sync.c:71`) runs at both ends: `_alpm_db_register_sync` calls it when a repository is
-/// registered (`be_sync.c:758`), and `alpm_db_update` calls it again after the download
-/// (`be_sync.c:248`). The open-time half needs no network to observe. Against a temporary
-/// `DBPath` holding a copy of `core.db`, `pacman -Sl core` lists packages normally with no
-/// `.sig` beside it, and fails with "invalid or corrupted database (PGP signature)" with a
-/// bogus one.
-///
-/// So a database tampered with after `piko refresh`, the window a download-time check cannot
-/// close, is caught here, and piko is no longer weaker than pacman about it.
-///
-/// # Why before reading, and on the path the reader takes
-///
-/// Registration validates the database before libalpm reads a package out of it. The check
-/// runs at the same point: [`RepoOpenOptions::check`] runs it on each archive before the
-/// decompressor or a parser sees a byte. A refused archive is never decompressed.
-///
-/// It runs on the path the reader is about to read, not on one recomputed from the repository
-/// name. `open_repo` prefers `<repo>.db` and falls back to `<repo>.files`, so a check that
-/// guessed `.db` could verify one file while the reader opened another. The same check covers
-/// the sibling `<repo>.files`, which the reader reads only when a file list is asked for.
-///
-/// # What it costs, and where that cost is not
-///
-/// About 20 ms per `piko` run, measured on `piko plan --names plasma-meta` (412 ms without
-/// the check, 433 ms with it, interleaved medians of nine runs each). Almost all of it is
-/// one-time GPGME initialization. See [`piko_sig::verify_database`], which does the actual
-/// open-and-check and owns that measurement.
-///
-/// # What stays CLI-side
-///
-/// Everything here that is a frontend decision rather than an ALPM security rule: resolving
-/// `parsed` from `cli`/`config` at all (a GUI might refuse outright rather than fall back),
-/// and the "no readable config means no check" fallback. That fallback serves only the
-/// commands that read: a transaction refuses to run without a readable config before it opens
-/// a repository (see [`require_pacman_config`]), so no verdict here decides what is installed.
-///
-/// # The verdict is not an I/O error, and must not be spelled as one
-///
-/// [`Error::SignatureRejected`] and [`Error::SignatureUncheckable`] exist so that both
-/// spellings are accurate. Do not route either back through [`piko_db::Error::Io`] to save a
-/// type. A rejected database would then announce itself as:
-///
-/// ```text
-/// Error: failed to open /var/lib/pacman/sync/core.db
-///   Caused by: signature rejected: the signature is invalid
-/// ```
-///
-/// That first line names the wrong failure, for the one message in the program that says a
-/// mirror may be tampered with. [`open_all_repos`] then makes it worse: it prints only the top
-/// line of a skipped repository's error, so the signature is never mentioned at all.
-///
-/// Caching the `Keyring` in [`ConfigCache`] to avoid opening it once per repository would
-/// save about 3 µs per extra repository, not enough to justify the complexity.
+/// The fallback is the CLI's own: no readable configuration means no configured `SigLevel` to
+/// enforce, and no check. Every other setting a read-only command takes falls back the same
+/// way. A transaction refuses to run without a readable configuration before it opens a
+/// repository (see [`require_pacman_config`]), so this fallback never decides what is installed.
 fn archive_check(repo: &RepoName, config: &ConfigCache, cli: &Cli) -> Option<ArchiveCheck> {
-    // No readable config means no configured SigLevel to enforce. Every other setting falls
-    // back the same way; see `signing_policy`.
     let parsed = config.get(cli).ok()?;
-    let level = parsed.database_sig_level(repo);
-    let gpg_dir = parsed.options.gpg_dir.clone();
-    Some(Arc::new(move |archive: &Path| {
-        verify_archive(archive, &gpg_dir, level).map_err(Into::into)
-    }))
+    Some(piko_sig::database_check(&parsed.options.gpg_dir, parsed.database_sig_level(repo)))
 }
 
-/// Checks `archive` against `level`, with the keyring at `gpg_dir`, and returns when the
-/// accepted signature was made.
-fn verify_archive(
-    archive: &Path,
-    gpg_dir: &Path,
-    level: SigLevel,
-) -> Result<Option<std::time::SystemTime>, Error> {
-    let checked = piko_sig::verify_database_dated(archive, gpg_dir, level);
-    match checked.map(|checked| (checked.verdict, checked.signed_at)) {
-        // An unverifiable archive is not a bad archive. Both stop the read. The two errors keep
-        // them apart, so the user knows whether to fix a keyring or a mirror.
-        // `piko_sig::Error`'s own message says which. A keyring that could not be opened names
-        // the keyring directory; a check that could not run names the archive. It is kept as a
-        // `source` rather than stringified, so `output::report` prints it in the chain.
-        Err(source) => Err(Error::SignatureUncheckable { archive: archive.to_path_buf(), source }),
-        Ok((piko_sig::Verdict::Rejected(rejection), _)) => {
-            Err(Error::SignatureRejected { archive: archive.to_path_buf(), rejection })
+/// Turns a failure to open a repository into this crate's error, with a refused signature as
+/// [`Error::DatabaseRefused`].
+///
+/// The refusal crosses `piko_db` boxed, as the source of `piko_db::Error::ArchiveRefused`.
+/// Unboxed, the caller sees the verdict and not a wrapper around it.
+fn repository_error(error: piko_db::Error) -> Error {
+    match error {
+        piko_db::Error::ArchiveRefused { source } => {
+            match source.downcast::<piko_sig::DatabaseRefusal>() {
+                Ok(refusal) => Error::DatabaseRefused(*refusal),
+                Err(source) => Error::Db(piko_db::Error::ArchiveRefused { source }),
+            }
         }
-        Ok((piko_sig::Verdict::Accepted { .. }, signed_at)) => Ok(signed_at),
+        other => Error::Db(other),
     }
 }
 
@@ -595,14 +453,17 @@ pub fn open_all_repos(
     let dbpath = resolve_dbpath(cli, config);
 
     let mut opened = Vec::with_capacity(parsed.repositories.len());
-    for repo in parsed.registered_repositories() {
-        match open_repo_by_name(&dbpath, &repo.name, cli, config) {
-            Ok(db) => opened.push((repo.usage, db)),
+    for opening in piko_txn::session::open_repositories(parsed, &dbpath) {
+        match opening.database {
+            Ok(db) => {
+                print_repo_diagnostics(&db);
+                opened.push((opening.usage, db));
+            }
             Err(error) => {
                 crate::output::warn(crate::i18n::tr!(
                     "context-repository-skipped",
-                    name = repo.name.to_string(),
-                    reason = crate::output::describe(&error)
+                    name = opening.name.to_string(),
+                    reason = crate::output::describe(&repository_error(error))
                 ));
             }
         }
@@ -737,25 +598,6 @@ mod tests {
         path.display().to_string()
     }
 
-    /// A configuration that sets neither file directive holds a named file to the global
-    /// `SigLevel`. The policy never carries the parser's sentinel, which states no policy.
-    #[test]
-    fn a_named_file_inherits_the_global_sig_level() {
-        use piko_db::config::SigLevel;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_conf(dir.path(), "[options]\nSigLevel = Required DatabaseOptional\n");
-        let parsed = PacmanConfig::open(path).unwrap();
-
-        let policy = signing_policy(&parsed);
-
-        for level in [policy.local_file_sig_level, policy.remote_file_sig_level] {
-            assert_eq!(level, policy.sig_level);
-            assert!(level.contains(SigLevel::PACKAGE));
-            assert!(!level.contains(SigLevel::USE_DEFAULT));
-        }
-    }
-
     /// Measured against `pacman -Sc`: two `--cachedir` flags over a config naming one
     /// directory report all three, command line first.
     #[test]
@@ -779,25 +621,6 @@ mod tests {
         let dirs = cache_dirs(&ConfigCache::default(), &cli);
 
         assert_eq!(dirs, vec![PathBuf::from("/from/config/")]);
-    }
-
-    /// The configured `HookDir` reaches the list, after the root-joined system directory.
-    /// `piko_txn::hook::directories` tests the rest of the rule.
-    #[test]
-    fn a_configured_hookdir_is_not_resolved_inside_the_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_conf(dir.path(), "[options]\nHookDir = /etc/pacman.d/hooks/\n");
-        let cli = cli(&["--config", &path]);
-
-        let dirs = hook_dirs(&cli, &ConfigCache::default(), &[], Path::new("/mnt"));
-
-        assert_eq!(
-            dirs,
-            vec![
-                PathBuf::from("/mnt/usr/share/libalpm/hooks"),
-                PathBuf::from("/etc/pacman.d/hooks/"),
-            ]
-        );
     }
 
     /// A command with no `--root` installs into the configured `RootDir`, as `piko check` reads

@@ -19,8 +19,6 @@
 
 use std::path::PathBuf;
 
-use piko_i18n::Localize as _;
-
 /// Anything that stops a `piko` subcommand before it can print its answer.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -47,40 +45,13 @@ pub enum Error {
         name: String,
     },
 
-    /// A repository archive's signature was checked and refused.
+    /// A repository archive's signature was refused, or could not be checked.
     ///
-    /// Carries [`piko_sig::Rejection`] itself rather than a rendered string. It is a small
-    /// `Clone` enum. Keeping it typed means the reason stays inspectable by anything that
-    /// matches on this error, rather than only printable.
-    #[error("{}", crate::i18n::tr!(
-        "error-signature-rejected",
-        archive = .archive.display().to_string(),
-        reason = .rejection.message()
-    ))]
-    SignatureRejected {
-        /// The archive that was refused.
-        archive: PathBuf,
-        /// Why the configured `SigLevel` refused it.
-        rejection: piko_sig::Rejection,
-    },
-
-    /// A repository archive's signature could not be checked at all.
-    ///
-    /// Separate from [`Error::SignatureRejected`] because the two send the user to different
-    /// places. A rejection is a mirror problem. An uncheckable signature is usually a keyring
-    /// one. `piko_sig::Error`'s own message says which. It is kept as a `#[source]` so
-    /// [`crate::output::report`] prints it on its own `caused by:` line.
-    #[error("{}", crate::i18n::tr!(
-        "error-signature-uncheckable",
-        archive = .archive.display().to_string()
-    ))]
-    SignatureUncheckable {
-        /// The archive whose signature could not be checked.
-        archive: PathBuf,
-        /// What stopped the check.
-        #[source]
-        source: piko_sig::Error,
-    },
+    /// Its own variant, never a `piko_db::Error`: the refusal is not an I/O error, and "failed
+    /// to open core.db" would name the wrong failure. [`crate::output::describe`] renders it in
+    /// the language of the user.
+    #[error(transparent)]
+    DatabaseRefused(piko_sig::DatabaseRefusal),
 
     /// A command that writes to a system path was run by a user that is not root.
     ///

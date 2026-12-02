@@ -1,11 +1,11 @@
 //! The `refresh` subcommand: download repository databases, verifying before installing.
 
+use std::sync::OnceLock;
 use std::{path::Path, process::ExitCode};
 
 use piko_db::config::PacmanConfig;
-use piko_net::{
-    Cancel, Concurrency, DatabaseKind, FreshnessPolicy, Outcome, RefreshTargets, Refresher,
-};
+use piko_net::{Cancel, DatabaseKind, FreshnessPolicy, Outcome};
+use piko_txn::session::{self, RefreshFailure, RefreshObserver, RefreshRequest};
 
 use crate::{cmd::freshness, output::report};
 
@@ -20,7 +20,8 @@ pub struct Options {
     pub freshness: FreshnessPolicy,
 }
 
-/// Downloads each configured repository's database into `<dbpath>/sync`.
+/// Downloads each configured repository's database into `<dbpath>/sync`, through
+/// [`piko_txn::session::refresh`].
 ///
 /// Refreshes named repositories only when `only` is non-empty, every configured one
 /// otherwise. See [`Options`] for the rest. pacman fetches `.files` archives through a
@@ -30,19 +31,15 @@ pub struct Options {
 /// note (see [`freshness::render_note`]). None of it changes the exit code: every note leaves
 /// the system on the best database a server had.
 ///
-/// `<dbpath>/db.lck` is held for the whole refresh, and taken before anything else, as
-/// libalpm's `alpm_db_update` does (`be_sync.c:163`). A held lock fails the command at once,
-/// before any download. The lock is released when this function returns, so `update` can take
-/// it again for its transaction, as pacman's `-Syu` does. A lock file that cannot be removed is
-/// a warning, and leaves the exit code as it was, as in libalpm.
+/// The library takes `db.lck` for the whole refresh and releases it before it returns, so
+/// `update` can take it again for its transaction. A held lock fails the command at once. A
+/// lock file that cannot be removed is a warning, and leaves the exit code as it was, as in
+/// libalpm.
 ///
-/// A repository that fails does not stop the others. One dead mirror set should not prevent
-/// the rest of the system from being refreshed. The exit code still reports that something
-/// failed, so a script cannot mistake a partial refresh for a complete one.
-///
-/// `ParallelDownloads` of them run at once. Nothing is printed from a worker. `refresh_all`
-/// hands back one result per repository in configuration order. They are reported here
-/// afterwards, so what the user reads does not depend on which mirror was quick.
+/// A repository that fails does not stop the others. The exit code still reports that
+/// something failed, so a script cannot mistake a partial refresh for a complete one. Nothing
+/// is printed from a worker: the results are reported here afterwards, in configuration order,
+/// so what the user reads does not depend on which mirror was quick.
 ///
 /// `cancel` is already installed by the caller rather than by this function. `update` runs a
 /// refresh immediately before a transaction that installs its own handler. Sharing one
@@ -56,102 +53,57 @@ pub fn refresh(
     cancel: &Cancel,
     zone: piko_txn::history::LocalZone,
 ) -> ExitCode {
-    let lock = match piko_db_write::DbLock::acquire(dbpath) {
-        Ok(lock) => lock,
-        Err(error) => {
-            report(&error);
-            return ExitCode::FAILURE;
-        }
-    };
-    let code = refresh_locked(config, dbpath, &lock, only, options, cancel, zone);
-    crate::cmd::release_lock(lock);
-    code
-}
-
-/// [`refresh`] once `db.lck` is held. The caller releases the lock, whatever this returns.
-fn refresh_locked(
-    config: &PacmanConfig,
-    dbpath: &Path,
-    lock: &piko_db_write::DbLock,
-    only: &[String],
-    options: Options,
-    cancel: &Cancel,
-    zone: piko_txn::history::LocalZone,
-) -> ExitCode {
     let Options { force, files, freshness } = options;
-    let sync_dir = dbpath.join("sync");
-    let refresher =
-        Refresher::from_settings(piko_net::DownloadSettings::from_options(&config.options));
-
-    // Which archives, under which policy, checked by which keyring: `RefreshTargets`
-    // decides all three from the configuration.
-    let targets = match RefreshTargets::new(config, only, files, freshness) {
-        Ok(targets) => targets,
-        Err(piko_net::Error::KeyringUnusable { source }) => {
+    // One list holds every repository's row, rather than one list per repository. With
+    // several refreshes in flight there is no longer a single row at a time to draw.
+    let rows = Rows { steps: crate::progress::StepList::new(), rows: OnceLock::new() };
+    let request = RefreshRequest { only, files, force, freshness };
+    let refreshed = match session::refresh(config, dbpath, request, cancel, &rows) {
+        Ok(refreshed) => refreshed,
+        Err(RefreshFailure::Targets(piko_net::Error::KeyringUnusable { source })) => {
             report(&source);
             crate::i18n::print_note!("refresh-keyring-needed");
             return ExitCode::FAILURE;
         }
-        Err(error) => {
+        Err(RefreshFailure::Lock(error)) => {
             report(&error);
             return ExitCode::FAILURE;
         }
-    };
-    let requests = targets.requests();
-
-    // One list holds every repository's row, rather than one list per repository. With
-    // several refreshes in flight there is no longer a single row at a time to draw.
-    let steps = crate::progress::StepList::new();
-    let rows: Vec<crate::progress::Row> = requests
-        .iter()
-        .map(|request| {
-            let text =
-                crate::i18n::tr!("refresh-row", repository = label(request.name, request.kind));
-            steps.download(&text, 0)
-        })
-        .collect();
-    let sinks: Vec<_> =
-        rows.iter().map(|row| crate::progress::database_download_sink(row.clone())).collect();
-    let dispatch = |index: usize, event: piko_net::Event| {
-        if let Some(sink) = sinks.get(index) {
-            sink(event);
+        Err(RefreshFailure::Targets(error)) => {
+            report(&error);
+            return ExitCode::FAILURE;
+        }
+        // A failure this frontend does not know yet.
+        Err(other) => {
+            crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}"));
+            return ExitCode::FAILURE;
         }
     };
-
-    let results = refresher.refresh_all(
-        &sync_dir,
-        lock,
-        requests,
-        targets.keyring(),
-        Concurrency::new(config.options.parallel_downloads),
-        force,
-        cancel,
-        &dispatch,
-    );
+    let steps = &rows.steps;
+    let drawn = rows.rows.get().map_or(&[][..], Vec::as_slice);
 
     let mut failed = false;
     let mut notes = Vec::new();
-    for ((request, row), result) in requests.iter().zip(rows).zip(results) {
-        let (name, kind) = (request.name, &request.kind);
-        let file = kind.file_name(name);
-        match result {
+    for (index, database) in refreshed.databases.iter().enumerate() {
+        let (name, kind) = (database.repository.as_str(), database.kind);
+        let file = database.file_name();
+        let row = drawn.get(index).map(|(row, _)| row.clone());
+        match &database.result {
             Ok(refreshed) => {
-                match refreshed.outcome {
-                    Outcome::Updated => row.finish(),
-                    Outcome::UpToDate => {
-                        row.finish_plain(crate::i18n::tr!(
+                if let Some(row) = row {
+                    match refreshed.outcome {
+                        Outcome::Updated => row.finish(),
+                        Outcome::UpToDate => row.finish_plain(crate::i18n::tr!(
                             "refresh-up-to-date",
-                            repository = label(name, *kind)
-                        ));
-                    }
-                    Outcome::Kept => {
-                        row.finish_plain(crate::i18n::tr!(
+                            repository = label(name, kind)
+                        )),
+                        Outcome::Kept => row.finish_plain(crate::i18n::tr!(
                             "refresh-kept",
-                            repository = label(name, *kind)
-                        ));
+                            repository = label(name, kind)
+                        )),
+                        // An outcome this frontend does not know yet: show the target, no detail.
+                        _ => row.finish_plain(label(name, kind)),
                     }
-                    // An outcome this frontend does not know yet: show the target, no detail.
-                    _ => row.finish_plain(label(name, *kind)),
                 }
                 notes.extend(
                     refreshed.notes.iter().map(|note| freshness::render_note(&file, note, zone)),
@@ -163,8 +115,10 @@ fn refresh_locked(
                 }
             }
             Err(error) => {
-                row.finish();
-                steps.suspend(|| report(&error));
+                if let Some(row) = row {
+                    row.finish();
+                }
+                steps.suspend(|| report(error));
                 failed = true;
             }
         }
@@ -177,7 +131,7 @@ fn refresh_locked(
 
     // Through `suspend`, as every other line this function prints. The finished rows still
     // belong to the `MultiProgress`. A bare `eprintln!` writes into the region it draws.
-    for wanted in targets.unknown() {
+    for wanted in &refreshed.unknown {
         steps.suspend(|| {
             crate::i18n::print_error!("refresh-unknown-repository", repository = wanted.to_string())
         });
@@ -186,17 +140,53 @@ fn refresh_locked(
     // Only a repository the command line named. A full refresh skips one silently, as
     // `pacman -Sy` does.
     if !only.is_empty() {
-        for skipped in targets.unsynced() {
+        for skipped in &refreshed.unsynced {
             steps.suspend(|| {
                 crate::i18n::print_note!("refresh-not-synced", repository = skipped.to_string());
             });
         }
+    }
+    if let Some(error) = &refreshed.lock_not_removed {
+        crate::output::warn(crate::cmd::lock_warning(
+            &dbpath.join(piko_db_write::LOCK_FILE),
+            error,
+        ));
     }
 
     if failed {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// A download sink, as `crate::progress::database_download_sink` builds one.
+type Sink = Box<dyn Fn(piko_net::Event) + Send + Sync>;
+
+/// The rows of a refresh: one per archive, drawn once the library has selected them.
+struct Rows {
+    steps: crate::progress::StepList,
+    rows: OnceLock<Vec<(crate::progress::Row, Sink)>>,
+}
+
+impl RefreshObserver for Rows {
+    fn selected(&self, databases: &[(&str, DatabaseKind)]) {
+        let rows = databases
+            .iter()
+            .map(|(name, kind)| {
+                let text = crate::i18n::tr!("refresh-row", repository = label(name, *kind));
+                let row = self.steps.download(&text, 0);
+                let sink: Sink = Box::new(crate::progress::database_download_sink(row.clone()));
+                (row, sink)
+            })
+            .collect();
+        let _ = self.rows.set(rows);
+    }
+
+    fn event(&self, index: usize, event: piko_net::Event) {
+        if let Some((_, sink)) = self.rows.get().and_then(|rows| rows.get(index)) {
+            sink(event);
+        }
+    }
 }
 
 /// The name the output shows for one refresh target.

@@ -73,6 +73,14 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     if let Some(error) = error.downcast_ref::<piko_sig::Error>() {
         return crate::i18n::localized(error);
     }
+    if let Some(error) = error.downcast_ref::<piko_sig::DatabaseRefusal>() {
+        return crate::i18n::localized(error);
+    }
+    if let Some(crate::error::Error::DatabaseRefused(error)) =
+        error.downcast_ref::<crate::error::Error>()
+    {
+        return crate::i18n::localized(error);
+    }
     if let Some(error) = error.downcast_ref::<piko_sig_write::Error>() {
         return crate::i18n::localized(error);
     }
@@ -133,7 +141,7 @@ pub(crate) use emit;
 /// This is pacman's `question` (`util.c:1705`). Its two wrappers differ by exactly this
 /// parameter. `yesno` passes a preset of 1, `noyes` a preset of 0. piko needs both. The
 /// transaction prompts are `yesno`. The `HoldPkg` guard is `noyes` (see
-/// [`crate::cmd::removal::hold_pkg_allows`]). The default is a parameter here rather than two
+/// [`crate::cmd::removal::hold_allows`]). The default is a parameter here rather than two
 /// near-identical functions.
 ///
 /// An empty line (the user just pressed Enter) answers `default`. `y`/`yes`, or a word of the

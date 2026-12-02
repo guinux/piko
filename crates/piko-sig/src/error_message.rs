@@ -8,8 +8,21 @@
 
 use piko_i18n::{Arg, Localize, Message};
 
+use crate::database::DatabaseRefusal;
 use crate::decision::Rejection;
 use crate::error::{Error, Operation};
+
+impl Localize for DatabaseRefusal {
+    fn message(&self) -> Message {
+        match self {
+            Self::Rejected { archive, rejection } => Message::new("sig-error-database-rejected")
+                .arg("archive", archive.display().to_string())
+                .arg("reason", rejection.message()),
+            Self::Uncheckable { archive, .. } => Message::new("sig-error-database-uncheckable")
+                .arg("archive", archive.display().to_string()),
+        }
+    }
+}
 
 impl Localize for Error {
     fn message(&self) -> Message {
@@ -151,9 +164,28 @@ mod tests {
                 | Rejection::Invalid => {}
             }
         }
+        let refusals = [
+            DatabaseRefusal::Rejected {
+                archive: PathBuf::from("/b/extra.db"),
+                rejection: Rejection::Invalid,
+            },
+            DatabaseRefusal::Uncheckable {
+                archive: PathBuf::from("/c/multilib.db"),
+                source: Error::KeyringUnusable {
+                    home: PathBuf::from("/etc/pacman.d/gnupg"),
+                    reason: "not a directory".to_owned(),
+                },
+            },
+        ];
+        for refusal in &refusals {
+            match refusal {
+                DatabaseRefusal::Rejected { .. } | DatabaseRefusal::Uncheckable { .. } => {}
+            }
+        }
         let mut all: Vec<(String, Message)> =
             errors.iter().map(|each| (each.to_string(), each.message())).collect();
         all.extend(rejections.iter().map(|each| (each.to_string(), each.message())));
+        all.extend(refusals.iter().map(|each| (each.to_string(), each.message())));
         all
     }
 

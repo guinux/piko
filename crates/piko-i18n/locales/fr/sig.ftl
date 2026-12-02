@@ -8,6 +8,8 @@ sig-error-no-master-key = le trousseau { $home } n'a pas de clé maîtresse piko
 sig-error-key-not-found = la clé { $keyid } n'est pas dans le trousseau { $home }
 sig-error-secret-key-refused = la clé { $keyid } du trousseau { $home } a une clé secrète{" "}; ajoutez --secret pour la supprimer aussi
 sig-error-populate-file = impossible d'utiliser le fichier de trousseau { $path }{" "}: { $reason }
+sig-error-database-rejected = la signature de { $archive } a été refusée{" "}: { $reason }
+sig-error-database-uncheckable = impossible de vérifier la signature de { $archive }
 
 sig-unnamed-key = une clé sans nom
 sig-rejection-missing-required = il n'est pas signé

@@ -140,7 +140,6 @@ context-config-unavailable = failed to read { $path }: { $reason }
 
 error-invalid-repo-name = { $name } is not a valid repository name
 error-signature-rejected = the signature on { $archive } was rejected: { $reason }
-error-signature-uncheckable = cannot check the signature on { $archive }
 error-not-root = piko { $command } must run as root to change { $path }. Run it as root, or use { $flags } to name paths you own
 
 ## The piko info grid. A label is padded to the longest label of the language.

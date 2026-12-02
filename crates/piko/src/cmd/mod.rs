@@ -28,28 +28,18 @@ pub mod txn;
 pub mod why;
 
 use piko_db::solve::{SolvableId, Universe};
-use piko_db_write::DbLock;
 
-/// Releases `db.lck`, and warns when the file cannot be removed.
+/// The warning for a lock file at `path` that `error` kept from being removed.
 ///
 /// libalpm warns too, and still returns success (`_alpm_handle_unlock`, `handle.c:171`): the
 /// command's work is done, so its exit code stays what it was. A lock file left behind makes the
 /// next command refuse with "database locked", and this warning is the one place that says why.
-/// A lock file that is already gone is not reported, because [`DbLock::release`] counts it as
-/// released.
-pub(crate) fn release_lock(lock: DbLock) {
-    if let Some(warning) = release_warning(lock) {
-        crate::output::warn(warning);
-    }
-}
-
-/// Releases `lock`, and returns the warning a failure to remove the file calls for.
-fn release_warning(lock: DbLock) -> Option<String> {
-    let path = lock.path().to_path_buf();
-    let error = lock.release().err()?;
+/// The library releases the lock and hands back the error: `Executed::lock_not_removed` and
+/// `RefreshReport::lock_not_removed`.
+pub(crate) fn lock_warning(path: &std::path::Path, error: &piko_db_write::Error) -> String {
     let cause =
-        std::error::Error::source(&error).map_or_else(String::new, |cause| format!(": {cause}"));
-    Some(crate::i18n::tr!("cli-lock-not-removed", path = path.display().to_string(), cause = cause))
+        std::error::Error::source(error).map_or_else(String::new, |cause| format!(": {cause}"));
+    crate::i18n::tr!("cli-lock-not-removed", path = path.display().to_string(), cause = cause)
 }
 
 /// Writes a numbered candidate list, grouped by the repository each candidate came from.
@@ -128,7 +118,16 @@ fn origin_label(universe: &Universe<'_>, id: SolvableId) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
+    use piko_db_write::DbLock;
+
     use super::*;
+
+    /// Releases `lock`, and returns the warning a failure to remove the file calls for.
+    fn release_warning(lock: DbLock) -> Option<String> {
+        let path = lock.path().to_path_buf();
+        let error = lock.release().err()?;
+        Some(lock_warning(&path, &error))
+    }
 
     /// A lock file that cannot be removed is named, with the reason. One that can is not.
     #[test]

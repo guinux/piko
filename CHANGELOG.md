@@ -6,7 +6,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-02
+
 ### Added
+
+- `piko-daemon`, the D-Bus service for a frontend that runs as an ordinary user. It owns
+  `org.manjaro.Piko1` on the system bus, and serves `org.manjaro.Piko1.Manager`. `Install`
+  and `Remove` check their arguments, ask polkit, and answer with a transaction object that
+  serves `org.manjaro.Piko1.Transaction`: `Start`, `Answer`, `Commit` and `Cancel`, and the
+  signals `Question`, `Notice`, `Planned`, `Progress`, `ScriptletOutput` and `Finished`. Only
+  the caller that created a transaction may call it, and its signals go to that caller alone.
+  One transaction runs at a time; a second request gets `org.manjaro.Piko1.Error.Busy`. A
+  caller that leaves the bus cancels its transaction. The service exits after a minute with no
+  transaction. The bus policy, the activation file, the systemd unit and the polkit actions come
+  with it.
+- `piko-daemon` serves `Upgrade` (`-Su`), `Refresh` (`-Sy`) and `InstallFiles` (`-U`). A
+  package file is passed as a descriptor the caller opened, at most 16 per call and 16 GiB
+  each, and the service copies it into `/run/piko-daemon` before it reads it. The file carries
+  no `.sig`, so `LocalFileSigLevel` must accept an unsigned package. A refresh sends
+  `DatabaseRefreshed` for each database, and ends `incomplete` when one failed.
+- Each method of `piko-daemon` takes boolean options: `needed`, `as-deps`, `as-explicit` and
+  `refresh` for an install; `recursive`, `cascade`, `nodeps` and `no-save` for a removal;
+  `refresh` and `downgrade` for an upgrade; `force` and `files` for a refresh. An unknown key,
+  or a value that is not a boolean, is refused before polkit is asked. `refresh` asks polkit
+  for the refresh action too.
+- `piko_txn::session::refresh` downloads the repository databases, as `piko refresh` and
+  `piko update -y` do, with the lock, the targets and the keyring decided in the library.
+  `piko refresh` runs through it, and prints the same lines as before.
+- A terminate request to `piko-daemon`, from `systemctl stop` or at shutdown, cancels the
+  transaction that runs, which stops between two steps; the service exits once it has ended.
+  The unit sends the request to the service alone (`KillMode=mixed`), gives a step up to 15
+  minutes, and sets `UMask=0022`.
+- `piko-dbus` has an example terminal client, to drive a transaction of the service by hand:
+  `cargo run -p piko-dbus --example client -- remove <package>`.
+- Every sentence the service sends is a `piko_i18n::Message`, which the frontend renders in the
+  language of its user. `piko_dbus::encode_message` and `piko_dbus::decode_message` carry one
+  over D-Bus.
+- The planning failures of `piko_db::solve` have a `Display` and a `Localize`: a target or a
+  pattern that resolves to nothing, a package that is not installed.
+  `piko_txn::session::PrepareFailure::refusal` and `RemovalRefusal::refusal` give a
+  `Refusal`: the error, the facts of an unsatisfiable request, and the changes that would leave
+  it solvable, each as a message.
+- `piko_sig::database_check` is the signature check of a repository database at open, and
+  `piko_sig::DatabaseRefusal` its refusal. `piko_txn::session::open_repositories` opens every
+  configured repository with it, as `piko` does. A frontend opens the same verified databases
+  without the CLI.
+- `piko-dbus` holds the interface: the names, the polkit action IDs, the errors, the string
+  values the signals carry, and the client proxies `ManagerProxy` and `TransactionProxy`. A
+  frontend depends on it and on `piko-i18n` alone.
 
 - A package download that stops resumes. The bytes go into `<package>.part` in the cache
   directory, the name pacman uses. The next server, or the next run, asks only for the bytes
@@ -14,6 +61,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   piko left. A database is still downloaded whole.
 - The download size of a plan, and the `CheckSpace` check, count only the bytes a `.part` does
   not hold yet.
+- `piko_txn::session::execute` runs a planned transaction for a frontend. It takes the
+  database lock, verifies, writes the journal and commits, and releases the lock on every path.
+  It reads the cancel flag once more before the journal is written. A stop comes back as
+  `Stopped`, with `Left`: refused, nothing changed, cancelled between two steps, or stopped part
+  way. An `Observer` gets the progress events and the warnings of verification. `piko install`
+  and `piko remove` run through it, and print the same lines as before.
+- `piko_txn::session::Settings::from_config` reads what `pacman.conf` decides about a
+  transaction: the cache and hook directories, `LogFile`, the keyring and the `SigLevel`
+  directives, `NoExtract` and `NoUpgrade`, `HoldPkg`, `IgnorePkg` and `IgnoreGroup`, and the
+  download settings. `Overrides` applies pacman's `--cachedir`, `--hookdir`, `--logfile` and
+  `--root` rules. `piko install`, `piko update` and `piko remove` read their configuration
+  through it.
+- `piko_txn::session::prepare_install` and `piko_txn::session::prepare_removal` plan a
+  transaction for a frontend to show and confirm. An install returns its universe and plan, and
+  `PreparedInstall::transaction` builds the transaction after the confirmation. A removal
+  returns its pattern expansions, and either the transaction with the packages `HoldPkg` covers,
+  or why it is refused. `piko_txn::session::held` is pacman's `HoldPkg` rule. `piko install`,
+  `piko update` and `piko remove` plan through them.
+- When a solved removal cannot become a transaction, piko now reports it before the `HoldPkg`
+  question, not after.
+- `piko plan` plans through `prepare_install` and `prepare_removal`, and reads its configuration
+  through `Settings::from_config`, as `piko install` and `piko remove` do. `piko plan -R` solves
+  over the installed packages alone, as `piko remove` does. `InstallRequest` and
+  `RemovalRequest` take `explain`, and `PreparedInstall::check` runs the refusals a preview
+  shares with an install.
 
 ## [1.0.0-rc.2] - 2026-11-24
 

@@ -8,11 +8,13 @@ members = [
     "crates/piko-sig",
     "crates/piko-sig-write",
     "crates/piko-txn",
+    "crates/piko-dbus",
+    "crates/piko-daemon",
     "crates/piko",
 ]
 
 [workspace.package]
-version = "1.0.0-rc.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0 OR MIT"
@@ -109,14 +111,20 @@ console = "0.16"
 fluent-bundle = "0.16"
 fluent-syntax = "0.12"
 unic-langid = "0.9"
+# The D-Bus service and its client side. Pure Rust, with its own runtime: no Tokio. Each crate
+# turns on the half it uses, `proxy` or `service`.
+zbus = { version = "6.5", default-features = false, features = ["default-rt"] }
+# The client of polkit's `org.freedesktop.PolicyKit1.Authority`, over the same zbus.
+zbus_polkit = "7.1"
 
-piko-db = { path = "crates/piko-db", version = "1.0.0-rc.2" }
-piko-db-write = { path = "crates/piko-db-write", version = "1.0.0-rc.2" }
-piko-i18n = { path = "crates/piko-i18n", version = "1.0.0-rc.2" }
-piko-net = { path = "crates/piko-net", version = "1.0.0-rc.2" }
-piko-sig = { path = "crates/piko-sig", version = "1.0.0-rc.2" }
-piko-sig-write = { path = "crates/piko-sig-write", version = "1.0.0-rc.2" }
-piko-txn = { path = "crates/piko-txn", version = "1.0.0-rc.2" }
+piko-db = { path = "crates/piko-db", version = "1.0.0" }
+piko-db-write = { path = "crates/piko-db-write", version = "1.0.0" }
+piko-i18n = { path = "crates/piko-i18n", version = "1.0.0" }
+piko-net = { path = "crates/piko-net", version = "1.0.0" }
+piko-sig = { path = "crates/piko-sig", version = "1.0.0" }
+piko-sig-write = { path = "crates/piko-sig-write", version = "1.0.0" }
+piko-txn = { path = "crates/piko-txn", version = "1.0.0" }
+piko-dbus = { path = "crates/piko-dbus", version = "1.0.0" }
 
 [profile.release]
 # A package manager runs as root; keep overflow checks on in release builds.

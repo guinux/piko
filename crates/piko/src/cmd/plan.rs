@@ -3,15 +3,16 @@
 use std::process::ExitCode;
 
 use piko_db::{
-    Limits, config::DbUsage, local::LocalDatabase, repo::RepoDatabase, resolve::IgnoreList,
     solve::Ambiguity, solve::Change, solve::Diagnosis, solve::Expansion, solve::ExpansionFailure,
     solve::Fidelity, solve::GroupChoice, solve::GroupTarget, solve::IgnoredChange,
-    solve::IgnoredTarget, solve::IgnoredUpgrade, solve::InstallFailure, solve::InstallOptions,
-    solve::InstallQuestions, solve::PackageCache, solve::Plan, solve::PlanDiagnostic,
-    solve::PlanExplanation, solve::RemovalOptions, solve::ResolutionNotes, solve::Side,
-    solve::SolvableId, solve::Step, solve::TargetResolutionFailure, solve::Universe,
-    solve::UniverseOptions, solve::describe_cause, solve::plan_install, solve::plan_removal,
-    solve::removal_names,
+    solve::IgnoredTarget, solve::IgnoredUpgrade, solve::InstallFailure, solve::InstallQuestions,
+    solve::PackageCache, solve::Plan, solve::PlanDiagnostic, solve::PlanExplanation,
+    solve::ResolutionNotes, solve::Side, solve::SolvableId, solve::Step,
+    solve::TargetResolutionFailure, solve::Universe, solve::describe_cause,
+};
+
+use piko_txn::session::{
+    Catalog, InstallRequest, RemovalRequest, Settings, prepare_install, prepare_removal,
 };
 
 use crate::i18n::{localized, print_error, print_note, print_warning, tr};
@@ -29,7 +30,7 @@ pub enum Format {
 
 /// Which direction the transaction runs.
 #[derive(Clone, Copy, Debug)]
-pub enum Mode<'a> {
+pub enum Mode {
     /// Install or upgrade the targets, optionally alongside a full system upgrade.
     Install {
         /// Skip a target already installed at the same version.
@@ -45,10 +46,6 @@ pub enum Mode<'a> {
         recursive: bool,
         /// `-c`: remove dependents too, instead of refusing.
         cascade: bool,
-        /// `pacman.conf`'s `HoldPkg`. Carried on the variant, not as a parameter of [`plan`],
-        /// because it applies only to removal. pacman has no `HoldPkg` check on the sync side
-        /// at all (see `src/pacman/sync.c`).
-        hold_pkg: &'a [String],
     },
 }
 
@@ -97,7 +94,7 @@ pub(crate) fn report_target_resolution_failure(failure: &TargetResolutionFailure
 ///
 /// libalpm's `resolvedep` prints exactly this line on its non-prompt path
 /// (`"ignoring package %s-%s\n"`, `deps.c:670`). Printed before the step list, for the reason
-/// `cmd::removal::hold_pkg_allows` gives: a warning under a plan is a warning nobody reads.
+/// `cmd::removal::hold_allows` gives: a warning under a plan is a warning nobody reads.
 pub(crate) fn print_ignored_targets(ignored: &[IgnoredTarget]) {
     for target in ignored {
         print_warning!(
@@ -272,7 +269,7 @@ fn ignore_detail(name: &str, reason: &piko_db::resolve::IgnoreReason) -> Option<
 /// Reports why an install could not be planned.
 ///
 /// Shared by `piko plan` and `cmd::txn::install`, which plan through the same
-/// [`plan_install`] and fail the same ways.
+/// [`piko_db::solve::plan_install`] and fail the same ways.
 pub(crate) fn report_install_failure(failure: &InstallFailure) {
     match failure {
         InstallFailure::Target(failure) => report_target_resolution_failure(failure),
@@ -469,27 +466,23 @@ fn print_divergences(universe: &Universe<'_>, built: &Plan) {
 
 /// Splits `targets` into names to resolve and package files to read.
 ///
-/// The same reading `piko install` uses ([`piko_txn::file_target::load_targets`]), minus the
-/// one thing a preview must not do: fetching a URL. `piko plan` reads nothing but what is
-/// already here.
+/// The same reading `piko install` uses ([`piko_txn::file_target::load_targets`]), under the
+/// same policies and architecture, minus the one thing a preview must not do: fetching a URL.
+/// `piko plan` reads nothing but what is already here.
 ///
 /// # Errors
 ///
 /// Returns the [`ExitCode`] to exit with, having reported the failure.
 fn read_file_targets(
     targets: &[String],
-    architecture: &[alpm_types::Architecture],
+    settings: &Settings,
 ) -> Result<piko_txn::file_target::Targets, ExitCode> {
-    // A preview verifies nothing, so the policy it loads a file under is never consulted.
-    // `SigLevel::default()` names that plainly rather than picking a directive that would
-    // suggest otherwise.
-    let policy = piko_sig::Policy::for_package(piko_db::config::SigLevel::default());
     let kinds: Vec<piko_txn::TargetKind> =
         targets.iter().map(|target| piko_txn::classify(target)).collect();
     match piko_txn::file_target::load_targets(
         &kinds,
-        piko_txn::file_target::FilePolicies { local: policy, remote: policy },
-        architecture,
+        settings.signing.file_policies(),
+        &settings.architecture,
         piko_txn::file_target::Urls::Refuse,
         &piko_txn::extract::PackageLimits::default(),
     ) {
@@ -510,6 +503,10 @@ fn read_file_targets(
 
 /// Plans a transaction over `targets`, printing what would change.
 ///
+/// The plan is [`piko_txn::session::prepare_install`]'s or
+/// [`piko_txn::session::prepare_removal`]'s, the same functions `piko install` and
+/// `piko remove` plan through. So what this prints is what they do.
+///
 /// `cache` decides only what the download size reports, not what the plan does. It is the
 /// caller's `CacheDir` list, not [`NoCache`](piko_db::solve::NoCache), so `piko plan foo` and
 /// `piko install foo` report the same number for the same plan. This parameter exists to
@@ -525,99 +522,80 @@ fn read_file_targets(
               `piko_net::Refresher::fetch_package_with_progress` carries"
 )]
 pub fn plan(
-    local: &LocalDatabase,
-    repos: &[(DbUsage, RepoDatabase)],
-    ignores: &IgnoreList,
+    catalog: Catalog<'_>,
+    settings: &Settings,
     targets: &[String],
-    mode: Mode<'_>,
+    mode: Mode,
     format: Format,
     cache: &dyn PackageCache,
-    architecture: &[alpm_types::Architecture],
     explain: bool,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    let limits = Limits::default();
-    // Not in `-R` mode. A removal names installed packages, so every target there is a name.
-    // A path-shaped one is a mistake to report as "not installed" rather than to open.
-    let loaded = if matches!(mode, Mode::Remove { .. }) {
-        piko_txn::file_target::Targets {
-            names: targets.to_vec(),
-            ..piko_txn::file_target::Targets::default()
-        }
-    } else {
-        match read_file_targets(targets, architecture) {
-            Ok(loaded) => loaded,
-            Err(code) => return code,
-        }
-    };
-    let file_candidates = loaded.candidates();
-    let universe = match Universe::build(
-        local,
-        repos.iter().map(|(usage, db)| (*usage, db)),
-        UniverseOptions::new().ignores(ignores).limits(limits).files(&file_candidates),
-    ) {
-        Ok(universe) => universe,
-        Err(error) => {
-            report(&error);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // `plan_removal` is also `piko remove`'s planner, so it lives in one place in
-    // `piko_db::solve`. See there for why that sharing matters, beyond tidiness.
-    // `HoldPkg` has no libalpm equivalent, so it stays a CLI concern. See `cmd::removal`.
-    if let Mode::Remove { recursive, cascade, hold_pkg } = mode {
-        let options = RemovalOptions { recursive, cascade, explain };
-        let removal = match plan_removal(local, &universe, targets, options, &limits) {
-            Ok(removal) => removal,
+    if let Mode::Remove { recursive, cascade } = mode {
+        let request = RemovalRequest { recursive, cascade, nodeps: false, no_save: false, explain };
+        let prepared = match prepare_removal(catalog.local, targets, request, &settings.hold_pkg) {
+            Ok(prepared) => prepared,
             Err(failure) => {
-                report_expansion_failure(&failure);
+                super::txn::report_prepare_failure(&failure);
                 return ExitCode::FAILURE;
             }
         };
         // This prints before the outcome either way. A refusal names packages the user may
         // never have typed, and the pattern that pulled them in explains the list.
-        print_expansions(&removal.expansions);
-        let explanation = removal.explanation;
-        return match removal.outcome {
-            Ok(built) => {
-                // `HoldPkg` guards the preview as well as the removal. pacman's check sits
-                // above its `config->print` early exit, so `pacman -Rc <held> --print` refuses
-                // instead of printing a plan it would never carry out.
-                //
-                // The `true` here is `--print`'s own doing, not an assumption. `pacman.c:1295`
-                // sets `config->noconfirm = 1` for every `--print` run, and `noyes` returns its
-                // preset under `noconfirm`. So a held package makes `--print` refuse
-                // unconditionally, with no answer that continues. Measured:
-                // `printf 'y\n' | pacman -Rc binutils --print` still exits 1, and the prompt
-                // comes out on stdout. That is the tell — `question` only uses stdout when
-                // `noconfirm` is set. A preview blocking on stdin would be worse anyway.
-                let names = removal_names(&universe, &built);
-                if !crate::cmd::removal::hold_pkg_allows(&names, hold_pkg, true, out) {
-                    return ExitCode::FAILURE;
-                }
-                render(&universe, &built, format, Reach::NamedTargets, explanation.as_ref(), out)
-            }
-            Err(failure) => {
-                crate::cmd::removal::report(&failure);
-                ExitCode::FAILURE
+        print_expansions(&prepared.expansions);
+        let removable = match prepared.outcome {
+            Ok(removable) => removable,
+            Err(refusal) => {
+                super::txn::report_removal_refusal(&refusal);
+                return ExitCode::FAILURE;
             }
         };
+        // `HoldPkg` guards the preview as well as the removal. pacman's check sits above its
+        // `config->print` early exit, so `pacman -Rc <held> --print` refuses instead of
+        // printing a plan it would never carry out.
+        //
+        // The `true` here is `--print`'s own doing, not an assumption. `pacman.c:1295` sets
+        // `config->noconfirm = 1` for every `--print` run, and `noyes` returns its preset under
+        // `noconfirm`. So a held package makes `--print` refuse unconditionally, with no answer
+        // that continues. Measured: `printf 'y\n' | pacman -Rc binutils --print` still exits 1,
+        // and the prompt comes out on stdout. That is the tell — `question` only uses stdout
+        // when `noconfirm` is set. A preview blocking on stdin would be worse anyway.
+        if !crate::cmd::removal::hold_allows(&removable.held, true, out) {
+            return ExitCode::FAILURE;
+        }
+        // Only `--nodeps` leaves a removal unsolved, and a preview never asks for it.
+        let Some(solved) = &removable.solved else {
+            return ExitCode::FAILURE;
+        };
+        return render(
+            &solved.universe,
+            &solved.plan,
+            format,
+            Reach::NamedTargets,
+            solved.explanation.as_ref(),
+            out,
+        );
     }
 
-    let options = InstallOptions {
+    let loaded = match read_file_targets(targets, settings) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let candidates = loaded.candidates();
+    let request = InstallRequest {
         needed: matches!(mode, Mode::Install { needed: true, .. }),
         sysupgrade: match mode {
             Mode::Install { sysupgrade: true, downgrade, .. } => Some(downgrade),
             Mode::Install { .. } | Mode::Remove { .. } => None,
         },
+        reasons: piko_txn::ReasonPolicy::default(),
         explain,
     };
-    let planned =
-        match plan_install(&universe, &loaded.names, options, &mut Preview, cache, &limits) {
-            Ok(planned) => planned,
+    let prepared =
+        match prepare_install(catalog, &loaded, &candidates, request, &mut Preview, cache) {
+            Ok(prepared) => prepared,
             Err(failure) => {
-                report_install_failure(&failure);
+                super::txn::report_prepare_failure(&failure);
                 return ExitCode::FAILURE;
             }
         };
@@ -626,13 +604,10 @@ pub fn plan(
     // `pacman.c` forces `noconfirm` for its own `--print` runs. Stating the assumption keeps
     // the plan honest. It is one of several valid plans, and `piko install` is where the
     // choice is actually made. On stderr, so `--names` stays diffable against `pacman -Sp`.
-    crate::cmd::provider::report_defaults(&universe, &planned.defaulted);
+    crate::cmd::provider::report_defaults(&prepared.universe, &prepared.plan.defaulted);
 
-    let built = planned.plan;
-    // `piko install` refuses these in `TransactionPlan::new`, before it downloads anything.
-    if let Err(error) = piko_txn::check_compression(&universe, &built)
-        .and_then(|()| piko_txn::check_architecture(&universe, &built, architecture))
-    {
+    // `piko install` refuses these when it builds the transaction, before it downloads anything.
+    if let Err(error) = prepared.check(settings) {
         report(&error);
         return ExitCode::FAILURE;
     }
@@ -643,7 +618,14 @@ pub fn plan(
     } else {
         Reach::NamedTargets
     };
-    render(&universe, &built, format, reach, planned.explanation.as_ref(), out)
+    render(
+        &prepared.universe,
+        &prepared.plan.plan,
+        format,
+        reach,
+        prepared.plan.explanation.as_ref(),
+        out,
+    )
 }
 
 /// Prints a plan's diagnostics and steps.

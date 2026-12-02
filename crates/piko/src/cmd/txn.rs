@@ -13,20 +13,20 @@ use std::{
 };
 
 use alpm_types::PackageInstallReason;
-use piko_db::config::{DbUsage, RepositoryConfig, SigLevel};
-use piko_db::repo::RepoDatabase;
-use piko_db::resolve::IgnoreList;
+use piko_db::local::LocalDatabase;
 use piko_db::solve::{
-    Ambiguity, GroupChoice, GroupTarget, InstallPlan, InstallQuestions, NamedRemovalFailure,
-    ResolutionNotes, SolvableId, Universe, UniverseOptions, plan_install,
+    Ambiguity, GroupChoice, GroupTarget, InstallQuestions, NamedRemovalFailure, ResolutionNotes,
+    SolvableId, Universe,
 };
-use piko_db::{Limits, local::LocalDatabase};
-use piko_sig::Policy;
 use piko_txn::{
-    CacheDirSource, PackageOrigins, PackageSource, Step, TargetKind, Transaction, TransactionPlan,
+    CacheDirSource, PackageSource, Step, TargetKind, Transaction, TransactionPlan,
     conflict::Overwrite,
-    file_target::{self, FilePolicies, Targets, Urls},
+    file_target::{self, Targets, Urls},
     journal::{self, Intent},
+    session::{
+        Catalog, InstallRequest, Left, PrepareFailure, RemovalRefusal, RemovalRequest, Settings,
+        prepare_install, prepare_removal,
+    },
 };
 
 use crate::output::{emit, report as report_error};
@@ -44,7 +44,8 @@ pub fn note(recording: &piko_txn::history::Recording, message: &str) {
     }
 }
 
-/// The install-side options, gathered so the entry point keeps a readable signature.
+/// The install-side options the user chose for this run, gathered so the entry point keeps a
+/// readable signature. What `pacman.conf` decides is in [`Settings`].
 #[derive(Clone, Debug, Default)]
 pub struct InstallOptions {
     /// `--asdeps`/`--asexplicit`: what install reason each incoming package is recorded with.
@@ -58,26 +59,8 @@ pub struct InstallOptions {
     pub needed: bool,
     /// `--overwrite` glob patterns, matched against each path.
     pub overwrite: Vec<String>,
-    /// The GnuPG keyring directory, from `pacman.conf`'s `GPGDir`.
-    pub gpg_dir: PathBuf,
-    /// `[options]`' `SigLevel`, which a repository with no `SigLevel` of its own inherits.
-    ///
-    /// A package resolved through a repository is checked against that repository's own
-    /// `SigLevel`, which [`piko_txn::TransactionPlan::new`] resolves per candidate.
-    /// See [`crate::context::signing_policy`] for the three directives and which target each
-    /// one governs.
-    pub sig_level: SigLevel,
-    /// `LocalFileSigLevel`: the policy for a package file named by path.
-    pub local_file_sig_level: SigLevel,
-    /// `RemoteFileSigLevel`: the policy for a package file named by URL.
-    pub remote_file_sig_level: SigLevel,
-    /// `pacman.conf`'s `Architecture`, for `check_arch` on a package file. Empty skips the
-    /// check, as it does in libalpm.
-    pub architecture: Vec<alpm_types::Architecture>,
     /// What the transaction is allowed to run.
     pub side_effects: SideEffects,
-    /// `pacman.conf`'s `NoExtract` and `NoUpgrade`.
-    pub patterns: piko_txn::Patterns,
     /// Skip the confirmation prompt and proceed as if the user answered yes.
     pub noconfirm: bool,
     /// `piko update`'s `-u`: also upgrade every installed package a repository has moved on
@@ -86,14 +69,6 @@ pub struct InstallOptions {
     pub sysupgrade: Option<bool>,
     /// Download every missing package into the cache without installing anything (`-w`).
     pub download_only: bool,
-    /// `pacman.conf`'s `ParallelDownloads`, raw. Clamped where it is used — see
-    /// [`piko_net::Concurrency::new`].
-    pub parallel_downloads: u32,
-    /// `pacman.conf`'s `CheckSpace`: weigh the transaction against free disk space before
-    /// writing anything. There is no flag for it, because pacman has none either.
-    pub check_space: bool,
-    /// How downloads are confined and bounded, from `pacman.conf`.
-    pub downloads: piko_net::DownloadSettings,
     /// A signal handler already installed by an earlier step (`update`'s pre-refresh), reused
     /// instead of installing a second one. A second registration would receive every signal
     /// the first one does. `None` when nothing installed one yet. `install` installs its own,
@@ -102,7 +77,9 @@ pub struct InstallOptions {
     pub pre_cancel: Option<crate::signal::Handoff>,
 }
 
-/// The code a transaction runs besides moving files: scriptlets and hooks.
+/// The code a transaction runs besides moving files, and where it is recorded.
+///
+/// The hook directories are [`Settings::hook_dirs`]: `pacman.conf` and `--hookdir` decide them.
 ///
 /// Gathered together because they share a security posture. Both execute programs with piko's
 /// privileges inside `--root`, and both are on by default here. A package whose `post_install`
@@ -112,29 +89,9 @@ pub struct InstallOptions {
 pub struct SideEffects {
     /// Run each package's `.INSTALL`. `--noscriptlet` turns this off.
     pub scriptlets: bool,
-    /// Where to read `.hook` files from, in increasing priority.
-    ///
-    /// The system directory is resolved inside `--root`; a configured `HookDir` is a host
-    /// path. `piko_txn::hook::directories` explains why libalpm draws that line. Empty runs no
-    /// hooks.
-    pub hook_dirs: Vec<PathBuf>,
     /// Where the transaction is recorded: the `LogFile` pacman shares, and the history store
     /// beside the database. The default records nothing.
     pub recording: piko_txn::history::Recording,
-}
-
-/// What `install` resolves targets against, gathered so the entry point keeps a readable
-/// signature.
-pub struct Catalog<'a> {
-    /// The installed set.
-    pub local: &'a LocalDatabase,
-    /// The configured repositories, in priority order.
-    pub repos: &'a [(DbUsage, RepoDatabase)],
-    /// `pacman.conf`'s `IgnorePkg`/`IgnoreGroup`.
-    pub ignores: &'a IgnoreList,
-    /// The parsed configuration for every repository in [`Catalog::repos`]: servers, cache
-    /// servers, and `SigLevel`. It resolves where a missing package can be downloaded from.
-    pub configs: &'a [RepositoryConfig],
 }
 
 /// Installs packages by name, resolving dependencies through the configured repositories.
@@ -160,19 +117,17 @@ pub struct Catalog<'a> {
 pub fn install(
     root: &Path,
     dbpath: &Path,
-    cache_dirs: Vec<std::path::PathBuf>,
     catalog: Catalog<'_>,
     targets: &[String],
+    settings: Settings,
     mut options: InstallOptions,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    let limits = Limits::default();
-
     // Built before anything else, so an unusable `CacheDir` list is reported before a plan is
     // solved, not after. It is the plan's download-size oracle and the offline half of the
     // `DownloadingSource` below. That is what keeps "what will be downloaded" and "what is
     // downloaded from" from ever disagreeing.
-    let cache = match CacheDirSource::new(cache_dirs.clone()) {
+    let cache = match CacheDirSource::new(settings.cache_dirs.clone()) {
         Ok(cache) => cache,
         Err(error) => {
             report_error(&error);
@@ -186,7 +141,7 @@ pub fn install(
     // the same order, ahead of `trans_init` (`upgrade.c`).
     let mut pre_cancel = options.pre_cancel.take();
     let loaded =
-        match prepare_file_targets(targets, &cache, &catalog, &options, &mut pre_cancel, out) {
+        match prepare_file_targets(targets, &cache, &catalog, &settings, &mut pre_cancel, out) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
@@ -194,24 +149,6 @@ pub fn install(
 
     let steplist = crate::progress::StepList::new();
     let resolving = steplist.spinner(&crate::i18n::tr!("txn-resolving"));
-
-    let universe = match Universe::build(
-        catalog.local,
-        catalog.repos.iter().map(|(usage, db)| (*usage, db)),
-        UniverseOptions::new().ignores(catalog.ignores).limits(limits).files(&file_candidates),
-    ) {
-        Ok(universe) => universe,
-        Err(error) => {
-            crate::progress::settle_row(
-                &steplist,
-                out,
-                resolving,
-                &crate::i18n::tr!("txn-resolving"),
-            );
-            report_error(&error);
-            return ExitCode::FAILURE;
-        }
-    };
 
     // Every question is asked through `Prompts`, the notes printed through it too, while the
     // "Resolving dependencies" spinner is still running. The order in which they come is
@@ -222,36 +159,35 @@ pub fn install(
         out: &mut *out,
         noconfirm: options.noconfirm,
     };
-    let planned = plan_install(
-        &universe,
-        &loaded.names,
-        piko_db::solve::InstallOptions {
-            needed: options.needed,
-            sysupgrade: options.sysupgrade,
-            explain: false,
-        },
-        &mut questions,
-        &cache,
-        &limits,
-    );
+    let request = InstallRequest {
+        needed: options.needed,
+        sysupgrade: options.sysupgrade,
+        reasons: options.reasons,
+        explain: false,
+    };
+    let prepared =
+        prepare_install(catalog, &loaded, &file_candidates, request, &mut questions, &cache);
     // `--noconfirm` takes libalpm's own `use_index = 0` for every provider question: the first
     // candidate in repository priority order. Reported rather than silent, so an unattended
     // run still says a choice was made on its behalf. Unlike `HoldPkg` and `IgnorePkg`, there
     // is no standing instruction in `pacman.conf` for that default to contradict, so it needs
     // no refusal.
-    if let Ok(planned) = &planned
-        && !planned.defaulted.is_empty()
+    if let Ok(prepared) = &prepared
+        && !prepared.plan.defaulted.is_empty()
     {
-        steplist.suspend(|| crate::cmd::provider::report_defaults(&universe, &planned.defaulted));
+        steplist.suspend(|| {
+            crate::cmd::provider::report_defaults(&prepared.universe, &prepared.plan.defaulted);
+        });
     }
     crate::progress::settle_row(&steplist, out, resolving, &crate::i18n::tr!("txn-resolving"));
-    let InstallPlan { plan: built, explicit: explicit_targets, .. } = match planned {
-        Ok(planned) => planned,
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
         Err(failure) => {
-            crate::cmd::plan::report_install_failure(&failure);
+            report_prepare_failure(&failure);
             return ExitCode::FAILURE;
         }
     };
+    let (universe, built) = (&prepared.universe, &prepared.plan.plan);
     // `piko update` decides something about every installed package, so it is the command
     // that reports a dependency broken before it ran. `piko install foo` was asked about
     // `foo`.
@@ -260,7 +196,7 @@ pub fn install(
     } else {
         crate::cmd::plan::Reach::NamedTargets
     };
-    crate::cmd::plan::print_diagnostics(&universe, &built, reach);
+    crate::cmd::plan::print_diagnostics(universe, built, reach);
 
     if built.steps().is_empty() {
         emit!(out, "{}", crate::i18n::tr!("txn-nothing-to-do"));
@@ -270,7 +206,7 @@ pub fn install(
     // Blank line separating the settled "Resolving dependencies" row from the step list below.
     emit!(out, "");
     let code =
-        crate::cmd::plan::print_steps(&universe, &built, crate::cmd::plan::Format::Full, None, out);
+        crate::cmd::plan::print_steps(universe, built, crate::cmd::plan::Format::Full, None, out);
     if code != ExitCode::SUCCESS {
         return code;
     }
@@ -311,21 +247,8 @@ pub fn install(
     // The steps, and what each incoming package must be: the fields its `.PKGINFO` repeats
     // from the plan, a repository package's `%SHA256SUM%` and `%PGPSIG%`, where it is
     // downloaded from, the signature policy it is held to, and the keyring that checks it.
-    // Built together, from one plan, so no install step goes without them.
-    let origins = PackageOrigins {
-        repos: catalog.configs,
-        sig_level: options.sig_level,
-        files: &loaded.files,
-        gpg_dir: &options.gpg_dir,
-        architectures: &options.architecture,
-    };
-    let plan = match TransactionPlan::new(
-        &universe,
-        &built,
-        &explicit_targets,
-        options.reasons,
-        origins,
-    ) {
+    // Built after the prompt, because it can open the keyring.
+    let plan = match prepared.transaction(&settings) {
         Ok(plan) => plan,
         Err(error) => {
             report_error(&error);
@@ -337,19 +260,11 @@ pub fn install(
     };
 
     // No row at all when nothing needs downloading. That is a removal-only plan, or one whose
-    // every candidate is already in a cache directory, since `Plan::assemble` was given `cache`
-    // above.
+    // every candidate is already in a cache directory, since the plan was given `cache` above.
     let rig = crate::progress::download_rig(&steplist, built.download_size());
     // The named files in front of the cache, each from a private copy; see
     // `TransactionPlan::source`. It lives until `run` returns, past the commit.
-    let source = match plan.source(
-        cache_dirs,
-        cancel,
-        piko_net::Concurrency::new(options.parallel_downloads),
-        options.check_space,
-        options.downloads.clone(),
-        rig.sink,
-    ) {
+    let source = match settings.package_source(&plan, cancel, rig.sink) {
         Ok(source) => source,
         Err(error) => {
             crate::progress::clear_download_rows(rig.row, rig.head);
@@ -359,13 +274,13 @@ pub fn install(
     };
     report_download_dir(&steplist, source.download_dir());
 
-    let settings = Settings {
+    let run_settings = RunSettings {
         overwrite: Overwrite::from_patterns(options.overwrite),
         scriptlets: options.side_effects.scriptlets,
-        hook_dirs: options.side_effects.hook_dirs.clone(),
-        patterns: options.patterns,
+        hook_dirs: settings.hook_dirs,
+        patterns: settings.patterns,
         recording: options.side_effects.recording.clone(),
-        check_space: options.check_space,
+        check_space: settings.check_space,
         cancel: Some(cancel_flag),
         report_pending: !options.download_only,
         problems_shown: loaded
@@ -389,7 +304,7 @@ pub fn install(
         plan,
         &source,
         Progress { steplist: &steplist, download: rig.row, download_head: rig.head },
-        settings,
+        run_settings,
         out,
     )
 }
@@ -497,7 +412,7 @@ fn prepare_file_targets(
     targets: &[String],
     cache: &CacheDirSource,
     catalog: &Catalog<'_>,
-    options: &InstallOptions,
+    settings: &Settings,
     pre_cancel: &mut Option<crate::signal::Handoff>,
     out: &mut impl std::io::Write,
 ) -> Result<Targets, ExitCode> {
@@ -524,16 +439,13 @@ fn prepare_file_targets(
             stopped = true;
             return Err(piko_txn::Error::Cancelled { completed: 0, total: 0 });
         }
-        fetch_package_url(url, cache, options, pre_cancel)
+        fetch_package_url(url, cache, settings, pre_cancel)
     };
-    let policies = FilePolicies {
-        local: Policy::for_package(options.local_file_sig_level),
-        remote: Policy::for_package(options.remote_file_sig_level),
-    };
+    let policies = settings.signing.file_policies();
     let loaded = file_target::load_targets(
         &kinds,
         policies,
-        &options.architecture,
+        &settings.architecture,
         Urls::Fetch(&mut fetch),
         &piko_txn::extract::PackageLimits::default(),
     );
@@ -578,7 +490,7 @@ fn report_package_problems(package: &str, problems: &[piko_txn::pkginfo::Problem
 fn fetch_package_url(
     url: &str,
     cache: &CacheDirSource,
-    options: &InstallOptions,
+    settings: &Settings,
     pre_cancel: &Option<crate::signal::Handoff>,
 ) -> piko_txn::Result<PathBuf> {
     // A `Cancel` that no handler will ever request, for the path where no URL forced one to be
@@ -589,8 +501,8 @@ fn fetch_package_url(
     file_target::fetch_url(
         url,
         cache,
-        Policy::for_package(options.remote_file_sig_level),
-        options.downloads.clone(),
+        settings.signing.file_policies().remote,
+        settings.downloads.clone(),
         &cancel,
         &|_| {},
     )
@@ -745,7 +657,8 @@ fn proceed(out: &mut impl std::io::Write, noconfirm: bool, prompt: &str) -> bool
     confirm(out, prompt)
 }
 
-/// The removal-side options, gathered so the entry point keeps a readable signature.
+/// The removal-side options the user chose for this run, gathered so the entry point keeps a
+/// readable signature. What `pacman.conf` decides is in [`Settings`].
 #[derive(Clone, Debug, Default)]
 pub struct RemoveOptions {
     /// Do not create `.pacsave` files for modified configuration files (`-n`).
@@ -756,15 +669,6 @@ pub struct RemoveOptions {
     pub cascade: bool,
     /// Remove exactly what was named, checking nothing (`--nodeps`).
     pub nodeps: bool,
-    /// `pacman.conf`'s `NoExtract` and `NoUpgrade`.
-    ///
-    /// A removal writes nothing, so only `NoUpgrade` bites. And it does bite. `should_skip_file`
-    /// (`remove.c:592`) consults it before deleting. So a file the user told piko never to touch
-    /// is not one a removal may take away either.
-    pub patterns: piko_txn::Patterns,
-    /// `pacman.conf`'s `HoldPkg`: names whose removal must be confirmed separately, and which
-    /// `noconfirm` refuses rather than accepts — see [`crate::cmd::removal::hold_pkg_allows`].
-    pub hold_pkg: Vec<String>,
     /// Skip the confirmation prompt and proceed as if the user answered yes.
     pub noconfirm: bool,
 }
@@ -776,13 +680,13 @@ pub struct RemoveOptions {
 pub fn remove(
     root: &Path,
     dbpath: &Path,
-    cache_dirs: Vec<std::path::PathBuf>,
     entries: &[String],
+    settings: Settings,
     options: RemoveOptions,
     side_effects: SideEffects,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    let source = match CacheDirSource::new(cache_dirs) {
+    let source = match CacheDirSource::new(settings.cache_dirs) {
         Ok(source) => source,
         Err(error) => {
             report_error(&error);
@@ -799,12 +703,9 @@ pub fn remove(
     };
 
     let steplist = crate::progress::StepList::new();
-    let planned = if options.nodeps {
-        named_only(&local, entries, &options, out)
-    } else {
-        planned(&steplist, &local, entries, &options, out)
-    };
-    let plan = match planned {
+    let confirmed =
+        confirmed_removal(&steplist, &local, entries, &options, &settings.hold_pkg, out);
+    let plan = match confirmed {
         Ok(plan) => plan,
         Err(code) => return code,
     };
@@ -818,17 +719,17 @@ pub fn remove(
     // `--overwrite` is install-side: a removal writes no file. A removal plan checks no
     // signature, because it installs no package. Scriptlets and hooks are not install-side.
     // `pre_remove` and `post_remove` exist, and `Operation = Remove` is a hook trigger.
-    let settings = Settings {
+    let run_settings = RunSettings {
         scriptlets: side_effects.scriptlets,
-        hook_dirs: side_effects.hook_dirs.clone(),
+        hook_dirs: settings.hook_dirs,
         // `NoUpgrade` is not install-only. `should_skip_file` (`remove.c:592`) consults it
         // before deleting, so a file the user told piko never to touch survives a removal.
-        patterns: options.patterns,
+        patterns: settings.patterns,
         recording: side_effects.recording,
         // A removal writes no file, but it does save modified configuration files.
         report_pending: true,
         cancel,
-        ..Settings::default()
+        ..RunSettings::default()
     };
     run(
         root,
@@ -836,181 +737,139 @@ pub fn remove(
         plan,
         &source,
         Progress { steplist: &steplist, download: None, download_head: None },
-        settings,
+        run_settings,
         out,
     )
 }
 
-/// `--nodeps`: exactly the packages named, in the order named, with nothing checked.
+/// Plans the removal through [`piko_txn::session::prepare_removal`], shows what it will take
+/// away, and asks before it takes it.
 ///
-/// An explicit escape hatch, matching pacman's `-Rdd`. Which entries it names is
-/// [`piko_db::solve::named_removal`]'s. There is no solved plan to show for it, since nothing
-/// was checked. So this prints the plain list of names instead of a full
-/// [`crate::cmd::plan::print_steps`] rendering.
-fn named_only(
-    local: &piko_db::local::LocalDatabase,
-    entries: &[String],
-    options: &RemoveOptions,
-    out: &mut impl std::io::Write,
-) -> Result<TransactionPlan, ExitCode> {
-    let removal = match piko_db::solve::named_removal(local, entries, &piko_db::Limits::default()) {
-        Ok(removal) => removal,
-        Err(failure) => {
-            crate::cmd::plan::report_expansion_failure(&failure);
-            return Err(ExitCode::FAILURE);
-        }
-    };
-    crate::cmd::plan::print_expansions(&removal.expansions);
-    let found = match removal.outcome {
-        Ok(found) => found,
-        Err(NamedRemovalFailure::NotInstalled(name)) => {
-            crate::i18n::print_error!("cli-not-installed", name = name.to_string());
-            return Err(ExitCode::FAILURE);
-        }
-        // A failure this frontend does not know yet.
-        Err(other) => {
-            crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}"));
-            return Err(ExitCode::FAILURE);
-        }
-    };
-
-    // `HoldPkg` is checked here too. pacman's guard sits in `pacman_remove`, above everything
-    // the flags select, so `-Rdd` is no more exempt from it than `-Rcs` is. The names are the
-    // ones the database holds, not the ones typed. A target may have been given as a
-    // `%PROVIDES%`-style string that is not the package's own name.
-    let names: Vec<String> = found.iter().map(|entry| entry.name_str().to_owned()).collect();
-    if !crate::cmd::removal::hold_pkg_allows(&names, &options.hold_pkg, options.noconfirm, out) {
-        return Err(ExitCode::FAILURE);
-    }
-
-    emit_line(out, &crate::i18n::tr!("txn-removing-packages", count = found.len()))?;
-    for entry in &found {
-        emit_line(out, &format!("  {}", entry.as_str()))?;
-    }
-    if !proceed(out, options.noconfirm, &format!("{} ", crate::i18n::tr!("txn-prompt-remove"))) {
-        return Err(ExitCode::SUCCESS);
-    }
-
-    Ok(TransactionPlan::removal(found, options.no_save))
-}
-
-/// Plans the removal, printing what it will take away before it takes it.
-///
-/// The universe is built from the local database alone. A removal-only request never selects a
-/// repository candidate. Requiring a sync database would also make this fail in a chroot that has
-/// none. That equivalence is checked against the real database, not assumed. See
-/// [`crate::cmd::removal`].
-fn planned(
+/// `--nodeps` (pacman's `-Rdd`) solves nothing, so there is no solved plan to show for it. It
+/// prints the plain list of entries instead of a full [`crate::cmd::plan::print_steps`]
+/// rendering.
+fn confirmed_removal(
     steplist: &crate::progress::StepList,
     local: &piko_db::local::LocalDatabase,
     entries: &[String],
     options: &RemoveOptions,
+    hold_pkg: &[String],
     out: &mut impl std::io::Write,
 ) -> Result<TransactionPlan, ExitCode> {
-    let resolving = steplist.spinner(&crate::i18n::tr!("txn-resolving"));
-    let limits = piko_db::Limits::default();
-    let universe = match piko_db::solve::Universe::build(
-        local,
-        std::iter::empty::<(piko_db::config::DbUsage, &piko_db::repo::RepoDatabase)>(),
-        piko_db::solve::UniverseOptions::new().limits(limits),
-    ) {
-        Ok(universe) => universe,
-        Err(error) => {
-            crate::progress::settle_row(
-                steplist,
-                out,
-                resolving,
-                &crate::i18n::tr!("txn-resolving"),
-            );
-            report_error(&error);
-            return Err(ExitCode::FAILURE);
-        }
+    let request = RemovalRequest {
+        recursive: options.recursive,
+        cascade: options.cascade,
+        nodeps: options.nodeps,
+        no_save: options.no_save,
+        explain: false,
     };
-
-    let removal = match piko_db::solve::plan_removal(
-        local,
-        &universe,
-        entries,
-        piko_db::solve::RemovalOptions {
-            recursive: options.recursive,
-            cascade: options.cascade,
-            explain: false,
-        },
-        &limits,
-    ) {
-        Ok(removal) => removal,
+    // `--nodeps` solves nothing, so it shows no "Resolving dependencies" row.
+    let resolving = (!options.nodeps).then(|| steplist.spinner(&crate::i18n::tr!("txn-resolving")));
+    let prepared = prepare_removal(local, entries, request, hold_pkg);
+    if let Some(row) = resolving {
+        crate::progress::settle_row(steplist, out, row, &crate::i18n::tr!("txn-resolving"));
+    }
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
         Err(failure) => {
-            crate::progress::settle_row(
-                steplist,
-                out,
-                resolving,
-                &crate::i18n::tr!("txn-resolving"),
-            );
-            crate::cmd::plan::report_expansion_failure(&failure);
+            report_prepare_failure(&failure);
             return Err(ExitCode::FAILURE);
         }
     };
-    crate::progress::settle_row(steplist, out, resolving, &crate::i18n::tr!("txn-resolving"));
 
     // Before the outcome either way. A refusal names packages the user may never have typed, and
     // the pattern that pulled them in is what explains the list.
-    crate::cmd::plan::print_expansions(&removal.expansions);
-    let plan = match removal.outcome {
-        Ok(plan) => plan,
-        Err(failure) => {
-            crate::cmd::removal::report(&failure);
+    crate::cmd::plan::print_expansions(&prepared.expansions);
+    let removable = match prepared.outcome {
+        Ok(removable) => removable,
+        Err(refusal) => {
+            report_removal_refusal(&refusal);
             return Err(ExitCode::FAILURE);
         }
     };
-
-    crate::cmd::plan::print_diagnostics(&universe, &plan, crate::cmd::plan::Reach::NamedTargets);
+    if let Some(solved) = &removable.solved {
+        crate::cmd::plan::print_diagnostics(
+            &solved.universe,
+            &solved.plan,
+            crate::cmd::plan::Reach::NamedTargets,
+        );
+    }
 
     // Before the step list is printed, matching `pacman_remove`'s own order. Otherwise the
-    // guard's warnings would be buried under a plan the user is about to be refused. It runs
-    // over the solved removal set, so a `-Rc` cascade that reaches a held package without
-    // naming it is caught.
-    if !crate::cmd::removal::hold_pkg_allows(
-        &piko_db::solve::removal_names(&universe, &plan),
-        &options.hold_pkg,
-        options.noconfirm,
-        out,
-    ) {
+    // guard's warnings would be buried under a plan the user is about to be refused. pacman's
+    // guard sits above everything the flags select, so `-Rdd` is no more exempt from it than
+    // `-Rcs` is.
+    if !crate::cmd::removal::hold_allows(&removable.held, options.noconfirm, out) {
         return Err(ExitCode::FAILURE);
     }
 
-    let transaction = match TransactionPlan::from_removal(&universe, &plan, options.no_save) {
-        Ok(transaction) => transaction,
-        Err(error) => {
-            report_error(&error);
-            if matches!(error, piko_txn::Error::NotARemoval) {
-                crate::i18n::print_note!("txn-not-a-removal");
+    match &removable.solved {
+        Some(solved) => {
+            if removable.transaction.steps().is_empty() {
+                return Ok(removable.transaction);
             }
-            return Err(ExitCode::FAILURE);
+            // Blank line separating the settled "Resolving dependencies" row from the step list.
+            emit_line(out, "")?;
+            let code = crate::cmd::plan::print_steps(
+                &solved.universe,
+                &solved.plan,
+                crate::cmd::plan::Format::Full,
+                None,
+                out,
+            );
+            if code != ExitCode::SUCCESS {
+                return Err(code);
+            }
+            emit_line(out, "")?;
         }
-    };
-    if transaction.steps().is_empty() {
-        return Ok(transaction);
+        None => {
+            let steps = removable.transaction.steps();
+            emit_line(out, &crate::i18n::tr!("txn-removing-packages", count = steps.len()))?;
+            for step in steps {
+                if let Step::Remove { entry, .. } = step {
+                    emit_line(out, &format!("  {}", entry.as_str()))?;
+                }
+            }
+        }
     }
-
-    // Blank line separating the settled "Resolving dependencies" row from the step list below.
-    emit_line(out, "")?;
-    let code =
-        crate::cmd::plan::print_steps(&universe, &plan, crate::cmd::plan::Format::Full, None, out);
-    if code != ExitCode::SUCCESS {
-        return Err(code);
-    }
-
-    emit_line(out, "")?;
     if !proceed(out, options.noconfirm, &format!("{} ", crate::i18n::tr!("txn-prompt-remove"))) {
         return Err(ExitCode::SUCCESS);
     }
+    Ok(removable.transaction)
+}
 
-    Ok(transaction)
+/// Reports why a transaction could not be planned at all.
+pub(crate) fn report_prepare_failure(failure: &PrepareFailure) {
+    match failure {
+        PrepareFailure::Universe(error) => report_error(error),
+        PrepareFailure::Install(failure) => crate::cmd::plan::report_install_failure(failure),
+        PrepareFailure::Expansion(failure) => crate::cmd::plan::report_expansion_failure(failure),
+        // A failure this frontend does not know yet.
+        other => crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}")),
+    }
+}
+
+/// Reports why a planned removal cannot go ahead.
+pub(crate) fn report_removal_refusal(refusal: &RemovalRefusal) {
+    match refusal {
+        RemovalRefusal::Planned(failure) => crate::cmd::removal::report(failure),
+        RemovalRefusal::Named(NamedRemovalFailure::NotInstalled(name)) => {
+            crate::i18n::print_error!("cli-not-installed", name = name.to_string());
+        }
+        RemovalRefusal::Transaction(error) => {
+            report_error(error);
+            if matches!(error, piko_txn::Error::NotARemoval) {
+                crate::i18n::print_note!("txn-not-a-removal");
+            }
+        }
+        // A failure this frontend does not know yet.
+        other => crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}")),
+    }
 }
 
 /// How a transaction is configured, apart from what it does.
 #[derive(Debug, Default)]
-struct Settings {
+struct RunSettings {
     /// Which paths are released from file-conflict detection.
     overwrite: Overwrite,
     /// Whether `.INSTALL` scriptlets run.
@@ -1030,8 +889,8 @@ struct Settings {
     /// The flag a signal raises, read once between verification and the commit, and by the
     /// commit before each step.
     ///
-    /// [`run`] holds that check, and explains it. This is `None` for a transaction with no
-    /// handler installed: a removal whose plan has no step.
+    /// [`piko_txn::session::execute`] holds the first check, and explains it. This is `None`
+    /// for a transaction with no handler installed: a removal whose plan has no step.
     cancel: Option<piko_net::Cancel>,
     /// Whether a finished commit names the configuration files it left behind.
     ///
@@ -1064,163 +923,191 @@ impl Progress<'_> {
     }
 }
 
-/// Drives one transaction from planning to report.
+/// Drives one transaction from planning to report, through [`piko_txn::session::execute`].
+///
+/// This configures the transaction, renders what `execute` reports, and names what a stop left
+/// on disk. The lock, the order of the phases and the last cancel check are `execute`'s.
 fn run(
     root: &Path,
     dbpath: &Path,
     plan: TransactionPlan,
     source: &dyn PackageSource,
     mut progress: Progress<'_>,
-    settings: Settings,
+    settings: RunSettings,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
     // `install` opens its download rows before it knows whether this function downloads
-    // anything. Those rows tick until `VerifyDriver` takes them over. So every refusal below
-    // clears them first, for two reasons. A live row redraws over a bare `eprintln!` mid-line.
-    // And a row left ticking on a stopped run still claims a download that never starts.
-    // `remove` passes no rows, so the call costs it nothing.
+    // anything. Those rows tick until `VerifyDriver` takes them over. So a refusal clears them
+    // first, for two reasons. A live row redraws over a bare `eprintln!` mid-line. And a row left
+    // ticking on a stopped run still claims a download that never starts. `remove` passes no
+    // rows, so the call costs it nothing.
     if plan.steps().is_empty() {
         progress.clear_downloads();
         emit!(out, "{}", crate::i18n::tr!("txn-nothing-to-do"));
         return ExitCode::SUCCESS;
     }
 
-    let lock = match piko_db_write::DbLock::acquire(dbpath) {
-        Ok(lock) => lock,
-        Err(error) => {
-            progress.clear_downloads();
-            report_error(&error);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let report_pending = settings.report_pending;
-    let (code, report) = run_locked(root, dbpath, &lock, plan, source, progress, settings, out);
-    // Released before the follow-up, and on every path out of `run_locked`. What is on disk is
-    // already final: the `PostTransaction` hooks ran inside `commit`, and the follow-up reads
-    // only the report.
-    crate::cmd::release_lock(lock);
-    if let Some(report) = report.filter(|_| report_pending) {
-        crate::cmd::merge::report_pending(root, &report, out);
-    }
-    code
-}
-
-/// [`run`] once `db.lck` is held: verifies, stages and commits.
-///
-/// Returns the exit code, and the commit's report when the commit succeeded. The caller
-/// releases the lock, whatever this returns.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "`run`'s own parameters plus the lock it took; `run` exists to release that lock \
-              on every path out of this function"
-)]
-fn run_locked(
-    root: &Path,
-    dbpath: &Path,
-    lock: &piko_db_write::DbLock,
-    plan: TransactionPlan,
-    source: &dyn PackageSource,
-    progress: Progress<'_>,
-    settings: Settings,
-    out: &mut impl std::io::Write,
-) -> (ExitCode, Option<piko_txn::Report>) {
-    let total_steps = plan.steps().len();
-    let planned = Transaction::from_plan(root, dbpath, plan)
+    let transaction = Transaction::from_plan(root, dbpath, plan)
         .overwrite(settings.overwrite)
         .scriptlets(settings.scriptlets)
         .hook_dirs(settings.hook_dirs)
         .patterns(settings.patterns)
         .recording(settings.recording)
         .check_space(settings.check_space);
-    // The commit reads the same flag the check below reads. It stops between two steps.
-    // `Cancel` is a cheap handle, so both readers hold one.
-    let planned = match settings.cancel.clone() {
-        Some(cancel) => planned.cancel(cancel),
-        None => planned,
+    // The commit and `execute` read the same flag: the commit between two steps, `execute`
+    // once between verification and the journal. `Cancel` is a cheap handle.
+    let transaction = match settings.cancel {
+        Some(cancel) => transaction.cancel(cancel),
+        None => transaction,
     };
 
-    let mut verify_driver = crate::progress::VerifyDriver::new(
-        progress.steplist,
-        &mut *out,
-        progress.download,
-        progress.download_head,
-    );
-    let verified =
-        planned.verify_with_progress(lock, source, &mut |event| verify_driver.handle(event));
-    verify_driver.finish();
-    let verified = match verified {
-        Ok(verified) => verified,
-        Err(error) => {
-            report_refusal(&error);
-            return (ExitCode::FAILURE, None);
-        }
+    let mut display = Display {
+        steplist: progress.steplist,
+        phase: Phase::Waiting {
+            out: &mut *out,
+            download: progress.download.take(),
+            download_head: progress.download_head.take(),
+        },
+        problems_shown: &settings.problems_shown,
     };
-    report_space_problems(progress.steplist, verified.space_problems());
-    progress.steplist.suspend(|| {
-        for (package, problems) in verified.package_problems() {
-            if !settings.problems_shown.iter().any(|shown| shown == package) {
-                report_package_problems(package, &problems);
-            }
-        }
-    });
+    let executed = piko_txn::session::execute(transaction, source, &mut display);
+    // Closes whatever row is still open, on success and on failure alike.
+    display.finish();
 
-    // This covers the window between verification's last read and the commit's first. It is
-    // also the last point where a stop leaves nothing behind. `stage` opens the journal, and
-    // a stop past it leaves that journal for `piko report`.
-    //
-    // This builds the error rather than printing prose of its own. One Ctrl+C then says the
-    // same thing wherever it lands.
-    if settings.cancel.as_ref().is_some_and(piko_net::Cancel::is_requested) {
-        report_error(&piko_txn::Error::Cancelled { completed: 0, total: total_steps });
-        return (ExitCode::FAILURE, None);
-    }
-
-    let staged = match verified.stage() {
-        Ok(staged) => staged,
-        Err(error) => {
-            report_refusal(&error);
-            return (ExitCode::FAILURE, None);
-        }
-    };
-
-    let mut commit_driver = crate::progress::CommitDriver::new(progress.steplist, out);
-    let result = staged.commit_with_progress(&mut |event| commit_driver.handle(event));
-    commit_driver.finish();
-
-    match result {
+    let (code, report) = match executed.outcome {
         Ok(report) => {
             report_side_effects(&report);
             (ExitCode::SUCCESS, Some(report))
         }
-        Err(error) => {
-            report_error(&error);
-            // Asked of the disk rather than decided from the error. A commit removes its
-            // journal when it stops before its first step, and only then, so no journal means
-            // nothing was changed. An unreadable one counts as present.
-            let journal_left = !matches!(journal::read(dbpath), Ok(None));
-            if let Some(note) = stop_note(&error, journal_left) {
+        Err(stopped) if stopped.left == Left::Refused => {
+            report_refusal(&stopped.error);
+            (ExitCode::FAILURE, None)
+        }
+        Err(stopped) => {
+            report_error(&stopped.error);
+            if let Some(note) = stop_note(&stopped.error, stopped.left) {
                 eprintln!("{note}");
             }
             (ExitCode::FAILURE, None)
+        }
+    };
+    // libalpm warns too, and still returns the command's own result (`handle.c:171`).
+    if let Some(error) = executed.lock_not_removed {
+        let path = dbpath.join(piko_db_write::LOCK_FILE);
+        crate::output::warn(crate::cmd::lock_warning(&path, &error));
+    }
+    // What is on disk is already final: the `PostTransaction` hooks ran inside the commit, and
+    // this reads only the report.
+    if let Some(report) = report.filter(|_| settings.report_pending) {
+        crate::cmd::merge::report_pending(root, &report, out);
+    }
+    code
+}
+
+/// Renders a running [`piko_txn::session::execute`] on the live step list.
+///
+/// One writer serves the three phases in turn. Each driver takes it when its phase starts, and
+/// gives it back when the phase ends.
+struct Display<'a, W> {
+    steplist: &'a crate::progress::StepList,
+    phase: Phase<'a, W>,
+    /// The packages whose `.PKGINFO` problems were shown before the prompt.
+    problems_shown: &'a [String],
+}
+
+/// Which driver [`Display`] runs now.
+enum Phase<'a, W> {
+    /// Waiting for `db.lck`. The download rows `install` opened are still live.
+    Waiting {
+        out: &'a mut W,
+        download: Option<crate::progress::Row>,
+        download_head: Option<crate::progress::Row>,
+    },
+    Verifying(crate::progress::VerifyDriver<'a, W>),
+    Committing(crate::progress::CommitDriver<'a, W>),
+    /// Held only while one phase is replaced by the next.
+    Switching,
+}
+
+impl<W: std::io::Write> Display<'_, W> {
+    /// Closes whatever row the current phase still has open.
+    fn finish(self) {
+        match self.phase {
+            // The lock was refused, so nothing was downloaded.
+            Phase::Waiting { download, download_head, .. } => {
+                crate::progress::clear_download_rows(download, download_head);
+            }
+            Phase::Verifying(driver) => {
+                driver.finish();
+            }
+            Phase::Committing(driver) => {
+                driver.finish();
+            }
+            Phase::Switching => {}
+        }
+    }
+}
+
+impl<W: std::io::Write> piko_txn::session::Observer for Display<'_, W> {
+    fn locked(&mut self) {
+        if let Phase::Waiting { out, download, download_head } =
+            std::mem::replace(&mut self.phase, Phase::Switching)
+        {
+            self.phase = Phase::Verifying(crate::progress::VerifyDriver::new(
+                self.steplist,
+                out,
+                download,
+                download_head,
+            ));
+        }
+    }
+
+    fn verify(&mut self, event: piko_txn::progress::VerifyEvent) {
+        if let Phase::Verifying(driver) = &mut self.phase {
+            driver.handle(event);
+        }
+    }
+
+    fn verified(&mut self, transaction: &Transaction<piko_txn::Verified<'_>>) {
+        let Phase::Verifying(driver) = std::mem::replace(&mut self.phase, Phase::Switching) else {
+            return;
+        };
+        let out = driver.finish();
+        report_space_problems(self.steplist, transaction.space_problems());
+        let shown = self.problems_shown;
+        self.steplist.suspend(|| {
+            for (package, problems) in transaction.package_problems() {
+                if !shown.iter().any(|name| name == package) {
+                    report_package_problems(package, &problems);
+                }
+            }
+        });
+        self.phase = Phase::Committing(crate::progress::CommitDriver::new(self.steplist, out));
+    }
+
+    fn commit(&mut self, event: piko_txn::progress::Event<'_>) {
+        if let Phase::Committing(driver) = &mut self.phase {
+            driver.handle(event);
         }
     }
 }
 
 /// The line printed after a commit that failed, telling the user what the failure left.
 ///
-/// `journal_left` is whether the journal is still on disk.
-fn stop_note(error: &piko_txn::Error, journal_left: bool) -> Option<String> {
-    match error {
+/// `left` is what [`piko_txn::session::execute`] found on disk after the stop.
+fn stop_note(error: &piko_txn::Error, left: Left) -> Option<String> {
+    match (error, left) {
         // A hook that aborted the run explains itself through the error, which already
         // carries what it printed. See `Error::HookAborted`. It never leaves a journal.
-        piko_txn::Error::HookAborted { .. } => None,
-        _ if !journal_left => Some(crate::i18n::note(&crate::i18n::tr!("txn-nothing-changed"))),
+        (piko_txn::Error::HookAborted { .. }, _) => None,
+        // A refusal is reported by `report_refusal`, and changed nothing.
+        (_, Left::Refused) => None,
+        (_, Left::Unchanged) => Some(crate::i18n::note(&crate::i18n::tr!("txn-nothing-changed"))),
         // The user requested this stop, so it is not reported as a breakage.
-        piko_txn::Error::Cancelled { .. } => {
+        (_, Left::Cancelled) => {
             Some(crate::i18n::note(&crate::i18n::tr!("txn-cancelled-recorded")))
         }
-        _ => Some(crate::i18n::error(&crate::i18n::tr!("txn-stopped-part-way"))),
+        (_, Left::PartWay) => Some(crate::i18n::error(&crate::i18n::tr!("txn-stopped-part-way"))),
     }
 }
 
@@ -1621,12 +1508,14 @@ mod tests {
         let cancelled = piko_txn::Error::Cancelled { completed: 0, total: 2 };
 
         for error in [&failure, &cancelled] {
-            let note = stop_note(error, false).unwrap();
+            let note = stop_note(error, Left::Unchanged).unwrap();
             assert!(note.contains("nothing was changed"), "{note}");
             assert!(!note.contains("piko report"), "{note}");
+            assert_eq!(stop_note(error, Left::Refused), None);
         }
-        assert!(stop_note(&failure, true).unwrap().contains("stopped part-way"));
-        assert!(stop_note(&cancelled, true).unwrap().contains("steps that ran are recorded"));
+        assert!(stop_note(&failure, Left::PartWay).unwrap().contains("stopped part-way"));
+        let note = stop_note(&cancelled, Left::Cancelled).unwrap();
+        assert!(note.contains("steps that ran are recorded"), "{note}");
     }
 
     /// The journal goes first, since piko refuses every transaction while it is there. The cut

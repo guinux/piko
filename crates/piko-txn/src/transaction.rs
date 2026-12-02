@@ -543,6 +543,11 @@ pub struct Transaction<S> {
 }
 
 impl<S> Transaction<S> {
+    /// The database directory this transaction records into.
+    pub(crate) fn dbpath(&self) -> &Path {
+        &self.dbpath
+    }
+
     /// This transaction in the state `next` makes of its current one, with its configuration
     /// unchanged.
     fn map_state<T>(self, next: impl FnOnce(S) -> T) -> Transaction<T> {
@@ -569,6 +574,11 @@ impl<S> Transaction<S> {
 }
 
 impl Transaction<Planned> {
+    /// Whether the plan holds no step at all.
+    pub(crate) fn has_no_step(&self) -> bool {
+        self.state.steps.is_empty()
+    }
+
     /// Plans a solved plan's steps against `root` and `dbpath`, with everything `verify`
     /// compares the incoming packages with.
     ///
@@ -1547,6 +1557,16 @@ impl<'lock> Transaction<Verified<'lock>> {
             .collect()
     }
 
+    /// [`Error::Cancelled`] when [`Transaction::cancel`]'s flag is raised, and `None` otherwise.
+    ///
+    /// Nothing is applied before the commit, so `completed` is always zero here.
+    pub(crate) fn cancelled(&self) -> Option<Error> {
+        self.cancel
+            .as_ref()
+            .is_some_and(piko_net::Cancel::is_requested)
+            .then(|| Error::Cancelled { completed: 0, total: self.state.steps.len() })
+    }
+
     /// Writes the journal under the lock `verify` was given, reaching the point of no return.
     ///
     /// The transaction's records are opened here too, beside the journal and for the same
@@ -2113,7 +2133,7 @@ fn read_entry_scriptlet(entry_path: &Path) -> Option<Vec<u8>> {
     clippy::single_range_in_vec_init,
     reason = "a journal's groups are a list of step ranges, and one group is a list of one range"
 )]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::source::CacheDirSource;
 
@@ -2133,7 +2153,7 @@ mod tests {
     }
 
     /// A cache holding one synthetic package at version `1.0.0-1` with no backup files.
-    fn cache_with_package(name: &str, payload: &[(&str, &[u8])]) -> tempfile::TempDir {
+    pub(crate) fn cache_with_package(name: &str, payload: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         write_package(dir.path(), name, "1.0.0-1", &[], payload);
         dir
@@ -2228,7 +2248,7 @@ mod tests {
         dir
     }
 
-    fn dbpath() -> tempfile::TempDir {
+    pub(crate) fn dbpath() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("local")).unwrap();
         std::fs::write(dir.path().join("local/ALPM_DB_VERSION"), "9\n").unwrap();
@@ -2630,7 +2650,10 @@ mod tests {
 
     /// A cache holding one package `name` 1.0.0-1, which ships `usr/bin/<name>`, and `script` as
     /// its `.INSTALL` when there is one.
-    fn cache_with_named(name: &str, script: Option<&[u8]>) -> (tempfile::TempDir, String) {
+    pub(crate) fn cache_with_named(
+        name: &str,
+        script: Option<&[u8]>,
+    ) -> (tempfile::TempDir, String) {
         let file = format!("{name}-1.0.0-1-x86_64.pkg.tar");
         let binary = format!("usr/bin/{name}");
         let mut payload: Vec<(&str, &[u8])> = vec![(&binary, name.as_bytes())];
