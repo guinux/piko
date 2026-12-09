@@ -210,13 +210,15 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 )
             }
             None if *installed => {
-                cmd::info::installed(&open_local_db(cli, &config)?, packages, zone, &mut out)
+                let local = open_local_db(cli, &config)?;
+                let dbs = info_repositories(cli, &config, packages, &[])?;
+                cmd::info::installed(&local, &dbs, packages, zone, &mut out)
             }
             None => {
                 let local = open_local_db(cli, &config)?;
                 let missing: Vec<String> =
                     packages.iter().filter(|name| local.get_str(name).is_none()).cloned().collect();
-                let dbs = open_repos_for_packages(cli, &config, &missing)?;
+                let dbs = info_repositories(cli, &config, packages, &missing)?;
                 cmd::info::installed_then_repos(&local, &dbs, packages, zone, &mut out)
             }
         },
@@ -644,6 +646,28 @@ struct SyncArgs<'a> {
     download_only: bool,
     /// The time zone every timestamp is rendered in, read in `main`.
     zone: piko_txn::history::LocalZone,
+}
+
+/// The repositories `piko info` opens for `packages`: enough of them to name the repository of
+/// each installed package, and to find each package of `missing`, the names not installed.
+///
+/// An installed package needs no configuration to be printed. So a `pacman.conf` that cannot be
+/// read only leaves out the repository of each, unless a name of `missing` needs one.
+///
+/// # Errors
+///
+/// [`context::ConfigUnavailable`] if `pacman.conf` could not be read and `missing` is not empty.
+fn info_repositories(
+    cli: &Cli,
+    config: &ConfigCache,
+    packages: &[String],
+    missing: &[String],
+) -> Result<Vec<piko_db::repo::RepoDatabase>, context::ConfigUnavailable> {
+    match open_repos_for_packages(cli, config, packages) {
+        Ok(dbs) => Ok(dbs),
+        Err(_) if missing.is_empty() => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The freshness policy for a refresh, from `--accept-older` and `--max-age`, at the current

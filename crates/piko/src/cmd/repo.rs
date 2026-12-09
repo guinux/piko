@@ -50,11 +50,9 @@ pub fn repo_info(
         }
     };
 
-    let bold = console::Style::new().bold();
-    emit!(out, "{} {}", info_label(Field::Repository), bold.apply_to(db.name()));
     let optional =
         optional_deps(desc.optional_depends(), desc.section_values("OPTDEPENDS"), |_| false);
-    info_description_fields!(out, package, desc, &optional);
+    info_description_fields!(out, package, desc, &optional, Some(db.name()));
     field_list!(out, Field::ConflictsWith, desc.conflicts(), 5);
     field_list!(out, Field::Replaces, desc.replaces(), 5);
     emit!(out, "{} {}", info_label(Field::DownloadSize), human_size(desc.compressed_size()));

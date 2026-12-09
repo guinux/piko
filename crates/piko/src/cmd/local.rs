@@ -7,7 +7,7 @@
 use std::{cell::OnceCell, process::ExitCode};
 
 use alpm_types::{PackageInstallReason, PackageValidation};
-use piko_db::{local::LocalDatabase, local::LocalPackage, solve::DependentsIndex};
+use piko_db::{local::LocalDatabase, local::LocalPackage, repo::RepoName, solve::DependentsIndex};
 
 use crate::i18n::tr;
 use crate::output::{emit, escaped, join, report};
@@ -108,12 +108,16 @@ impl<'a> Installed<'a> {
     }
 }
 
+/// `repository` is the repository the package comes from, printed after its version. It is
+/// `None` for a foreign package, and the line is then left out.
+///
 /// `zone` is the time zone the two date fields are rendered in, read in `main`.
 ///
 /// See [`crate::output::human_date`].
 pub fn info(
     installed: &Installed<'_>,
     package: &LocalPackage,
+    repository: Option<&RepoName>,
     zone: piko_txn::history::LocalZone,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
@@ -147,7 +151,7 @@ pub fn info(
                 }
             }
         });
-    info_description_fields!(out, package, desc, &optional);
+    info_description_fields!(out, package, desc, &optional, repository);
     field_list!(out, Field::RequiredBy, &dependents.required_by, 5);
     field_list!(out, Field::OptionalFor, &dependents.optional_for, 5);
     field_list!(out, Field::ConflictsWith, desc.conflicts(), 5);
@@ -221,7 +225,7 @@ mod tests {
         let mut out = Vec::new();
         let installed = Installed::new(local);
         assert_eq!(
-            info(&installed, package, piko_txn::history::LocalZone::UTC, &mut out),
+            info(&installed, package, None, piko_txn::history::LocalZone::UTC, &mut out),
             ExitCode::SUCCESS
         );
         let text = String::from_utf8(out).unwrap();
@@ -242,5 +246,31 @@ mod tests {
                 "absent: nothing"
             ]
         );
+    }
+
+    /// The repository a package comes from is printed right after its version, and a foreign
+    /// package prints no such line.
+    #[test]
+    fn the_repository_follows_the_version_when_there_is_one() {
+        let scenario = Scenario::new().installed(PackageSpec::new("app", "1.0.0-1")).build();
+        let local = scenario.local();
+        let package = local.get_str("app").unwrap();
+        let installed = Installed::new(local);
+        let core = RepoName::parse("core").unwrap();
+
+        let render = |repository| {
+            let mut out = Vec::new();
+            info(&installed, package, repository, piko_txn::history::LocalZone::UTC, &mut out);
+            let text = String::from_utf8(out).unwrap();
+            console::strip_ansi_codes(&text).lines().take(3).map(str::to_owned).collect::<Vec<_>>()
+        };
+
+        let lines = render(Some(&core));
+        assert!(lines.get(1).unwrap().starts_with("Version"), "{lines:?}");
+        assert_eq!(lines.get(2).unwrap().split_once(':').unwrap().0.trim(), "Repository");
+        assert!(lines.get(2).unwrap().ends_with(" core"), "{lines:?}");
+
+        let lines = render(None);
+        assert!(lines.get(2).unwrap().starts_with("Description"), "{lines:?}");
     }
 }

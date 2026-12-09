@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `piko info` prints `Repository` right after `Version`. An installed package now prints it
+  too: it names the first configured repository that holds a package of that name. A package
+  that no repository holds prints no `Repository` line.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

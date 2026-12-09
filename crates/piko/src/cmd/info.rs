@@ -14,16 +14,21 @@
 
 use std::process::ExitCode;
 
+use piko_db::local::LocalDatabase;
 use piko_db::repo::RepoDatabase;
-use piko_db::{local::LocalDatabase, search::LocalOrRepo, search::resolve_installed_or_repo};
+use piko_db::search::{LocalOrRepo, repository_of, resolve_installed_or_repo};
 
 use crate::cmd::local;
 use crate::output::emit;
 
 /// `piko info --installed <name>...`: each named package's metadata from the installed
 /// database only.
+///
+/// `dbs`, the configured repositories in file (priority) order, only name the repository each
+/// package comes from. A package none of them holds is printed without one.
 pub fn installed(
     db: &LocalDatabase,
+    dbs: &[RepoDatabase],
     names: &[String],
     zone: piko_txn::history::LocalZone,
     out: &mut impl std::io::Write,
@@ -40,7 +45,8 @@ pub fn installed(
             ok = false;
             continue;
         };
-        if local::info(&installed, package, zone, out) != ExitCode::SUCCESS {
+        let repository = repository_of(dbs, name).map(RepoDatabase::name);
+        if local::info(&installed, package, repository, zone, out) != ExitCode::SUCCESS {
             ok = false;
         }
     }
@@ -83,10 +89,11 @@ pub fn repo(
 /// package's metadata.
 ///
 /// Checks installed packages first. For any name not installed, checks `dbs`, the configured
-/// repositories, in file (priority) order.
+/// repositories, in file (priority) order. An installed package is printed with the first of
+/// `dbs` that holds it, as its repository.
 ///
 /// `dbs` need not hold every configured repository. The caller opens only as many as are
-/// needed to resolve whichever names [`piko_db::local::LocalDatabase::get_str`] did not already find.
+/// needed to find every name, installed or not. A foreign package opens them all.
 /// That goes through [`crate::context::open_repos_for_packages`], the same as
 /// [`crate::cmd::files::files_installed_then_repos`].
 pub fn installed_then_repos(
@@ -105,7 +112,10 @@ pub fn installed_then_repos(
         }
         match resolve_installed_or_repo(local, dbs, name) {
             Some(LocalOrRepo::Local(package)) => {
-                if self::local::info(&installed, package, zone, out) != ExitCode::SUCCESS {
+                let repository = repository_of(dbs, name).map(RepoDatabase::name);
+                if self::local::info(&installed, package, repository, zone, out)
+                    != ExitCode::SUCCESS
+                {
                     ok = false;
                 }
             }

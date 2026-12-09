@@ -98,7 +98,9 @@ help-info-long-about =
 
     With neither `--installed` nor `--repo`, each package is looked up among installed packages first. It is then looked up in the configured repositories, in file (priority) order, stopping as soon as one has it. This is the same "first configured match wins" rule `resolve` applies to a literal name. `--installed` restricts the lookup to installed packages only. `--repo <NAME>` looks every package up in that one repository only.
 
-    The two forms print different field sets, as `pacman -Qi` and `-Si` do. A repository package adds `Repository` and `Download Size`, and its `Validated By` names the checksum and the signature its repository publishes. An installed package adds `Required By`, `Optional For`, `Install Date`, `Install Reason` and `Install Script`, and its `Validated By` names how it was checked when it was installed.
+    `Repository` follows `Version`. For an installed package, it names the first configured repository that holds a package of that name. A package that no repository holds prints no `Repository` line.
+
+    The two forms print different field sets, as `pacman -Qi` and `-Si` do. A repository package adds `Download Size`, and its `Validated By` names the checksum and the signature its repository publishes. An installed package adds `Required By`, `Optional For`, `Install Date`, `Install Reason` and `Install Script`, and its `Validated By` names how it was checked when it was installed.
 
     More than one package prints each entry in turn, separated by a blank line. A name that cannot be found, or whose `desc` cannot be read, is reported to stderr. The rest are still processed. The exit code is a failure only once something was missing or unreadable.
 help-info-arg-packages =

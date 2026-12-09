@@ -364,7 +364,7 @@ pub(crate) fn optional_deps<E>(
 /// `RepoDescView` have the same accessors and no trait in common. Like `field_list!`, it returns
 /// from the enclosing function if a write fails.
 macro_rules! info_description_fields {
-    ($out:expr, $package:expr, $desc:expr, $optional:expr) => {{
+    ($out:expr, $package:expr, $desc:expr, $optional:expr, $repository:expr) => {{
         use $crate::output::{emit, escaped};
         use $crate::style::{Field, field_list, info_label, info_url};
 
@@ -375,6 +375,9 @@ macro_rules! info_description_fields {
 
         emit!($out, "{} {}", info_label(Field::Name), bold.apply_to(package.name()));
         emit!($out, "{} {}", info_label(Field::Version), version.apply_to(package.version()));
+        if let Some(repository) = $repository {
+            emit!($out, "{} {}", info_label(Field::Repository), bold.apply_to(repository));
+        }
         emit!($out, "{} {}", info_label(Field::Description), escaped(desc.description()));
         emit!($out, "{} {}", info_label(Field::Architecture), escaped(desc.architecture()));
         emit!($out, "{} {url}", info_label(Field::Url));

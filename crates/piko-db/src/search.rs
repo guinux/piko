@@ -294,6 +294,17 @@ pub fn resolve_installed_or_repo<'a>(
         .map(|(index, package)| LocalOrRepo::Repo(index, package))
 }
 
+/// The repository an installed package named `name` comes from: the first of `dbs`, in file
+/// (priority) order, that holds a package of that name.
+///
+/// This is the rule `pacman -Qm` applies in reverse. A package that no repository holds is
+/// foreign, and has no repository. The versions are not compared: a package one release behind
+/// its repository still comes from it.
+#[must_use]
+pub fn repository_of<'a>(dbs: &'a [RepoDatabase], name: &str) -> Option<&'a RepoDatabase> {
+    dbs.iter().find(|db| db.get_str(name).is_some())
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
@@ -350,13 +361,17 @@ Foobar McFooface <foobar@mcfooface.org>
     }
 
     fn repo_db(fixture: &RepoFixture, packages: &[&str]) -> RepoDatabase {
+        named_repo_db(fixture, "core", packages)
+    }
+
+    fn named_repo_db(fixture: &RepoFixture, repo: &str, packages: &[&str]) -> RepoDatabase {
         let entries: Vec<(String, Vec<u8>)> = packages
             .iter()
             .map(|name| (format!("{name}-1.0.0-1/desc"), repo_desc_text(name).into_bytes()))
             .collect();
         let entry_refs: Vec<(&str, &[u8])> =
             entries.iter().map(|(path, content)| (path.as_str(), content.as_slice())).collect();
-        let path = fixture.write_gzip_archive("core.db", &entry_refs);
+        let path = fixture.write_gzip_archive(&format!("{repo}.db"), &entry_refs);
         RepoDatabase::open(path).unwrap()
     }
 
@@ -384,5 +399,20 @@ Foobar McFooface <foobar@mcfooface.org>
         let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
 
         assert_eq!(names, ["foo", "foobar"]);
+    }
+
+    #[test]
+    fn an_installed_package_comes_from_the_first_repository_that_holds_it() {
+        let fixture = RepoFixture::new();
+        let dbs = [
+            named_repo_db(&fixture, "core", &["bash"]),
+            named_repo_db(&fixture, "extra", &["bash", "vim"]),
+        ];
+
+        let name_of = |name| repository_of(&dbs, name).map(|db| db.name().to_string());
+
+        assert_eq!(name_of("bash").as_deref(), Some("core"), "core is listed first");
+        assert_eq!(name_of("vim").as_deref(), Some("extra"));
+        assert_eq!(name_of("foreign"), None, "a foreign package has no repository");
     }
 }

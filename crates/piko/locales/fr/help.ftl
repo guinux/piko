@@ -98,7 +98,9 @@ help-info-long-about =
 
     Sans `--installed` ni `--repo`, chaque paquet est d'abord cherché parmi les paquets installés. Il est ensuite cherché dans les dépôts configurés, dans l'ordre du fichier (la priorité), jusqu'au premier qui l'a. C'est la règle «{" "}la première correspondance configurée l'emporte{" "}» que `resolve` applique à un nom littéral. `--installed` limite la recherche aux paquets installés. `--repo <NAME>` cherche chaque paquet dans ce seul dépôt.
 
-    Les deux formes affichent des champs différents, comme `pacman -Qi` et `-Si`. Un paquet de dépôt ajoute `Dépôt` et `Taille du téléchargement`, et son `Validé par` nomme la somme de contrôle et la signature que publie son dépôt. Un paquet installé ajoute `Requis par`, `Optionnel pour`, `Date d'installation`, `Motif d'installation` et `Script d'installation`, et son `Validé par` nomme la façon dont il a été vérifié à l'installation.
+    `Dépôt` suit `Version`. Pour un paquet installé, il nomme le premier dépôt configuré qui contient un paquet de ce nom. Un paquet qu'aucun dépôt ne contient n'affiche pas de ligne `Dépôt`.
+
+    Les deux formes affichent des champs différents, comme `pacman -Qi` et `-Si`. Un paquet de dépôt ajoute `Taille du téléchargement`, et son `Validé par` nomme la somme de contrôle et la signature que publie son dépôt. Un paquet installé ajoute `Requis par`, `Optionnel pour`, `Date d'installation`, `Motif d'installation` et `Script d'installation`, et son `Validé par` nomme la façon dont il a été vérifié à l'installation.
 
     Plusieurs paquets affichent chaque entrée à son tour, séparées par une ligne vide. Un nom introuvable, ou dont le `desc` est illisible, est signalé sur stderr. Les autres sont quand même traités. Le code de sortie n'est un échec que si quelque chose manquait ou était illisible.
 help-info-arg-packages =
