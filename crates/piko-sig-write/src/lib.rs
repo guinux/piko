@@ -35,8 +35,8 @@
 //! release can extend without a breaking change:
 //!
 //! - **A result, a report, a diagnostic or a failure is `#[non_exhaustive]`:**
-//!   [`ImportSummary`], [`InitOutcome`], [`KeyInfo`], [`PopulateSummary`], [`Verification`],
-//!   [`Error`]. A later release can add a variant or a field. Match it with a wildcard arm.
+//!   [`ImportSummary`], [`InitOutcome`], [`KeyInfo`], [`ListedKey`], [`Origin`], [`Overview`],
+//!   [`PopulateSummary`], [`Verification`], [`Error`]. A later release can add a variant or a field. Match it with a wildcard arm.
 //! - **A decision, and a closed set, are exhaustive.** A new variant changes what every caller
 //!   must do, so it must break the build of each caller: [`OwnerTrust`].
 //!
@@ -80,10 +80,12 @@ mod admin;
 mod edit;
 mod error;
 mod error_message;
+mod overview;
 mod populate;
 mod verify;
 
 pub use admin::{ImportSummary, InitOutcome, KeyInfo, KeyringAdmin, OwnerTrust};
 pub use error::{Error, Operation, Result};
+pub use overview::{DEFAULT_KEYRINGS_DIR, ListedKey, Origin, Overview};
 pub use populate::{PopulateSummary, SideFile, SkippedLine, discover_keyrings};
 pub use verify::{Verification, verify};

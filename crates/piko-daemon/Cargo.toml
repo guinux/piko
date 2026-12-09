@@ -18,6 +18,8 @@ piko-db-write.workspace = true
 piko-dbus.workspace = true
 piko-i18n.workspace = true
 piko-net.workspace = true
+# The keys of the signature keyring, and where the trust of each comes from.
+piko-sig-write.workspace = true
 piko-txn.workspace = true
 # A terminate request stops the transaction that runs between two steps, then the service.
 signal-hook.workspace = true

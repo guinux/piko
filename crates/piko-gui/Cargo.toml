@@ -1,0 +1,33 @@
+[package]
+name = "piko-gui"
+version.workspace = true
+description = "The graphical frontend of piko, for GNOME and other desktops that use libadwaita"
+edition.workspace = true
+# Relm4 0.11 asks for 1.93, and its gtk4 0.11 for 1.92. The other crates keep the workspace
+# value, so a library user does not need this toolchain.
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The type of the install reason a package records.
+alpm-types.workspace = true
+# The local and repository databases, `pacman.conf`, search and the available updates.
+piko-db.workspace = true
+# The interface of the piko service: every change to the system is a transaction it runs.
+piko-dbus.workspace = true
+# `catalog`: the window renders the library messages and its own in the language of the session.
+piko-i18n = { workspace = true, features = ["catalog"] }
+# The repositories opened against their own `SigLevel`, and the transaction history.
+piko-txn.workspace = true
+relm4.workspace = true
+# The connection to the system bus, and the signals of a transaction.
+zbus.workspace = true
+
+[dev-dependencies]
+# `fixture`: the tests build throwaway databases in a temporary directory, never read the system.
+piko-db = { workspace = true, features = ["fixture"] }

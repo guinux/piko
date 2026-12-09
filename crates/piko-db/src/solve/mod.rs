@@ -12,6 +12,7 @@
 
 mod cache;
 mod clause;
+mod details;
 mod encode;
 mod explain;
 mod failure_message;
@@ -29,6 +30,7 @@ pub use cache::{NoCache, PackageCache};
 pub(crate) use clause::ClauseId;
 pub(crate) use clause::Problem;
 #[doc(hidden)]
+pub use details::{StepDetail, StepKind, describe_steps};
 pub use encode::resolve_target;
 pub use encode::{
     Ambiguity, AmbiguityReport, Fidelity, GroupChoice, GroupTarget, IgnoredChange, IgnoredTarget,

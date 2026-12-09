@@ -19,10 +19,14 @@ use piko_db::config::{DbUsage, PacmanConfig};
 use piko_db::local::LocalDatabase;
 use piko_db::repo::RepoDatabase;
 use piko_db::resolve::IgnoreList;
-use piko_db::solve::{Ambiguity, GroupChoice, GroupTarget, InstallQuestions, SolvableId, Universe};
+use piko_db::solve::{
+    Ambiguity, GroupChoice, GroupTarget, InstallQuestions, NoCache, SolvableId, StepDetail,
+    Universe, describe_steps,
+};
 use piko_dbus::{level, outcome, phase, question, refreshed, step};
 use piko_i18n::{Localize, Message};
 use piko_net::{Cancel, FreshnessPolicy, Outcome};
+use piko_txn::conflict::Overwrite;
 use piko_txn::file_target::{self, Urls};
 use piko_txn::progress::{Event, VerifyEvent};
 use piko_txn::session::{
@@ -38,7 +42,7 @@ use crate::service::{Reservation, Service};
 use crate::transaction::{Control, Phase, SharedPhase, TransactionObject};
 
 /// The options of `Install` and `InstallFiles`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct InstallOptions {
     /// `--needed`.
     pub(crate) needed: bool,
@@ -46,15 +50,19 @@ pub(crate) struct InstallOptions {
     pub(crate) reasons: ReasonPolicy,
     /// Refresh the databases first, as `-Sy`.
     pub(crate) refresh: bool,
+    /// The `--overwrite` patterns.
+    pub(crate) overwrite: Vec<String>,
 }
 
 /// The options of `Upgrade`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct UpgradeOptions {
     /// Refresh the databases first, as `-Syu`.
     pub(crate) refresh: bool,
     /// Accept an older repository version, as `-Suu`.
     pub(crate) downgrade: bool,
+    /// The `--overwrite` patterns.
+    pub(crate) overwrite: Vec<String>,
 }
 
 /// The options of `Refresh`.
@@ -66,11 +74,20 @@ pub(crate) struct RefreshOptions {
     pub(crate) files: bool,
 }
 
+/// A package file a caller passed, with the length checked before polkit was asked.
+#[derive(Debug)]
+pub(crate) struct PackageFile {
+    pub(crate) file: File,
+    /// The length when the call was checked, within `piko_dbus::MAX_FILE_SIZE`. The copy reads
+    /// this many bytes and no more, whatever the file holds by then.
+    pub(crate) length: u64,
+}
+
 /// What the caller asked for.
 #[derive(Debug)]
 pub(crate) enum Request {
     /// Install packages: by name from the repositories, and from package files.
-    Install { targets: Vec<String>, files: Vec<File>, options: InstallOptions },
+    Install { targets: Vec<String>, files: Vec<PackageFile>, options: InstallOptions },
     /// Remove installed packages.
     Remove { targets: Vec<String>, options: RemovalRequest },
     /// Upgrade every installed package the repositories have moved on from.
@@ -92,6 +109,15 @@ impl Request {
             Self::Remove { targets, .. } => format!("piko-daemon remove {}", targets.join(" ")),
             Self::Upgrade { .. } => "piko-daemon upgrade".to_owned(),
             Self::Refresh { .. } => "piko-daemon refresh".to_owned(),
+        }
+    }
+
+    /// The `--overwrite` patterns of this request: none for a removal and a refresh.
+    fn overwrite(&self) -> &[String] {
+        match self {
+            Self::Install { options, .. } => &options.overwrite,
+            Self::Upgrade { options } => &options.overwrite,
+            Self::Remove { .. } | Self::Refresh { .. } => &[],
         }
     }
 }
@@ -141,7 +167,7 @@ impl Worker {
     /// The transaction from `Start` to its outcome.
     fn drive(&self, request: &Request) -> &'static str {
         let timeouts = self.service.config.timeouts;
-        if self.wait(timeouts.start, |control| matches!(control, Control::Start)).is_err() {
+        if self.wait(timeouts.start, None, |control| matches!(control, Control::Start)).is_err() {
             return outcome::DECLINED;
         }
         let system = match self.open_system() {
@@ -158,7 +184,7 @@ impl Worker {
                 {
                     return stopped;
                 }
-                let staging = match Staging::copy(&self.staging_dir(), files) {
+                let staging = match Staging::copy(&self.service.config.staging, files) {
                     Ok(staging) => staging,
                     Err(message) => {
                         self.emitter.notice(level::ERROR, &message);
@@ -169,7 +195,7 @@ impl Worker {
                     needed: options.needed,
                     sysupgrade: None,
                     reasons: options.reasons,
-                    explain: false,
+                    explain: true,
                 };
                 self.install(&system, targets, &staging.paths, wanted, request)
             }
@@ -181,6 +207,7 @@ impl Worker {
                 }
                 let wanted = InstallRequest {
                     sysupgrade: Some(options.downgrade),
+                    explain: true,
                     ..InstallRequest::default()
                 };
                 self.install(&system, &[], &[], wanted, request)
@@ -192,19 +219,26 @@ impl Worker {
         }
     }
 
-    /// Where this transaction copies the package files it is given.
-    fn staging_dir(&self) -> PathBuf {
-        self.service.config.staging.join(self.reservation.number.to_string())
-    }
-
-    /// Waits for the call `accept` takes, ignoring the others.
-    fn wait(&self, timeout: Duration, accept: impl Fn(&Control) -> bool) -> Result<Control, Stop> {
-        let deadline = Instant::now().checked_add(timeout);
+    /// Waits for the call `accept` takes, ignoring the others. [`Control::Wait`] starts the
+    /// `timeout` again: the caller is there, and authenticates. Nothing starts `limit` again:
+    /// the wait ends there in any case.
+    fn wait(
+        &self,
+        timeout: Duration,
+        limit: Option<Instant>,
+        accept: impl Fn(&Control) -> bool,
+    ) -> Result<Control, Stop> {
+        let mut deadline = Instant::now().checked_add(timeout);
         loop {
-            let left = deadline
-                .map_or(timeout, |deadline| deadline.saturating_duration_since(Instant::now()));
+            let end = match (deadline, limit) {
+                (Some(deadline), Some(limit)) => Some(deadline.min(limit)),
+                (deadline, None) => deadline,
+                (None, limit) => limit,
+            };
+            let left = end.map_or(timeout, |end| end.saturating_duration_since(Instant::now()));
             match self.control.recv_timeout(left) {
                 Ok(Control::Cancel) => return Err(Stop::Declined),
+                Ok(Control::Wait) => deadline = Instant::now().checked_add(timeout),
                 Ok(control) if accept(&control) => return Ok(control),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
@@ -227,7 +261,8 @@ impl Worker {
         Ok(System { config, root, dbpath, settings })
     }
 
-    /// Sends `refusal` as an error, its facts and its remedies.
+    /// Sends `refusal` as an error, its facts and its remedies, then the options a retry can
+    /// succeed with.
     fn refuse(&self, refusal: &Refusal) -> &'static str {
         self.emitter.notice(level::ERROR, &refusal.summary);
         for fact in &refusal.facts {
@@ -235,6 +270,9 @@ impl Worker {
         }
         for remedy in &refusal.remedies {
             self.emitter.notice(level::REMEDY, remedy);
+        }
+        if refusal.cascade {
+            self.emitter.retry_with(&[piko_dbus::option::CASCADE]);
         }
         outcome::REFUSED
     }
@@ -245,12 +283,22 @@ impl Worker {
         outcome::REFUSED
     }
 
-    /// Sends the plan, and waits for `Commit`.
-    fn confirm(&self, plan: &TransactionPlan, held: &[String], download_size: u64) -> bool {
+    /// Sends the plan, with its details when the plan was solved, and waits for `Commit`.
+    fn confirm(
+        &self,
+        plan: &TransactionPlan,
+        details: Option<(&[StepDetail], i64)>,
+        held: &[String],
+        download_size: u64,
+    ) -> bool {
         self.phase.set(Phase::Planned);
+        if let Some((details, disk_change)) = details {
+            self.emitter.plan_details(details, disk_change);
+        }
         self.emitter.planned(&steps(plan), held, download_size);
-        self.wait(self.service.config.timeouts.answer, |control| matches!(control, Control::Commit))
-            .is_ok()
+        let timeouts = self.service.config.timeouts;
+        let limit = Instant::now().checked_add(timeouts.confirm);
+        self.wait(timeouts.answer, limit, |control| matches!(control, Control::Commit)).is_ok()
     }
 
     /// Refreshes every configured database, and sends `DatabaseRefreshed` for each.
@@ -336,7 +384,18 @@ impl Worker {
         if removable.transaction.steps().is_empty() {
             return outcome::NOTHING_TO_DO;
         }
-        if !self.confirm(&removable.transaction, &removable.held, 0) {
+        // A `nodeps` removal solves nothing, so it has no details to send.
+        let details = removable.solved.as_ref().map(|solved| {
+            let details = describe_steps(
+                &solved.universe,
+                &solved.plan,
+                solved.explanation.as_ref(),
+                &NoCache,
+            );
+            (details, solved.plan.installed_size_delta())
+        });
+        let details = details.as_ref().map(|(details, delta)| (details.as_slice(), *delta));
+        if !self.confirm(&removable.transaction, details, &removable.held, 0) {
             return outcome::DECLINED;
         }
         // A removal only frees space, and libalpm checks none for it.
@@ -423,7 +482,14 @@ impl Worker {
             Err(error) => return self.fail(&error),
         };
         let download_size = prepared.plan.plan.download_size();
-        if !self.confirm(&plan, &[], download_size) {
+        let details = describe_steps(
+            &prepared.universe,
+            &prepared.plan.plan,
+            prepared.plan.explanation.as_ref(),
+            &cache,
+        );
+        let disk_change = prepared.plan.plan.installed_size_delta();
+        if !self.confirm(&plan, Some((&details, disk_change)), &[], download_size) {
             return outcome::DECLINED;
         }
         let sink = download_sink(Arc::clone(&self.emitter), download_size);
@@ -457,9 +523,10 @@ impl Worker {
             .recording(recording)
             .check_space(check_space)
             .ownership(self.service.config.ownership)
+            .overwrite(Overwrite::from_patterns(request.overwrite().to_vec()))
             .cancel(self.cancel.clone());
 
-        let mut observer = Signals { emitter: &self.emitter };
+        let mut observer = Signals { emitter: &self.emitter, hook: String::new() };
         let executed = session::execute(transaction, source, &mut observer);
         if let Some(error) = &executed.lock_not_removed {
             self.emitter.notice(level::WARNING, &error.message());
@@ -477,6 +544,9 @@ impl Worker {
                 outcome::COMMITTED
             }
             Err(stopped) => {
+                if let piko_txn::Error::FileConflicts { conflicts } = &stopped.error {
+                    self.emitter.file_conflicts(conflicts);
+                }
                 self.emitter.notice(level::ERROR, &stopped.error.message());
                 match stopped.left {
                     Left::Refused if self.cancel.is_requested() => outcome::DECLINED,
@@ -568,6 +638,7 @@ impl Questions<'_> {
         let timeout = self.worker.service.config.timeouts.answer;
         let answered = self.worker.wait(
             timeout,
+            None,
             |control| matches!(control, Control::Answer { id: asked, .. } if *asked == id),
         );
         self.worker.phase.set(Phase::Planning);
@@ -643,9 +714,12 @@ impl InstallQuestions for Questions<'_> {
     }
 }
 
-/// What `piko_txn::session::execute` reports, as `Progress` signals.
+/// What `piko_txn::session::execute` reports, as `Progress` signals and the output lines of
+/// the scriptlets and the hooks.
 struct Signals<'a> {
     emitter: &'a Emitter,
+    /// The file name of the hook that runs, which its output lines name.
+    hook: String,
 }
 
 /// `value` as a `u64`, which every `usize` fits on the platforms piko builds for.
@@ -682,7 +756,16 @@ impl Observer for Signals<'_> {
                 self.emitter.progress(phase::COMMIT, &subject, wide(index), wide(total));
             }
             Event::HooksStarted { total } => {
-                self.emitter.progress(phase::HOOKS, "", 0, wide(total))
+                self.emitter.progress(phase::HOOKS, "", 0, wide(total));
+            }
+            Event::HookStarted { index, total, name, description } => {
+                self.hook = name.to_owned();
+                let subject = description.unwrap_or(name);
+                self.emitter.progress(phase::HOOKS, subject, wide(index), wide(total));
+            }
+            Event::HookOutputLine { line, .. } => self.emitter.hook_line(&self.hook, line),
+            Event::ScriptletOutputLine { package, kind, line } => {
+                self.emitter.scriptlet_line(package, kind.as_str(), line);
             }
             _ => {}
         }
@@ -712,27 +795,44 @@ impl RefreshObserver for RefreshSignals<'_> {
 /// The copy is what the service reads. A caller that still holds the file cannot change it
 /// between the check and the install, and the service never opens a path a caller chose. The
 /// directory is removed when this is dropped.
+///
+/// The directory is on a disk, not on a `tmpfs` such as `/run`: 16 files of up to 16 GiB each
+/// would otherwise be held in memory, and a full `/run` stops systemd, logind and the bus from
+/// working.
 struct Staging {
     dir: Option<PathBuf>,
     paths: Vec<PathBuf>,
 }
 
 impl Staging {
-    /// Copies each of `files` into `dir`, which is created with mode 0700, and names each copy
-    /// by the compression its first bytes show, as a package file is named.
-    fn copy(dir: &Path, files: &[File]) -> Result<Self, Message> {
+    /// Copies each of `files` into `dir`, and names each copy by the compression its first
+    /// bytes show, as a package file is named.
+    ///
+    /// One transaction runs at a time, so `dir` holds only what a process that was killed left
+    /// behind: it is removed first, then created again with mode 0700. The copies must fit the
+    /// free space of its filesystem.
+    fn copy(dir: &Path, files: &[PackageFile]) -> Result<Self, Message> {
         if files.is_empty() {
             return Ok(Self { dir: None, paths: Vec::new() });
         }
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|source| {
-            piko_db_write::Error::Io {
-                path: dir.to_path_buf(),
-                action: piko_db_write::IoAction::CreateDir,
-                source,
+        let dir_error = |action, source| {
+            piko_db_write::Error::Io { path: dir.to_path_buf(), action, source }.message()
+        };
+        match std::fs::remove_dir_all(dir) {
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                return Err(dir_error(piko_db_write::IoAction::Remove, source));
             }
-            .message()
-        })?;
+            _ => {}
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|source| dir_error(piko_db_write::IoAction::CreateDir, source))?;
+        // Built before the check, so a refusal removes the directory too.
         let mut staging = Self { dir: Some(dir.to_path_buf()), paths: Vec::new() };
+        piko_txn::space::check_download(dir, files.iter().map(|file| file.length))
+            .map_err(|error| error.message())?;
         for (index, file) in files.iter().enumerate() {
             staging.paths.push(copy_one(dir, index, file)?);
         }
@@ -743,18 +843,20 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         if let Some(dir) = &self.dir {
-            // The directory is below the service's own runtime directory, which systemd
-            // removes when the service stops.
+            // A process that is killed leaves the directory behind; the next copy removes it.
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
 
-/// Copies `file`, as long as it was when the call checked it, to `<dir>/<index>.<suffix>`.
+/// Copies the first `file.length` bytes of `file`, the length the call checked, to
+/// `<dir>/<index>.<suffix>`.
 ///
 /// The copy reads at explicit offsets, so the descriptor's position, which the caller shares,
-/// is left alone. A file that shrinks while it is copied is refused.
-fn copy_one(dir: &Path, index: usize, file: &File) -> Result<PathBuf, Message> {
+/// is left alone. A file that grew since the check is copied up to the checked length, and the
+/// package it then holds is refused when it is read. A file that shrinks while it is copied is
+/// refused.
+fn copy_one(dir: &Path, index: usize, file: &PackageFile) -> Result<PathBuf, Message> {
     let partial = dir.join(format!("{index}.part"));
     let write_error = |action, source| {
         piko_db_write::Error::Io { path: partial.clone(), action, source }.message()
@@ -767,7 +869,7 @@ fn copy_one(dir: &Path, index: usize, file: &File) -> Result<PathBuf, Message> {
         }
         .message()
     };
-    let length = file.metadata().map_err(read_error)?.len();
+    let length = file.length;
     let mut copy = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -780,7 +882,7 @@ fn copy_one(dir: &Path, index: usize, file: &File) -> Result<PathBuf, Message> {
         let wanted =
             usize::try_from(length.saturating_sub(offset)).unwrap_or(usize::MAX).min(buffer.len());
         let Some(chunk) = buffer.get_mut(..wanted) else { break };
-        let read = file.read_at(chunk, offset).map_err(read_error)?;
+        let read = file.file.read_at(chunk, offset).map_err(read_error)?;
         if read == 0 {
             return Err(read_error(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
         }
@@ -804,4 +906,80 @@ fn copy_one(dir: &Path, index: usize, file: &File) -> Result<PathBuf, Message> {
     std::fs::rename(&partial, &named)
         .map_err(|source| write_error(piko_db_write::IoAction::Rename, source))?;
     Ok(named)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+mod tests {
+    use super::*;
+    use crate::tests::{Guard, connect, next, unused_service};
+
+    /// The copy holds the length the call checked, even when the file grew since, and goes
+    /// into a directory of its own, made again with mode 0700 over what a killed process left.
+    #[test]
+    fn a_copy_reads_the_checked_length_into_a_fresh_private_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("staging");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("left-behind"), b"old").unwrap();
+
+        // A zstd frame's magic number, then more than the call checked.
+        let mut bytes = vec![0x28, 0xb5, 0x2f, 0xfd];
+        bytes.extend([7_u8; 100]);
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), &bytes).unwrap();
+        let file = PackageFile { file: File::open(source.path()).unwrap(), length: 10 };
+
+        let staging = Staging::copy(&dir, &[file]).unwrap();
+        assert!(!dir.join("left-behind").exists());
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(staging.paths, [dir.join("0.pkg.tar.zst")]);
+        let copied = std::fs::read(staging.paths.first().unwrap()).unwrap();
+        assert_eq!(copied, bytes.get(..10).unwrap());
+        drop(staging);
+        assert!(!dir.exists());
+    }
+
+    /// Each line a scriptlet or a hook prints reaches the caller as it is printed, and each
+    /// hook is named by its description as it starts.
+    #[test]
+    fn the_output_of_scriptlets_and_hooks_is_sent_line_by_line() {
+        let _guard = Guard::new();
+        let (server, client) = connect(true, unused_service());
+        let emitter = Emitter::new(&server, "/org/manjaro/Piko1/Transaction/1", None).unwrap();
+        let mut stream = zbus::MessageStream::from(&client);
+        let mut signals = Signals { emitter: &emitter, hook: String::new() };
+
+        signals.commit(Event::ScriptletOutputLine {
+            package: "foo",
+            kind: piko_txn::scriptlet::Kind::PostInstall,
+            line: "updating the cache",
+        });
+        signals.commit(Event::HookStarted {
+            index: 0,
+            total: 1,
+            name: "30-cache.hook",
+            description: Some("Updating the cache..."),
+        });
+        signals.commit(Event::HookOutputLine { index: 0, total: 1, line: "done" });
+
+        zbus::block_on(async {
+            let scriptlet = next(&mut stream).await.unwrap();
+            assert_eq!(scriptlet.header().member().unwrap().as_str(), "ScriptletLine");
+            let body: (String, String, String) = scriptlet.body().deserialize().unwrap();
+            assert_eq!(body, ("foo".into(), "post_install".into(), "updating the cache".into()));
+
+            let started = next(&mut stream).await.unwrap();
+            let body: (String, String, u64, u64) = started.body().deserialize().unwrap();
+            assert_eq!(body, (phase::HOOKS.into(), "Updating the cache...".into(), 0, 1));
+
+            let line = next(&mut stream).await.unwrap();
+            assert_eq!(line.header().member().unwrap().as_str(), "HookLine");
+            let body: (String, String) = line.body().deserialize().unwrap();
+            assert_eq!(body, ("30-cache.hook".into(), "done".into()));
+        });
+    }
 }

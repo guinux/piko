@@ -11,6 +11,7 @@ members = [
     "crates/piko-dbus",
     "crates/piko-daemon",
     "crates/piko",
+    "crates/piko-gui",
 ]
 
 [workspace.package]
@@ -120,6 +121,15 @@ unic-langid = "0.9"
 zbus = { version = "6.5", default-features = false, features = ["default-rt"] }
 # The client of polkit's `org.freedesktop.PolicyKit1.Authority`, over the same zbus.
 zbus_polkit = "7.1"
+# The graphical frontend: Relm4 over GTK 4 and libadwaita, both linked from the system.
+# 0.11 asks for Rust 1.93, so `piko-gui` alone has that `rust-version`; the libraries keep theirs.
+# `gnome_48` asks the system for GTK 4.18 and libadwaita 1.7 (`AdwToggleGroup`,
+# `AdwInlineViewSwitcher`), and no newer: a newer feature raises what a distribution must ship.
+# The default `css` feature is left out: the frontend uses libadwaita's own style classes.
+# The line comparison of a `.pacnew` pair, which `piko_txn::merge::merge_lines` merges like
+# `diff3`. Without the default `text` feature: piko compares its own line slices.
+similar = { version = "3.2", default-features = false, features = ["std"] }
+relm4 = { version = "0.11", default-features = false, features = ["macros", "libadwaita", "gnome_48"] }
 
 piko-db = { path = "crates/piko-db", version = "1.0.0" }
 piko-db-write = { path = "crates/piko-db-write", version = "1.0.0" }

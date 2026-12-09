@@ -10,13 +10,10 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use piko_sig_write::DEFAULT_KEYRINGS_DIR;
 
 /// The default `pacman.conf` path, matching pacman's.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/pacman.conf";
-
-/// Where `piko key populate` reads vendor keyrings from by default — pacman-key's own
-/// `--populate-from` default, the directory the `archlinux-keyring` package ships into.
-pub const DEFAULT_KEYRINGS_DIR: &str = "/usr/share/pacman/keyrings/";
 
 /// A simple, secure ALPM package manager.
 #[derive(Debug, Parser)]

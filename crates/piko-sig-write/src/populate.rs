@@ -252,7 +252,7 @@ fn open_trusted_keyring(path: &Path) -> Result<std::fs::File> {
 /// larger than `Limits::keyring_list_bytes`. The caller tests the directory once.
 ///
 /// [`Error::PopulateFile`] for any failure other than the file not existing.
-fn read_side_file(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_side_file(path: &Path) -> Result<Option<String>> {
     let limit = piko_db::Limit::KeyringList;
     let max = piko_db::Limits::default().get(limit);
     match piko_db::fs_util::read_trusted_file_utf8_following(path, limit, max) {
@@ -318,6 +318,12 @@ fn parse_trusted_line(line: &str) -> std::result::Result<Option<TrustedLine>, &'
         return Err("trust level 1 or 2 cannot be assigned through GnuPG's trust menu");
     }
     Ok(Some(TrustedLine { fingerprint: fingerprint.to_owned(), level }))
+}
+
+/// The fingerprint one line of a `-trusted` file names, when the line is an entry
+/// [`KeyringAdmin::populate`] would act on.
+pub(crate) fn trusted_fingerprint(line: &str) -> Option<String> {
+    parse_trusted_line(line).ok().flatten().map(|entry| entry.fingerprint)
 }
 
 /// Parses one line of a `-revoked` file: a bare fingerprint per line, `#`-comments and blank

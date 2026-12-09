@@ -37,6 +37,7 @@ use alpm_types::{FullVersion, Name};
 
 pub(crate) mod action;
 pub(crate) mod base;
+pub(crate) mod lines;
 pub(crate) mod program;
 pub(crate) mod scan;
 
@@ -45,8 +46,9 @@ pub use self::base::RefusedBase;
 pub use self::base::extract_member;
 pub use self::base::{BaseCandidate, BaseLookup, BaseSearch};
 pub use self::{
-    action::{Action, Outcome, apply, is_identical, remove_if_identical},
+    action::{Action, Outcome, Pair, apply, is_identical, read_pair, remove_if_identical},
     base::{BaseCheck, BaseContents, BaseLimits, base_contents, find_base},
+    lines::{Block, DIFF_DEADLINE, Merged, Side, as_text, merge_lines},
     program::{
         DEFAULT_DIFFPROG, DEFAULT_MERGEPROG, Invocation, parse_program, review_diff,
         three_way_diff, three_way_merge, two_way_diff,

@@ -180,3 +180,10 @@ txn-discarded-failed = ; it could not be removed from the cache: { $reason }
 
 # A package file and the compression its name declares.
 txn-name-format = { $name } ({ $format })
+
+# Why a pending .pacnew or .pacsave file was not examined.
+txn-merge-unreadable-entry = { $package }'s backup list cannot be read: { $reason }
+txn-merge-uncomparable = { $path } cannot be compared: { $reason }
+txn-merge-outside-root = { $path } cannot be resolved inside the root: { $reason }
+txn-merge-unlistable = { $path } cannot be listed: { $reason }
+txn-merge-unusable-number = { $path } does not carry a usable .pacsave number

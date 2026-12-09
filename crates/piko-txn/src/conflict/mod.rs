@@ -253,6 +253,27 @@ impl Overwrite {
         Self::new(move |path| patterns.matches(&path.to_string_lossy()))
     }
 
+    /// The pattern of [`Self::from_patterns`] that releases `path`, and no other path.
+    ///
+    /// `path` is a path a [`FileConflict`] names, relative to the root. Each glob
+    /// metacharacter (`*`, `?`, `[`) and each `\` is escaped with a `\`. The pattern then
+    /// starts with one more `\`, which [`piko_db::resolve::PatternList`] strips: a path that
+    /// starts with `!` is not read as an inversion. A frontend that offers to overwrite the
+    /// paths a refusal listed builds its patterns here, so a path holding a `*` cannot release
+    /// the files the user did not see.
+    #[must_use]
+    pub fn exact_pattern(path: &str) -> String {
+        let mut pattern = String::with_capacity(path.len().saturating_add(1));
+        pattern.push('\\');
+        for character in path.chars() {
+            if matches!(character, '*' | '?' | '[' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(character);
+        }
+        pattern
+    }
+
     /// Whether `path` is released.
     #[must_use]
     pub fn matches(&self, path: &Path) -> bool {
@@ -1517,6 +1538,24 @@ mod tests {
             "{:?}",
             result.conflicts
         );
+    }
+
+    /// An exact pattern releases its own path and nothing else, whatever characters the path
+    /// holds.
+    #[test]
+    fn an_exact_pattern_releases_its_path_alone() {
+        for (path, other) in [
+            ("usr/lib/a*b", "usr/lib/axxb"),
+            ("usr/lib/q?", "usr/lib/qq"),
+            ("usr/lib/[ab]", "usr/lib/a"),
+            ("!usr/x", "usr/x"),
+            ("usr/back\\slash", "usr/back\\\\slash"),
+            ("usr/plain", "usr/plain2"),
+        ] {
+            let overwrite = Overwrite::from_patterns(vec![Overwrite::exact_pattern(path)]);
+            assert!(overwrite.matches(Path::new(path)), "{path:?} is released");
+            assert!(!overwrite.matches(Path::new(other)), "{other:?} is not released by {path:?}");
+        }
     }
 
     /// A link a removal in this transaction deletes is no obstacle.

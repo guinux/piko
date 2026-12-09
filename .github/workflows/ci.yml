@@ -22,7 +22,8 @@ jobs:
     container: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
-      - run: pacman -Syu --noconfirm rust gpgme
+      # libadwaita pulls in GTK 4, which piko-gui links against.
+      - run: pacman -Syu --noconfirm rust gpgme libadwaita
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
@@ -30,7 +31,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
-      - run: pacman -Syu --noconfirm rust gpgme
+      - run: pacman -Syu --noconfirm rust gpgme libadwaita
       # Deliberately not `-- --ignored`: those tests (real_system.rs, repo_real_system.rs,
       # config_real_system.rs, write_real_system.rs) expect a real Arch installation with an
       # existing package history and a populated pacman.conf. A freshly provisioned
@@ -54,11 +55,13 @@ jobs:
     container: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
-      - run: pacman -Syu --noconfirm gpgme
+      - run: pacman -Syu --noconfirm gpgme libadwaita
       # Arch's `rust` package tracks rolling release and is always newer than the pinned
       # MSRV, so the toolchain comes from rustup instead. rustup conflicts with the
       # rust/cargo/rustfmt packages on Arch, hence the removal first.
       - run: pacman -Rns --noconfirm rust cargo || true
       - run: pacman -Syu --noconfirm rustup
-      - run: rustup toolchain install 1.90 --profile minimal
-      - run: cargo +1.90 check --workspace --all-targets
+      - run: rustup toolchain install 1.90 1.93 --profile minimal
+      # piko-gui has a rust-version of its own, the one its Relm4 declares.
+      - run: cargo +1.90 check --workspace --exclude piko-gui --all-targets
+      - run: cargo +1.93 check -p piko-gui --all-targets

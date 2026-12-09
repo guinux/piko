@@ -1,0 +1,677 @@
+# Les écrans de la fenêtre principale, dans l'ordre de la barre latérale.
+gui-screen-updates = Mises à jour
+gui-screen-search = Rechercher
+gui-screen-installed = Installés
+gui-screen-groups = Groupes
+gui-screen-transaction = Transaction
+gui-screen-repositories = Dépôts
+gui-screen-history = Historique
+gui-screen-merge = Fichiers .pacnew
+gui-screen-keys = Clés
+
+# Le titre de la section de la barre latérale qui regroupe les écrans système.
+gui-section-system = Système
+
+# Le texte d'un écran qui n'a pas encore de contenu dans cette version.
+
+# Les états par lesquels passe chaque écran.
+gui-loading = Lecture du système…
+gui-system-unreadable = Le système ne peut pas être lu
+
+# Une ligne de paquet.
+gui-badge-installed = Installé
+
+# La sélection : les paquets que l'utilisateur marque, qu'une transaction installe ou supprime.
+gui-selection-mark-install = Sélectionner { $name } pour l'installer
+gui-selection-mark-remove = Sélectionner { $name } pour le supprimer
+gui-selection-install-count = { $count ->
+    [one] { $count } paquet à installer
+   *[other] { $count } paquets à installer
+}
+gui-selection-remove-count = { $count ->
+    [one] { $count } paquet à supprimer
+   *[other] { $count } paquets à supprimer
+}
+gui-selection-install = Installer…
+gui-selection-remove = Supprimer…
+gui-selection-clear = Vider
+gui-selection-unmark = Retirer { $name } de la sélection
+gui-selection-holds-installs = La sélection contient des paquets à installer. Appliquez-la ou videz-la d'abord.
+gui-selection-holds-removals = La sélection contient des paquets à supprimer. Appliquez-la ou videz-la d'abord.
+gui-selection-replace = Remplacer la sélection
+gui-selection-full = La sélection contient { $count } paquets. Une transaction ne peut pas en contenir plus.
+
+# Le bouton qui rafraîchit les dépôts.
+gui-refresh = Rafraîchir les dépôts
+
+# L'écran des mises à jour.
+gui-updates-count = { $count ->
+    [one] { $count } mise à jour disponible
+   *[other] { $count } mises à jour disponibles
+}
+gui-updates-summary-grow = { $download } à télécharger · +{ $change } sur le disque
+gui-updates-summary-shrink = { $download } à télécharger · { $change } libérés sur le disque
+gui-updates-all = Tout mettre à jour
+gui-updates-group = { $count ->
+    [one] { $count } paquet
+   *[other] { $count } paquets
+} · { $size }
+gui-updates-more = { $count ->
+    [one] Afficher { $count } autre mise à jour
+   *[other] Afficher les { $count } autres mises à jour
+}
+gui-updates-none = Le système est à jour
+gui-updates-held = { $count ->
+    [one] { $count } mise à jour ignorée{"\u00A0"}: { $updates }
+   *[other] { $count } mises à jour ignorées{"\u00A0"}: { $updates }
+}
+gui-updates-held-details = Détails
+gui-held-title = { $count ->
+    [one] Mise à jour ignorée
+   *[other] Mises à jour ignorées
+}
+gui-held-package = { $name } { $from } → { $to }{"\u00A0"}: IgnorePkg = { $pattern }
+gui-held-group = { $name } { $from } → { $to }{"\u00A0"}: IgnoreGroup = { $pattern }
+gui-held-group-via = { $name } { $from } → { $to }{"\u00A0"}: IgnoreGroup = { $pattern }, par son groupe { $group }
+gui-held-other = { $name } { $from } → { $to }{"\u00A0"}: { $reason }
+gui-held-close = Fermer
+gui-updates-failed = Les mises à jour ne peuvent pas être trouvées
+
+# L'écran des paquets installés.
+gui-installed-filter = Filtrer les paquets installés
+gui-installed-all = Tous
+gui-installed-explicit = Explicites
+gui-installed-none = Aucun paquet n'est installé
+
+# L'écran de recherche.
+gui-search-placeholder = Rechercher parmi les paquets
+gui-search-start = Rechercher des paquets
+gui-search-none = Aucun paquet ne correspond
+
+# L'écran des dépôts.
+gui-repositories-title = Dépôts
+gui-repositories-summary = { $packages ->
+    [one] { $packages } paquet
+   *[other] { $packages } paquets
+} · { $servers ->
+    [one] { $servers } serveur
+   *[other] { $servers } serveurs
+}
+gui-repositories-none = Aucun dépôt n'est configuré
+gui-repositories-back = Revenir aux dépôts
+gui-repositories-filter = Filtrer les paquets de ce dépôt
+gui-repositories-packages = { $count ->
+    [one] { $count } paquet
+   *[other] { $count } paquets
+}
+gui-repositories-empty = Ce dépôt n'a aucun paquet
+
+# L'écran des groupes.
+gui-groups-title = Groupes de paquets
+gui-groups-filter = Filtrer les groupes
+gui-groups-no-match = Aucun groupe ne correspond
+gui-groups-summary = { $packages ->
+    [one] { $packages } paquet
+   *[other] { $packages } paquets
+}, { $installed ->
+    [one] { $installed } installé
+   *[other] { $installed } installés
+} · { $repositories }
+gui-groups-none = Aucun groupe
+gui-groups-none-detail = Aucun paquet des dépôts n'appartient à un groupe.
+gui-groups-back = Revenir aux groupes
+gui-groups-members-filter = Filtrer les paquets de ce groupe
+gui-groups-members = { $count ->
+    [one] { $count } paquet
+   *[other] { $count } paquets
+}, { $installed ->
+    [one] { $installed } installé
+   *[other] { $installed } installés
+}
+gui-groups-members-held = { $count ->
+    [one] { $count } paquet
+   *[other] { $count } paquets
+}, { $installed ->
+    [one] { $installed } installé
+   *[other] { $installed } installés
+}, { $held ->
+    [one] { $held } ignoré
+   *[other] { $held } ignorés
+}
+gui-groups-install = Installer le groupe
+gui-groups-install-detail = { $count ->
+    [one] Sélectionner son paquet qui n'est pas installé
+   *[other] Sélectionner ses { $count } paquets qui ne sont pas installés
+}
+gui-groups-install-none = Chaque paquet du groupe est installé, ou ignoré
+gui-groups-remove = Supprimer le groupe
+gui-groups-remove-detail = { $count ->
+    [one] Sélectionner son paquet installé
+   *[other] Sélectionner ses { $count } paquets installés
+}
+gui-groups-remove-none = Aucun paquet du groupe n'est installé
+
+# Pourquoi une installation qui nomme un paquet n'installerait rien.
+gui-held-back-package = Ignoré par IgnorePkg = { $pattern }
+gui-held-back-group = Ignoré par IgnoreGroup = { $pattern }
+gui-held-back-group-via = Ignoré par IgnoreGroup = { $pattern }, par son groupe { $group }
+gui-held-back-other = Ignoré par { $reason }
+gui-held-back-usage = Aucun dépôt ne permet de l'installer (Usage)
+gui-held-back-missing = Aucun dépôt ne le fournit
+
+# L'écran de l'historique.
+gui-history-filter-all = Tout
+gui-history-filter-install = Installations
+gui-history-filter-update = Mises à jour
+gui-history-filter-removal = Suppressions
+gui-history-filter-incident = Incidents
+gui-history-none = Aucune transaction n'est enregistrée
+gui-history-none-kept = Aucune transaction ne correspond à ces filtres
+gui-history-search = Filtrer par nom de paquet
+gui-history-failed = L'historique ne peut pas être lu
+gui-history-today = Aujourd'hui
+gui-history-yesterday = Hier
+gui-history-unknown-day = Date inconnue
+gui-history-when = { $date } à { $time } · { $tool }
+gui-history-when-unknown = Date inconnue · { $tool }
+gui-history-title-install = { $others ->
+    [0] Installer { $name }
+    [one] Installer { $name } et 1 autre paquet
+   *[other] Installer { $name } et { $others } autres paquets
+}
+gui-history-title-update = { $count ->
+    [one] Mise à jour d'un paquet
+   *[other] Mise à jour de { $count } paquets
+}
+gui-history-title-removal = { $others ->
+    [0] Supprimer { $name }
+    [one] Supprimer { $name } et 1 autre paquet
+   *[other] Supprimer { $name } et { $others } autres paquets
+}
+gui-history-title-other = Aucun paquet modifié
+gui-history-installed = { $count ->
+    [one] 1 installé
+   *[other] { $count } installés
+}
+gui-history-upgraded = { $count ->
+    [one] 1 mis à niveau
+   *[other] { $count } mis à niveau
+}
+gui-history-removed = { $count ->
+    [one] 1 supprimé
+   *[other] { $count } supprimés
+}
+gui-history-no-change = Aucun changement
+gui-history-failed-badge = Échec
+gui-history-failed-title = La transaction a échoué
+gui-history-cancelled = Annulée
+gui-history-cancelled-title = Annulée à la demande
+gui-history-cancelled-detail = La transaction s'est arrêtée entre deux étapes. Les changements ci-dessous ont eu lieu avant l'arrêt.
+gui-history-interrupted = Interrompue
+gui-history-interrupted-title = Interrompue avant sa fin
+gui-history-interrupted-detail = Le processus s'est arrêté avant la fin de la transaction. Les changements ci-dessous ont eu lieu avant l'arrêt.
+gui-history-changes = Changements
+gui-history-command = Commande
+gui-history-hooks = Hooks
+gui-history-left = Fichiers laissés
+gui-change-installed = installé
+gui-change-reinstalled = réinstallé
+gui-change-upgraded = mis à niveau
+gui-change-downgraded = rétrogradé
+gui-change-removed = supprimé
+
+# La fiche d'un paquet.
+gui-details-update = Mise à jour
+gui-details-in-repository = { $version } dans { $repository }
+gui-details-reason = Raison de l'installation
+gui-reason-explicit = Installé explicitement
+gui-reason-dependency = Installé comme dépendance
+gui-details-licenses = Licences
+gui-details-groups = Groupes
+gui-details-show-group = Afficher le groupe { $group }
+gui-details-depends = Dépend de
+gui-details-optional = Dépendances optionnelles
+gui-details-required-by = Requis par
+gui-details-provides = Fournit
+gui-details-download-size = Taille du téléchargement
+gui-details-installed-size = Taille installée
+gui-details-packager = Empaqueteur
+gui-details-build-date = Date de construction
+gui-details-install-date = Date d'installation
+gui-details-unreadable = La description de ce paquet ne peut pas être lue
+
+# Les filtres de la recherche.
+gui-search-filters = Afficher les filtres
+gui-search-all-repositories = Tous les dépôts
+gui-search-installed-only = Installés seulement
+gui-search-count = { $count ->
+    [one] { $count } résultat
+   *[other] { $count } résultats
+}
+
+# La fiche d'un paquet : en-tête, onglets et sections.
+gui-details-none = Sélectionnez un paquet
+gui-details-gone = Ce paquet n'est plus dans sa base
+gui-details-website = Site web
+gui-details-install = Installer
+gui-details-remove = Supprimer
+gui-details-selected = Sélectionné
+gui-details-meta-available = { $version } · { $repository } · { $architecture } · non installé
+gui-details-meta-other = { $version } · { $repository } · { $architecture } · { $installed } installé
+gui-details-meta-installed = { $version } · { $repository } · { $architecture } · installé
+gui-details-meta-local = { $version } · { $architecture } · installé, dans aucun dépôt
+gui-details-overview = Aperçu
+gui-details-dependencies = Dépendances
+gui-details-files = Fichiers
+gui-details-files-none = Ce paquet n'installe aucun fichier
+gui-details-files-unreadable = Les fichiers ne peuvent pas être lus
+gui-details-satisfied = Installé
+gui-details-conflicts = Conflits
+gui-details-conflicts-none = aucun
+
+# Les sortes de paquets installés : le filtre, avec et sans son nombre, et les pastilles.
+gui-installed-orphan = Orphelins
+gui-installed-foreign = Étrangers
+gui-installed-all-count = Tous { $count }
+gui-installed-explicit-count = Explicites { $count }
+gui-installed-orphan-count = Orphelins { $count }
+gui-installed-foreign-count = Étrangers { $count }
+gui-installed-orphans-unknown = Les orphelins ne peuvent pas être trouvés{"\u00A0"}: { $reason }
+gui-badge-explicit = Explicite
+gui-badge-dependency = Dépendance
+gui-badge-orphan = Orphelin
+gui-badge-foreign = Étranger
+
+# Le menu du panneau latéral.
+gui-menu = Menu principal
+gui-menu-install-files = Installer des fichiers de paquets…
+gui-files-title = Installer des fichiers de paquets
+gui-files-accept = Installer
+gui-files-filter = Fichiers de paquets
+
+# L'écran de transaction.
+gui-transaction-idle = Aucune transaction
+gui-transaction-idle-detail = Installez, supprimez ou mettez à jour un paquet pour démarrer une transaction.
+gui-transaction-authorizing = Le service demande votre autorisation.
+gui-transaction-planning = Le service prépare la transaction.
+gui-transaction-cancel = Annuler
+gui-transaction-cancelling = Annulation de la transaction…
+gui-commit-not-authorized = L'autorisation a été refusée. Rien n'a changé.
+gui-transaction-unreadable = Le service a envoyé un message que cette version ne sait pas lire.
+gui-call-failed = Le service n'a pas accepté la demande{" "}: { $reason }
+
+# Le titre d'une demande.
+gui-request-install-one = Installer { $name }
+gui-request-install = { $count ->
+    [one] Installer { $count } paquet
+   *[other] Installer { $count } paquets
+}
+gui-request-install-files = { $count ->
+    [one] Installer { $count } fichier de paquet
+   *[other] Installer { $count } fichiers de paquets
+}
+gui-request-remove-one = Supprimer { $name }
+gui-request-remove = { $count ->
+    [one] Supprimer { $count } paquet
+   *[other] Supprimer { $count } paquets
+}
+gui-request-upgrade = Mettre à jour le système
+
+# Le plan à valider.
+gui-plan-summary = { $install ->
+    [0] Rien à installer
+    [one] { $install } paquet à installer
+   *[other] { $install } paquets à installer
+}, { $upgrade ->
+    [0] rien à mettre à niveau
+    [one] { $upgrade } paquet à mettre à niveau
+   *[other] { $upgrade } paquets à mettre à niveau
+}, { $reinstall ->
+    [0] {""}
+    [one] { $reinstall } paquet à réinstaller, {""}
+   *[other] { $reinstall } paquets à réinstaller, {""}
+}{ $remove ->
+    [0] rien à supprimer.
+    [one] { $remove } paquet à supprimer.
+   *[other] { $remove } paquets à supprimer.
+}
+gui-plan-tile-install = À installer
+gui-plan-tile-upgrade = À mettre à niveau
+gui-plan-tile-reinstall = À réinstaller
+gui-plan-tile-remove = À supprimer
+gui-plan-tile-download = À télécharger
+gui-plan-tile-disk = Sur le disque
+gui-plan-disk-grows = +{ $size }
+gui-plan-disk-shrinks = −{ $size }
+gui-plan-disk-same = Inchangé
+gui-plan-upgrade-review = Cette mise à jour ne se limite pas aux paquets listés. Vérifiez-la avant de l'appliquer.
+gui-plan-warnings = Avertissements
+gui-plan-held-title = { $count ->
+    [one] Le plan supprime { $count } paquet que HoldPkg protège
+   *[other] Le plan supprime { $count } paquets que HoldPkg protège
+}
+gui-plan-install = À installer
+gui-plan-upgrade = À mettre à niveau
+gui-plan-reinstall = À réinstaller
+gui-plan-remove = À supprimer
+gui-plan-group = { $count ->
+    [one] { $count } paquet
+   *[other] { $count } paquets
+} · { $size }
+gui-plan-count = { $count ->
+    [one] { $count } paquet
+   *[other] { $count } paquets
+}
+gui-plan-reason-required = requis par { $package }
+gui-plan-reason-replaces = remplace { $package }
+gui-plan-reason-replaced = remplacé par { $package }
+gui-plan-reason-conflicts = en conflit avec { $package }
+gui-plan-more = { $count ->
+    [one] Afficher { $count } autre paquet
+   *[other] Afficher les { $count } autres paquets
+}
+gui-plan-recursive = Supprimer aussi les dépendances devenues inutiles
+gui-plan-reason-cascaded = dépend de { $package }, qui est supprimé
+gui-plan-reason-unneeded = n'est plus nécessaire
+gui-plan-reason-blocking = empêche la demande d'aboutir
+gui-plan-install-apply = Appliquer
+gui-plan-upgrade-apply = Mettre à jour
+gui-plan-remove-apply = Supprimer
+gui-held-confirm-title = { $count ->
+    [one] Supprimer un paquet protégé{" "}?
+   *[other] Supprimer { $count } paquets protégés{" "}?
+}
+gui-held-confirm-body = HoldPkg protège ces paquets{" "}: { $names }. Le système peut cesser de fonctionner sans eux.
+gui-held-confirm-apply = Les supprimer
+
+# La progression d'une transaction.
+gui-progress-starting = Démarrage de la transaction
+gui-progress-downloading = Téléchargement des paquets
+gui-progress-verifying = Vérification des signatures et de l'intégrité
+gui-progress-conflicts = Vérification des conflits de fichiers
+gui-progress-disk-space = Vérification de l'espace disque
+gui-progress-hooks = Exécution des hooks
+gui-progress-installing = Installation de { $name }
+gui-progress-upgrading = Mise à niveau de { $name }
+gui-progress-reinstalling = Réinstallation de { $name }
+gui-progress-removing = Suppression de { $name }
+gui-progress-download-detail = { $done } sur { $total } · { $percent }{" "}%
+gui-progress-step-detail = { $done } sur { $total } · { $percent }{" "}%
+gui-progress-steps = Étapes
+gui-progress-log = Journal
+gui-progress-no-cancel = L'écriture sur le disque a commencé{" "}: la transaction ne peut plus être annulée.
+gui-log-hook = ({ $index }/{ $total }) { $hook }
+gui-log-scriptlet = { $package }{" "}: { $kind }
+gui-log-scriptlet-failed = { $package }{" "}: échec de { $kind }
+
+# Les étapes d'une transaction.
+gui-stage-resolve = Résolution des dépendances
+gui-stage-resolve-detail = { $count ->
+    [one] { $count } étape prévue
+   *[other] { $count } étapes prévues
+}
+gui-stage-download = Téléchargement
+gui-stage-verify = Signatures et intégrité
+gui-stage-conflicts = Conflits de fichiers
+gui-stage-disk-space = Espace disque
+gui-stage-commit = Installation
+gui-stage-hooks = Hooks
+gui-stage-pending = En attente
+gui-stage-running = En cours
+gui-stage-passed = Aucun problème
+gui-stage-skipped = Pas nécessaire
+gui-stage-nothing-to-download = Rien à télécharger
+gui-stage-download-detail = { $count ->
+    [one] { $count } fichier
+   *[other] { $count } fichiers
+} · { $size }
+gui-stage-count = { $done } sur { $total }
+gui-stage-commit-detail = { $name } · { $done } sur { $total }
+gui-stage-hooks-detail = { $count ->
+    [one] { $count } hook
+   *[other] { $count } hooks
+}
+
+# Un rafraîchissement des dépôts.
+gui-refresh-title = Rafraîchissement des dépôts
+gui-refresh-detail = piko télécharge la base de chaque dépôt et vérifie sa signature.
+gui-refresh-note = Un dépôt dont la base ne peut pas être téléchargée ou vérifiée garde sa base actuelle.
+gui-refresh-waiting = En attente
+gui-refresh-downloading = Téléchargement
+gui-refresh-downloading-size = Téléchargement · { $size }
+gui-refresh-checking = Vérification
+gui-refresh-updated = Mis à jour
+gui-refresh-up-to-date = À jour
+gui-refresh-kept = Inchangé
+gui-refresh-failed = Échec
+
+# La fin d'une transaction.
+gui-end-installed-one = { $name } est installé
+gui-end-installed = { $count ->
+    [one] { $count } paquet est installé
+   *[other] { $count } paquets sont installés
+}
+gui-end-removed-one = { $name } est supprimé
+gui-end-removed = { $count ->
+    [one] { $count } paquet est supprimé
+   *[other] { $count } paquets sont supprimés
+}
+gui-end-upgraded = Le système est à jour
+gui-end-refreshed = Les dépôts sont rafraîchis
+gui-end-refreshed-detail = { $count ->
+    [one] { $count } dépôt vérifié.
+   *[other] { $count } dépôts vérifiés.
+}
+gui-end-summary = { $install ->
+    [one] { $install } paquet installé
+   *[other] { $install } paquets installés
+}, { $upgrade ->
+    [one] { $upgrade } mis à niveau
+   *[other] { $upgrade } mis à niveau
+}, { $reinstall ->
+    [0] {""}
+    [one] { $reinstall } réinstallé, {""}
+   *[other] { $reinstall } réinstallés, {""}
+}{ $remove ->
+    [one] { $remove } supprimé
+   *[other] { $remove } supprimés
+}, { $hooks ->
+    [one] { $hooks } hook exécuté.
+   *[other] { $hooks } hooks exécutés.
+}
+gui-end-nothing = Rien à faire
+gui-end-nothing-detail = Le système a déjà ce que vous avez demandé.
+gui-end-refused = La transaction est refusée
+gui-end-refused-detail = Rien n'a changé sur le système.
+gui-end-unchanged = La transaction s'est arrêtée
+gui-end-unchanged-detail = Rien n'a changé sur le système.
+gui-end-cancelled = La transaction est annulée
+gui-end-cancelled-detail = Rien n'a changé sur le système.
+gui-end-part-way = La transaction s'est arrêtée en cours de route
+gui-end-part-way-detail = Certains paquets ont changé, d'autres non. Lisez les messages ci-dessous avant de continuer.
+gui-end-incomplete = La transaction est incomplète
+gui-end-incomplete-detail = Les paquets ont changé, mais une étape suivante a échoué. Lisez les messages ci-dessous.
+gui-end-other = La transaction s'est terminée{" "}: { $outcome }
+gui-end-duration = Durée
+gui-end-downloaded = Téléchargé
+gui-end-disk = Espace disque
+gui-end-databases = Dépôts
+gui-end-errors = Erreurs
+gui-end-facts = Détails
+gui-end-remedies = Que faire{" "}?
+gui-end-warnings = Avertissements
+gui-end-scriptlets = Scriptlets en échec
+gui-end-optional = Dépendances optionnelles de { $name }
+gui-end-done = Terminé
+gui-end-history = Voir l'historique
+gui-end-close = Fermer
+gui-end-copy = Copier le rapport
+gui-duration-seconds = { $seconds }{" "}s
+gui-duration-minutes = { $minutes }{" "}min { $seconds }{" "}s
+
+# Le service n'a pas pu être sollicité.
+gui-failed-not-authorized = L'autorisation a été refusée
+gui-failed-nothing-changed = Rien n'a changé sur le système.
+gui-failed-unavailable = Le service piko n'est pas disponible
+gui-failed-file = Le fichier de paquet { $path } ne peut pas être ouvert
+gui-failed-other = Le service ne peut pas exécuter la transaction
+gui-failed-retry = Réessayer
+
+# Les dialogues d'une transaction.
+gui-question-provider = Choisir un fournisseur
+gui-question-provider-body = Plusieurs paquets fournissent { $relation }. Choisissez le paquet à installer.
+gui-question-group = Installer le groupe { $group }
+gui-question-group-body = Choisissez les paquets du groupe à installer.
+gui-question-other = Le service pose une question{" "}: { $kind }
+gui-question-cancel = Annuler
+gui-question-choose = Choisir
+gui-locked-title = Une autre transaction est en cours
+gui-locked-busy = Le service piko exécute une autre transaction. Attendez qu'elle se termine, puis réessayez.
+gui-locked-file = Un autre programme tient le verrou de la base des paquets ({ $path }). Attendez qu'il se termine, puis réessayez.
+gui-locked-cancel = Annuler
+
+# The keys screen.
+gui-keys-unavailable = Les clés ne peuvent pas être listées
+gui-keys-unreadable = Le trousseau { $path } ne peut pas être lu
+gui-keys-none = Le trousseau ne contient aucune clé
+gui-keys-none-detail = Lancez piko key init, puis piko key populate, en root.
+gui-keys-ready = Trousseau prêt
+gui-keys-ready-detail = Clé locale présente. { $vendors ->
+    [one] Une clé maîtresse de confiance
+   *[other] { $vendors } clés maîtresses de confiance
+}, { $valid ->
+    [one] une autre clé valide.
+   *[other] { $valid } autres clés valides.
+}
+gui-keys-not-ready = Le trousseau n'a pas de clé locale
+gui-keys-not-ready-detail = Aucune clé ne peut être de confiance sans elle. Lancez piko key init, puis piko key populate, en root.
+gui-keys-count = { $count ->
+    [one] Une clé
+   *[other] { $count } clés
+}
+gui-keys-more = { $count ->
+    [one] Afficher une autre clé
+   *[other] Afficher les { $count } autres
+}
+gui-keys-group-added = Clés que vous avez ajoutées
+gui-keys-group-added-detail = Signées par la clé locale, et nommées par aucun trousseau de distribution.
+gui-keys-group-vendor = Clés maîtresses de { $keyring }
+gui-keys-group-vendor-detail = Nommées par { $keyring }-trusted, et signées par la clé locale.
+gui-keys-group-local = Clé locale du trousseau
+gui-keys-group-local-detail = Créée à l'initialisation du trousseau. Elle signe les clés auxquelles le trousseau fait confiance.
+gui-keys-group-other = Clés des paqueteurs et autres clés
+gui-keys-group-other-detail = Une clé de paqueteur est valide quand les clés maîtresses la certifient.
+gui-keys-origin-local = clé propre au trousseau
+gui-keys-origin-vendor = clé maîtresse de { $keyring }
+gui-keys-origin-added = ajoutée et signée localement
+gui-keys-origin-other = valide par les certifications d'autres clés
+gui-keys-revoked = Révoquée
+gui-keys-expired = Expirée
+gui-keys-disabled = Désactivée
+gui-keys-signed-locally = Signée localement
+gui-keys-full-trust = Confiance totale
+gui-keys-valid = Valide
+gui-keys-not-valid = Non valide
+gui-keys-trust-ultimate = Ultime
+gui-keys-trust-full = Totale
+gui-keys-trust-marginal = Partielle
+gui-keys-trust-never = Jamais
+gui-keys-trust-undefined = Non définie
+gui-keys-trust-unknown = Inconnue
+gui-keys-fingerprint = Empreinte
+gui-keys-validity = Validité
+gui-keys-owner-trust = Confiance du propriétaire
+gui-keys-algorithm = Algorithme
+gui-keys-created = Créée le
+gui-keys-expires = Expire
+gui-keys-never = Jamais
+gui-keys-state = État
+gui-keys-identity = Autre identité
+
+# The .pacnew screen.
+gui-merge-unavailable = Les fichiers en attente ne peuvent pas être listés
+gui-merge-none = Aucun fichier en attente
+gui-merge-none-detail = Aucun paquet n'a laissé de fichier .pacnew ou .pacsave.
+gui-merge-identical = { $count ->
+    [one] Un fichier en attente est identique à votre version : le supprimer ne perd rien.
+   *[other] { $count } fichiers en attente sont identiques à votre version : les supprimer ne perd rien.
+}
+gui-merge-remove-identical = Supprimer les identiques
+gui-merge-failed = Le fichier n'a pas été modifié
+gui-merge-unreadable = Cette paire ne peut pas être lue. La note sous la liste dit pourquoi.
+gui-merge-tag-identical = Identique
+gui-merge-tag-missing = Fichier installé absent
+gui-merge-tag-unreadable = Illisible
+gui-merge-tag-differs = Différent
+gui-merge-detail-missing = Le fichier installé n'existe plus. Seul le fichier en attente reste.
+gui-merge-detail-binary = Ces fichiers ne sont pas du texte. Gardez l'un ou l'autre en entier.
+gui-merge-detail-identical = Les deux fichiers ont le même contenu. Supprimer le fichier en attente ne perd rien.
+gui-merge-detail-pacnew = Nouvelle version livrée par { $package } { $version }.
+gui-merge-detail-pacsave = Votre ancienne version, sauvegardée par { $package } { $version }.
+gui-merge-detail-base = Version d'origine trouvée dans le cache : seuls les conflits restent à trancher.
+gui-merge-detail-no-base = Aucune version d'origine dans le cache : chaque différence est à trancher.
+gui-merge-too-many = { $count } différences sont trop nombreuses pour être affichées ici. Gardez un fichier en entier, ou fusionnez-les avec piko merge.
+gui-merge-tally-conflicts = { $count ->
+    [one] conflit à trancher
+   *[other] conflits à trancher
+}
+gui-merge-tally-theirs = { $count ->
+    [one] changement du paquet
+   *[other] changements du paquet
+}
+gui-merge-tally-ours = { $count ->
+    [one] changement à vous, gardé
+   *[other] changements à vous, gardés
+}
+gui-merge-tally-differences = { $count ->
+    [one] différence à trancher
+   *[other] différences à trancher
+}
+gui-merge-side-ours = votre version
+gui-merge-side-theirs = nouvelle version
+gui-merge-side-installed = version installée
+gui-merge-side-saved = version sauvegardée
+gui-merge-conflict = Conflit
+gui-merge-line = Ligne { $line }
+gui-merge-from-package = Du paquet
+gui-merge-from-you = À vous
+gui-merge-from-both = Des deux
+gui-merge-merged = Changements fusionnés automatiquement
+gui-merge-no-line = (aucune ligne)
+gui-merge-keep = Garder ma version
+gui-merge-take = Prendre la nouvelle
+gui-merge-remove-pacsave = Supprimer la copie
+gui-merge-restore-pacsave = Restaurer la copie
+gui-merge-save = Enregistrer la fusion
+
+# The paths that refused a transaction.
+gui-conflicts-title = Fichiers en conflit
+gui-conflicts-count = { $count ->
+    [one] Un fichier
+   *[other] { $count } fichiers
+}
+gui-conflicts-more = { $count ->
+    [one] Afficher un autre fichier
+   *[other] Afficher les { $count } autres
+}
+gui-conflicts-target = aussi livré par { $package }
+gui-conflicts-unowned = aucun propriétaire
+gui-conflicts-owned = appartient à { $package }
+gui-conflicts-unreachable = { $path } est un lien ou n'est pas un répertoire
+gui-conflicts-remedy = Que faire ?
+gui-conflicts-overwrite = Écraser ces fichiers
+gui-conflicts-overwrite-detail = { $count ->
+    [one] Le paquet remplace le fichier listé ci-dessus, et aucun autre.
+   *[other] Les paquets remplacent les { $count } fichiers listés ci-dessus, et aucun autre.
+}
+gui-conflicts-overwrite-button = Écraser et réessayer…
+gui-conflicts-confirm = Écraser les fichiers sur le disque ?
+gui-conflicts-confirm-detail = { $count ->
+    [one] Le fichier listé est remplacé, et son contenu est perdu. Une authentification administrateur est demandée à chaque fois.
+   *[other] Les { $count } fichiers listés sont remplacés, et leur contenu est perdu. Une authentification administrateur est demandée à chaque fois.
+}
+gui-cascade = Supprimer les paquets qui en dépendent
+gui-cascade-detail = Le plan les liste avant toute suppression.
+gui-cascade-button = Planifier avec eux
+gui-merge-choose = Choisissez un fichier
+gui-merge-choose-detail = Sa comparaison avec le fichier installé s'affiche ici. Lire les deux fichiers demande une authentification administrateur.

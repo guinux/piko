@@ -1,7 +1,11 @@
 //! The signals of one transaction, sent to its caller alone.
 
-use piko_dbus::{encode_message, phase};
+use piko_db::solve::{Cause, RemovalCause, StepDetail, StepKind};
+use piko_dbus::{
+    ConflictEntry, MAX_CONFLICTS, StepEntry, blocker, cause, change, encode_message, phase,
+};
 use piko_i18n::Message;
+use piko_txn::conflict::{Blocker, FileConflict};
 use zbus::ObjectPath;
 use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
@@ -63,6 +67,25 @@ impl Emitter {
         self.send(TransactionObject::progress(&self.emitter, phase, subject, done, total));
     }
 
+    /// The plan in detail: each step of `details`, and the change of the disk use.
+    pub(crate) fn plan_details(&self, details: &[StepDetail], disk_change: i64) {
+        let steps: Vec<StepEntry> = details.iter().map(step_entry).collect();
+        self.send(TransactionObject::plan_details(&self.emitter, &steps, disk_change));
+    }
+
+    /// The paths that refused the transaction, at most [`MAX_CONFLICTS`] of them.
+    pub(crate) fn file_conflicts(&self, conflicts: &[FileConflict]) {
+        let entries: Vec<ConflictEntry> =
+            conflicts.iter().take(MAX_CONFLICTS).map(conflict_entry).collect();
+        let total = u64::try_from(conflicts.len()).unwrap_or(u64::MAX);
+        self.send(TransactionObject::file_conflicts(&self.emitter, &entries, total));
+    }
+
+    /// The options that can make the same request succeed, each a key of `piko_dbus::option`.
+    pub(crate) fn retry_with(&self, options: &[&str]) {
+        self.send(TransactionObject::retry_with(&self.emitter, options));
+    }
+
     /// A download's progress: `done` bytes of `total`, 0 when unknown.
     pub(crate) fn download(&self, file: &str, done: u64, total: u64) {
         self.progress(phase::DOWNLOAD, file, done, total);
@@ -84,6 +107,14 @@ impl Emitter {
         ));
     }
 
+    pub(crate) fn scriptlet_line(&self, package: &str, kind: &str, line: &str) {
+        self.send(TransactionObject::scriptlet_line(&self.emitter, package, kind, line));
+    }
+
+    pub(crate) fn hook_line(&self, hook: &str, line: &str) {
+        self.send(TransactionObject::hook_line(&self.emitter, hook, line));
+    }
+
     pub(crate) fn database_refreshed(&self, file: &str, result: &str) {
         self.send(TransactionObject::database_refreshed(&self.emitter, file, result));
     }
@@ -91,4 +122,55 @@ impl Emitter {
     pub(crate) fn finished(&self, outcome: &str) {
         self.send(TransactionObject::finished(&self.emitter, outcome));
     }
+}
+
+/// One step of `PlanDetails`, as the wire carries it.
+fn step_entry(detail: &StepDetail) -> StepEntry {
+    let kind = match detail.kind {
+        StepKind::Install => change::INSTALL,
+        StepKind::Upgrade => change::UPGRADE,
+        StepKind::Downgrade => change::DOWNGRADE,
+        StepKind::Reinstall => change::REINSTALL,
+        StepKind::Remove => change::REMOVE,
+    };
+    let cause = match detail.cause {
+        Some(Cause::Requested | Cause::Removed { cause: RemovalCause::Requested }) => {
+            cause::REQUESTED
+        }
+        Some(Cause::Sysupgrade) => cause::SYSUPGRADE,
+        Some(Cause::Replaces { .. }) => cause::REPLACES,
+        Some(Cause::Required { .. }) => cause::REQUIRED,
+        Some(Cause::Removed { cause: RemovalCause::Replaced { .. } }) => cause::REPLACED,
+        Some(Cause::Removed { cause: RemovalCause::Conflicts { .. } }) => cause::CONFLICTS,
+        Some(Cause::Removed { cause: RemovalCause::Cascaded { .. } }) => cause::CASCADED,
+        Some(Cause::Removed { cause: RemovalCause::Unneeded }) => cause::UNNEEDED,
+        Some(Cause::Removed { cause: RemovalCause::Blocking }) => cause::BLOCKING,
+        // A cause this version does not know, or a plan that was not explained.
+        _ => "",
+    };
+    (
+        kind.to_owned(),
+        detail.name.clone(),
+        detail.version.clone(),
+        detail.from.clone().unwrap_or_default(),
+        detail.download,
+        detail.installed_size,
+        detail.replaced_size,
+        cause.to_owned(),
+        detail.cause_package.clone().unwrap_or_default(),
+    )
+}
+
+/// One path of `FileConflicts`, as the wire carries it.
+fn conflict_entry(conflict: &FileConflict) -> ConflictEntry {
+    let (kind, other) = match &conflict.blocker {
+        Blocker::Target { other } => (blocker::TARGET, other.clone()),
+        Blocker::Filesystem { owner } => (blocker::FILESYSTEM, owner.clone().unwrap_or_default()),
+        Blocker::Unreachable { component, .. } => {
+            (blocker::UNREACHABLE, component.to_string_lossy().into_owned())
+        }
+        // A blocker this version does not know.
+        _ => ("", String::new()),
+    };
+    (conflict.package.clone(), conflict.path.to_string_lossy().into_owned(), kind.to_owned(), other)
 }

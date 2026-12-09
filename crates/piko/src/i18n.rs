@@ -145,16 +145,16 @@ pub fn is_yes(answer: &str) -> bool {
 #[expect(
     clippy::panic,
     clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "a failing assertion in a test should abort it loudly, and the scan indexes the \
-              source it read"
+    reason = "a failing assertion in a test should abort it loudly"
 )]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
     use super::*;
+
+    /// The macros that name a message of `cli.ftl`.
+    const MACROS: &[&str] = &["tr", "print_error", "print_warning", "print_note"];
 
     fn english() -> &'static str {
         let english = SOURCES.iter().find(|(each, _)| *each == Language::English);
@@ -173,72 +173,6 @@ mod tests {
                 assert_eq!(piko_i18n::audit::compare(english, source), [], "{language:?}");
             }
         }
-    }
-
-    /// The `tr!`, `print_error!`, `print_warning!` and `print_note!` calls of `source`: the
-    /// message identifier of each, and the variables it names.
-    fn calls(source: &str) -> Vec<(String, BTreeSet<String>)> {
-        let mut found = Vec::new();
-        for opening in ["tr!(", "print_error!(", "print_warning!(", "print_note!("] {
-            let mut rest = source;
-            while let Some(at) = rest.find(opening) {
-                // `include_str!(` ends with `tr!(` too.
-                let joined = rest[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|before| before.is_alphanumeric() || before == '_');
-                rest = &rest[at + opening.len()..];
-                if joined {
-                    continue;
-                }
-                let Some(literal) = rest.trim_start().strip_prefix('"') else { continue };
-                let Some(end) = literal.find('"') else { continue };
-                let id = literal[..end].to_owned();
-                found.push((id, names(&literal[end + 1..])));
-            }
-        }
-        found
-    }
-
-    /// The `name =` arguments of a call, read up to its closing parenthesis.
-    fn names(arguments: &str) -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
-        let mut depth = 0usize;
-        let mut chars = arguments.char_indices().peekable();
-        let mut after_comma = false;
-        while let Some((index, character)) = chars.next() {
-            match character {
-                '"' => {
-                    // Skip a string literal, and its escapes.
-                    while let Some((_, inner)) = chars.next() {
-                        match inner {
-                            '\\' => {
-                                chars.next();
-                            }
-                            '"' => break,
-                            _ => {}
-                        }
-                    }
-                }
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' if depth == 0 => break,
-                ')' | ']' | '}' => depth -= 1,
-                ',' if depth == 0 => after_comma = true,
-                _ if after_comma && !character.is_whitespace() => {
-                    after_comma = false;
-                    let word: String = arguments[index..]
-                        .chars()
-                        .take_while(|each| each.is_alphanumeric() || *each == '_')
-                        .collect();
-                    let tail = arguments[index + word.len()..].trim_start();
-                    if !word.is_empty() && tail.starts_with('=') && !tail.starts_with("==") {
-                        names.insert(word);
-                    }
-                }
-                _ => {}
-            }
-        }
-        names
     }
 
     fn sources(dir: &Path, found: &mut Vec<String>) {
@@ -262,7 +196,7 @@ mod tests {
         sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
         let mut by_id: BTreeMap<String, Vec<BTreeSet<String>>> = BTreeMap::new();
         for file in &files {
-            for (id, names) in calls(file) {
+            for (id, names) in piko_i18n::audit::calls(file, MACROS) {
                 by_id.entry(id).or_default().push(names);
             }
         }
@@ -283,17 +217,6 @@ mod tests {
         for id in messages.keys() {
             assert!(calls.contains_key(id), "{id} is in cli.ftl, and nothing uses it");
         }
-    }
-
-    #[test]
-    fn the_scan_reads_a_call_as_written() {
-        let found = calls(
-            r#"tr!("a", name = f("x, y = z"), count = list.len()) print_error!("b") tr!(id) include_str!("c")"#,
-        );
-        assert_eq!(found[0].0, "a");
-        assert_eq!(found[0].1, BTreeSet::from(["name".to_owned(), "count".to_owned()]));
-        assert_eq!(found[1], ("b".to_owned(), BTreeSet::new()));
-        assert_eq!(found.len(), 2);
     }
 
     #[test]

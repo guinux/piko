@@ -3,11 +3,25 @@
 
      One action per kind of change. Each asks for an administrator's password. The answer is
      kept a short time for the active session, so a user who confirms an install does not type
-     the password again for the next one. -->
+     the password again for the next one. Overwriting files is the exception: it is asked
+     again each time, because the files it writes belong to another package or to nobody.
+
+     Planning asks no password of the active session: the plan reads only what any user may
+     read, and the service asks for the action of the change when the plan is committed. -->
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>piko</vendor>
+
+  <action id="org.manjaro.Piko1.plan">
+    <description>Prepare a package transaction</description>
+    <message>Authentication is required to prepare a package transaction</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
 
   <action id="org.manjaro.Piko1.install">
     <description>Install packages</description>
@@ -46,6 +60,45 @@
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="org.manjaro.Piko1.overwrite">
+    <description>Overwrite files that belong to another package</description>
+    <message>Authentication is required to overwrite files that belong to another package</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.manjaro.Piko1.list-pending">
+    <description>List the .pacnew and .pacsave files</description>
+    <message>Authentication is required to list the .pacnew and .pacsave files</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.manjaro.Piko1.merge">
+    <description>Read and resolve the .pacnew and .pacsave files</description>
+    <message>Authentication is required to read and resolve the .pacnew and .pacsave files</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.manjaro.Piko1.list-keys">
+    <description>List the keys of the package signature keyring</description>
+    <message>Authentication is required to list the keys of the package signature keyring</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
     </defaults>
   </action>
 </policyconfig>

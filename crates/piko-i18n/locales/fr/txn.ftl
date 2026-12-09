@@ -150,3 +150,10 @@ txn-discarded-removed = {" "}; il a été retiré du cache, et la prochaine ex�
 txn-discarded-failed = {" "}; il n'a pas pu être retiré du cache{" "}: { $reason }
 
 txn-name-format = { $name } ({ $format })
+
+# Pourquoi un fichier .pacnew ou .pacsave en attente n'a pas été examiné.
+txn-merge-unreadable-entry = la liste des fichiers de sauvegarde de { $package } ne peut pas être lue{"\u00A0"}: { $reason }
+txn-merge-uncomparable = { $path } ne peut pas être comparé{"\u00A0"}: { $reason }
+txn-merge-outside-root = { $path } ne peut pas être résolu dans la racine{"\u00A0"}: { $reason }
+txn-merge-unlistable = { $path } ne peut pas être listé{"\u00A0"}: { $reason }
+txn-merge-unusable-number = { $path } ne porte pas de numéro de .pacsave utilisable

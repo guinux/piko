@@ -4,32 +4,40 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::sync::{Arc, mpsc};
 
-use piko_dbus::{Error, MAX_FILE_SIZE, MAX_FILES, MAX_TARGET_LEN, MAX_TARGETS, action, option};
+use piko_dbus::{
+    Error, KeyList, MAX_FILE_SIZE, MAX_FILES, MAX_TARGET_LEN, MAX_TARGETS, PendingContents,
+    PendingEntry, WireMessage, action, option,
+};
 use piko_net::Cancel;
 use piko_txn::ReasonPolicy;
 use piko_txn::session::RemovalRequest;
 use zbus::{OwnedObjectPath, OwnedVariant, interface, message::Header};
 
 use crate::authority::Authority;
+use crate::background;
 use crate::emitter::Emitter;
+use crate::keys;
+use crate::pending;
 use crate::service::Service;
 use crate::transaction::{SharedPhase, TransactionObject};
-use crate::worker::{InstallOptions, RefreshOptions, Request, UpgradeOptions, Worker};
+use crate::worker::{InstallOptions, PackageFile, RefreshOptions, Request, UpgradeOptions, Worker};
 
 /// The service's `org.manjaro.Piko1.Manager` object.
 pub(crate) struct Manager {
-    authority: Authority,
+    /// Shared with each transaction object, whose `Commit` asks it for the change.
+    authority: Arc<Authority>,
     service: Arc<Service>,
 }
 
 impl Manager {
     /// A manager that asks `authority` before each change.
-    pub(crate) const fn new(authority: Authority, service: Arc<Service>) -> Self {
-        Self { authority, service }
+    pub(crate) fn new(authority: Authority, service: Arc<Service>) -> Self {
+        Self { authority: Arc::new(authority), service }
     }
 
     /// Checks the arguments, that no transaction runs, then the caller's authorization for each
-    /// of `actions`, and returns the options.
+    /// of `actions`, and returns the options. The `overwrite` action, which a call with
+    /// patterns needs, is asked for at `Commit`, with the change ([`commit_actions`]).
     ///
     /// In that order: a request the service refuses anyway must not make a user type a
     /// password first. With `auth_admin_keep`, a second action asks nothing more of a user who
@@ -61,12 +69,13 @@ impl Manager {
     }
 
     /// Serves a transaction object for `request`, owned by the caller of `header`, and starts
-    /// its worker. The worker waits for `Start`.
+    /// its worker. The worker waits for `Start`. `Commit` asks polkit for `commit_actions`.
     async fn create(
         &self,
         header: &Header<'_>,
         connection: &zbus::Connection,
         request: Request,
+        commit_actions: Vec<&'static str>,
     ) -> Result<OwnedObjectPath, Error> {
         let owner = header.sender().map(|name| name.as_str().to_owned());
         let cancel = Cancel::new();
@@ -79,6 +88,8 @@ impl Manager {
             phase: phase.clone(),
             control,
             cancel: cancel.clone(),
+            authority: Arc::clone(&self.authority),
+            commit_actions,
         };
         let served = async {
             let emitter = Emitter::new(connection, &path, owner.as_deref())?;
@@ -121,11 +132,12 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
-        let actions = install_actions(&options);
+        let actions = plan_actions(&options);
         let flags =
             self.admit(&header, &actions, Some(&targets), &options, &option::INSTALL).await?;
-        let request = Request::Install { targets, files: Vec::new(), options: install(&flags) };
-        self.create(&header, connection, request).await
+        let commit = commit_actions(Some(action::INSTALL), &flags);
+        let request = Request::Install { targets, files: Vec::new(), options: install(flags) };
+        self.create(&header, connection, request, commit).await
     }
 
     /// Installs the package files `files` holds, with their dependencies from the
@@ -138,10 +150,13 @@ impl Manager {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
         let files = check_files(files)?;
+        // The service copies each file before the plan, as root, so the change is asked for
+        // first: a caller must not fill the disk of the service without authenticating.
         let actions = install_actions(&options);
         let flags = self.admit(&header, &actions, None, &options, &option::INSTALL).await?;
-        let request = Request::Install { targets: Vec::new(), files, options: install(&flags) };
-        self.create(&header, connection, request).await
+        let commit = commit_actions(None, &flags);
+        let request = Request::Install { targets: Vec::new(), files, options: install(flags) };
+        self.create(&header, connection, request, commit).await
     }
 
     /// Removes the installed packages `targets` names.
@@ -152,17 +167,17 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
-        let flags = self
-            .admit(&header, &[action::REMOVE], Some(&targets), &options, &option::REMOVE)
-            .await?;
+        let flags =
+            self.admit(&header, &[action::PLAN], Some(&targets), &options, &option::REMOVE).await?;
+        let commit = commit_actions(Some(action::REMOVE), &flags);
         let options = RemovalRequest {
             recursive: flags.has(option::RECURSIVE),
             cascade: flags.has(option::CASCADE),
             nodeps: flags.has(option::NODEPS),
             no_save: flags.has(option::NO_SAVE),
-            explain: false,
+            explain: true,
         };
-        self.create(&header, connection, Request::Remove { targets, options }).await
+        self.create(&header, connection, Request::Remove { targets, options }, commit).await
     }
 
     /// Upgrades every installed package the repositories have moved on from.
@@ -172,16 +187,85 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
-        let mut actions = vec![action::UPGRADE];
-        if asks(&options, option::REFRESH) {
-            actions.push(action::REFRESH);
-        }
+        let actions = plan_actions(&options);
         let flags = self.admit(&header, &actions, None, &options, &option::UPGRADE).await?;
+        let commit = commit_actions(Some(action::UPGRADE), &flags);
         let options = UpgradeOptions {
             refresh: flags.has(option::REFRESH),
             downgrade: flags.has(option::DOWNGRADE),
+            overwrite: flags.overwrite,
         };
-        self.create(&header, connection, Request::Upgrade { options }).await
+        self.create(&header, connection, Request::Upgrade { options }, commit).await
+    }
+
+    /// The `.pacnew` and `.pacsave` files the installed packages left, and the problems met
+    /// while looking for them.
+    async fn list_pending(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(Vec<PendingEntry>, Vec<WireMessage>), Error> {
+        self.authority.check(&header, action::LIST_PENDING).await?;
+        // After polkit, so a caller polkit refuses never makes another one busy.
+        let listing =
+            background::Listing::start(&self.service.listing_pending, "the pending files")?;
+        let pacman_conf = self.service.config.pacman_conf.clone();
+        background::off_the_bus(move || {
+            let list = pending::list(&pacman_conf);
+            drop(listing);
+            list
+        })
+        .await
+    }
+
+    /// The keys of the signature keyring, each with where its trust comes from.
+    async fn list_keys(&self, #[zbus(header)] header: Header<'_>) -> Result<KeyList, Error> {
+        self.authority.check(&header, action::LIST_KEYS).await?;
+        // After polkit, so a caller polkit refuses never makes another one busy.
+        let listing = background::Listing::start(&self.service.listing_keys, "the keys")?;
+        let pacman_conf = self.service.config.pacman_conf.clone();
+        background::off_the_bus(move || {
+            let list = keys::list_system(&pacman_conf);
+            drop(listing);
+            list
+        })
+        .await
+    }
+
+    /// The two files of a pending file `ListPending` gave, and the base of a three-way merge.
+    async fn read_pending(
+        &self,
+        pacfile: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<PendingContents, Error> {
+        check_path(&pacfile)?;
+        self.authority.check(&header, action::MERGE).await?;
+        let pacman_conf = self.service.config.pacman_conf.clone();
+        background::off_the_bus(move || pending::read(&pacfile, &pacman_conf)).await?
+    }
+
+    /// Resolves a pending file `ListPending` gave, and answers why it failed, or an empty
+    /// message.
+    async fn resolve_pending(
+        &self,
+        pacfile: String,
+        resolution: String,
+        merged: Vec<u8>,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<WireMessage, Error> {
+        check_path(&pacfile)?;
+        pending::check_resolution(&resolution, &merged)?;
+        self.service.check_free()?;
+        self.authority.check(&header, action::MERGE).await?;
+        // Asked again after polkit, which can take as long as the user takes: a transaction
+        // that started meanwhile writes the files the resolution would write.
+        let held = self.service.hold_for_resolution()?;
+        let pacman_conf = self.service.config.pacman_conf.clone();
+        background::off_the_bus(move || {
+            let resolved = pending::resolve(&pacfile, &resolution, &merged, &pacman_conf);
+            drop(held);
+            resolved
+        })
+        .await?
     }
 
     /// Downloads the repository databases again.
@@ -195,15 +279,38 @@ impl Manager {
             self.admit(&header, &[action::REFRESH], None, &options, &option::REFRESH_KEYS).await?;
         let options =
             RefreshOptions { force: flags.has(option::FORCE), files: flags.has(option::FILES) };
-        self.create(&header, connection, Request::Refresh { options }).await
+        // A refresh has no plan, and no `Commit`: the refresh action, asked for above, covers it.
+        self.create(&header, connection, Request::Refresh { options }, Vec::new()).await
     }
 }
 
-/// The polkit actions of an install: the refresh action too, when it refreshes first.
+/// The polkit actions a request asks for before its plan: the plan action, and the refresh
+/// action too when it refreshes first, because the refresh writes the databases as root.
+fn plan_actions(options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
+    with_refresh(action::PLAN, options)
+}
+
+/// The polkit actions of an install of package files, asked for before its plan: the install
+/// action, and the refresh action too when it refreshes first.
 fn install_actions(options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
-    let mut actions = vec![action::INSTALL];
+    with_refresh(action::INSTALL, options)
+}
+
+/// `first`, and the refresh action when `options` asks for a refresh.
+fn with_refresh(first: &'static str, options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
+    let mut actions = vec![first];
     if asks(options, option::REFRESH) {
         actions.push(action::REFRESH);
+    }
+    actions
+}
+
+/// The polkit actions `Commit` asks for: `change`, when planning did not ask for it, and the
+/// overwrite action when `flags` names patterns.
+fn commit_actions(change: Option<&'static str>, flags: &Flags) -> Vec<&'static str> {
+    let mut actions: Vec<&'static str> = change.into_iter().collect();
+    if !flags.overwrite.is_empty() {
+        actions.push(action::OVERWRITE);
     }
     actions
 }
@@ -215,7 +322,7 @@ fn asks(options: &HashMap<String, OwnedVariant>, key: &str) -> bool {
 }
 
 /// The install options `flags` set.
-fn install(flags: &Flags) -> InstallOptions {
+fn install(flags: Flags) -> InstallOptions {
     let reasons = if flags.has(option::AS_DEPS) {
         ReasonPolicy::AllDeps
     } else if flags.has(option::AS_EXPLICIT) {
@@ -227,15 +334,17 @@ fn install(flags: &Flags) -> InstallOptions {
         needed: flags.has(option::NEEDED),
         reasons,
         refresh: flags.has(option::REFRESH),
+        overwrite: flags.overwrite,
     }
 }
 
 /// The package files of an `InstallFiles` call, each checked to be a regular file within
-/// [`MAX_FILE_SIZE`].
+/// [`MAX_FILE_SIZE`], with the length it has now.
 ///
 /// Checked before polkit is asked, as the other arguments. A descriptor that is not a regular
-/// file could be a pipe a caller never closes, and the copy would never end.
-fn check_files(files: Vec<zbus::OwnedFd>) -> Result<Vec<File>, Error> {
+/// file could be a pipe a caller never closes, and the copy would never end. The copy reads the
+/// length checked here, so a file the caller makes longer later cannot pass the bound.
+fn check_files(files: Vec<zbus::OwnedFd>) -> Result<Vec<PackageFile>, Error> {
     if files.is_empty() {
         return Err(Error::InvalidArguments("no package file is passed".to_owned()));
     }
@@ -262,22 +371,26 @@ fn check_files(files: Vec<zbus::OwnedFd>) -> Result<Vec<File>, Error> {
                     "a package file is larger than {MAX_FILE_SIZE} bytes"
                 )));
             }
-            Ok(file)
+            Ok(PackageFile { file, length: metadata.len() })
         })
         .collect()
 }
 
-/// The options of one call that are set to true.
+/// The options of one call: the boolean keys set to true, and the `overwrite` patterns.
 #[derive(Debug)]
-pub(crate) struct Flags(Vec<&'static str>);
+pub(crate) struct Flags {
+    set: Vec<&'static str>,
+    overwrite: Vec<String>,
+}
 
 impl Flags {
     fn has(&self, key: &str) -> bool {
-        self.0.contains(&key)
+        self.set.contains(&key)
     }
 }
 
-/// Reads `options`: each key must be one of `known`, and each value a boolean.
+/// Reads `options`: each key must be one of `known`, and each value a boolean, apart from
+/// `overwrite`, a bounded list of patterns.
 ///
 /// An option the service ignored would let a caller believe it applied, so an unknown key is
 /// refused, not skipped.
@@ -292,8 +405,13 @@ fn read_options(
         return Err(Error::InvalidArguments(format!("unknown option: {}", unknown.join(", "))));
     }
     let mut set = Vec::new();
+    let mut overwrite = Vec::new();
     for key in known {
         let Some(value) = options.get(*key) else { continue };
+        if *key == option::OVERWRITE {
+            overwrite = patterns(value)?;
+            continue;
+        }
         let value = value
             .downcast_ref::<bool>()
             .map_err(|_| Error::InvalidArguments(format!("option {key} takes a boolean")))?;
@@ -301,8 +419,33 @@ fn read_options(
             set.push(*key);
         }
     }
-    Ok(Flags(set))
+    Ok(Flags { set, overwrite })
 }
+
+/// The `overwrite` patterns `value` holds, each checked as a target is.
+fn patterns(value: &OwnedVariant) -> Result<Vec<String>, Error> {
+    let refused =
+        || Error::InvalidArguments(format!("option {} takes a list of strings", option::OVERWRITE));
+    let owned = value.try_clone().map_err(|_| refused())?;
+    let patterns = Vec::<String>::try_from(owned).map_err(|_| refused())?;
+    if !patterns.is_empty() {
+        check_targets(&patterns)?;
+    }
+    Ok(patterns)
+}
+
+/// Checks the path of a pending file: one bounded, non-empty string.
+fn check_path(path: &str) -> Result<(), Error> {
+    if path.is_empty() || path.len() > MAX_PATH_LEN {
+        return Err(Error::InvalidArguments(format!(
+            "a pending file path holds 1 to {MAX_PATH_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// The longest path of a pending file a caller may name: Linux's `PATH_MAX`.
+const MAX_PATH_LEN: usize = 4096;
 
 /// Refuses a target list that is empty, too long, or holds a target that is empty or too long.
 fn check_targets(targets: &[String]) -> Result<(), Error> {
@@ -333,7 +476,7 @@ mod tests {
     use zbus::Variant;
 
     use super::*;
-    use crate::tests::{connect, unused_service};
+    use crate::tests::{connect, connect_with, unused_service};
 
     /// Calls `Install` with `targets` and `options`, and returns what it answers.
     fn install(
@@ -357,7 +500,7 @@ mod tests {
     #[test]
     fn a_caller_polkit_refuses_is_not_authorized() {
         let error = install(false, &["foo"], HashMap::new()).unwrap_err();
-        assert_eq!(error, Error::NotAuthorized(action::INSTALL.to_owned()));
+        assert_eq!(error, Error::NotAuthorized(action::PLAN.to_owned()));
     }
 
     /// The arguments are checked first, so a refused request never reaches polkit, and never
@@ -408,9 +551,87 @@ mod tests {
         ]));
         assert!(matches!(error, Error::InvalidArguments(_)), "{error:?}");
 
-        // Every key of the method, with a boolean, reaches polkit, which refuses here.
-        let options = option::INSTALL.iter().map(|key| (*key, Variant::from(false))).collect();
-        assert_eq!(refused(options), Error::NotAuthorized(action::INSTALL.to_owned()));
+        // Every boolean key of the method reaches polkit, which refuses here.
+        let options = option::INSTALL
+            .iter()
+            .filter(|key| **key != option::OVERWRITE)
+            .map(|key| (*key, Variant::from(false)))
+            .collect();
+        assert_eq!(refused(options), Error::NotAuthorized(action::PLAN.to_owned()));
+    }
+
+    /// `overwrite` takes a list of patterns, checked as targets are, and a list that is not
+    /// empty asks for the overwrite action too, at `Commit`, with the change.
+    #[test]
+    fn overwrite_takes_patterns_and_asks_for_its_own_action() {
+        let (_server, client) = connect_with(Authority::Only(vec![action::PLAN]), unused_service());
+        let install = |patterns: Variant<'static>| {
+            zbus::block_on(async {
+                let proxy = ManagerProxy::new(&client).await.unwrap();
+                let options = HashMap::from([(option::OVERWRITE, patterns)]);
+                proxy.install(&["foo"], options).await.map_err(Error::from)
+            })
+        };
+
+        let error = install(Variant::from(true)).unwrap_err();
+        assert_eq!(
+            error,
+            Error::InvalidArguments("option overwrite takes a list of strings".to_owned())
+        );
+        let error = install(Variant::from(vec![String::new()])).unwrap_err();
+        assert!(matches!(error, Error::InvalidArguments(_)), "{error:?}");
+        // The plan needs no more than the plan action.
+        assert!(install(Variant::from(vec!["usr/lib/*".to_owned()])).is_ok());
+
+        let flags = |patterns: Vec<String>| {
+            let options = HashMap::from([(
+                option::OVERWRITE.to_owned(),
+                OwnedVariant::try_from(Variant::from(patterns)).unwrap(),
+            )]);
+            read_options(&options, &option::INSTALL).unwrap()
+        };
+        let patterns = flags(vec!["usr/lib/*".to_owned()]);
+        assert_eq!(
+            commit_actions(Some(action::INSTALL), &patterns),
+            [action::INSTALL, action::OVERWRITE]
+        );
+        assert_eq!(commit_actions(Some(action::INSTALL), &flags(Vec::new())), [action::INSTALL]);
+        // The install of package files asked for the change already.
+        assert_eq!(commit_actions(None, &patterns), [action::OVERWRITE]);
+    }
+
+    /// The list asks for the list action, and the other pending-file methods for the merge
+    /// action, after their arguments are checked.
+    #[test]
+    fn the_pending_file_methods_ask_for_their_actions() {
+        let (_server, client) = connect(false, unused_service());
+        zbus::block_on(async {
+            let proxy = ManagerProxy::new(&client).await.unwrap();
+            let refused = Error::NotAuthorized(action::MERGE.to_owned());
+            assert_eq!(
+                Error::from(proxy.list_pending().await.unwrap_err()),
+                Error::NotAuthorized(action::LIST_PENDING.to_owned()),
+                "the list asks for its own action"
+            );
+            assert_eq!(
+                Error::from(proxy.read_pending("/etc/a.pacnew").await.unwrap_err()),
+                refused
+            );
+            let error = proxy.resolve_pending("/etc/a.pacnew", "remove", &[]).await.unwrap_err();
+            assert_eq!(Error::from(error), refused);
+
+            let error = proxy.read_pending("").await.unwrap_err();
+            assert!(matches!(Error::from(error), Error::InvalidArguments(_)));
+            let error = proxy.resolve_pending("/etc/a.pacnew", "keep", &[]).await.unwrap_err();
+            assert_eq!(
+                Error::from(error),
+                Error::InvalidArguments("unknown resolution: keep".to_owned())
+            );
+            let error = proxy.resolve_pending("/etc/a.pacnew", "remove", b"x").await.unwrap_err();
+            assert!(matches!(Error::from(error), Error::InvalidArguments(_)));
+        });
+        let large = vec![0_u8; usize::try_from(piko_dbus::MAX_PENDING_BYTES).unwrap() + 1];
+        assert!(pending::check_resolution(piko_dbus::resolution::MERGE, &large).is_err());
     }
 
     /// A descriptor that is not a regular file is refused: a pipe a caller never closes would

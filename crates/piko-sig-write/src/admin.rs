@@ -5,7 +5,7 @@ use std::{
     io::{Read as _, Write as _},
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use rustix::fs::OFlags;
@@ -103,6 +103,18 @@ impl OwnerTrust {
 }
 
 impl OwnerTrust {
+    /// The order of the levels, from no judgement to absolute trust.
+    pub(crate) const fn rank(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Undefined => 1,
+            Self::Never => 2,
+            Self::Marginal => 3,
+            Self::Full => 4,
+            Self::Ultimate => 5,
+        }
+    }
+
     /// The level GPGME reports for a key. It is not a `From` impl, so no `gpgme` type is part
     /// of this crate's interface.
     pub(crate) fn from_gpgme(validity: gpgme::Validity) -> Self {
@@ -133,6 +145,20 @@ pub struct KeyInfo {
     pub is_revoked: bool,
     /// Whether the key has expired.
     pub is_expired: bool,
+    /// How valid GnuPG holds the key, on the scale of ownertrust: the best level of its user
+    /// IDs. A signature verifies under `TrustedOnly` only from a key of [`OwnerTrust::Full`]
+    /// validity or more.
+    pub validity: OwnerTrust,
+    /// The algorithm of the primary key, as GnuPG names it: `rsa4096`, `ed25519`.
+    pub algorithm: String,
+    /// When the primary key was created, if GnuPG knows.
+    pub created: Option<SystemTime>,
+    /// When the primary key expires, or `None` when it never does.
+    pub expires: Option<SystemTime>,
+    /// Whether a key of this keyring with [`OwnerTrust::Ultimate`] ownertrust, the local master
+    /// key, certified the primary user ID with a local signature, as [`KeyringAdmin::lsign`]
+    /// does.
+    pub locally_signed: bool,
 }
 
 /// A summary of one [`KeyringAdmin::import`] or [`KeyringAdmin::populate`] call.
@@ -606,10 +632,41 @@ impl KeyringAdmin {
     /// [`Error::Gpgme`] if GnuPG cannot be run.
     pub fn find_keys(&self, patterns: &[String]) -> Result<Vec<KeyInfo>> {
         let mut context = self.context()?;
+        // The certifications tell a key the master key signed from one it did not.
+        context
+            .set_key_list_mode(gpgme::KeyListMode::LOCAL | gpgme::KeyListMode::SIGS)
+            .map_err(|source| Error::gpgme(&self.home, Operation::SetKeyListMode, source))?;
         let keys = context
             .find_keys(patterns.iter().map(String::as_str))
             .map_err(|source| Error::gpgme(&self.home, Operation::ListKeys, source))?;
-        keys.map(|key| self.describe(&self.readable(key)?)).collect()
+        let keys = keys.map(|key| self.readable(key)).collect::<Result<Vec<_>>>()?;
+        let masters = self.master_key_ids(&mut context, &keys)?;
+        keys.iter().map(|key| self.describe_among(key, &masters)).collect()
+    }
+
+    /// The long key IDs of the keys with ultimate ownertrust: the keys whose local signature
+    /// makes another key valid. `keys` already holds them when it lists every key; otherwise
+    /// they are listed again.
+    fn master_key_ids(
+        &self,
+        context: &mut gpgme::Context,
+        keys: &[gpgme::Key],
+    ) -> Result<Vec<String>> {
+        let ultimate = |key: &gpgme::Key| {
+            (OwnerTrust::from_gpgme(key.owner_trust()) == OwnerTrust::Ultimate)
+                .then(|| key.id().ok().map(str::to_owned))
+                .flatten()
+        };
+        let mut ids: Vec<String> = keys.iter().filter_map(ultimate).collect();
+        if ids.is_empty() {
+            let all = context
+                .keys()
+                .map_err(|source| Error::gpgme(&self.home, Operation::ListKeys, source))?;
+            for key in all {
+                ids.extend(ultimate(&self.readable(key)?));
+            }
+        }
+        Ok(ids)
     }
 
     /// Resolves one key by `keyid`, then describes it.
@@ -626,8 +683,12 @@ impl KeyringAdmin {
     /// [`Error::KeyNotFound`] if `keyid` matches no key, or matches more than one.
     pub fn describe_key(&self, keyid: &str) -> Result<KeyInfo> {
         let mut context = self.context()?;
+        context
+            .set_key_list_mode(gpgme::KeyListMode::LOCAL | gpgme::KeyListMode::SIGS)
+            .map_err(|source| Error::gpgme(&self.home, Operation::SetKeyListMode, source))?;
         let key = self.get_key(&mut context, keyid)?;
-        self.describe(&key)
+        let masters = self.master_key_ids(&mut context, std::slice::from_ref(&key))?;
+        self.describe_among(&key, &masters)
     }
 
     /// Unwraps one entry of a GPGME key listing.
@@ -644,10 +705,29 @@ impl KeyringAdmin {
         entry.map_err(|source| Error::gpgme(&self.home, Operation::ReadKey, source))
     }
 
-    fn describe(&self, key: &gpgme::Key) -> Result<KeyInfo> {
+    /// Describes `key`, listed with its certifications. `masters` are the long key IDs of
+    /// [`Self::master_key_ids`].
+    fn describe_among(&self, key: &gpgme::Key, masters: &[String]) -> Result<KeyInfo> {
         let fingerprint = key
             .fingerprint()
             .map_err(|_| Error::gpgme(&self.home, Operation::ReadFingerprint, "not valid UTF-8"))?;
+        let primary = key.primary_key();
+        let validity = key
+            .user_ids()
+            .map(|uid| OwnerTrust::from_gpgme(uid.validity()))
+            .max_by_key(|level| level.rank())
+            .unwrap_or(OwnerTrust::Unknown);
+        // A local signature is not exportable. `UserId::signatures` lists every certification,
+        // so one the master key made with `lsign` is told apart by that flag and its signer.
+        let locally_signed = key.user_ids().next().is_some_and(|uid| {
+            uid.signatures().any(|signature| {
+                !signature.is_exportable()
+                    && !signature.is_revocation()
+                    && !signature.is_invalid()
+                    && !signature.is_expired()
+                    && signature.signer_key_id().is_ok_and(|id| masters.iter().any(|m| m == id))
+            })
+        });
         Ok(KeyInfo {
             fingerprint: fingerprint.to_owned(),
             user_ids: key.user_ids().filter_map(|uid| uid.id().ok().map(str::to_owned)).collect(),
@@ -655,6 +735,14 @@ impl KeyringAdmin {
             is_disabled: key.is_disabled(),
             is_revoked: key.is_revoked(),
             is_expired: key.is_expired(),
+            validity,
+            algorithm: primary
+                .as_ref()
+                .and_then(|primary| primary.algorithm_name().ok())
+                .unwrap_or_default(),
+            created: primary.as_ref().and_then(gpgme::Subkey::creation_time),
+            expires: primary.as_ref().and_then(gpgme::Subkey::expiration_time),
+            locally_signed,
         })
     }
 

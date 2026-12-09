@@ -1,0 +1,655 @@
+# The screens of the main window, in the order of the sidebar.
+gui-screen-updates = Updates
+gui-screen-search = Search
+gui-screen-installed = Installed
+gui-screen-groups = Groups
+gui-screen-transaction = Transaction
+gui-screen-repositories = Repositories
+gui-screen-history = History
+gui-screen-merge = .pacnew files
+gui-screen-keys = Keys
+
+# The heading of the sidebar section that holds the system screens.
+gui-section-system = System
+
+# The text of a screen that shows no content in this version.
+
+# The states every screen goes through.
+gui-loading = Reading the system…
+gui-system-unreadable = The system cannot be read
+
+# A package row.
+gui-badge-installed = Installed
+
+# The selection: the packages the user marks, which one transaction installs or removes.
+gui-selection-mark-install = Select { $name } to install it
+gui-selection-mark-remove = Select { $name } to remove it
+gui-selection-install-count = { $count ->
+    [one] One package to install
+   *[other] { $count } packages to install
+}
+gui-selection-remove-count = { $count ->
+    [one] One package to remove
+   *[other] { $count } packages to remove
+}
+gui-selection-install = Install…
+gui-selection-remove = Remove…
+gui-selection-clear = Clear
+gui-selection-unmark = Remove { $name } from the selection
+gui-selection-holds-installs = The selection holds packages to install. Apply it or clear it first.
+gui-selection-holds-removals = The selection holds packages to remove. Apply it or clear it first.
+gui-selection-replace = Replace the selection
+gui-selection-full = The selection holds { $count } packages. One transaction cannot hold more.
+
+# The button that refreshes the repositories.
+gui-refresh = Refresh the repositories
+
+# The updates screen.
+gui-updates-count = { $count ->
+    [one] One update is available
+   *[other] { $count } updates are available
+}
+gui-updates-summary-grow = { $download } to download · { $change } more on the disk
+gui-updates-summary-shrink = { $download } to download · { $change } freed on the disk
+gui-updates-all = Update all
+gui-updates-group = { $count ->
+    [one] { $count } package
+   *[other] { $count } packages
+} · { $size }
+gui-updates-more = { $count ->
+    [one] Show one more update
+   *[other] Show { $count } more updates
+}
+gui-updates-none = The system is up to date
+gui-updates-held = { $count ->
+    [one] One update ignored: { $updates }
+   *[other] { $count } updates ignored: { $updates }
+}
+gui-updates-held-details = Details
+gui-held-title = { $count ->
+    [one] Update ignored
+   *[other] Updates ignored
+}
+gui-held-package = { $name } { $from } → { $to }: IgnorePkg = { $pattern }
+gui-held-group = { $name } { $from } → { $to }: IgnoreGroup = { $pattern }
+gui-held-group-via = { $name } { $from } → { $to }: IgnoreGroup = { $pattern }, through its group { $group }
+gui-held-other = { $name } { $from } → { $to }: { $reason }
+gui-held-close = Close
+gui-updates-failed = The updates cannot be found
+
+# The installed screen.
+gui-installed-filter = Filter the installed packages
+gui-installed-all = All
+gui-installed-explicit = Explicit
+gui-installed-none = No package is installed
+
+# The search screen.
+gui-search-placeholder = Search the packages
+gui-search-start = Search for packages
+gui-search-none = No package matches
+
+# The repositories screen.
+gui-repositories-title = Repositories
+gui-repositories-summary = { $packages ->
+    [one] { $packages } package
+   *[other] { $packages } packages
+} · { $servers ->
+    [one] { $servers } server
+   *[other] { $servers } servers
+}
+gui-repositories-none = No repository is configured
+gui-repositories-back = Back to the repositories
+gui-repositories-filter = Filter the packages of this repository
+gui-repositories-packages = { $count ->
+    [one] { $count } package
+   *[other] { $count } packages
+}
+gui-repositories-empty = This repository has no package
+
+# The groups screen.
+gui-groups-title = Package groups
+gui-groups-filter = Filter the groups
+gui-groups-no-match = No group matches
+gui-groups-summary = { $packages ->
+    [one] { $packages } package
+   *[other] { $packages } packages
+}, { $installed } installed · { $repositories }
+gui-groups-none = No group
+gui-groups-none-detail = No package of the repositories belongs to a group.
+gui-groups-back = Back to the groups
+gui-groups-members-filter = Filter the packages of this group
+gui-groups-members = { $count ->
+    [one] { $count } package
+   *[other] { $count } packages
+}, { $installed } installed
+gui-groups-members-held = { $count ->
+    [one] { $count } package
+   *[other] { $count } packages
+}, { $installed } installed, { $held } ignored
+gui-groups-install = Install the group
+gui-groups-install-detail = { $count ->
+    [one] Select its package that is not installed
+   *[other] Select its { $count } packages that are not installed
+}
+gui-groups-install-none = Each package of the group is installed, or ignored
+gui-groups-remove = Remove the group
+gui-groups-remove-detail = { $count ->
+    [one] Select its installed package
+   *[other] Select its { $count } installed packages
+}
+gui-groups-remove-none = No package of the group is installed
+
+# Why an install that names a package would install nothing.
+gui-held-back-package = Ignored by IgnorePkg = { $pattern }
+gui-held-back-group = Ignored by IgnoreGroup = { $pattern }
+gui-held-back-group-via = Ignored by IgnoreGroup = { $pattern }, through its group { $group }
+gui-held-back-other = Ignored by { $reason }
+gui-held-back-usage = No repository allows installing it (Usage)
+gui-held-back-missing = No repository provides it
+
+# The history screen.
+gui-history-filter-all = All
+gui-history-filter-install = Installs
+gui-history-filter-update = Updates
+gui-history-filter-removal = Removals
+gui-history-filter-incident = Incidents
+gui-history-none = No transaction is recorded
+gui-history-none-kept = No transaction matches these filters
+gui-history-search = Filter by package name
+gui-history-failed = The history cannot be read
+gui-history-today = Today
+gui-history-yesterday = Yesterday
+gui-history-unknown-day = Unknown date
+gui-history-when = { $date } at { $time } · { $tool }
+gui-history-when-unknown = Unknown date · { $tool }
+gui-history-title-install = { $others ->
+    [0] Install { $name }
+    [one] Install { $name } and 1 other package
+   *[other] Install { $name } and { $others } other packages
+}
+gui-history-title-update = { $count ->
+    [one] Update of 1 package
+   *[other] Update of { $count } packages
+}
+gui-history-title-removal = { $others ->
+    [0] Remove { $name }
+    [one] Remove { $name } and 1 other package
+   *[other] Remove { $name } and { $others } other packages
+}
+gui-history-title-other = No package changed
+gui-history-installed = { $count } installed
+gui-history-upgraded = { $count } upgraded
+gui-history-removed = { $count } removed
+gui-history-no-change = No change
+gui-history-failed-badge = Failed
+gui-history-failed-title = The transaction failed
+gui-history-cancelled = Cancelled
+gui-history-cancelled-title = Cancelled on request
+gui-history-cancelled-detail = The transaction stopped between two steps. The changes below ran before it stopped.
+gui-history-interrupted = Interrupted
+gui-history-interrupted-title = Interrupted before its end
+gui-history-interrupted-detail = The process stopped before the end of the transaction. The changes below ran before it stopped.
+gui-history-changes = Changes
+gui-history-command = Command
+gui-history-hooks = Hooks
+gui-history-left = Files left
+gui-change-installed = installed
+gui-change-reinstalled = reinstalled
+gui-change-upgraded = upgraded
+gui-change-downgraded = downgraded
+gui-change-removed = removed
+
+# The details of a package.
+gui-details-update = Update
+gui-details-in-repository = { $version } in { $repository }
+gui-details-reason = Install reason
+gui-reason-explicit = Installed explicitly
+gui-reason-dependency = Installed as a dependency
+gui-details-licenses = Licenses
+gui-details-groups = Groups
+gui-details-show-group = Show the group { $group }
+gui-details-depends = Depends on
+gui-details-optional = Optional dependencies
+gui-details-required-by = Required by
+gui-details-provides = Provides
+gui-details-download-size = Download size
+gui-details-installed-size = Installed size
+gui-details-packager = Packager
+gui-details-build-date = Build date
+gui-details-install-date = Install date
+gui-details-unreadable = The description of this package cannot be read
+
+# The search filters.
+gui-search-filters = Show the filters
+gui-search-all-repositories = All repositories
+gui-search-installed-only = Installed only
+gui-search-count = { $count ->
+    [one] { $count } result
+   *[other] { $count } results
+}
+
+# The details of a package: header, tabs and sections.
+gui-details-none = Select a package
+gui-details-gone = This package is no longer in its database
+gui-details-website = Website
+gui-details-install = Install
+gui-details-remove = Remove
+gui-details-selected = Selected
+gui-details-meta-available = { $version } · { $repository } · { $architecture } · not installed
+gui-details-meta-other = { $version } · { $repository } · { $architecture } · { $installed } installed
+gui-details-meta-installed = { $version } · { $repository } · { $architecture } · installed
+gui-details-meta-local = { $version } · { $architecture } · installed, in no repository
+gui-details-overview = Overview
+gui-details-dependencies = Dependencies
+gui-details-files = Files
+gui-details-files-none = This package installs no file
+gui-details-files-unreadable = The files cannot be read
+gui-details-satisfied = Installed
+gui-details-conflicts = Conflicts
+gui-details-conflicts-none = none
+
+# The kinds of installed packages: the filter, with and without its count, and the badges.
+gui-installed-orphan = Orphans
+gui-installed-foreign = Foreign
+gui-installed-all-count = All { $count }
+gui-installed-explicit-count = Explicit { $count }
+gui-installed-orphan-count = Orphans { $count }
+gui-installed-foreign-count = Foreign { $count }
+gui-installed-orphans-unknown = The orphans cannot be found: { $reason }
+gui-badge-explicit = Explicit
+gui-badge-dependency = Dependency
+gui-badge-orphan = Orphan
+gui-badge-foreign = Foreign
+
+# The menu of the sidebar.
+gui-menu = Main menu
+gui-menu-install-files = Install package files…
+gui-files-title = Install package files
+gui-files-accept = Install
+gui-files-filter = Package files
+
+# The transaction screen.
+gui-transaction-idle = No transaction
+gui-transaction-idle-detail = Install, remove or update a package to start a transaction.
+gui-transaction-authorizing = The service asks for your authorization.
+gui-transaction-planning = The service plans the transaction.
+gui-transaction-cancel = Cancel
+gui-transaction-cancelling = Cancelling the transaction…
+gui-commit-not-authorized = The authorization was refused. Nothing changed.
+gui-transaction-unreadable = The service sent a message that this version cannot read.
+gui-call-failed = The service did not accept the request: { $reason }
+
+# The title of a request.
+gui-request-install-one = Install { $name }
+gui-request-install = { $count ->
+    [one] Install { $count } package
+   *[other] Install { $count } packages
+}
+gui-request-install-files = { $count ->
+    [one] Install { $count } package file
+   *[other] Install { $count } package files
+}
+gui-request-remove-one = Remove { $name }
+gui-request-remove = { $count ->
+    [one] Remove { $count } package
+   *[other] Remove { $count } packages
+}
+gui-request-upgrade = Update the system
+
+# The plan to review.
+gui-plan-summary = { $install ->
+    [0] Nothing to install
+    [one] { $install } package to install
+   *[other] { $install } packages to install
+}, { $upgrade ->
+    [0] nothing to update
+    [one] { $upgrade } package to update
+   *[other] { $upgrade } packages to update
+}, { $reinstall ->
+    [0] {""}
+    [one] { $reinstall } package to reinstall, {""}
+   *[other] { $reinstall } packages to reinstall, {""}
+}{ $remove ->
+    [0] nothing to remove.
+    [one] { $remove } package to remove.
+   *[other] { $remove } packages to remove.
+}
+gui-plan-tile-install = To install
+gui-plan-tile-upgrade = To update
+gui-plan-tile-reinstall = To reinstall
+gui-plan-tile-remove = To remove
+gui-plan-tile-download = To download
+gui-plan-tile-disk = On the disk
+gui-plan-disk-grows = +{ $size }
+gui-plan-disk-shrinks = −{ $size }
+gui-plan-disk-same = No change
+gui-plan-upgrade-review = This update changes more than the listed updates. Check it before you apply it.
+gui-plan-warnings = Warnings
+gui-plan-held-title = { $count ->
+    [one] The plan removes { $count } package that HoldPkg protects
+   *[other] The plan removes { $count } packages that HoldPkg protects
+}
+gui-plan-install = To install
+gui-plan-upgrade = To update
+gui-plan-reinstall = To reinstall
+gui-plan-remove = To remove
+gui-plan-group = { $count ->
+    [one] { $count } package
+   *[other] { $count } packages
+} · { $size }
+gui-plan-count = { $count ->
+    [one] { $count } package
+   *[other] { $count } packages
+}
+gui-plan-reason-required = required by { $package }
+gui-plan-reason-replaces = replaces { $package }
+gui-plan-reason-replaced = replaced by { $package }
+gui-plan-reason-conflicts = conflicts with { $package }
+gui-plan-more = { $count ->
+    [one] Show one more package
+   *[other] Show { $count } more packages
+}
+gui-plan-recursive = Also remove the dependencies nothing else needs
+gui-plan-reason-cascaded = needs { $package }, which is removed
+gui-plan-reason-unneeded = no longer needed
+gui-plan-reason-blocking = in the way of the request
+gui-plan-install-apply = Apply
+gui-plan-upgrade-apply = Update
+gui-plan-remove-apply = Remove
+gui-held-confirm-title = { $count ->
+    [one] Remove a protected package?
+   *[other] Remove { $count } protected packages?
+}
+gui-held-confirm-body = HoldPkg protects these packages: { $names }. The system can stop working without them.
+gui-held-confirm-apply = Remove them
+
+# The progress of a transaction.
+gui-progress-starting = Starting the transaction
+gui-progress-downloading = Downloading the packages
+gui-progress-verifying = Checking the signatures and the integrity
+gui-progress-conflicts = Checking the file conflicts
+gui-progress-disk-space = Checking the disk space
+gui-progress-hooks = Running the hooks
+gui-progress-installing = Installing { $name }
+gui-progress-upgrading = Updating { $name }
+gui-progress-reinstalling = Reinstalling { $name }
+gui-progress-removing = Removing { $name }
+gui-progress-download-detail = { $done } of { $total } · { $percent } %
+gui-progress-step-detail = { $done } of { $total } · { $percent } %
+gui-progress-steps = Steps
+gui-progress-log = Log
+gui-progress-no-cancel = The transaction writes to the disk: it cannot be cancelled now.
+gui-log-hook = ({ $index }/{ $total }) { $hook }
+gui-log-scriptlet = { $package }: { $kind }
+gui-log-scriptlet-failed = { $package }: { $kind } failed
+
+# The steps of a transaction.
+gui-stage-resolve = Dependency resolution
+gui-stage-resolve-detail = { $count ->
+    [one] { $count } step planned
+   *[other] { $count } steps planned
+}
+gui-stage-download = Download
+gui-stage-verify = Signatures and integrity
+gui-stage-conflicts = File conflicts
+gui-stage-disk-space = Disk space
+gui-stage-commit = Installation
+gui-stage-hooks = Hooks
+gui-stage-pending = Waiting
+gui-stage-running = In progress
+gui-stage-passed = No problem
+gui-stage-skipped = Not necessary
+gui-stage-nothing-to-download = Nothing to download
+gui-stage-download-detail = { $count ->
+    [one] { $count } file
+   *[other] { $count } files
+} · { $size }
+gui-stage-count = { $done } of { $total }
+gui-stage-commit-detail = { $name } · { $done } of { $total }
+gui-stage-hooks-detail = { $count ->
+    [one] { $count } hook
+   *[other] { $count } hooks
+}
+
+# A refresh of the repositories.
+gui-refresh-title = Refreshing the repositories
+gui-refresh-detail = piko downloads the database of each repository and checks its signature.
+gui-refresh-note = A database that cannot be downloaded or checked is kept as it was.
+gui-refresh-waiting = Waiting
+gui-refresh-downloading = Downloading
+gui-refresh-downloading-size = Downloading · { $size }
+gui-refresh-checking = Checking
+gui-refresh-updated = Updated
+gui-refresh-up-to-date = Up to date
+gui-refresh-kept = Kept as it was
+gui-refresh-failed = Failed
+
+# The end of a transaction.
+gui-end-installed-one = { $name } is installed
+gui-end-installed = { $count ->
+    [one] { $count } package is installed
+   *[other] { $count } packages are installed
+}
+gui-end-removed-one = { $name } is removed
+gui-end-removed = { $count ->
+    [one] { $count } package is removed
+   *[other] { $count } packages are removed
+}
+gui-end-upgraded = The system is up to date
+gui-end-refreshed = The repositories are refreshed
+gui-end-refreshed-detail = { $count ->
+    [one] { $count } repository was checked.
+   *[other] { $count } repositories were checked.
+}
+gui-end-summary = { $install ->
+    [one] { $install } package installed
+   *[other] { $install } packages installed
+}, { $upgrade ->
+    [one] { $upgrade } updated
+   *[other] { $upgrade } updated
+}, { $reinstall ->
+    [0] {""}
+   *[other] { $reinstall } reinstalled, {""}
+}{ $remove ->
+    [one] { $remove } removed
+   *[other] { $remove } removed
+}, { $hooks ->
+    [one] { $hooks } hook run.
+   *[other] { $hooks } hooks run.
+}
+gui-end-nothing = Nothing to do
+gui-end-nothing-detail = The system already has what you asked for.
+gui-end-refused = The transaction is refused
+gui-end-refused-detail = Nothing changed on the system.
+gui-end-unchanged = The transaction stopped
+gui-end-unchanged-detail = Nothing changed on the system.
+gui-end-cancelled = The transaction is cancelled
+gui-end-cancelled-detail = Nothing changed on the system.
+gui-end-part-way = The transaction stopped part way
+gui-end-part-way-detail = Some packages changed, and others did not. Read the messages below before you continue.
+gui-end-incomplete = The transaction is incomplete
+gui-end-incomplete-detail = The packages changed, but a later step failed. Read the messages below.
+gui-end-other = The transaction ended: { $outcome }
+gui-end-duration = Duration
+gui-end-downloaded = Downloaded
+gui-end-disk = Disk space
+gui-end-databases = Repositories
+gui-end-errors = Errors
+gui-end-facts = Details
+gui-end-remedies = What to do
+gui-end-warnings = Warnings
+gui-end-scriptlets = Scriptlets that failed
+gui-end-optional = Optional dependencies of { $name }
+gui-end-done = Done
+gui-end-history = See the history
+gui-end-close = Close
+gui-end-copy = Copy the report
+gui-duration-seconds = { $seconds } s
+gui-duration-minutes = { $minutes } min { $seconds } s
+
+# The service could not be asked.
+gui-failed-not-authorized = The authorization was refused
+gui-failed-nothing-changed = Nothing changed on the system.
+gui-failed-unavailable = The piko service is not available
+gui-failed-file = The package file { $path } cannot be opened
+gui-failed-other = The service cannot run the transaction
+gui-failed-retry = Try again
+
+# The dialogs of a transaction.
+gui-question-provider = Choose a provider
+gui-question-provider-body = More than one package provides { $relation }. Choose the package to install.
+gui-question-group = Install the group { $group }
+gui-question-group-body = Choose the packages of the group to install.
+gui-question-other = The service asks a question: { $kind }
+gui-question-cancel = Cancel
+gui-question-choose = Choose
+gui-locked-title = Another transaction is in progress
+gui-locked-busy = The piko service runs another transaction. Wait until it ends, then try again.
+gui-locked-file = Another program holds the lock of the package database ({ $path }). Wait until it ends, then try again.
+gui-locked-cancel = Cancel
+
+# The keys screen.
+gui-keys-unavailable = The keys cannot be listed
+gui-keys-unreadable = The keyring { $path } cannot be read
+gui-keys-none = The keyring holds no key
+gui-keys-none-detail = Run piko key init, then piko key populate, as root.
+gui-keys-ready = Keyring ready
+gui-keys-ready-detail = The local key is present. { $vendors ->
+    [one] One master key is trusted
+   *[other] { $vendors } master keys are trusted
+}, and { $valid ->
+    [one] one other key is valid.
+   *[other] { $valid } other keys are valid.
+}
+gui-keys-not-ready = The keyring has no local key
+gui-keys-not-ready-detail = No key can be trusted without it. Run piko key init, then piko key populate, as root.
+gui-keys-count = { $count ->
+    [one] One key
+   *[other] { $count } keys
+}
+gui-keys-more = { $count ->
+    [one] Show one more key
+   *[other] Show { $count } more keys
+}
+gui-keys-group-added = Keys you added
+gui-keys-group-added-detail = Signed by the local key, and named by no distribution keyring.
+gui-keys-group-vendor = Master keys of { $keyring }
+gui-keys-group-vendor-detail = Named by { $keyring }-trusted, and signed by the local key.
+gui-keys-group-local = The keyring's own key
+gui-keys-group-local-detail = Created when the keyring was initialized. It signs the keys the keyring trusts.
+gui-keys-group-other = Packager keys and other keys
+gui-keys-group-other-detail = A packager key is valid when the master keys certify it.
+gui-keys-origin-local = the keyring's own key
+gui-keys-origin-vendor = master key of { $keyring }
+gui-keys-origin-added = added and signed locally
+gui-keys-origin-other = valid through the certifications of other keys
+gui-keys-revoked = Revoked
+gui-keys-expired = Expired
+gui-keys-disabled = Disabled
+gui-keys-signed-locally = Signed locally
+gui-keys-full-trust = Full trust
+gui-keys-valid = Valid
+gui-keys-not-valid = Not valid
+gui-keys-trust-ultimate = Ultimate
+gui-keys-trust-full = Full
+gui-keys-trust-marginal = Marginal
+gui-keys-trust-never = Never
+gui-keys-trust-undefined = Undefined
+gui-keys-trust-unknown = Unknown
+gui-keys-fingerprint = Fingerprint
+gui-keys-validity = Validity
+gui-keys-owner-trust = Owner trust
+gui-keys-algorithm = Algorithm
+gui-keys-created = Created
+gui-keys-expires = Expires
+gui-keys-never = Never
+gui-keys-state = State
+gui-keys-identity = Other identity
+
+# The .pacnew screen.
+gui-merge-unavailable = The pending files cannot be listed
+gui-merge-none = No pending file
+gui-merge-none-detail = No package left a .pacnew or a .pacsave file.
+gui-merge-identical = { $count ->
+    [one] One pending file is identical to your version: removing it loses nothing.
+   *[other] { $count } pending files are identical to your version: removing them loses nothing.
+}
+gui-merge-remove-identical = Remove the identical files
+gui-merge-failed = The file was not changed
+gui-merge-unreadable = This pair cannot be read. The note under the list says why.
+gui-merge-tag-identical = Identical
+gui-merge-tag-missing = Installed file missing
+gui-merge-tag-unreadable = Unreadable
+gui-merge-tag-differs = Differs
+gui-merge-detail-missing = The installed file is gone. Only the pending file is left.
+gui-merge-detail-binary = These files are not text. Keep one or the other as a whole.
+gui-merge-detail-identical = Both files hold the same bytes. Removing the pending file loses nothing.
+gui-merge-detail-pacnew = New version shipped by { $package } { $version }.
+gui-merge-detail-pacsave = Your former version, saved by { $package } { $version }.
+gui-merge-detail-base = The original version is in the cache: only the conflicts are left to settle.
+gui-merge-detail-no-base = No original version is in the cache: each difference is yours to settle.
+gui-merge-too-many = { $count } differences are too many to show here. Keep one file as a whole, or merge them with piko merge.
+gui-merge-tally-conflicts = { $count ->
+    [one] conflict to settle
+   *[other] conflicts to settle
+}
+gui-merge-tally-theirs = { $count ->
+    [one] change of the package
+   *[other] changes of the package
+}
+gui-merge-tally-ours = { $count ->
+    [one] change of yours, kept
+   *[other] changes of yours, kept
+}
+gui-merge-tally-differences = { $count ->
+    [one] difference to settle
+   *[other] differences to settle
+}
+gui-merge-side-ours = your version
+gui-merge-side-theirs = new version
+gui-merge-side-installed = installed version
+gui-merge-side-saved = saved version
+gui-merge-conflict = Conflict
+gui-merge-line = Line { $line }
+gui-merge-from-package = From the package
+gui-merge-from-you = Yours
+gui-merge-from-both = Both
+gui-merge-merged = Changes merged on their own
+gui-merge-no-line = (no line)
+gui-merge-keep = Keep my version
+gui-merge-take = Take the new version
+gui-merge-remove-pacsave = Remove the saved copy
+gui-merge-restore-pacsave = Restore the saved copy
+gui-merge-save = Save the merge
+
+# The paths that refused a transaction.
+gui-conflicts-title = Conflicting files
+gui-conflicts-count = { $count ->
+    [one] One file
+   *[other] { $count } files
+}
+gui-conflicts-more = { $count ->
+    [one] Show one more file
+   *[other] Show { $count } more files
+}
+gui-conflicts-target = also shipped by { $package }
+gui-conflicts-unowned = owned by no package
+gui-conflicts-owned = owned by { $package }
+gui-conflicts-unreachable = { $path } is a link or not a directory
+gui-conflicts-remedy = What to do?
+gui-conflicts-overwrite = Overwrite these files
+gui-conflicts-overwrite-detail = { $count ->
+    [one] The package replaces the file listed above, and no other.
+   *[other] The packages replace the { $count } files listed above, and no other.
+}
+gui-conflicts-overwrite-button = Overwrite and retry…
+gui-conflicts-confirm = Overwrite the files on the disk?
+gui-conflicts-confirm-detail = { $count ->
+    [one] The file listed is replaced, and what it holds is lost. An administrator password is asked each time.
+   *[other] The { $count } files listed are replaced, and what they hold is lost. An administrator password is asked each time.
+}
+gui-cascade = Remove the packages that need them
+gui-cascade-detail = The plan lists them before anything is removed.
+gui-cascade-button = Plan with them
+gui-merge-choose = Choose a file
+gui-merge-choose-detail = Its comparison with the installed file shows here. Reading the two files asks for an administrator password.

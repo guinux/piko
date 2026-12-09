@@ -11,16 +11,20 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::task::Poll;
 use std::time::Duration;
 
-use piko_dbus::{Error, ManagerProxy, TransactionProxy, outcome, step};
+use piko_dbus::{
+    Error, ManagerProxy, StepEntry, TransactionProxy, cause, change, outcome, resolution, step,
+    verdict,
+};
 use piko_txn::history::LocalZone;
 use zbus::connection::Builder;
 use zbus::export::futures_core::Stream;
 
-use crate::authority::Authority;
+use crate::authority::{Authority, Gate};
 use crate::manager::Manager;
 use crate::service::{Config, Service, Timeouts};
 
@@ -33,16 +37,21 @@ pub(crate) fn connect(
     authorized: bool,
     service: Arc<Service>,
 ) -> (zbus::Connection, zbus::Connection) {
+    connect_with(Authority::Fixed(authorized), service)
+}
+
+/// A client connected to a manager that asks `authority`, as [`connect`] does.
+pub(crate) fn connect_with(
+    authority: Authority,
+    service: Arc<Service>,
+) -> (zbus::Connection, zbus::Connection) {
     let (server_end, client_end) = UnixStream::pair().unwrap();
     let server = std::thread::spawn(move || {
         zbus::block_on(async {
             Builder::unix_stream(server_end)
                 .p2p()
                 .server(zbus::Guid::generate())
-                .serve_at(
-                    piko_dbus::MANAGER_PATH,
-                    Manager::new(Authority::Fixed(authorized), service),
-                )
+                .serve_at(piko_dbus::MANAGER_PATH, Manager::new(authority, service))
                 .build()
                 .await
                 .unwrap()
@@ -60,12 +69,23 @@ pub(crate) fn unused_service() -> Arc<Service> {
 /// A service that reads `pacman_conf`, and waits a few seconds for a caller.
 pub(crate) fn service(pacman_conf: PathBuf) -> Arc<Service> {
     let wait = Duration::from_secs(20);
+    service_with(pacman_conf, Timeouts { start: wait, answer: wait, confirm: wait, idle: wait })
+}
+
+/// A service that reads `pacman_conf`, and waits for a caller as `timeouts` says.
+///
+/// Each service has a staging directory of its own: a copy removes what its directory holds,
+/// and the tests run in parallel.
+fn service_with(pacman_conf: PathBuf, timeouts: Timeouts) -> Arc<Service> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
     Service::new(Config {
         pacman_conf,
-        timeouts: Timeouts { start: wait, answer: wait, idle: wait },
+        timeouts,
         zone: LocalZone::UTC,
         ownership: piko_txn::extract::Ownership::Inherit,
-        staging: std::env::temp_dir().join(format!("piko-daemon-test-{}", std::process::id())),
+        staging: std::env::temp_dir()
+            .join(format!("piko-daemon-test-{}-{number}", std::process::id())),
     })
 }
 
@@ -114,6 +134,18 @@ impl System {
         self.dir.path().join("root")
     }
 
+    /// Lists `etc/foo.conf` in the `%BACKUP%` of `foo`, with `target` as its contents, and
+    /// `pacnew` beside it.
+    pub(crate) fn with_pacnew(self, target: &[u8], pacnew: &[u8]) -> Self {
+        let root = self.root();
+        let files = "%FILES%\netc/\netc/foo.conf\nusr/\nusr/bin/\nusr/bin/foo\n\n\
+                     %BACKUP%\netc/foo.conf\td41d8cd98f00b204e9800998ecf8427e\n";
+        std::fs::write(root.join("var/lib/pacman/local/foo-1.0.0-1/files"), files).unwrap();
+        std::fs::write(root.join("etc/foo.conf"), target).unwrap();
+        std::fs::write(root.join("etc/foo.conf.pacnew"), pacnew).unwrap();
+        self
+    }
+
     pub(crate) fn installed(&self) -> bool {
         self.root().join("var/lib/pacman/local/foo-1.0.0-1").exists()
     }
@@ -146,6 +178,8 @@ pub(crate) async fn next<S: Stream + Unpin>(stream: &mut S) -> S::Item {
 /// What a client sees of one removal: the steps planned, and the outcome.
 struct Seen {
     steps: Vec<(String, String, String)>,
+    /// The steps of `PlanDetails`, and the disk change.
+    details: Option<(Vec<StepEntry>, i64)>,
     outcome: String,
 }
 
@@ -158,6 +192,7 @@ fn remove_foo(system: &System, commit: bool, options: HashMap<&str, zbus::Varian
         let manager = ManagerProxy::new(&client).await.unwrap();
         let path = manager.remove(&["foo"], options).await.unwrap();
         let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        let mut details = transaction.receive_plan_details().await.unwrap();
         let mut planned = transaction.receive_planned().await.unwrap();
         let mut finished = transaction.receive_finished().await.unwrap();
 
@@ -174,15 +209,26 @@ fn remove_foo(system: &System, commit: bool, options: HashMap<&str, zbus::Varian
         .await;
         let steps = match planned {
             Ok(steps) => steps,
-            Err(outcome) => return Seen { steps: Vec::new(), outcome },
+            Err(outcome) => return Seen { steps: Vec::new(), details: None, outcome },
         };
+        // `PlanDetails` comes before `Planned`, when it comes.
+        let details = std::future::poll_fn(|context| {
+            Poll::Ready(match Pin::new(&mut details).poll_next(context) {
+                Poll::Ready(Some(signal)) => {
+                    let args = signal.args().unwrap();
+                    Some((args.steps, args.disk_change))
+                }
+                _ => None,
+            })
+        })
+        .await;
         if commit {
             transaction.commit().await.unwrap();
         } else {
             transaction.cancel().await.unwrap();
         }
         let outcome = next(&mut finished).await.args().unwrap().outcome;
-        Seen { steps, outcome }
+        Seen { steps, details, outcome }
     })
 }
 
@@ -193,6 +239,15 @@ fn a_committed_removal_removes_the_package_and_says_so() {
     let seen = remove_foo(&system, true, HashMap::new());
 
     assert_eq!(seen.steps, [(step::REMOVE.to_owned(), "foo".to_owned(), "1.0.0-1".to_owned())]);
+    let (details, disk_change) = seen.details.unwrap();
+    assert_eq!(details.len(), 1, "{details:?}");
+    let detail = details.first().unwrap();
+    assert_eq!(
+        (detail.0.as_str(), detail.1.as_str(), detail.2.as_str(), detail.3.as_str()),
+        (change::REMOVE, "foo", "1.0.0-1", "")
+    );
+    assert_eq!((detail.7.as_str(), detail.8.as_str()), (cause::REQUESTED, ""));
+    assert_eq!(disk_change, -i64::try_from(detail.5).unwrap());
     assert_eq!(seen.outcome, outcome::COMMITTED);
     assert!(!system.installed());
     assert!(!system.root().join("usr/bin/foo").exists());
@@ -227,6 +282,129 @@ fn a_call_out_of_turn_is_an_invalid_state() {
         assert!(matches!(error, Error::InvalidState(_)), "{error:?}");
         transaction.cancel().await.unwrap();
     });
+    assert!(system.installed());
+}
+
+/// Asks `authority`'s service of `system` to remove `foo`, plans it, and gives the transaction to
+/// `then`, with the stream of its `Finished` signal.
+fn plan_removal<T>(
+    system: &System,
+    authority: Authority,
+    then: impl AsyncFnOnce(
+        &zbus::Connection,
+        &TransactionProxy<'static>,
+        &mut piko_dbus::FinishedStream,
+    ) -> T,
+) -> T {
+    plan_removal_on(service(system.conf()), authority, then)
+}
+
+/// [`plan_removal`], on `service`.
+fn plan_removal_on<T>(
+    service: Arc<Service>,
+    authority: Authority,
+    then: impl AsyncFnOnce(
+        &zbus::Connection,
+        &TransactionProxy<'static>,
+        &mut piko_dbus::FinishedStream,
+    ) -> T,
+) -> T {
+    let _guard = Guard::new();
+    let (_server, client) = connect_with(authority, service);
+    zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let path = manager.remove(&["foo"], HashMap::new()).await.unwrap();
+        let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        let mut planned = transaction.receive_planned().await.unwrap();
+        let mut finished = transaction.receive_finished().await.unwrap();
+        transaction.start().await.unwrap();
+        next(&mut planned).await;
+        then(&client, &transaction, &mut finished).await
+    })
+}
+
+/// The plan needs the plan action alone, which polkit gives an active session with no
+/// password. `Commit` asks for the change, and a refusal leaves the plan to commit again.
+#[test]
+fn the_plan_needs_the_plan_action_and_commit_the_change() {
+    let system = System::new();
+    let only_plan = Authority::Only(vec![piko_dbus::action::PLAN]);
+    let outcome = plan_removal(&system, only_plan, async |_, transaction, finished| {
+        let refused = Error::NotAuthorized(piko_dbus::action::REMOVE.to_owned());
+        assert_eq!(Error::from(transaction.commit().await.unwrap_err()), refused);
+        // The plan is still there: a second try asks polkit again.
+        assert_eq!(Error::from(transaction.commit().await.unwrap_err()), refused);
+        transaction.cancel().await.unwrap();
+        next(finished).await.args().unwrap().outcome
+    });
+    assert_eq!(outcome, outcome::DECLINED);
+    assert!(system.installed());
+
+    let with_remove = Authority::Only(vec![piko_dbus::action::PLAN, piko_dbus::action::REMOVE]);
+    let outcome = plan_removal(&system, with_remove, async |_, transaction, finished| {
+        transaction.commit().await.unwrap();
+        next(finished).await.args().unwrap().outcome
+    });
+    assert_eq!(outcome, outcome::COMMITTED);
+    assert!(!system.installed());
+}
+
+/// A `Commit` that polkit refuses starts the wait for the next one again, but never past
+/// `Timeouts::confirm`: a caller that commits again and again does not keep the plan for ever.
+#[test]
+fn a_plan_refused_again_and_again_ends_at_its_limit() {
+    let system = System::new();
+    let wait = Duration::from_secs(20);
+    let confirm = Duration::from_millis(300);
+    let timeouts = Timeouts { start: wait, answer: wait, confirm, idle: wait };
+    let only_plan = Authority::Only(vec![piko_dbus::action::PLAN]);
+    let service = service_with(system.conf(), timeouts);
+    let outcome = plan_removal_on(service, only_plan, async |_, transaction, finished| {
+        // Each refusal answers `NotAuthorized`, until the plan has ended: then the object
+        // answers that it is over, or is gone.
+        while matches!(
+            Error::from(transaction.commit().await.unwrap_err()),
+            Error::NotAuthorized(_)
+        ) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        next(finished).await.args().unwrap().outcome
+    });
+    assert_eq!(outcome, outcome::DECLINED);
+    assert!(system.installed());
+}
+
+/// A `Cancel` while polkit asks for the change ends the transaction, and the `Commit` that
+/// waited runs nothing once polkit answers.
+#[test]
+fn a_cancel_while_polkit_asks_runs_nothing() {
+    let system = System::new();
+    let gate = Arc::new(Gate::default());
+    let opened = Arc::clone(&gate);
+    let (committed, outcome) =
+        plan_removal(&system, Authority::Gate(gate), async move |client, transaction, finished| {
+            // Another thread acts while this one waits for `Commit`.
+            let (client, path) = (client.clone(), transaction.inner().path().to_owned());
+            let user = std::thread::spawn(move || {
+                while !opened.asked() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                zbus::block_on(async {
+                    let transaction =
+                        TransactionProxy::builder(&client).path(path).build().await.unwrap();
+                    // A second `Commit` while the first asks polkit is out of turn.
+                    let error = Error::from(transaction.commit().await.unwrap_err());
+                    assert!(matches!(error, Error::InvalidState(_)), "{error:?}");
+                    transaction.cancel().await.unwrap();
+                });
+                opened.open(true);
+            });
+            let committed = transaction.commit().await.map_err(Error::from);
+            user.join().unwrap();
+            (committed, next(finished).await.args().unwrap().outcome)
+        });
+    assert!(matches!(committed, Err(Error::InvalidState(_))), "{committed:?}");
+    assert_eq!(outcome, outcome::DECLINED);
     assert!(system.installed());
 }
 
@@ -297,16 +475,27 @@ fn a_package_file_passed_by_descriptor_is_installed() {
         let descriptor = zbus::Fd::from(std::os::fd::OwnedFd::from(file));
         let path = manager.install_files(&[descriptor], HashMap::new()).await.unwrap();
         let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        let mut details = transaction.receive_plan_details().await.unwrap();
         let mut planned = transaction.receive_planned().await.unwrap();
         let mut finished = transaction.receive_finished().await.unwrap();
         transaction.start().await.unwrap();
+        let signal = next(&mut details).await;
+        let args = signal.args().unwrap();
+        let details = Some((args.steps, args.disk_change));
         let steps = next(&mut planned).await.args().unwrap().steps;
         transaction.commit().await.unwrap();
         let outcome = next(&mut finished).await.args().unwrap().outcome;
-        Seen { steps, outcome }
+        Seen { steps, details, outcome }
     });
 
     assert_eq!(seen.steps, [(step::INSTALL.to_owned(), "bar".to_owned(), "1.0.0-1".to_owned())]);
+    let (details, _) = seen.details.unwrap();
+    assert_eq!(details.len(), 1, "{details:?}");
+    let detail = details.first().unwrap();
+    assert_eq!(
+        (detail.0.as_str(), detail.1.as_str(), detail.3.as_str(), detail.7.as_str()),
+        (change::INSTALL, "bar", "", cause::REQUESTED)
+    );
     assert_eq!(seen.outcome, outcome::COMMITTED);
     assert_eq!(std::fs::read(system.root().join("usr/bin/bar")).unwrap(), b"bar\n");
     assert!(system.root().join("var/lib/pacman/local/bar-1.0.0-1").is_dir());
@@ -347,11 +536,8 @@ fn a_refresh_and_an_upgrade_run_through_the_libraries() {
     assert!(system.installed());
 }
 
-/// An option reaches the plan: under `nodeps`, a target another package depends on is still
-/// removed.
-#[test]
-fn a_removal_option_reaches_the_plan() {
-    let system = System::new();
+/// Installs `baz`, which depends on `foo`, beside `foo`. Returns its entry directory.
+fn install_baz(system: &System) -> PathBuf {
     let entry = system.root().join("var/lib/pacman/local/baz-1.0.0-1");
     std::fs::create_dir_all(&entry).unwrap();
     let desc = piko_db::fixture::MINIMAL_DESC_V1
@@ -360,6 +546,15 @@ fn a_removal_option_reaches_the_plan() {
         .replacen("%VALIDATION%", "%DEPENDS%\nfoo\n\n%VALIDATION%", 1);
     std::fs::write(entry.join("desc"), desc).unwrap();
     std::fs::write(entry.join("files"), "%FILES%\n\n").unwrap();
+    entry
+}
+
+/// An option reaches the plan: under `nodeps`, a target another package depends on is still
+/// removed.
+#[test]
+fn a_removal_option_reaches_the_plan() {
+    let system = System::new();
+    install_baz(&system);
 
     let refused = remove_foo(&system, true, HashMap::new());
     assert_eq!(refused.outcome, outcome::REFUSED);
@@ -369,4 +564,289 @@ fn a_removal_option_reaches_the_plan() {
     let removed = remove_foo(&system, true, options);
     assert_eq!(removed.outcome, outcome::COMMITTED);
     assert!(!system.installed());
+}
+
+/// Asks to remove `foo`, and returns the options of `RetryWith` if it came, and the outcome.
+fn refused_removal_of_foo(system: &System) -> (Option<Vec<String>>, String) {
+    let _guard = Guard::new();
+    let (_server, client) = connect(true, service(system.conf()));
+    zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let path = manager.remove(&["foo"], HashMap::new()).await.unwrap();
+        let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        let mut retry = transaction.receive_retry_with().await.unwrap();
+        let mut finished = transaction.receive_finished().await.unwrap();
+        transaction.start().await.unwrap();
+        let outcome = next(&mut finished).await.args().unwrap().outcome;
+        // `RetryWith` comes before `Finished`, when it comes.
+        let retry = std::future::poll_fn(|context| {
+            Poll::Ready(match Pin::new(&mut retry).poll_next(context) {
+                Poll::Ready(Some(signal)) => Some(signal.args().unwrap().options),
+                _ => None,
+            })
+        })
+        .await;
+        (retry, outcome)
+    })
+}
+
+/// A removal that an installed package refuses names `cascade`, and `cascade` removes that
+/// package too, with the reason in the plan.
+#[test]
+fn a_removal_its_dependent_refuses_names_cascade_and_cascade_removes_it() {
+    let system = System::new();
+    let baz = install_baz(&system);
+
+    let (retry, outcome) = refused_removal_of_foo(&system);
+    assert_eq!(retry, Some(vec![piko_dbus::option::CASCADE.to_owned()]));
+    assert_eq!(outcome, outcome::REFUSED);
+    assert!(system.installed());
+
+    let options = HashMap::from([(piko_dbus::option::CASCADE, zbus::Variant::from(true))]);
+    let removed = remove_foo(&system, true, options);
+    let causes: Vec<(String, String)> = removed
+        .details
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|(_, name, _, _, _, _, _, cause, _)| (name, cause))
+        .collect();
+    assert!(causes.contains(&("baz".to_owned(), piko_dbus::cause::CASCADED.to_owned())));
+    assert_eq!(removed.outcome, outcome::COMMITTED);
+    assert!(!system.installed());
+    assert!(!baz.exists());
+}
+
+/// Calls `call` on a manager that serves `system` and authorizes everything.
+fn with_manager<T>(system: &System, call: impl AsyncFnOnce(&ManagerProxy<'_>) -> T) -> T {
+    let _guard = Guard::new();
+    let (_server, client) = connect(true, service(system.conf()));
+    zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        call(&manager).await
+    })
+}
+
+#[test]
+fn a_pending_file_is_listed_read_and_merged() {
+    let system = System::new().with_pacnew(b"mine\n", b"theirs\n");
+    let root = system.root();
+    let pacfile = root.join("etc/foo.conf.pacnew").display().to_string();
+
+    with_manager(&system, async |manager| {
+        let (entries, problems) = manager.list_pending().await.unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let expected = (
+            pacfile.clone(),
+            root.join("etc/foo.conf").display().to_string(),
+            "pacnew".to_owned(),
+            "foo".to_owned(),
+            "1.0.0-1".to_owned(),
+            verdict::DIFFERS.to_owned(),
+        );
+        assert_eq!(entries, [expected]);
+
+        let (failure, target_found, target, pacnew, base_found, _) =
+            manager.read_pending(&pacfile).await.unwrap();
+        assert!(failure.is_empty(), "{failure:?}");
+        assert_eq!((target_found, target.as_slice()), (true, &b"mine\n"[..]));
+        assert_eq!(pacnew, b"theirs\n");
+        assert!(!base_found, "the cache holds no older build");
+
+        let failure =
+            manager.resolve_pending(&pacfile, resolution::MERGE, b"merged\n").await.unwrap();
+        assert!(failure.is_empty(), "{failure:?}");
+        assert!(manager.list_pending().await.unwrap().0.is_empty());
+    });
+    assert_eq!(std::fs::read(root.join("etc/foo.conf")).unwrap(), b"merged\n");
+    assert!(!root.join("etc/foo.conf.pacnew").exists());
+}
+
+/// A path the scan does not report, and a resolution that does not apply to the pair, are
+/// refused, and change nothing.
+#[test]
+fn a_pending_file_is_found_by_a_fresh_scan_and_offered_its_resolutions_alone() {
+    let system = System::new().with_pacnew(b"same\n", b"same\n");
+    let root = system.root();
+    let pacfile = root.join("etc/foo.conf.pacnew").display().to_string();
+    let target = root.join("etc/foo.conf").display().to_string();
+
+    with_manager(&system, async |manager| {
+        let error = manager.read_pending(&target).await.unwrap_err();
+        assert!(matches!(Error::from(error), Error::InvalidArguments(_)));
+        let error = manager.resolve_pending(&target, resolution::REMOVE, &[]).await.unwrap_err();
+        assert!(matches!(Error::from(error), Error::InvalidArguments(_)));
+        // An identical pair can only lose its pending file.
+        let error =
+            manager.resolve_pending(&pacfile, resolution::OVERWRITE, &[]).await.unwrap_err();
+        assert!(matches!(Error::from(error), Error::InvalidArguments(_)));
+        assert!(root.join("etc/foo.conf.pacnew").exists());
+
+        let failure = manager.resolve_pending(&pacfile, resolution::REMOVE, &[]).await.unwrap();
+        assert!(failure.is_empty(), "{failure:?}");
+    });
+    assert!(!root.join("etc/foo.conf.pacnew").exists());
+    assert_eq!(std::fs::read(root.join("etc/foo.conf")).unwrap(), b"same\n");
+}
+
+/// A resolution is refused while a transaction runs.
+#[test]
+fn a_resolution_is_busy_while_a_transaction_runs() {
+    let system = System::new().with_pacnew(b"mine\n", b"theirs\n");
+    let service = service(system.conf());
+    let (control, _receiver) = mpsc::channel();
+    service.reserve(None, piko_net::Cancel::new(), control).unwrap();
+    let (_server, client) = connect(true, service);
+    let pacfile = system.root().join("etc/foo.conf.pacnew").display().to_string();
+    let error = zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        manager.resolve_pending(&pacfile, resolution::REMOVE, &[]).await.unwrap_err()
+    });
+    assert!(matches!(Error::from(error), Error::Busy(_)));
+    assert!(system.root().join("etc/foo.conf.pacnew").exists());
+}
+
+/// A transaction that starts while polkit asks about a resolution makes that resolution busy:
+/// the service is asked again once polkit has answered.
+#[test]
+fn a_transaction_that_starts_while_polkit_asks_makes_the_resolution_busy() {
+    let _guard = Guard::new();
+    let system = System::new().with_pacnew(b"mine\n", b"theirs\n");
+    let service = service(system.conf());
+    let gate = Arc::new(Gate::default());
+    let (_server, client) = connect_with(Authority::Gate(Arc::clone(&gate)), Arc::clone(&service));
+    let pacfile = system.root().join("etc/foo.conf.pacnew").display().to_string();
+    let resolving = std::thread::spawn(move || {
+        zbus::block_on(async {
+            let manager = ManagerProxy::new(&client).await.unwrap();
+            manager.resolve_pending(&pacfile, resolution::REMOVE, &[]).await.map(|_| ())
+        })
+    });
+    while !gate.asked() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (control, _receiver) = mpsc::channel();
+    service.reserve(None, piko_net::Cancel::new(), control).unwrap();
+    gate.open(true);
+    let error = resolving.join().unwrap().unwrap_err();
+    assert!(matches!(Error::from(error), Error::Busy(_)));
+    assert!(system.root().join("etc/foo.conf.pacnew").exists());
+}
+
+/// Installs `bar` from its package file with `options`, commits the plan, and returns the
+/// `FileConflicts` signal if one came, and the outcome.
+fn install_bar(
+    system: &System,
+    options: HashMap<&str, zbus::Variant<'_>>,
+) -> (Option<(Vec<piko_dbus::ConflictEntry>, u64)>, String) {
+    let _guard = Guard::new();
+    let package = bar_package();
+    let (_server, client) = connect(true, service(system.conf()));
+    zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let file = std::fs::File::open(package.path()).unwrap();
+        let descriptor = zbus::Fd::from(std::os::fd::OwnedFd::from(file));
+        let path = manager.install_files(&[descriptor], options).await.unwrap();
+        let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        let mut conflicts = transaction.receive_file_conflicts().await.unwrap();
+        let mut planned = transaction.receive_planned().await.unwrap();
+        let mut finished = transaction.receive_finished().await.unwrap();
+        transaction.start().await.unwrap();
+        next(&mut planned).await;
+        transaction.commit().await.unwrap();
+        let outcome = next(&mut finished).await.args().unwrap().outcome;
+        // `FileConflicts` comes before `Finished`, when it comes.
+        let conflicts = std::future::poll_fn(|context| {
+            Poll::Ready(match Pin::new(&mut conflicts).poll_next(context) {
+                Poll::Ready(Some(signal)) => {
+                    let args = signal.args().unwrap();
+                    Some((args.conflicts, args.total))
+                }
+                _ => None,
+            })
+        })
+        .await;
+        (conflicts, outcome)
+    })
+}
+
+/// A file no package owns stops the install, and the caller gets the path. `overwrite`
+/// releases it.
+#[test]
+fn a_file_conflict_is_sent_and_overwrite_releases_it() {
+    let system = System::new();
+    let bar = system.root().join("usr/bin/bar");
+    std::fs::write(&bar, "mine\n").unwrap();
+
+    let (conflicts, outcome) = install_bar(&system, HashMap::new());
+    let expected = (
+        "bar".to_owned(),
+        "usr/bin/bar".to_owned(),
+        piko_dbus::blocker::FILESYSTEM.to_owned(),
+        String::new(),
+    );
+    assert_eq!(conflicts, Some((vec![expected], 1)));
+    assert_eq!(outcome, outcome::REFUSED);
+    assert_eq!(std::fs::read_to_string(&bar).unwrap(), "mine\n");
+
+    // The pattern a frontend builds from the path the refusal named.
+    let pattern = piko_txn::conflict::Overwrite::exact_pattern("usr/bin/bar");
+    let patterns = zbus::Variant::from(vec![pattern]);
+    let (conflicts, outcome) = install_bar(&system, HashMap::from([("overwrite", patterns)]));
+    assert_eq!((conflicts, outcome.as_str()), (None, outcome::COMMITTED));
+    assert_eq!(std::fs::read_to_string(&bar).unwrap(), "bar\n");
+}
+
+/// The listing needs the list-keys action alone, and reads the keyring `pacman.conf` names.
+/// A caller polkit refuses gets nothing.
+#[test]
+fn the_keys_are_listed_with_the_list_keys_action_alone() {
+    let system = System::new();
+    let _guard = Guard::new();
+    let (_server, refused) = connect(false, service(system.conf()));
+    let error = zbus::block_on(async {
+        let manager = ManagerProxy::new(&refused).await.unwrap();
+        manager.list_keys().await.unwrap_err()
+    });
+    assert_eq!(Error::from(error), Error::NotAuthorized(piko_dbus::action::LIST_KEYS.to_owned()));
+
+    let only_keys = Authority::Only(vec![piko_dbus::action::LIST_KEYS]);
+    let (_server, client) = connect_with(only_keys, service(system.conf()));
+    let (error, home, keys, problems) = zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        manager.list_keys().await.unwrap()
+    });
+    assert!(error.is_empty(), "{:?}", piko_dbus::decode_message(&error));
+    assert_eq!(PathBuf::from(home), system.root().join("etc/pacman.d/gnupg/"));
+    assert!(keys.is_empty());
+    assert!(problems.is_empty());
+}
+
+/// A keyring that cannot be opened is a message, not an error of the call.
+#[test]
+fn a_keyring_that_cannot_be_opened_is_a_message() {
+    let system = System::new();
+    std::fs::remove_dir(system.root().join("etc/pacman.d/gnupg")).unwrap();
+    let (error, _, keys, _) =
+        with_manager(&system, async |manager| manager.list_keys().await).unwrap();
+    assert!(!error.is_empty());
+    assert!(piko_dbus::decode_message(&error).is_ok());
+    assert!(keys.is_empty());
+}
+
+/// The list needs the list action alone; reading a file still needs the merge action.
+#[test]
+fn the_pending_files_are_listed_with_the_list_action_alone() {
+    let system = System::new().with_pacnew(b"mine\n", b"theirs\n");
+    let _guard = Guard::new();
+    let only_list = Authority::Only(vec![piko_dbus::action::LIST_PENDING]);
+    let (_server, client) = connect_with(only_list, service(system.conf()));
+    zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let (entries, problems) = manager.list_pending().await.unwrap();
+        assert_eq!((entries.len(), problems.len()), (1, 0));
+        let pacfile = &entries.first().unwrap().0;
+        let error = manager.read_pending(pacfile).await.unwrap_err();
+        assert_eq!(Error::from(error), Error::NotAuthorized(piko_dbus::action::MERGE.to_owned()));
+    });
 }

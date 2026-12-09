@@ -82,11 +82,11 @@ impl Drop for Bus {
     }
 }
 
-/// A stand-in for polkit's authority: the same answer to every check, and a record of the kind
-/// of each subject it was asked about.
+/// A stand-in for polkit's authority: an answer for each action, and a record of the kind of
+/// each subject it was asked about, with the action.
 struct Polkit {
-    authorize: bool,
-    subjects: Arc<Mutex<Vec<String>>>,
+    authorize: fn(&str) -> bool,
+    subjects: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 #[interface(name = "org.freedesktop.PolicyKit1.Authority")]
@@ -94,24 +94,30 @@ impl Polkit {
     async fn check_authorization(
         &self,
         subject: (String, HashMap<String, OwnedVariant>),
-        _action: String,
+        action: String,
         _details: HashMap<String, String>,
         _flags: u32,
         _cancellation: String,
     ) -> ((bool, bool, HashMap<String, String>),) {
-        self.subjects.lock().unwrap().push(subject.0);
-        ((self.authorize, false, HashMap::new()),)
+        let authorized = (self.authorize)(&action);
+        self.subjects.lock().unwrap().push((subject.0, action));
+        ((authorized, false, HashMap::new()),)
     }
 }
 
 /// The service, served on `bus` as it is on the system bus, with polkit answering `authorize`.
 struct Served {
     service: Arc<Service>,
-    subjects: Arc<Mutex<Vec<String>>>,
+    subjects: Arc<Mutex<Vec<(String, String)>>>,
     _polkit: zbus::Connection,
 }
 
 fn serve(bus: &Bus, system: &System, authorize: bool) -> Served {
+    serve_with(bus, system, if authorize { |_| true } else { |_| false })
+}
+
+/// The service, served on `bus`, with polkit answering `authorize` for each action.
+fn serve_with(bus: &Bus, system: &System, authorize: fn(&str) -> bool) -> Served {
     let subjects = Arc::new(Mutex::new(Vec::new()));
     let polkit = bus.connect();
     let stand_in = Polkit { authorize, subjects: Arc::clone(&subjects) };
@@ -151,18 +157,39 @@ async fn remove_foo(connection: &zbus::Connection) -> Result<zbus::OwnedObjectPa
     manager.remove(&["foo"], HashMap::new()).await.map_err(Error::from)
 }
 
-/// polkit is asked about the caller's unique bus name, never its process.
+/// polkit is asked about the caller's unique bus name, never its process: for the plan, then
+/// for the change, at `Commit`.
 #[test]
 #[ignore = "starts a dbus-daemon"]
 fn polkit_is_asked_about_the_callers_bus_name() {
+    let _guard = Guard::new();
     let (bus, system) = (Bus::start(), System::new());
     let served = serve(&bus, &system, false);
     let caller = bus.connect();
 
     let error = zbus::block_on(remove_foo(&caller)).unwrap_err();
 
-    assert_eq!(error, Error::NotAuthorized(piko_dbus::action::REMOVE.to_owned()));
-    assert_eq!(*served.subjects.lock().unwrap(), ["system-bus-name"]);
+    let plan = piko_dbus::action::PLAN.to_owned();
+    assert_eq!(error, Error::NotAuthorized(plan.clone()));
+    let bus_name = "system-bus-name".to_owned();
+    assert_eq!(*served.subjects.lock().unwrap(), [(bus_name.clone(), plan.clone())]);
+    drop(served);
+
+    let (bus, system) = (Bus::start(), System::new());
+    let served = serve_with(&bus, &system, |action| action == piko_dbus::action::PLAN);
+    let caller = bus.connect();
+    let error = zbus::block_on(async {
+        let transaction = transaction(&caller, remove_foo(&caller).await.unwrap()).await;
+        let mut planned = transaction.receive_planned().await.unwrap();
+        transaction.start().await.unwrap();
+        next(&mut planned).await;
+        let error = Error::from(transaction.commit().await.unwrap_err());
+        transaction.cancel().await.unwrap();
+        error
+    });
+    let remove = piko_dbus::action::REMOVE.to_owned();
+    assert_eq!(error, Error::NotAuthorized(remove.clone()));
+    assert_eq!(*served.subjects.lock().unwrap(), [(bus_name.clone(), plan), (bus_name, remove)]);
 }
 
 /// Only the caller that created a transaction may call it, and its signals reach that caller

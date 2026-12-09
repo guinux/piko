@@ -15,10 +15,14 @@
 //!
 //! One object, [`MANAGER_PATH`], serves [`MANAGER_INTERFACE`]. Each method that changes the
 //! system takes its targets and an `a{sv}` dictionary of options, checks them, asks polkit, and
-//! answers with the path of a new transaction object. A dictionary lets a later version add an
+//! answers with the path of a new transaction object. `Install`, `Remove` and `Upgrade` ask for
+//! [`action::PLAN`] alone, which an active session gets with no password, so a caller shows the
+//! plan before the user types one. `Commit` asks for the action of the change. `InstallFiles`
+//! and the `refresh` option write as root before the plan, so they ask for their action at once. A dictionary lets a later version add an
 //! option without a new method signature. The service refuses a key it does not know, and a
-//! value that is not a boolean, so a caller never believes an option applied when it did not.
-//! [`option`] lists the keys of each method.
+//! value of another type than the key takes, so a caller never believes an option applied when
+//! it did not. Each key is a boolean, apart from `overwrite`, a list of patterns that asks
+//! polkit for its own action. [`option`] lists the keys of each method.
 //!
 //! `InstallFiles` installs package files, as `pacman -U`. The caller opens each file and passes
 //! its descriptor, never a path: the service reads what the caller could read, and nothing
@@ -33,17 +37,36 @@
 //!    `Start`, so no signal is sent before the caller listens.
 //! 2. The service plans. It sends `Question` for each choice the plan needs, and waits for
 //!    `Answer`. It sends `Notice` for what the user should read.
-//! 3. It sends `Planned`: the steps, the packages `HoldPkg` covers, and the download size. It
-//!    waits for `Commit`. A frontend that shows held packages asks the user about them before
-//!    it commits, as pacman does.
-//! 4. It runs the transaction, with `Progress` on the way, and ends with `Finished`. The object
-//!    is then removed.
+//! 3. It sends `PlanDetails`: each step with its versions, its sizes and why it is in the plan,
+//!    and the change of the disk use. A removal with `nodeps` has no details. Then it sends
+//!    `Planned`: the steps, the packages `HoldPkg` covers, and the download size. It waits
+//!    for `Commit`. A frontend that shows held packages asks the user about them before
+//!    it commits, as pacman does. `Commit` asks polkit for the action of the change, and the
+//!    user may have to authenticate. A refusal answers [`Error::NotAuthorized`] and leaves the
+//!    transaction at this step: the caller may call `Commit` again, or `Cancel`.
+//! 4. It runs the transaction, with `Progress` on the way, and ends with `Finished`. When file
+//!    conflicts refuse the commit, `FileConflicts` names the paths first. The object is then
+//!    removed.
+//!
+//! A refused plan ends with `Finished` too. When the same request with other options can
+//! succeed, `RetryWith` names those options first: a `Remove` that installed packages refuse
+//! names [`option::CASCADE`].
 //!
 //! `Cancel` stops the transaction at any step. A caller that leaves the bus cancels it too. One
 //! transaction runs at a time: a second request is answered with [`Error::Busy`].
 //!
 //! The service waits a bounded time for `Start`, each `Answer` and `Commit`, and cancels a
 //! transaction whose caller does not answer.
+//!
+//! Three more methods of the manager need no transaction object. `ListPending` lists the
+//! `.pacnew` and `.pacsave` files, `ReadPending` sends the bytes of one pair and of its three-way
+//! base, and `ResolvePending` removes, moves or rewrites one. The caller computes the
+//! difference and the merge itself. `ListPending` asks polkit for [`action::LIST_PENDING`], the
+//! other two for [`action::MERGE`].
+//!
+//! `ListKeys` lists the keys of the signature keyring, each with where its trust comes from
+//! ([`origin`]). It reads public keys only, and asks polkit for [`action::LIST_KEYS`], which an
+//! active session gets with no password: the listing runs GnuPG as root.
 //!
 //! # Messages
 //!
@@ -110,10 +133,24 @@ pub const MAX_FILES: usize = 16;
 /// disk with one file.
 pub const MAX_FILE_SIZE: u64 = 16 << 30;
 
+/// The most bytes `ReadPending` sends of one file: 8 MiB.
+///
+/// A configuration file is a few kilobytes. The three files of one answer must fit in one
+/// message, and a bus refuses a message past 128 MiB.
+pub const MAX_PENDING_BYTES: u64 = 8 << 20;
+
+/// The most entries one `FileConflicts` signal lists. Its `total` counts them all.
+pub const MAX_CONFLICTS: usize = 4096;
+
 /// The polkit action IDs, one per kind of change.
 ///
 /// `piko-daemon`'s policy file declares each one, with the authentication it requires.
 pub mod action {
+    /// Plan an install, a removal or an upgrade, and show the plan. The policy file grants it to
+    /// an active session with no password: the plan reads only what any user may read, and
+    /// `Commit` asks for the action of the change. It is still an action, because one
+    /// transaction runs at a time, and a user with no session must not hold that place.
+    pub const PLAN: &str = "org.manjaro.Piko1.plan";
     /// Install packages, from the repositories.
     pub const INSTALL: &str = "org.manjaro.Piko1.install";
     /// Remove installed packages.
@@ -122,13 +159,27 @@ pub mod action {
     pub const UPGRADE: &str = "org.manjaro.Piko1.upgrade";
     /// Download the repository databases again.
     pub const REFRESH: &str = "org.manjaro.Piko1.refresh";
+    /// Write files other packages own, or that no package owns: the `overwrite` option.
+    pub const OVERWRITE: &str = "org.manjaro.Piko1.overwrite";
+    /// List the `.pacnew` and `.pacsave` files: their paths, their packages, and whether each
+    /// differs from its installed file. The policy file grants it to an active session with no
+    /// password.
+    pub const LIST_PENDING: &str = "org.manjaro.Piko1.list-pending";
+    /// Read and resolve the `.pacnew` and `.pacsave` files. Reading one shows a file only root
+    /// may read.
+    pub const MERGE: &str = "org.manjaro.Piko1.merge";
+    /// List the keys of the signature keyring. The keys are public, but the listing runs GnuPG
+    /// as root, so a caller with no active session needs an administrator's password. The
+    /// policy file grants it to an active session with no password.
+    pub const LIST_KEYS: &str = "org.manjaro.Piko1.list-keys";
 
     /// Every action, in the order the policy file declares them.
-    pub const ALL: [&str; 4] = [INSTALL, REMOVE, UPGRADE, REFRESH];
+    pub const ALL: [&str; 9] =
+        [PLAN, INSTALL, REMOVE, UPGRADE, REFRESH, OVERWRITE, LIST_PENDING, MERGE, LIST_KEYS];
 }
 
-/// The keys of the `a{sv}` options, each a boolean (`b`), by method. Every key is false when it
-/// is absent.
+/// The keys of the `a{sv}` options, by method. Each is a boolean (`b`), false when it is
+/// absent, apart from [`option::OVERWRITE`], a list of strings (`as`), empty when it is absent.
 pub mod option {
     /// `Install`, `InstallFiles`: drop a named target already at the version that would be
     /// installed, as `--needed`.
@@ -156,13 +207,19 @@ pub mod option {
     pub const FORCE: &str = "force";
     /// `Refresh`: also download each repository's file lists, as `-Fy`.
     pub const FILES: &str = "files";
+    /// `Install`, `InstallFiles`, `Upgrade`: write a file that is already on the disk, or
+    /// that another package of the transaction ships, when its path matches one of these glob
+    /// patterns, as `--overwrite`. A pattern is matched against the path without its leading
+    /// `/`, as `FileConflicts` spells it. polkit is asked for the overwrite action too. A
+    /// directory on the disk, and a path the extraction cannot reach, are never released.
+    pub const OVERWRITE: &str = "overwrite";
 
     /// The keys of `Install` and `InstallFiles`.
-    pub const INSTALL: [&str; 4] = [NEEDED, AS_DEPS, AS_EXPLICIT, REFRESH];
+    pub const INSTALL: [&str; 5] = [NEEDED, AS_DEPS, AS_EXPLICIT, REFRESH, OVERWRITE];
     /// The keys of `Remove`.
     pub const REMOVE: [&str; 4] = [RECURSIVE, CASCADE, NODEPS, NO_SAVE];
     /// The keys of `Upgrade`.
-    pub const UPGRADE: [&str; 2] = [REFRESH, DOWNGRADE];
+    pub const UPGRADE: [&str; 3] = [REFRESH, DOWNGRADE, OVERWRITE];
     /// The keys of `Refresh`.
     pub const REFRESH_KEYS: [&str; 2] = [FORCE, FILES];
 }
@@ -190,6 +247,143 @@ pub mod question {
     /// the first provider, as pacman's.
     pub const PROVIDER: &str = "provider";
 }
+
+/// What a step of `PlanDetails` does to its package.
+pub mod change {
+    /// A package that is not installed is installed.
+    pub const INSTALL: &str = "install";
+    /// An installed package is replaced by a newer version.
+    pub const UPGRADE: &str = "upgrade";
+    /// An installed package is replaced by an older version.
+    pub const DOWNGRADE: &str = "downgrade";
+    /// An installed package is installed again, at the same version.
+    pub const REINSTALL: &str = "reinstall";
+    /// An installed package is removed.
+    pub const REMOVE: &str = "remove";
+}
+
+/// Why a step of `PlanDetails` is in the plan. An empty string is a cause the service could
+/// not tell.
+pub mod cause {
+    /// The caller named the package, or asked for its removal.
+    pub const REQUESTED: &str = "requested";
+    /// The upgrade found the repositories had moved past the installed version.
+    pub const SYSUPGRADE: &str = "sysupgrade";
+    /// The package replaces the named installed package (`%REPLACES%`).
+    pub const REPLACES: &str = "replaces";
+    /// The named package of the plan depends on this one.
+    pub const REQUIRED: &str = "required";
+    /// The named incoming package replaces this one, which is removed.
+    pub const REPLACED: &str = "replaced";
+    /// This package conflicts with the named incoming package, and is removed.
+    pub const CONFLICTS: &str = "conflicts";
+    /// This package needs the named package, which is removed, so it is removed too, as
+    /// `-Rc` does.
+    pub const CASCADED: &str = "cascaded";
+    /// Nothing left installed needs this package any more, as `-Rs` finds.
+    pub const UNNEEDED: &str = "unneeded";
+    /// The request has no solution while this package stays.
+    pub const BLOCKING: &str = "blocking";
+}
+
+/// What is in the way of a path of `FileConflicts`.
+pub mod blocker {
+    /// Another package of the transaction ships the path. The entry names it.
+    pub const TARGET: &str = "target";
+    /// A file is already on the disk. The entry names the installed package that owns it, or
+    /// nothing when no package owns it.
+    pub const FILESYSTEM: &str = "filesystem";
+    /// A directory on the way is a link or not a directory. The entry names it. `overwrite`
+    /// never releases this one.
+    pub const UNREACHABLE: &str = "unreachable";
+}
+
+/// How a pending file of `ListPending` compares with the installed file it belongs to.
+pub mod verdict {
+    /// The installed file is not there.
+    pub const TARGET_MISSING: &str = "target-missing";
+    /// The two files hold the same bytes.
+    pub const IDENTICAL: &str = "identical";
+    /// The two files differ.
+    pub const DIFFERS: &str = "differs";
+    /// One of the two cannot be read. A problem of `ListPending` says why.
+    pub const UNREADABLE: &str = "unreadable";
+}
+
+/// What `ResolvePending` does with a pending file.
+pub mod resolution {
+    /// Delete the pending file, and keep the installed one.
+    pub const REMOVE: &str = "remove";
+    /// Move the pending file over the installed one.
+    pub const OVERWRITE: &str = "overwrite";
+    /// Write the merged contents the call carries into the installed file, then delete the
+    /// pending file.
+    pub const MERGE: &str = "merge";
+}
+
+/// Where the trust of a key of `ListKeys` comes from.
+pub mod origin {
+    /// The keyring's own key, with ultimate ownertrust, which signs the others locally.
+    pub const LOCAL: &str = "local";
+    /// A master key of a distribution keyring: its `<keyring>-trusted` list names it. The
+    /// entry names the keyring.
+    pub const VENDOR: &str = "vendor";
+    /// A key the local key signed, that no distribution keyring names: one the user added.
+    pub const ADDED: &str = "added";
+    /// Any other key: a packager key, valid through the master keys, or a key nothing makes
+    /// valid.
+    pub const OTHER: &str = "other";
+}
+
+/// A trust level of `ListKeys`: the validity GnuPG computes for a key, or its ownertrust.
+pub mod trust {
+    /// No level is known.
+    pub const UNKNOWN: &str = "unknown";
+    /// No judgement was made.
+    pub const UNDEFINED: &str = "undefined";
+    /// Never trusted.
+    pub const NEVER: &str = "never";
+    /// Trusted in part. A package signature needs a fully valid key.
+    pub const MARGINAL: &str = "marginal";
+    /// Fully trusted.
+    pub const FULL: &str = "full";
+    /// Trusted absolutely: the keyring's own key.
+    pub const ULTIMATE: &str = "ultimate";
+}
+
+/// One key of `ListKeys`: its fingerprint, its user IDs, where its trust comes from
+/// ([`origin`]), the distribution keyring that origin names (empty when it names none), its
+/// validity and its ownertrust ([`trust`]), the algorithm of its primary key (`ed25519`), when
+/// it was created and when it expires in seconds since the Unix epoch (0 when unknown, or when
+/// it never expires), and whether it is disabled, revoked and expired.
+pub type KeyEntry =
+    (String, Vec<String>, String, String, String, String, String, i64, i64, bool, bool, bool);
+
+/// The answer of `ListKeys`: why the keyring cannot be read (an empty message when it can), the
+/// keyring directory, its keys, and the problems met while reading the distribution keyrings.
+pub type KeyList = (WireMessage, String, Vec<KeyEntry>, Vec<WireMessage>);
+
+/// One step of `PlanDetails`: what it does ([`change`]), the package name, the version it
+/// installs or removes, the installed version a change replaces (empty otherwise), the bytes
+/// still to download, the installed size of the incoming or removed version, the installed size
+/// of the version a change replaces (0 otherwise), why it is in the plan ([`cause`]), and the
+/// package that cause names (empty when it names none).
+pub type StepEntry = (String, String, String, String, u64, u64, u64, String, String);
+
+/// One path of `FileConflicts`: the package that ships it, the path without its leading `/`,
+/// what is in the way ([`blocker`]), and the package or the directory it names (empty when it
+/// names none).
+pub type ConflictEntry = (String, String, String, String);
+
+/// One pending file of `ListPending`: its path, the installed file it belongs to, its kind
+/// (`pacnew`, `pacsave`, `pacsave.N`), the installed package whose `%BACKUP%` lists the file, that
+/// package's version, and how the two files compare ([`verdict`]). Both paths are absolute.
+pub type PendingEntry = (String, String, String, String, String, String);
+
+/// The answer of `ReadPending`: why the files cannot be read (an empty message when they can),
+/// then whether the installed file is there and its bytes, the pending file's bytes, and
+/// whether a base for a three-way merge was found and its bytes.
+pub type PendingContents = (WireMessage, bool, Vec<u8>, Vec<u8>, bool, Vec<u8>);
 
 /// What a step of `Planned` does to its package.
 pub mod step {
@@ -229,7 +423,11 @@ pub mod phase {
     pub const DISK_SPACE: &str = "disk-space";
     /// A step is applied. The subject is its package; the numbers count steps.
     pub const COMMIT: &str = "commit";
-    /// The hooks run. The total counts hooks.
+    /// The hooks of a phase run, `PreTransaction` or `PostTransaction`. The total counts the
+    /// hooks of that phase.
+    ///
+    /// The phase starts with an empty subject and 0. Then each hook sends one signal as it
+    /// starts: its `Description`, or its file name when it has none, and its 0-based index.
     pub const HOOKS: &str = "hooks";
 }
 
@@ -319,6 +517,30 @@ pub trait Manager {
 
     /// Downloads the repository databases again.
     fn refresh(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<OwnedObjectPath>;
+
+    /// The `.pacnew` and `.pacsave` files the installed packages left, and the problems met
+    /// while looking for them. Asks polkit for [`action::LIST_PENDING`].
+    fn list_pending(&self) -> zbus::Result<(Vec<PendingEntry>, Vec<WireMessage>)>;
+
+    /// The installed file `pacfile` belongs to, `pacfile` itself, and the base for a
+    /// three-way merge, each within [`MAX_PENDING_BYTES`]. `pacfile` is a path `ListPending`
+    /// gave. Asks polkit for the merge action.
+    fn read_pending(&self, pacfile: &str) -> zbus::Result<PendingContents>;
+
+    /// Resolves `pacfile` as `resolution` says ([`resolution`]). `merged` is the contents a
+    /// merge writes, within [`MAX_PENDING_BYTES`], and is empty for the other resolutions.
+    /// Answers with why it failed, or an empty message. Refused while a transaction runs. Asks
+    /// polkit for the merge action.
+    fn resolve_pending(
+        &self,
+        pacfile: &str,
+        resolution: &str,
+        merged: &[u8],
+    ) -> zbus::Result<WireMessage>;
+
+    /// The keys of the signature keyring `pacman.conf` names, each with where its trust comes
+    /// from. Asks polkit for [`action::LIST_KEYS`].
+    fn list_keys(&self) -> zbus::Result<KeyList>;
 }
 
 /// The client proxy of [`TRANSACTION_INTERFACE`]. See the crate documentation for the order of
@@ -331,7 +553,8 @@ pub trait Transaction {
     /// Answers the question `id` with the indices of the chosen `choices`.
     fn answer(&self, id: u32, choices: &[u32]) -> zbus::Result<()>;
 
-    /// Runs the planned transaction.
+    /// Runs the planned transaction, once polkit allows the change. A refusal is
+    /// [`Error::NotAuthorized`], and leaves the plan to commit again or to cancel.
     fn commit(&self) -> zbus::Result<()>;
 
     /// Stops the transaction, at whatever step it is.
@@ -368,7 +591,10 @@ pub trait Transaction {
     fn progress(&self, phase: String, subject: String, done: u64, total: u64) -> zbus::Result<()>;
 
     /// What a package's scriptlet printed, once the commit is over. `kind` is the scriptlet's
-    /// function, such as `post_install`.
+    /// function, such as `post_install`. Each line was already sent by [`scriptlet_line`]
+    /// as it was printed; this signal says whether the scriptlet succeeded.
+    ///
+    /// [`scriptlet_line`]: TransactionProxy::receive_scriptlet_line
     #[zbus(signal)]
     fn scriptlet_output(
         &self,
@@ -377,6 +603,39 @@ pub trait Transaction {
         succeeded: bool,
         lines: Vec<String>,
     ) -> zbus::Result<()>;
+
+    /// The plan in detail, sent just before [`planned`]. One entry per step
+    /// ([`StepEntry`]). `disk_change` is the installed size the plan adds minus what it frees,
+    /// in bytes. Not sent for a `nodeps` removal, which solves nothing.
+    ///
+    /// [`planned`]: TransactionProxy::receive_planned
+    #[zbus(signal)]
+    fn plan_details(&self, steps: Vec<StepEntry>, disk_change: i64) -> zbus::Result<()>;
+
+    /// The paths that refused the transaction, sent before the error that names them. At most
+    /// [`MAX_CONFLICTS`] entries ([`ConflictEntry`]); `total` counts every conflict.
+    #[zbus(signal)]
+    fn file_conflicts(&self, conflicts: Vec<ConflictEntry>, total: u64) -> zbus::Result<()>;
+
+    /// The options of [`option`] that can make the same request succeed, sent after the notices
+    /// of a refused plan and before [`finished`]. Each is a boolean the caller sets to true
+    /// when it asks again. A `Remove` that installed packages refuse names
+    /// [`option::CASCADE`]; the plan of the retry lists each package it adds.
+    ///
+    /// [`finished`]: TransactionProxy::receive_finished
+    #[zbus(signal)]
+    fn retry_with(&self, options: Vec<String>) -> zbus::Result<()>;
+
+    /// One line a package's scriptlet printed, as it is printed. `kind` is the scriptlet's
+    /// function, such as `post_install`. The line has no trailing newline.
+    #[zbus(signal)]
+    fn scriptlet_line(&self, package: String, kind: String, line: String) -> zbus::Result<()>;
+
+    /// One line a hook printed, as it is printed. `hook` is its file name, such as
+    /// `90-mkinitcpio-install.hook`.
+    /// The line has no trailing newline.
+    #[zbus(signal)]
+    fn hook_line(&self, hook: String, line: String) -> zbus::Result<()>;
 
     /// One database of a refresh is done. `file` is its file name, such as `core.db`, and
     /// `result` one of [`refreshed`].

@@ -7,7 +7,8 @@
 //! nothing wrong in Fluent's eyes, and leaves out the package the user needs to read.
 //!
 //! The library crates and each frontend run [`check`] and [`compare`] over their sources in
-//! their tests.
+//! their tests. A frontend also reads its own code with [`calls`], and compares each message it
+//! names with [`variables`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -118,6 +119,81 @@ pub fn compare(english: &str, translation: &str) -> Vec<Discrepancy> {
 #[must_use]
 pub fn variables(source: &str) -> BTreeMap<String, BTreeSet<String>> {
     read(source).0
+}
+
+/// The message calls of the Rust text `source`: each call `name!(` of one of `macros` whose
+/// first argument is a string literal, with the names of its `name = value` arguments.
+///
+/// A frontend compares these with [`variables`]. A call that names a message the catalog does
+/// not hold, or passes other variables than the message uses, then fails a test. The scan reads
+/// text, not a syntax tree: it skips string literals and nested brackets, and a call written in
+/// a comment counts as a call.
+#[must_use]
+pub fn calls(source: &str, macros: &[&str]) -> Vec<(String, BTreeSet<String>)> {
+    let mut found = Vec::new();
+    for name in macros {
+        let opening = format!("{name}!(");
+        let mut rest = source;
+        while let Some(at) = rest.find(&opening) {
+            // `include_str!(` ends with `tr!(` too.
+            let joined = rest
+                .get(..at)
+                .and_then(|before| before.chars().next_back())
+                .is_some_and(|before| before.is_alphanumeric() || before == '_');
+            rest = rest.get(at.saturating_add(opening.len())..).unwrap_or_default();
+            if joined {
+                continue;
+            }
+            let Some(literal) = rest.trim_start().strip_prefix('"') else { continue };
+            let Some(end) = literal.find('"') else { continue };
+            let id = literal.get(..end).unwrap_or_default().to_owned();
+            let after = literal.get(end.saturating_add(1)..).unwrap_or_default();
+            found.push((id, argument_names(after)));
+        }
+    }
+    found
+}
+
+/// The `name =` arguments of a call, read up to its closing parenthesis.
+fn argument_names(arguments: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut depth = 0_usize;
+    let mut chars = arguments.char_indices();
+    let mut after_comma = false;
+    while let Some((index, character)) = chars.next() {
+        match character {
+            '"' => {
+                // Skip a string literal, and its escapes.
+                while let Some((_, inner)) = chars.next() {
+                    match inner {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '(' | '[' | '{' => depth = depth.saturating_add(1),
+            ')' | ']' | '}' if depth == 0 => break,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => after_comma = true,
+            _ if after_comma && !character.is_whitespace() => {
+                after_comma = false;
+                let tail = arguments.get(index..).unwrap_or_default();
+                let word: String = tail
+                    .chars()
+                    .take_while(|each| each.is_alphanumeric() || *each == '_')
+                    .collect();
+                let next = tail.get(word.len()..).unwrap_or_default().trim_start();
+                if !word.is_empty() && next.starts_with('=') && !next.starts_with("==") {
+                    names.insert(word);
+                }
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 /// [`compare`] over the library messages: every translation against English.
@@ -241,6 +317,16 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scan_reads_a_call_as_written() {
+        let found = calls(
+            r#"tr!("a", name = f("x, y = z"), count = list.len()) print_error!("b") tr!(id) include_str!("c")"#,
+            &["tr", "print_error"],
+        );
+        let names = BTreeSet::from(["name".to_owned(), "count".to_owned()]);
+        assert_eq!(found, [("a".to_owned(), names), ("b".to_owned(), BTreeSet::new())]);
+    }
 
     #[test]
     fn the_library_messages_agree_in_every_language() {

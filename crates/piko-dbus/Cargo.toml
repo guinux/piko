@@ -17,7 +17,3 @@ workspace = true
 piko-i18n.workspace = true
 # The client half only. The service half is `piko-daemon`'s.
 zbus = { workspace = true, features = ["proxy"] }
-
-[dev-dependencies]
-# The example client renders the service's messages.
-piko-i18n = { workspace = true, features = ["catalog"] }

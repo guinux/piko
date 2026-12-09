@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=piko
+GenericName=Package Manager
+GenericName[fr]=Gestionnaire de paquets
+Comment=Install, remove and update the packages of the system
+Comment[fr]=Installer, supprimer et mettre à jour les paquets du système
+Exec=piko-gui
+Icon=org.manjaro.Piko
+Terminal=false
+Categories=GTK;GNOME;Settings;PackageManager;
+Keywords=package;software;update;install;remove;pacman;repository;
+Keywords[fr]=paquet;logiciel;mise à jour;installer;supprimer;pacman;dépôt;
+StartupNotify=true

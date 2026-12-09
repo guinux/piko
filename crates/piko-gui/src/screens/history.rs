@@ -1,0 +1,920 @@
+//! The history screen: the transactions `pacman.log` and the history store of piko record,
+//! newest first, grouped by day, beside the details of the selected one.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use piko_db::printable;
+use piko_txn::history::{Action, Outcome, Query, Record};
+use relm4::adw::prelude::*;
+use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
+
+use crate::accessible;
+use crate::i18n::tr;
+use crate::states::States;
+use crate::system::{Loaded, System};
+
+/// How many transactions the screen shows, newest first.
+const SHOWN: usize = 200;
+
+/// How many rows the screen adds each time the main loop is idle.
+const ROWS_PER_IDLE: usize = 20;
+
+/// The width of the list of transactions, in pixels. The user moves the handle between the
+/// list and the details to change it.
+const LIST_WIDTH: i32 = 420;
+
+/// The filters above the list: the name of each toggle, and its filter.
+const FILTERS: [(&str, Filter); 5] = [
+    ("all", Filter::All),
+    ("install", Filter::Kind(Kind::Install)),
+    ("update", Filter::Kind(Kind::Update)),
+    ("removal", Filter::Kind(Kind::Removal)),
+    ("incident", Filter::Incident),
+];
+
+/// What a transaction mostly did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    /// It installed more packages than it upgraded.
+    Install,
+    /// It upgraded or downgraded at least as many packages as it installed.
+    Update,
+    /// It only removed packages.
+    Removal,
+    /// It changed no package.
+    Other,
+}
+
+/// Which transactions the list shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Filter {
+    /// Every one.
+    All,
+    /// The ones of this kind.
+    Kind(Kind),
+    /// The ones that did not complete.
+    Incident,
+}
+
+impl Filter {
+    /// Whether the list shows `entry`.
+    fn keeps(self, entry: &Entry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Kind(kind) => entry.kind == kind,
+            Self::Incident => entry.incident,
+        }
+    }
+}
+
+/// How many packages a transaction installed, upgraded and removed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Counts {
+    /// Installed or reinstalled.
+    installed: usize,
+    /// Upgraded or downgraded.
+    upgraded: usize,
+    /// Removed.
+    removed: usize,
+}
+
+impl Counts {
+    /// The counts of `actions`.
+    fn of(actions: &[Action]) -> Self {
+        let count =
+            |wanted: fn(&Action) -> bool| actions.iter().filter(|each| wanted(each)).count();
+        Self {
+            installed: count(|action| {
+                matches!(action, Action::Installed { .. } | Action::Reinstalled { .. })
+            }),
+            upgraded: count(|action| {
+                matches!(action, Action::Upgraded { .. } | Action::Downgraded { .. })
+            }),
+            removed: count(|action| matches!(action, Action::Removed { .. })),
+        }
+    }
+
+    /// What the transaction mostly did. An upgrade that pulls in a new dependency is an
+    /// update, and an install that upgrades one dependency is an install.
+    const fn kind(self) -> Kind {
+        if self.upgraded > 0 && self.upgraded >= self.installed {
+            Kind::Update
+        } else if self.installed > 0 {
+            Kind::Install
+        } else if self.removed > 0 {
+            Kind::Removal
+        } else {
+            Kind::Other
+        }
+    }
+}
+
+/// The history screen.
+#[derive(Debug)]
+pub(crate) struct History {
+    /// The transactions, newest first.
+    entries: Rc<Vec<Entry>>,
+    /// Which transactions the list shows.
+    filter: Filter,
+    /// The text a package name must hold, in lowercase. Empty keeps every transaction.
+    text: String,
+    /// The index in `entries` of the transaction whose details show.
+    selected: Option<usize>,
+    /// The number of the last build of the list. A build of an older one stops.
+    generation: Rc<Cell<u64>>,
+}
+
+/// What the history screen is asked to do.
+#[derive(Debug)]
+pub(crate) enum HistoryInput {
+    /// The system is read, or could not be.
+    Loaded(Loaded),
+    /// Show the transactions this filter keeps.
+    Filter(Filter),
+    /// Show the transactions that changed a package whose name holds this text.
+    Search(String),
+    /// Show the details of the transaction at this index.
+    Select(usize),
+}
+
+/// The transactions, as a worker thread reads them.
+#[derive(Debug)]
+pub(crate) enum Read {
+    /// The transactions, newest first.
+    Entries(Vec<Entry>),
+    /// The history could not be read.
+    Failed(String),
+}
+
+/// The text of one transaction, written on the worker thread. The main thread only builds the
+/// widgets.
+#[derive(Debug)]
+pub(crate) struct Entry {
+    /// The day it ran, as the heading of its group.
+    day: String,
+    /// The hour and the minute it started.
+    time: String,
+    /// What it did, in a few words.
+    title: String,
+    /// How many packages it installed, upgraded and removed.
+    meta: String,
+    /// What it mostly did.
+    kind: Kind,
+    /// Whether it did not complete.
+    incident: bool,
+    /// How it ended, when it did not complete: the text and the style class of its badge.
+    state: Option<(String, &'static str)>,
+    /// The names of the packages it changed, in lowercase, for the search.
+    names: Vec<String>,
+    /// When it ran in full, and with which tool.
+    when: String,
+    /// Why it did not complete: a heading, a sentence and a style class.
+    problem: Option<(String, String, &'static str)>,
+    /// Each change: the name, the versions, the change and its style class.
+    changes: Vec<(String, String, String, &'static str)>,
+    /// The command line that asked for it.
+    command: Option<String>,
+    /// The hooks it ran.
+    hooks: Vec<String>,
+    /// The `.pacnew` and `.pacsave` files it left.
+    left: Vec<String>,
+}
+
+/// The index in the entries of each row of a list.
+type Indices = Rc<RefCell<Vec<usize>>>;
+
+/// The group of one day in the list: its day, its list, and the entry of each row.
+#[derive(Debug)]
+struct DayList {
+    /// The heading of the day.
+    day: String,
+    /// The rows.
+    list: gtk::ListBox,
+    /// The index in the entries of each row.
+    indices: Indices,
+}
+
+/// The widgets the screen changes.
+#[derive(Debug)]
+pub(crate) struct HistoryWidgets {
+    /// The states of the screen.
+    states: States,
+    /// The groups of transactions, one per day.
+    days: gtk::Box,
+    /// The details of the selected transaction.
+    details: gtk::Box,
+}
+
+impl Component for History {
+    type Input = HistoryInput;
+    type Output = ();
+    type Init = ();
+    type Root = gtk::Box;
+    type Widgets = HistoryWidgets;
+    type CommandOutput = Read;
+
+    fn init_root() -> Self::Root {
+        gtk::Box::new(gtk::Orientation::Vertical, 0)
+    }
+
+    fn init(
+        _init: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let toggles = adw::ToggleGroup::builder().halign(gtk::Align::Center).build();
+        for (name, filter) in FILTERS {
+            toggles.add(adw::Toggle::builder().name(name).label(filter_label(filter)).build());
+        }
+        toggles.set_active_name(Some("all"));
+        let input = sender.input_sender().clone();
+        toggles.connect_active_name_notify(move |toggles| {
+            let active = toggles.active_name();
+            let filter = FILTERS.iter().find(|(name, _)| active.as_deref() == Some(*name));
+            input.emit(HistoryInput::Filter(filter.map_or(Filter::All, |(_, filter)| *filter)));
+        });
+        let entry = gtk::SearchEntry::builder()
+            .placeholder_text(tr!("gui-history-search"))
+            .width_request(260)
+            .build();
+        let input = sender.input_sender().clone();
+        entry.connect_search_changed(move |entry| {
+            input.emit(HistoryInput::Search(entry.text().to_string()));
+        });
+        // The filters go under the field when the window is too narrow for both.
+        let bar = adw::WrapBox::builder()
+            .halign(gtk::Align::Center)
+            .child_spacing(12)
+            .line_spacing(8)
+            .margin_top(4)
+            .margin_bottom(14)
+            .margin_start(16)
+            .margin_end(16)
+            .build();
+        bar.append(&entry);
+        bar.append(&toggles);
+
+        let days = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .margin_top(20)
+            .margin_bottom(32)
+            .margin_start(24)
+            .margin_end(24)
+            .build();
+        let list = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&days)
+            .width_request(320)
+            .build();
+        let details = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(20)
+            .margin_top(20)
+            .margin_bottom(32)
+            .margin_start(24)
+            .margin_end(24)
+            .build();
+        let aside = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&details)
+            .width_request(320)
+            .css_classes(["view"])
+            .build();
+        let paned = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&list)
+            .end_child(&aside)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .position(LIST_WIDTH)
+            .vexpand(true)
+            .build();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&bar);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        content.append(&paned);
+        let states = States::new(&content, "document-open-recent-symbolic");
+        root.append(states.widget());
+        let model = Self {
+            entries: Rc::new(Vec::new()),
+            filter: Filter::All,
+            text: String::new(),
+            selected: None,
+            generation: Rc::new(Cell::new(0)),
+        };
+        ComponentParts { model, widgets: HistoryWidgets { states, days, details } }
+    }
+
+    fn update_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        input: Self::Input,
+        sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        match input {
+            HistoryInput::Loaded(Ok(system)) => {
+                widgets.states.loading();
+                sender.spawn_oneshot_command(move || read(&system));
+            }
+            HistoryInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
+            HistoryInput::Filter(filter) => {
+                self.filter = filter;
+                self.refilter(widgets, &sender);
+            }
+            HistoryInput::Search(text) => {
+                self.text = text.trim().to_lowercase();
+                self.refilter(widgets, &sender);
+            }
+            HistoryInput::Select(index) => {
+                if self.selected != Some(index) {
+                    self.selected = Some(index);
+                    self.show_details(widgets);
+                }
+            }
+        }
+    }
+
+    fn update_cmd_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        read: Self::CommandOutput,
+        sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        let entries = match read {
+            Read::Entries(entries) => entries,
+            Read::Failed(reason) => {
+                widgets.states.error(&tr!("gui-history-failed"), &reason);
+                return;
+            }
+        };
+        if entries.is_empty() {
+            widgets.states.empty(&tr!("gui-history-none"), None);
+            return;
+        }
+        self.entries = Rc::new(entries);
+        self.selected = self.entries.iter().position(|entry| self.shows(entry));
+        self.show_details(widgets);
+        self.fill(widgets, &sender);
+        widgets.states.content();
+    }
+}
+
+impl History {
+    /// Whether the list shows `entry`: the filter keeps it, and one of its packages has a name
+    /// that holds the text of the search.
+    fn shows(&self, entry: &Entry) -> bool {
+        self.filter.keeps(entry)
+            && (self.text.is_empty() || entry.names.iter().any(|name| name.contains(&self.text)))
+    }
+
+    /// Builds the list again after a change of the filter or of the search. The details stay on
+    /// the selected transaction when the list still shows it, and move to the first one it
+    /// shows otherwise.
+    fn refilter(&mut self, widgets: &HistoryWidgets, sender: &ComponentSender<Self>) {
+        let kept = self.selected.and_then(|index| self.entries.get(index));
+        if !kept.is_some_and(|entry| self.shows(entry)) {
+            self.selected = self.entries.iter().position(|entry| self.shows(entry));
+            self.show_details(widgets);
+        }
+        self.fill(widgets, sender);
+    }
+
+    /// Builds the groups of the transactions the filter keeps. The rows are added a few at a
+    /// time, when the main loop is idle, so the window keeps drawing while they are built.
+    fn fill(&self, widgets: &HistoryWidgets, sender: &ComponentSender<Self>) {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        let days = widgets.days.clone();
+        while let Some(child) = days.first_child() {
+            days.remove(&child);
+        }
+        let shown: Vec<usize> = (0..self.entries.len())
+            .filter(|index| self.entries.get(*index).is_some_and(|entry| self.shows(entry)))
+            .collect();
+        if shown.is_empty() {
+            days.append(
+                &adw::StatusPage::builder()
+                    .icon_name("document-open-recent-symbolic")
+                    .title(tr!("gui-history-none-kept"))
+                    .css_classes(["compact"])
+                    .vexpand(true)
+                    .build(),
+            );
+            return;
+        }
+        let entries = Rc::clone(&self.entries);
+        let current = Rc::clone(&self.generation);
+        let selected = self.selected;
+        let input = sender.input_sender().clone();
+        let mut shown = shown.into_iter();
+        // The group being filled: its day, its list, and the index of the entry of each row.
+        let mut group: Option<DayList> = None;
+        let lists: Rc<RefCell<Vec<gtk::ListBox>>> = Rc::default();
+        gtk::glib::idle_add_local(move || {
+            if current.get() != generation {
+                return gtk::glib::ControlFlow::Break;
+            }
+            for index in shown.by_ref().take(ROWS_PER_IDLE) {
+                let Some(entry) = entries.get(index) else { continue };
+                let same_day = group.as_ref().is_some_and(|group| group.day == entry.day);
+                if !same_day {
+                    let (heading, list, indices) = day_group(&entry.day, &lists, &input);
+                    days.append(&heading);
+                    days.append(&list);
+                    group = Some(DayList { day: entry.day.clone(), list, indices });
+                }
+                let Some(DayList { list, indices, .. }) = &group else { continue };
+                let row = row(entry);
+                list.append(&row);
+                indices.borrow_mut().push(index);
+                if selected == Some(index) {
+                    list.select_row(Some(&row));
+                }
+            }
+            if shown.as_slice().is_empty() {
+                gtk::glib::ControlFlow::Break
+            } else {
+                gtk::glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    /// Shows the details of the selected transaction.
+    fn show_details(&self, widgets: &HistoryWidgets) {
+        let details = &widgets.details;
+        while let Some(child) = details.first_child() {
+            details.remove(&child);
+        }
+        let Some(entry) = self.selected.and_then(|index| self.entries.get(index)) else { return };
+        let heading =
+            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
+        heading.append(&label(&entry.title, &["title-2"]));
+        heading.append(&label(&entry.when, &["dim-label"]));
+        details.append(&heading);
+
+        if let Some((title, text, style)) = &entry.problem {
+            let card = gtk::Box::builder().spacing(12).css_classes(["status-card"]).build();
+            // The class of the card tints its background; the text keeps its color.
+            card.add_css_class(&format!("status-{style}"));
+            let icon = accessible::icon("dialog-error-symbolic");
+            icon.set_valign(gtk::Align::Start);
+            icon.add_css_class(style);
+            card.append(&icon);
+            let text_box =
+                gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
+            text_box.append(&label(title, &["heading", style]));
+            text_box.append(&label(text, &[]));
+            card.append(&text_box);
+            details.append(&card);
+        }
+
+        if !entry.changes.is_empty() {
+            let list = boxed_list();
+            for (name, versions, change, style) in &entry.changes {
+                let line = gtk::Box::builder()
+                    .spacing(12)
+                    .margin_top(10)
+                    .margin_bottom(10)
+                    .margin_start(14)
+                    .margin_end(14)
+                    .build();
+                // The versions go under the name: side by side, they leave the name no room in
+                // a narrow pane.
+                let text = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(2)
+                    .hexpand(true)
+                    .build();
+                text.append(&label(name, &["heading"]));
+                text.append(&label(versions, &["monospace", "dim-label", "caption"]));
+                line.append(&text);
+                let change = label(change, &["heading", style]);
+                change.set_xalign(1.0);
+                change.set_width_chars(12);
+                line.append(&change);
+                list.append(&line);
+            }
+            details.append(&section(&tr!("gui-history-changes"), &list));
+        }
+
+        if let Some(command) = &entry.command {
+            let code = label(command, &["monospace", "card", "tile"]);
+            code.set_selectable(true);
+            details.append(&section(&tr!("gui-history-command"), &code));
+        }
+
+        for (title, items) in
+            [(tr!("gui-history-hooks"), &entry.hooks), (tr!("gui-history-left"), &entry.left)]
+        {
+            if items.is_empty() {
+                continue;
+            }
+            let list = boxed_list();
+            for item in items {
+                list.append(&adw::ActionRow::builder().use_markup(false).title(item).build());
+            }
+            details.append(&section(&title, &list));
+        }
+    }
+}
+
+/// The heading of the group of `day`, and its list. A row selected in the list unselects the
+/// rows of the other lists, and shows its transaction.
+fn day_group(
+    day: &str,
+    lists: &Rc<RefCell<Vec<gtk::ListBox>>>,
+    input: &relm4::Sender<HistoryInput>,
+) -> (gtk::Label, gtk::ListBox, Indices) {
+    let heading = label(day, &["heading", "dim-label"]);
+    heading.set_margin_start(4);
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["boxed-list"])
+        .build();
+    let indices: Indices = Rc::default();
+    let others = Rc::clone(lists);
+    let rows = Rc::clone(&indices);
+    let input = input.clone();
+    list.connect_row_selected(move |list, row| {
+        let Some(row) = row else { return };
+        for other in others.borrow().iter().filter(|other| *other != list) {
+            other.unselect_all();
+        }
+        let position = usize::try_from(row.index()).ok();
+        if let Some(index) = position.and_then(|position| rows.borrow().get(position).copied()) {
+            input.emit(HistoryInput::Select(index));
+        }
+    });
+    lists.borrow_mut().push(list.clone());
+    (heading, list, indices)
+}
+
+/// The row of one transaction: its time, its title and counts, and how it ended.
+fn row(entry: &Entry) -> gtk::ListBoxRow {
+    let content = gtk::Box::builder()
+        .spacing(12)
+        .margin_top(10)
+        .margin_bottom(10)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    let time = label(&entry.time, &["monospace", "dim-label", "caption"]);
+    time.set_width_chars(5);
+    content.append(&time);
+    let text = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    let title = label(&entry.title, &["heading"]);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    text.append(&title);
+    text.append(&label(&entry.meta, &["dim-label", "caption"]));
+    content.append(&text);
+    if let Some((state, style)) = &entry.state {
+        content.append(
+            &gtk::Label::builder()
+                .label(state.as_str())
+                .valign(gtk::Align::Center)
+                .css_classes(["badge", style])
+                .build(),
+        );
+    }
+    gtk::ListBoxRow::builder().child(&content).build()
+}
+
+/// A label of `text`, aligned at the start, that wraps.
+fn label(text: &str, classes: &[&str]) -> gtk::Label {
+    gtk::Label::builder().label(text).xalign(0.0).wrap(true).css_classes(classes).build()
+}
+
+/// An empty list drawn as a card.
+fn boxed_list() -> gtk::ListBox {
+    gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build()
+}
+
+/// `content` under the heading `title`.
+fn section(title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
+    let heading = label(title, &["title-4"]);
+    heading.set_margin_start(4);
+    section.append(&heading);
+    section.append(content);
+    section
+}
+
+/// The label of the toggle of `filter`.
+fn filter_label(filter: Filter) -> String {
+    match filter {
+        Filter::All => tr!("gui-history-filter-all"),
+        Filter::Kind(Kind::Install) => tr!("gui-history-filter-install"),
+        Filter::Kind(Kind::Update) => tr!("gui-history-filter-update"),
+        Filter::Kind(Kind::Removal) => tr!("gui-history-filter-removal"),
+        Filter::Kind(Kind::Other) => tr!("gui-history-filter-all"),
+        Filter::Incident => tr!("gui-history-filter-incident"),
+    }
+}
+
+/// The last [`SHOWN`] transactions of `system`, newest first, as the screen shows them.
+fn read(system: &System) -> Read {
+    let today = gtk::glib::DateTime::now_local().ok();
+    match records(system) {
+        Ok(records) => {
+            Read::Entries(records.iter().map(|record| entry(record, today.as_ref())).collect())
+        }
+        Err(reason) => Read::Failed(reason),
+    }
+}
+
+/// The last [`SHOWN`] transactions of `system`, newest first.
+fn records(system: &System) -> Result<Vec<Record>, String> {
+    let store = piko_txn::history::store::path(&system.dbpath);
+    let query = Query { last: Some(SHOWN), ..Query::default() };
+    let mut records = piko_txn::history::read(Some(&system.log_file), Some(&store), &query)
+        .map_err(|problem| problem.to_string())?;
+    records.reverse();
+    Ok(records)
+}
+
+/// The text of one transaction. `today` names the days of today and yesterday.
+fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Entry {
+    let started = record.started.and_then(|epoch| gtk::glib::DateTime::from_unix_local(epoch).ok());
+    let format = |format: &str| {
+        started.as_ref().and_then(|time| time.format(format).ok()).map(|text| text.to_string())
+    };
+    let day =
+        started.as_ref().map_or_else(|| tr!("gui-history-unknown-day"), |time| day(time, today));
+    let time = format("%H:%M").unwrap_or_else(|| "--:--".to_owned());
+    let date = format("%-d %B %Y");
+    let tool = printable(&record.tool);
+    let when = match date {
+        Some(date) => tr!("gui-history-when", date = date, time = time.clone(), tool = tool),
+        None => tr!("gui-history-when-unknown", tool = tool),
+    };
+    let counts = Counts::of(&record.actions);
+    let (state, problem) = outcome(&record.outcome);
+    Entry {
+        day,
+        time,
+        title: title(&record.actions, counts),
+        meta: meta(counts),
+        kind: counts.kind(),
+        incident: record.outcome != Outcome::Completed,
+        state,
+        names: record.actions.iter().map(|action| action.name().to_lowercase()).collect(),
+        when,
+        problem,
+        changes: record.actions.iter().map(change).collect(),
+        command: record.command.as_deref().map(printable),
+        hooks: record.hooks.iter().map(|hook| printable(hook)).collect(),
+        left: record
+            .pacnew
+            .iter()
+            .chain(&record.pacsave)
+            .map(|path| printable(&path.display().to_string()))
+            .collect(),
+    }
+}
+
+/// The heading of the day of `time`: today, yesterday, or its date with its weekday.
+fn day(time: &gtk::glib::DateTime, today: Option<&gtk::glib::DateTime>) -> String {
+    let date = |time: &gtk::glib::DateTime| time.ymd();
+    if let Some(today) = today {
+        if date(time) == date(today) {
+            return tr!("gui-history-today");
+        }
+        if today.add_days(-1).is_ok_and(|yesterday| date(&yesterday) == date(time)) {
+            return tr!("gui-history-yesterday");
+        }
+    }
+    let text = time.format("%A %-d %B %Y").map(|text| text.to_string()).unwrap_or_default();
+    // The weekday starts the heading, and a language such as French writes it in lowercase.
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// The badge of `outcome`, and the heading and the sentence of what went wrong.
+#[expect(clippy::type_complexity, reason = "two values the caller puts in one entry")]
+fn outcome(
+    outcome: &Outcome,
+) -> (Option<(String, &'static str)>, Option<(String, String, &'static str)>) {
+    match outcome {
+        Outcome::Completed => (None, None),
+        Outcome::Failed { reason } => (
+            Some((tr!("gui-history-failed-badge"), "error")),
+            Some((tr!("gui-history-failed-title"), printable(reason), "error")),
+        ),
+        Outcome::Cancelled => (
+            Some((tr!("gui-history-cancelled"), "warning")),
+            Some((
+                tr!("gui-history-cancelled-title"),
+                tr!("gui-history-cancelled-detail"),
+                "warning",
+            )),
+        ),
+        Outcome::Interrupted => (
+            Some((tr!("gui-history-interrupted"), "error")),
+            Some((
+                tr!("gui-history-interrupted-title"),
+                tr!("gui-history-interrupted-detail"),
+                "error",
+            )),
+        ),
+    }
+}
+
+/// What a transaction did, in a few words: the package it installed or removed, or how many it
+/// upgraded.
+fn title(actions: &[Action], counts: Counts) -> String {
+    let others = |count: usize| count.saturating_sub(1);
+    match counts.kind() {
+        Kind::Install => {
+            // libalpm installs the dependencies of a package before the package, so the last
+            // package installed is most often the one the user asked for.
+            let name = actions
+                .iter()
+                .rev()
+                .find(|action| {
+                    matches!(action, Action::Installed { .. } | Action::Reinstalled { .. })
+                })
+                .map(|action| printable(action.name()))
+                .unwrap_or_default();
+            tr!("gui-history-title-install", name = name, others = others(counts.installed))
+        }
+        Kind::Update => tr!("gui-history-title-update", count = counts.upgraded),
+        Kind::Removal => {
+            let name = actions
+                .iter()
+                .find(|action| matches!(action, Action::Removed { .. }))
+                .map(|action| printable(action.name()))
+                .unwrap_or_default();
+            tr!("gui-history-title-removal", name = name, others = others(counts.removed))
+        }
+        Kind::Other => tr!("gui-history-title-other"),
+    }
+}
+
+/// The counts that are not zero, as a line.
+fn meta(counts: Counts) -> String {
+    let parts = [
+        (counts.installed > 0).then(|| tr!("gui-history-installed", count = counts.installed)),
+        (counts.upgraded > 0).then(|| tr!("gui-history-upgraded", count = counts.upgraded)),
+        (counts.removed > 0).then(|| tr!("gui-history-removed", count = counts.removed)),
+    ];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    if parts.is_empty() { tr!("gui-history-no-change") } else { parts.join(" · ") }
+}
+
+/// One change: the name, the versions, the change and its style class.
+fn change(action: &Action) -> (String, String, String, &'static str) {
+    let name = printable(action.name());
+    let version = printable(action.version());
+    let (versions, text, style) = match action {
+        Action::Installed { .. } => (version, tr!("gui-change-installed"), "success"),
+        Action::Reinstalled { .. } => (version, tr!("gui-change-reinstalled"), "accent"),
+        Action::Upgraded { from, .. } => {
+            (format!("{} → {version}", printable(from)), tr!("gui-change-upgraded"), "accent")
+        }
+        Action::Downgraded { from, .. } => {
+            (format!("{} → {version}", printable(from)), tr!("gui-change-downgraded"), "warning")
+        }
+        Action::Removed { .. } => (version, tr!("gui-change-removed"), "error"),
+    };
+    (name, versions, text, style)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "a failing assertion in a test should abort it loudly"
+)]
+mod tests {
+    use super::*;
+
+    fn installed(name: &str) -> Action {
+        Action::Installed { name: name.to_owned(), version: "1-1".to_owned() }
+    }
+
+    fn upgraded(name: &str) -> Action {
+        Action::Upgraded { name: name.to_owned(), from: "1-1".to_owned(), to: "2-1".to_owned() }
+    }
+
+    fn removed(name: &str) -> Action {
+        Action::Removed { name: name.to_owned(), version: "1-1".to_owned() }
+    }
+
+    #[test]
+    fn a_transaction_is_of_the_kind_it_mostly_did() {
+        let kind = |actions: &[Action]| Counts::of(actions).kind();
+        assert_eq!(kind(&[installed("a"), installed("b"), upgraded("c")]), Kind::Install);
+        assert_eq!(kind(&[upgraded("a"), upgraded("b"), installed("c")]), Kind::Update);
+        assert_eq!(kind(&[upgraded("a"), installed("b")]), Kind::Update);
+        assert_eq!(kind(&[installed("a"), removed("b")]), Kind::Install);
+        assert_eq!(kind(&[removed("a"), removed("b")]), Kind::Removal);
+        assert_eq!(kind(&[]), Kind::Other);
+    }
+
+    #[test]
+    fn an_install_is_named_after_the_last_package_it_installed() {
+        let actions = [installed("babl"), installed("gegl"), upgraded("glib2"), installed("gimp")];
+        let text = title(&actions, Counts::of(&actions));
+        assert!(text.contains("gimp"), "{text}");
+        assert!(!text.contains("babl"), "{text}");
+    }
+
+    #[test]
+    fn the_incident_filter_keeps_what_did_not_complete() {
+        let completed = entry(
+            &Record {
+                id: None,
+                tool: "piko".to_owned(),
+                started: Some(1_764_000_000),
+                finished: None,
+                command: None,
+                actions: vec![installed("a")],
+                hooks: Vec::new(),
+                pacnew: Vec::new(),
+                pacsave: Vec::new(),
+                outcome: Outcome::Completed,
+                detailed: true,
+            },
+            None,
+        );
+        let interrupted = Entry { incident: true, ..entry_like(&completed) };
+        assert!(!Filter::Incident.keeps(&completed));
+        assert!(Filter::Incident.keeps(&interrupted));
+        assert!(Filter::Kind(Kind::Install).keeps(&completed));
+        assert!(!Filter::Kind(Kind::Update).keeps(&completed));
+        assert!(Filter::All.keeps(&completed));
+        assert_eq!(completed.time.len(), 5);
+    }
+
+    #[test]
+    fn the_search_keeps_a_transaction_that_changed_a_matching_package() {
+        let record = Record {
+            id: None,
+            tool: "pacman".to_owned(),
+            started: None,
+            finished: None,
+            command: None,
+            actions: vec![upgraded("Linux-Firmware"), installed("mesa")],
+            hooks: Vec::new(),
+            pacnew: Vec::new(),
+            pacsave: Vec::new(),
+            outcome: Outcome::Completed,
+            detailed: false,
+        };
+        let entry = entry(&record, None);
+        assert_eq!(entry.state, None);
+        let history = |filter: Filter, text: &str| History {
+            entries: Rc::new(Vec::new()),
+            filter,
+            text: text.to_owned(),
+            selected: None,
+            generation: Rc::default(),
+        };
+        assert!(history(Filter::All, "").shows(&entry));
+        assert!(history(Filter::All, "linux").shows(&entry));
+        assert!(!history(Filter::All, "gimp").shows(&entry));
+        assert!(!history(Filter::Kind(Kind::Removal), "linux").shows(&entry));
+    }
+
+    fn entry_like(entry: &Entry) -> Entry {
+        Entry {
+            day: entry.day.clone(),
+            time: entry.time.clone(),
+            title: entry.title.clone(),
+            meta: entry.meta.clone(),
+            kind: entry.kind,
+            incident: entry.incident,
+            state: entry.state.clone(),
+            names: entry.names.clone(),
+            when: entry.when.clone(),
+            problem: None,
+            changes: Vec::new(),
+            command: None,
+            hooks: Vec::new(),
+            left: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the system of this machine"]
+    fn the_history_is_read_newest_first() {
+        let system = System::load().unwrap();
+        let Ok(records) = records(&system) else { panic!("the history cannot be read") };
+        assert!(!records.is_empty());
+        assert!(records.len() <= SHOWN);
+        let starts: Vec<i64> = records.iter().filter_map(|record| record.started).collect();
+        assert!(starts.windows(2).all(|pair| pair.first() >= pair.last()));
+    }
+}

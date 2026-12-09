@@ -104,12 +104,16 @@ pub struct Refusal {
     pub facts: Vec<Message>,
     /// The single changes that leave the request solvable. See [`Diagnosis::remedies`].
     pub remedies: Vec<Message>,
+    /// Whether the same removal with [`RemovalRequest::cascade`] can succeed: installed
+    /// packages need a target, and `-c` removes them too. A frontend can offer that retry, and
+    /// its plan then lists each package the cascade adds.
+    pub cascade: bool,
 }
 
 impl Refusal {
     /// A refusal with no facts and no remedies.
     fn new(summary: Message) -> Self {
-        Self { summary, facts: Vec::new(), remedies: Vec::new() }
+        Self { summary, facts: Vec::new(), remedies: Vec::new(), cascade: false }
     }
 
     /// The shape of `diagnosis`, its facts and its remedies.
@@ -118,6 +122,7 @@ impl Refusal {
             summary: diagnosis.shape().message(),
             facts: diagnosis.derivation().facts().iter().map(Localize::message).collect(),
             remedies: diagnosis.remedies().iter().map(Localize::message).collect(),
+            cascade: false,
         }
     }
 }
@@ -282,8 +287,9 @@ impl RemovalRefusal {
     #[must_use]
     pub fn refusal(&self) -> Refusal {
         match self {
+            // The solver gives this failure only when `-c` was not asked for.
             Self::Planned(RemovalFailure::WouldBreakSystem(diagnosis)) => {
-                Refusal::diagnosed(diagnosis)
+                Refusal { cascade: true, ..Refusal::diagnosed(diagnosis) }
             }
             Self::Planned(failure) => Refusal::new(failure.message()),
             Self::Named(failure) => Refusal::new(failure.message()),
@@ -612,6 +618,39 @@ mod tests {
         assert!(!refusal.facts.is_empty());
         assert!(refusal.facts.iter().all(|fact| fact.id().starts_with("solve-fact-")));
         assert!(refusal.remedies.iter().all(|remedy| remedy.id().starts_with("solve-remedy-")));
+    }
+
+    /// A removal that installed packages refuse offers `-c`, and `-c` plans it with them. A
+    /// refusal of another kind offers nothing.
+    #[test]
+    fn a_removal_its_dependents_refuse_offers_cascade() {
+        let scenario = installed([
+            PackageSpec::new("lib", "1.0-1"),
+            PackageSpec::new("app", "1.0-1").depends(["lib"]),
+        ]);
+        let targets = patterns(&["lib"]);
+
+        let prepared =
+            prepare_removal(scenario.local(), &targets, RemovalRequest::default(), &[]).unwrap();
+        let Err(refusal) = prepared.outcome else { panic!("the removal was not refused") };
+        assert!(refusal.refusal().cascade);
+
+        let request = RemovalRequest { cascade: true, ..RemovalRequest::default() };
+        let prepared = prepare_removal(scenario.local(), &targets, request, &[]).unwrap();
+        let Ok(removable) = prepared.outcome else { panic!("the cascade was refused") };
+        let mut names = removable.names;
+        names.sort();
+        assert_eq!(names, ["app", "lib"]);
+
+        let prepared = prepare_removal(
+            scenario.local(),
+            &patterns(&["absent"]),
+            RemovalRequest::default(),
+            &[],
+        )
+        .unwrap();
+        let Err(refusal) = prepared.outcome else { panic!("the removal was not refused") };
+        assert!(!refusal.refusal().cascade);
     }
 
     /// `--nodeps` solves nothing, and still names what `HoldPkg` covers.

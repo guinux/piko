@@ -357,7 +357,7 @@ impl Plan {
 ///   parse for the same candidates moments later. `Lazy` then serves it from cache.
 /// - **A candidate whose `desc` cannot be read counts in full.** Refusing to guess is the
 ///   conservative choice. It matches what an absent `%CSIZE%` already does.
-fn pending_download(candidate: &Solvable<'_>, cache: &dyn PackageCache) -> u64 {
+pub(crate) fn pending_download(candidate: &Solvable<'_>, cache: &dyn PackageCache) -> u64 {
     // `None` means an installed solvable, which has nothing to fetch. `assemble` already
     // filters those out, so answering zero here costs nothing.
     let Some(size) = candidate.download_size() else {

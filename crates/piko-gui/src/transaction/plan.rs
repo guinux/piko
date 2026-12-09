@@ -1,0 +1,346 @@
+//! The plan as the review page shows it: the steps the service described, grouped.
+//!
+//! The service decides the plan and describes each step: its versions, its sizes and why it
+//! is in the plan (`PlanDetails`). This module only sorts the steps into the groups the page
+//! shows. A plan the service did not describe, a removal with `nodeps`, is shown from its bare
+//! steps, with no size.
+
+use piko_db::printable;
+
+use piko_txn::conflict::Overwrite;
+
+use crate::transaction::client::{self, Conflict, Detail, Details, Options, Request, Step};
+
+/// One package of the plan, as its row shows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Line {
+    /// The package name.
+    pub(crate) name: String,
+    /// The version the step installs, or removes.
+    pub(crate) version: String,
+    /// The installed version an install replaces.
+    pub(crate) from: Option<String>,
+    /// The bytes the row shows: the download of an install, the installed size of a removal.
+    pub(crate) size: Option<u64>,
+    /// Why the package is in the plan, when that is not simply because the user asked.
+    pub(crate) reason: Option<Reason>,
+}
+
+/// Why a package is in the plan, as its row says it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Reason {
+    /// The named package of the plan depends on it.
+    RequiredBy(String),
+    /// It replaces the named installed package.
+    Replaces(String),
+    /// The named incoming package replaces it.
+    ReplacedBy(String),
+    /// It conflicts with the named incoming package.
+    ConflictsWith(String),
+    /// It needs the named package, which is removed.
+    Needs(String),
+    /// Nothing left installed needs it.
+    Unneeded,
+    /// The request has no solution while it stays.
+    Blocking,
+}
+
+/// How the transaction changes the space the packages take on the disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Change {
+    /// The packages take this many bytes more.
+    Grows(u64),
+    /// The packages take this many bytes less.
+    Shrinks(u64),
+}
+
+/// The plan, in four groups.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Summary {
+    /// The packages installed for the first time.
+    pub(crate) install: Vec<Line>,
+    /// The installed packages replaced by another version.
+    pub(crate) upgrade: Vec<Line>,
+    /// The installed packages installed again, at the same version.
+    pub(crate) reinstall: Vec<Line>,
+    /// The installed packages removed.
+    pub(crate) remove: Vec<Line>,
+    /// How the disk use changes, when the service said it.
+    pub(crate) disk: Option<Change>,
+}
+
+/// The plan the service described. Each group is in name order.
+pub(crate) fn summarize(details: &Details) -> Summary {
+    let mut summary = Summary::default();
+    for detail in &details.steps {
+        let group = match detail.change.as_str() {
+            piko_dbus::change::INSTALL => &mut summary.install,
+            piko_dbus::change::UPGRADE | piko_dbus::change::DOWNGRADE => &mut summary.upgrade,
+            piko_dbus::change::REINSTALL => &mut summary.reinstall,
+            piko_dbus::change::REMOVE => &mut summary.remove,
+            // A change this version does not know: no group says it rightly.
+            _ => continue,
+        };
+        let size = if detail.change == piko_dbus::change::REMOVE {
+            detail.installed
+        } else {
+            detail.download
+        };
+        group.push(Line {
+            name: printable(&detail.name),
+            version: printable(&detail.version),
+            from: (!detail.from.is_empty()).then(|| printable(&detail.from)),
+            size: Some(size),
+            reason: reason(detail),
+        });
+    }
+    sort(&mut summary);
+    summary.disk = Some(if details.disk_change >= 0 {
+        Change::Grows(details.disk_change.unsigned_abs())
+    } else {
+        Change::Shrinks(details.disk_change.unsigned_abs())
+    });
+    summary
+}
+
+/// The plan of bare steps, for a plan the service did not describe: a removal with `nodeps`.
+pub(crate) fn summarize_steps(steps: &[Step]) -> Summary {
+    let mut summary = Summary::default();
+    for step in steps {
+        let line = Line {
+            name: printable(&step.name),
+            version: printable(&step.version),
+            from: None,
+            size: None,
+            reason: None,
+        };
+        if step.action == piko_dbus::step::REMOVE {
+            summary.remove.push(line);
+        } else {
+            summary.install.push(line);
+        }
+    }
+    sort(&mut summary);
+    summary
+}
+
+/// Whether the plan of `request` runs as soon as it comes, with no page to review it.
+///
+/// Only an update of the system does, and only when its plan holds nothing the updates screen
+/// did not show before the user asked for it: each step the service described is an upgrade of
+/// an installed package, and the service sent no notice and no removal `HoldPkg` covers. A plan
+/// the service did not describe, an install, a reinstall, a removal or a downgrade shows for
+/// review. Applying the plan still asks polkit for the change.
+pub(crate) fn applies_at_once(
+    request: &Request,
+    details: Option<&Details>,
+    notices: &[(String, String)],
+    held: &[String],
+) -> bool {
+    *request == Request::Upgrade
+        && notices.is_empty()
+        && held.is_empty()
+        && details.is_some_and(|details| {
+            !details.steps.is_empty()
+                && details.steps.iter().all(|step| step.change == piko_dbus::change::UPGRADE)
+        })
+}
+
+/// The `overwrite` patterns that release exactly the paths `conflicts` names, when trying
+/// `request` again with them can succeed; otherwise none.
+///
+/// None when the request installs no file, when the service sent fewer paths than there are
+/// (`total`), or when a path is unreachable: `overwrite` never releases a directory on the way
+/// that is a link. Each pattern names one path, whatever characters it holds, so the retry
+/// releases no file the user did not see listed.
+pub(crate) fn released(request: &Request, conflicts: &[Conflict], total: u64) -> Vec<String> {
+    let complete = u64::try_from(conflicts.len()).is_ok_and(|shown| shown == total);
+    let reachable =
+        conflicts.iter().all(|conflict| conflict.blocker != piko_dbus::blocker::UNREACHABLE);
+    if !client::overwrites(request) || conflicts.is_empty() || !complete || !reachable {
+        return Vec::new();
+    }
+    let mut patterns: Vec<String> =
+        conflicts.iter().map(|conflict| Overwrite::exact_pattern(&conflict.path)).collect();
+    patterns.sort();
+    patterns.dedup();
+    patterns
+}
+
+/// Whether trying `request` again with `cascade` can succeed: the service named the option
+/// (`retry`) for a removal that does not cascade yet (`asked`).
+///
+/// The retry plans again and shows the plan for review, with each package the cascade adds and
+/// the package it needs, so nothing is removed that the user did not see listed.
+pub(crate) fn cascades(request: &Request, asked: &Options, retry: &[String]) -> bool {
+    matches!(request, Request::Remove(_))
+        && !asked.cascade
+        && retry.iter().any(|option| option == piko_dbus::option::CASCADE)
+}
+
+/// The state of the review page's switch that removes the dependencies nothing else needs:
+/// the `recursive` option of a removal, and no switch for another request.
+pub(crate) fn recursive_switch(request: &Request, asked: &Options) -> Option<bool> {
+    matches!(request, Request::Remove(_)).then_some(asked.recursive)
+}
+
+/// Sorts each group by name.
+fn sort(summary: &mut Summary) {
+    for group in
+        [&mut summary.install, &mut summary.upgrade, &mut summary.reinstall, &mut summary.remove]
+    {
+        group.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+}
+
+/// What the row of `detail` says about its cause. Nothing for a package the user asked for,
+/// nor for one the upgrade found: the page already says why.
+fn reason(detail: &Detail) -> Option<Reason> {
+    let package = || printable(&detail.cause_package);
+    let named = !detail.cause_package.is_empty();
+    match detail.cause.as_str() {
+        piko_dbus::cause::REQUIRED if named => Some(Reason::RequiredBy(package())),
+        piko_dbus::cause::REPLACES if named => Some(Reason::Replaces(package())),
+        piko_dbus::cause::REPLACED if named => Some(Reason::ReplacedBy(package())),
+        piko_dbus::cause::CONFLICTS if named => Some(Reason::ConflictsWith(package())),
+        piko_dbus::cause::CASCADED if named => Some(Reason::Needs(package())),
+        piko_dbus::cause::UNNEEDED => Some(Reason::Unneeded),
+        piko_dbus::cause::BLOCKING => Some(Reason::Blocking),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+mod tests {
+    use super::*;
+
+    fn detail(change: &str, name: &str, from: &str, cause: (&str, &str)) -> Detail {
+        Detail {
+            change: change.to_owned(),
+            name: name.to_owned(),
+            version: "2-1".to_owned(),
+            from: from.to_owned(),
+            download: 10,
+            installed: 300,
+            replaced: 100,
+            cause: cause.0.to_owned(),
+            cause_package: cause.1.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_step_goes_to_the_group_of_what_it_does_to_the_system() {
+        let steps = vec![
+            detail(piko_dbus::change::INSTALL, "zsh", "", (piko_dbus::cause::REQUESTED, "")),
+            detail(piko_dbus::change::UPGRADE, "bash", "1-1", (piko_dbus::cause::REQUIRED, "zsh")),
+            detail(piko_dbus::change::DOWNGRADE, "awk", "3-1", (piko_dbus::cause::SYSUPGRADE, "")),
+            detail(piko_dbus::change::REMOVE, "nano", "", (piko_dbus::cause::CONFLICTS, "vim")),
+            detail(piko_dbus::change::REINSTALL, "less", "", (piko_dbus::cause::REQUESTED, "")),
+            detail("transmute", "odd", "", ("", "")),
+        ];
+        let summary = summarize(&Details { steps, disk_change: -4 });
+
+        let names = |lines: &[Line]| lines.iter().map(|line| line.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&summary.install), ["zsh"]);
+        assert_eq!(names(&summary.upgrade), ["awk", "bash"]);
+        assert_eq!(names(&summary.reinstall), ["less"]);
+        assert_eq!(names(&summary.remove), ["nano"]);
+        let bash = summary.upgrade.get(1).unwrap();
+        assert_eq!((bash.from.as_deref(), bash.size), (Some("1-1"), Some(10)));
+        assert_eq!(bash.reason, Some(Reason::RequiredBy("zsh".to_owned())));
+        let nano = summary.remove.first().unwrap();
+        assert_eq!(nano.size, Some(300), "a removal shows the space it frees");
+        assert_eq!(nano.reason, Some(Reason::ConflictsWith("vim".to_owned())));
+        assert_eq!(summary.install.first().unwrap().reason, None);
+        assert_eq!(summary.disk, Some(Change::Shrinks(4)));
+    }
+
+    #[test]
+    fn an_update_applies_at_once_only_when_it_only_updates() {
+        let upgrade = |name: &str| {
+            detail(piko_dbus::change::UPGRADE, name, "1-1", (piko_dbus::cause::SYSUPGRADE, ""))
+        };
+        let plan = |steps: Vec<Detail>| Details { steps, disk_change: 0 };
+        let updates = plan(vec![upgrade("bash"), upgrade("zsh")]);
+        assert!(applies_at_once(&Request::Upgrade, Some(&updates), &[], &[]));
+
+        let install = Request::Install(vec!["bash".to_owned()]);
+        assert!(!applies_at_once(&install, Some(&updates), &[], &[]), "only an update");
+        assert!(!applies_at_once(&Request::Upgrade, None, &[], &[]), "a plan not described");
+        assert!(!applies_at_once(&Request::Upgrade, Some(&plan(Vec::new())), &[], &[]));
+        let warning = [(piko_dbus::level::WARNING.to_owned(), "local is newer".to_owned())];
+        assert!(!applies_at_once(&Request::Upgrade, Some(&updates), &warning, &[]));
+        let held = ["glibc".to_owned()];
+        assert!(!applies_at_once(&Request::Upgrade, Some(&updates), &[], &held));
+        for change in [
+            piko_dbus::change::INSTALL,
+            piko_dbus::change::REINSTALL,
+            piko_dbus::change::REMOVE,
+            piko_dbus::change::DOWNGRADE,
+        ] {
+            let other = detail(change, "nano", "", (piko_dbus::cause::REPLACES, "vim"));
+            let steps = plan(vec![upgrade("bash"), other]);
+            assert!(!applies_at_once(&Request::Upgrade, Some(&steps), &[], &[]), "{change}");
+        }
+    }
+
+    fn conflict(path: &str, blocker: &str) -> Conflict {
+        Conflict {
+            package: "bar".to_owned(),
+            path: path.to_owned(),
+            blocker: blocker.to_owned(),
+            other: String::new(),
+        }
+    }
+
+    /// Each listed path gets a pattern of its own, and only a complete list of paths that
+    /// `overwrite` can release is offered.
+    #[test]
+    fn overwrite_is_offered_for_a_complete_list_of_releasable_paths() {
+        let install = Request::Install(vec!["bar".to_owned()]);
+        let conflicts = [
+            conflict("usr/bin/b*r", piko_dbus::blocker::FILESYSTEM),
+            conflict("usr/bin/foo", piko_dbus::blocker::TARGET),
+        ];
+        assert_eq!(released(&install, &conflicts, 2), ["\\usr/bin/b\\*r", "\\usr/bin/foo"]);
+        assert!(released(&install, &conflicts, 3).is_empty(), "the list is incomplete");
+        assert!(released(&Request::Remove(vec!["bar".to_owned()]), &conflicts, 2).is_empty());
+        let unreachable = [conflict("usr/sbin/x", piko_dbus::blocker::UNREACHABLE)];
+        assert!(released(&install, &unreachable, 1).is_empty());
+    }
+
+    /// `cascade` is offered for a removal the service named it for, once.
+    #[test]
+    fn cascade_is_offered_for_a_removal_the_service_names_it_for() {
+        let remove = Request::Remove(vec!["lib".to_owned()]);
+        let retry = [piko_dbus::option::CASCADE.to_owned()];
+        assert!(cascades(&remove, &Options::default(), &retry));
+        assert!(!cascades(&remove, &Options::default(), &[]));
+        assert!(!cascades(&remove, &Options { cascade: true, ..Options::default() }, &retry));
+        assert!(!cascades(&Request::Install(vec!["lib".to_owned()]), &Options::default(), &retry));
+    }
+
+    /// A removal shows the switch in the state it was planned with; another request has none.
+    #[test]
+    fn only_a_removal_shows_the_recursive_switch() {
+        let remove = Request::Remove(vec!["app".to_owned()]);
+        assert_eq!(recursive_switch(&remove, &Options::default()), Some(false));
+        let recursive = Options { recursive: true, ..Options::default() };
+        assert_eq!(recursive_switch(&remove, &recursive), Some(true));
+        assert_eq!(recursive_switch(&Request::Upgrade, &recursive), None);
+    }
+
+    #[test]
+    fn a_plan_with_no_details_has_no_size() {
+        let steps = [Step {
+            action: piko_dbus::step::REMOVE.to_owned(),
+            name: "tree".to_owned(),
+            version: "2.2-1".to_owned(),
+        }];
+        let summary = summarize_steps(&steps);
+        let tree = summary.remove.first().unwrap();
+        assert_eq!((tree.size, &tree.reason), (None, &None));
+        assert_eq!(summary.disk, None);
+    }
+}

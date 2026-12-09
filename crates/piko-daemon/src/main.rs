@@ -28,10 +28,13 @@
 //!   its object, and its signals go to that name alone.
 
 mod authority;
+mod background;
 #[cfg(test)]
 mod bus_tests;
 mod emitter;
+mod keys;
 mod manager;
+mod pending;
 mod service;
 #[cfg(test)]
 mod tests;

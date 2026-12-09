@@ -1,0 +1,4 @@
+# Keep in sync with `rust-version` in this crate's Cargo.toml. clippy reads the `clippy.toml`
+# nearest to the crate, so this file replaces the root one for `piko-gui`. The root file says
+# what `msrv` checks, and what it does not.
+msrv = "1.93"

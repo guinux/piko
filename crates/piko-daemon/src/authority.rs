@@ -1,18 +1,72 @@
 //! Who may change the system: polkit's answer, one action at a time.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(test)]
+use std::task::{Poll, Waker};
 
 use piko_dbus::Error;
 use zbus::message::Header;
 use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 
 /// What decides whether a caller may run an action.
+#[derive(Debug)]
 pub(crate) enum Authority {
     /// polkit's `org.freedesktop.PolicyKit1.Authority`, on the system bus.
     Polkit(AuthorityProxy<'static>),
     /// The same answer for every caller and every action, for the tests.
     #[cfg(test)]
     Fixed(bool),
+    /// Yes for these actions, no for every other, for the tests.
+    #[cfg(test)]
+    Only(Vec<&'static str>),
+    /// Yes for the plan action. Every other action waits until the test opens the gate, as a
+    /// user who takes a while to authenticate does.
+    #[cfg(test)]
+    Gate(Arc<Gate>),
+}
+
+/// An answer a test gives when it chooses, for [`Authority::Gate`].
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    /// Whether an action is asked for, the answer once the test gives it, and the task that
+    /// waits for it.
+    state: Mutex<(bool, Option<bool>, Option<Waker>)>,
+}
+
+#[cfg(test)]
+impl Gate {
+    /// Whether an action other than the plan action is asked for.
+    pub(crate) fn asked(&self) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// Answers each waiting check, and each later one, with `allowed`.
+    pub(crate) fn open(&self, allowed: bool) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.1 = Some(allowed);
+        if let Some(waker) = state.2.take() {
+            waker.wake();
+        }
+    }
+
+    /// The answer, once the test gives it.
+    async fn answer(&self) -> bool {
+        std::future::poll_fn(|context| {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.0 = true;
+            match state.1 {
+                Some(allowed) => Poll::Ready(allowed),
+                None => {
+                    state.2 = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
 }
 
 impl Authority {
@@ -61,6 +115,20 @@ impl Authority {
             Self::Fixed(true) => Ok(()),
             #[cfg(test)]
             Self::Fixed(false) => Err(Error::NotAuthorized(action.to_owned())),
+            #[cfg(test)]
+            Self::Only(actions) if actions.contains(&action) => Ok(()),
+            #[cfg(test)]
+            Self::Only(_) => Err(Error::NotAuthorized(action.to_owned())),
+            #[cfg(test)]
+            Self::Gate(_) if action == piko_dbus::action::PLAN => Ok(()),
+            #[cfg(test)]
+            Self::Gate(gate) => {
+                if gate.answer().await {
+                    Ok(())
+                } else {
+                    Err(Error::NotAuthorized(action.to_owned()))
+                }
+            }
         }
     }
 }

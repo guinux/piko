@@ -1,0 +1,1052 @@
+//! The details of one package: a header, then an overview, its dependencies and its files.
+//!
+//! The search screen shows it beside its results. Every other screen opens it in a dialog
+//! with [`present`]. What it shows is read on a worker thread, and every value a package chose
+//! is escaped before it is shown.
+//!
+//! Its install and remove buttons mark the package in the selection of the window
+//! (`crate::selection`), as the check box of a row does. They start no transaction: the bar of
+//! the selection does.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use alpm_types::{PackageInstallReason, RelationOrSoname};
+use piko_db::local::LocalPackage;
+use piko_db::printable;
+use piko_db::repo::RepoPackage;
+use piko_db::resolve::installed_satisfier;
+use relm4::adw::prelude::*;
+use relm4::typed_view::list::{RelmListItem, TypedListView};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Sender, adw, gtk};
+
+use crate::i18n::{self, tr};
+use crate::package_list::PackageKey;
+use crate::selection::{self, Kind};
+use crate::shortcuts;
+use crate::states::States;
+use crate::system::System;
+
+/// The name of the overview tab.
+const OVERVIEW: &str = "overview";
+/// The name of the dependencies tab.
+const DEPENDENCIES: &str = "dependencies";
+/// The name of the files tab.
+const FILES: &str = "files";
+
+/// Whether something installed satisfies a dependency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Satisfied {
+    /// An installed package satisfies it, by name or by `%PROVIDES%`.
+    Yes,
+    /// Nothing installed satisfies it: a transaction installs a package for it.
+    No,
+    /// The question has no answer here: a soname, or an installed `desc` that cannot be read.
+    Unknown,
+}
+
+/// One optional dependency of the package.
+#[derive(Debug)]
+pub(crate) struct Optional {
+    /// The relation it asks for, as the package writes it, escaped.
+    pub(crate) name: String,
+    /// The name of the relation, which a transaction installs.
+    pub(crate) target: String,
+    /// What it adds, as the package says.
+    pub(crate) reason: String,
+    /// Whether something installed satisfies it.
+    pub(crate) satisfied: Satisfied,
+    /// Why an install of [`Optional::target`] would install nothing
+    /// (`Installable::held_target`). `None` when it installs a package, and when something
+    /// installed satisfies it.
+    pub(crate) held: Option<String>,
+}
+
+/// What the details show of one package.
+#[derive(Debug)]
+pub(crate) struct Info {
+    /// The package name.
+    name: String,
+    /// The one-line description.
+    description: String,
+    /// The version, the repository, the architecture and whether it is installed.
+    meta: String,
+    /// The web page, if the package names one.
+    url: Option<String>,
+    /// Whether the package is installed.
+    installed: bool,
+    /// Why an install that names the package would install nothing, so it cannot be marked.
+    /// `None` for an installed package.
+    held: Option<String>,
+    /// The properties of the overview, each a title and a value.
+    properties: Vec<(String, String)>,
+    /// The `%GROUPS%` of the package, as it writes them. Each one links to its group.
+    groups: Vec<String>,
+    /// The dependencies, as the package writes them, escaped.
+    depends: Vec<String>,
+    /// The optional dependencies.
+    optional: Vec<Optional>,
+    /// The installed packages that depend on this one, or why they cannot be read.
+    required_by: Result<Vec<String>, String>,
+}
+
+/// The package the details show, as the button that marks it reads it.
+#[derive(Debug)]
+struct Shown {
+    /// The name of the package.
+    name: String,
+    /// Whether it is installed.
+    installed: bool,
+    /// Why it cannot be marked to install, if it cannot.
+    held: Option<String>,
+}
+
+/// The details component.
+#[derive(Debug)]
+pub(crate) struct Details {
+    /// The number of the last package asked for. A result for an older one is dropped.
+    generation: u64,
+    /// The web page of the package shown.
+    url: Option<String>,
+    /// The package shown, as its button marks it.
+    package: Option<Shown>,
+    /// The package asked for last, which a reload of the system shows again.
+    key: Option<PackageKey>,
+    /// The files of the package shown.
+    files: TypedListView<FileRow, gtk::NoSelection>,
+}
+
+/// What the details are asked to do.
+#[derive(Debug)]
+pub(crate) enum DetailsInput {
+    /// Show this package of this system.
+    Show(Arc<System>, PackageKey),
+    /// Show the package shown, if any, as this system, read again, has it.
+    Reload(Arc<System>),
+    /// Show no package.
+    Clear,
+    /// Show the tab with this name.
+    Tab(&'static str),
+    /// Open the web page of the package.
+    OpenUrl,
+    /// Mark the package shown to install or to remove it, or remove its mark.
+    Mark,
+    /// Mark this optional dependency to install it, or remove its mark.
+    MarkOptional(String),
+    /// The selection changed: show the marks again.
+    Marks,
+}
+
+/// What a worker thread reads.
+#[derive(Debug)]
+pub(crate) enum Read {
+    /// The details of a package, with the number of the request.
+    Info(u64, Box<Info>),
+    /// The files of a package, with the number of the request, or why they cannot be read.
+    Files(u64, Result<Vec<String>, String>),
+    /// The package is no longer in its database.
+    Gone(u64),
+}
+
+/// The widgets the details change.
+#[derive(Debug)]
+pub(crate) struct DetailsWidgets {
+    /// The states of the whole view.
+    states: States,
+    /// The package name.
+    name: gtk::Label,
+    /// The description.
+    description: gtk::Label,
+    /// The version line.
+    meta: gtk::Label,
+    /// The button that opens the web page.
+    website: gtk::Button,
+    /// The button that marks the package to install or to remove it.
+    action: gtk::ToggleButton,
+    /// The tabs.
+    tabs: adw::ToggleGroup,
+    /// The pages of the tabs.
+    pages: gtk::Stack,
+    /// The properties of the overview.
+    properties: gtk::ListBox,
+    /// The dependencies.
+    depends: gtk::ListBox,
+    /// The section of the dependencies.
+    depends_section: gtk::Box,
+    /// The optional dependencies.
+    optional: gtk::ListBox,
+    /// The button of each optional dependency that nothing installed satisfies, with the name
+    /// it marks and why it cannot mark it, if it cannot.
+    optional_marks: Vec<(String, gtk::ToggleButton, Option<String>)>,
+    /// The section of the optional dependencies.
+    optional_section: gtk::Box,
+    /// The installed packages that depend on this one.
+    required_by: gtk::ListBox,
+    /// The section of the installed packages that depend on this one.
+    required_by_section: gtk::Box,
+    /// The states of the files tab.
+    files_states: States,
+}
+
+impl Component for Details {
+    type Input = DetailsInput;
+    type Output = ();
+    type Init = ();
+    type Root = gtk::Box;
+    type Widgets = DetailsWidgets;
+    type CommandOutput = Read;
+
+    fn init_root() -> Self::Root {
+        gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).build()
+    }
+
+    fn init(
+        _init: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        // The tile keeps its size: the image centered in it expands, and would otherwise widen it.
+        let tile = gtk::Box::builder()
+            .width_request(64)
+            .height_request(64)
+            .hexpand(false)
+            .vexpand(false)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Center)
+            .css_classes(["card"])
+            .build();
+        tile.append(
+            &gtk::Image::builder()
+                .icon_name("package-x-generic-symbolic")
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .pixel_size(32)
+                .hexpand(true)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        let name = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .selectable(true)
+            .css_classes(["title-1"])
+            .build();
+        let description = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let meta = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim-label"]).build();
+        let text = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        text.append(&name);
+        text.append(&description);
+        text.append(&meta);
+        let website = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .icon_name("adw-external-link-symbolic")
+                    .label(tr!("gui-details-website"))
+                    .build(),
+            )
+            .valign(gtk::Align::Center)
+            .build();
+        let input = sender.input_sender().clone();
+        website.connect_clicked(move |_| input.emit(DetailsInput::OpenUrl));
+        let action = gtk::ToggleButton::builder()
+            .css_classes(["pill", "suggested-action"])
+            .valign(gtk::Align::Center)
+            .build();
+        let input = sender.input_sender().clone();
+        action.connect_toggled(move |_| input.emit(DetailsInput::Mark));
+        let input = sender.input_sender().clone();
+        selection::listen(move |_| input.send(DetailsInput::Marks).is_ok());
+        // The buttons go under the name when the pane is too narrow for both.
+        let identity = gtk::Box::builder().spacing(18).build();
+        identity.append(&tile);
+        identity.append(&text);
+        let buttons = gtk::Box::builder().spacing(8).valign(gtk::Align::Center).build();
+        buttons.append(&website);
+        buttons.append(&action);
+        let header = adw::WrapBox::builder().child_spacing(18).line_spacing(12).build();
+        header.append(&identity);
+        header.append(&buttons);
+
+        let tabs = adw::ToggleGroup::builder().halign(gtk::Align::Start).build();
+        for (tab, label) in [
+            (OVERVIEW, tr!("gui-details-overview")),
+            (DEPENDENCIES, tr!("gui-details-dependencies")),
+            (FILES, tr!("gui-details-files")),
+        ] {
+            tabs.add(adw::Toggle::builder().name(tab).label(label).build());
+        }
+        tabs.set_active_name(Some(OVERVIEW));
+        let input = sender.input_sender().clone();
+        tabs.connect_active_name_notify(move |tabs| {
+            let tab = match tabs.active_name().as_deref() {
+                Some(DEPENDENCIES) => DEPENDENCIES,
+                Some(FILES) => FILES,
+                _ => OVERVIEW,
+            };
+            input.emit(DetailsInput::Tab(tab));
+        });
+
+        let properties = boxed_list();
+        let overview = column();
+        overview.append(&properties);
+
+        let depends = boxed_list();
+        let depends_section = section(&tr!("gui-details-depends"));
+        depends_section.append(&depends);
+        let optional = boxed_list();
+        let optional_section = section(&tr!("gui-details-optional"));
+        optional_section.append(&optional);
+        let required_by = boxed_list();
+        let required_by_section = section(&tr!("gui-details-required-by"));
+        required_by_section.append(&required_by);
+        let all = column();
+        all.append(&depends_section);
+        all.append(&optional_section);
+        all.append(&required_by_section);
+
+        let files = TypedListView::<FileRow, gtk::NoSelection>::new();
+        files.view.add_css_class("rich-list");
+        let files_scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&files.view)
+            .build();
+        let files_states = States::new(&files_scrolled, "folder-symbolic");
+
+        let pages = gtk::Stack::builder().vexpand(true).build();
+        pages.add_named(&scrolled(&overview), Some(OVERVIEW));
+        pages.add_named(&scrolled(&all), Some(DEPENDENCIES));
+        pages.add_named(files_states.widget(), Some(FILES));
+
+        let top = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(24)
+            .margin_top(24)
+            .margin_start(28)
+            .margin_end(28)
+            .margin_bottom(12)
+            .build();
+        top.append(&header);
+        top.append(&tabs);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&top);
+        content.append(&pages);
+        let states = States::new(&content, "package-x-generic-symbolic");
+        states.empty(&tr!("gui-details-none"), None);
+        root.append(states.widget());
+
+        let widgets = DetailsWidgets {
+            states,
+            name,
+            description,
+            meta,
+            website,
+            action,
+            tabs,
+            pages,
+            properties,
+            depends,
+            depends_section,
+            optional,
+            optional_marks: Vec::new(),
+            optional_section,
+            required_by,
+            required_by_section,
+            files_states,
+        };
+        ComponentParts {
+            model: Self { generation: 0, url: None, package: None, key: None, files },
+            widgets,
+        }
+    }
+
+    fn update_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        input: Self::Input,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        match input {
+            DetailsInput::Reload(system) => {
+                if let Some(key) = self.key.clone() {
+                    let key = current_key(&system, key);
+                    sender.input(DetailsInput::Show(system, key));
+                }
+            }
+            DetailsInput::Show(system, key) => {
+                self.key = Some(key.clone());
+                self.generation = self.generation.wrapping_add(1);
+                let generation = self.generation;
+                self.package = None;
+                widgets.states.loading();
+                widgets.files_states.loading();
+                self.files.clear();
+                let files_system = Arc::clone(&system);
+                let files_key = key.clone();
+                sender.spawn_oneshot_command(move || match info(&system, &key) {
+                    Some(info) => Read::Info(generation, Box::new(info)),
+                    None => Read::Gone(generation),
+                });
+                sender.spawn_oneshot_command(move || {
+                    Read::Files(generation, files(&files_system, &files_key))
+                });
+            }
+            DetailsInput::Clear => {
+                self.key = None;
+                self.generation = self.generation.wrapping_add(1);
+                self.package = None;
+                widgets.states.empty(&tr!("gui-details-none"), None);
+            }
+            DetailsInput::Tab(tab) => {
+                widgets.pages.set_visible_child_name(tab);
+                if widgets.tabs.active_name().as_deref() != Some(tab) {
+                    widgets.tabs.set_active_name(Some(tab));
+                }
+            }
+            DetailsInput::OpenUrl => {
+                if let Some(url) = &self.url {
+                    let window = root.root().and_downcast::<gtk::Window>();
+                    gtk::UriLauncher::new(url).launch(
+                        window.as_ref(),
+                        None::<&gtk::gio::Cancellable>,
+                        |_| {},
+                    );
+                }
+            }
+            // The buttons are set from the selection too, which toggles them: only a state the
+            // selection does not have yet is a click.
+            DetailsInput::Mark => {
+                if let Some(shown) = &self.package
+                    && widgets.action.is_active() != selection::marked(&shown.name).is_some()
+                {
+                    selection::toggle(&shown.name, Kind::of(shown.installed));
+                }
+            }
+            DetailsInput::MarkOptional(name) => {
+                let active = widgets
+                    .optional_marks
+                    .iter()
+                    .any(|(each, button, _)| *each == name && button.is_active());
+                if active != selection::marked(&name).is_some() {
+                    selection::toggle(&name, Kind::Install);
+                }
+            }
+            DetailsInput::Marks => show_marks(widgets, self.package.as_ref()),
+        }
+    }
+
+    fn update_cmd_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        read: Self::CommandOutput,
+        sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        match read {
+            Read::Info(generation, info) if generation == self.generation => {
+                self.url.clone_from(&info.url);
+                self.package = Some(Shown {
+                    name: info.name.clone(),
+                    installed: info.installed,
+                    held: info.held.clone(),
+                });
+                fill(widgets, &info, sender.input_sender());
+                show_marks(widgets, self.package.as_ref());
+                widgets.states.content();
+            }
+            Read::Files(generation, files) if generation == self.generation => match files {
+                Ok(paths) => {
+                    let count = paths.len();
+                    self.files.extend_from_iter(paths.into_iter().map(FileRow));
+                    if count == 0 {
+                        widgets.files_states.empty(&tr!("gui-details-files-none"), None);
+                    } else {
+                        widgets.files_states.content();
+                    }
+                }
+                Err(reason) => {
+                    widgets.files_states.error(&tr!("gui-details-files-unreadable"), &reason);
+                }
+            },
+            Read::Gone(generation) if generation == self.generation => {
+                widgets.states.empty(&tr!("gui-details-gone"), None);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Sets the buttons of the details from the selection: `package` is the package shown.
+fn show_marks(widgets: &DetailsWidgets, package: Option<&Shown>) {
+    if let Some(Shown { name, installed, held }) = package {
+        let marked = selection::marked(name).is_some();
+        widgets.action.set_active(marked);
+        // A held package cannot be marked, and the button says why. A mark can always go.
+        let held = held.as_deref().filter(|_| !installed && !marked);
+        widgets.action.set_sensitive(held.is_none());
+        widgets.action.set_tooltip_text(held);
+        if marked {
+            widgets.action.set_child(Some(&selected()));
+            widgets.action.set_css_classes(&["pill"]);
+        } else if *installed {
+            widgets.action.set_label(&tr!("gui-details-remove"));
+            widgets.action.set_css_classes(&["pill", "destructive-action"]);
+        } else {
+            widgets.action.set_label(&tr!("gui-details-install"));
+            widgets.action.set_css_classes(&["pill", "suggested-action"]);
+        }
+    }
+    for (name, button, held) in &widgets.optional_marks {
+        let marked = selection::marked(name).is_some();
+        button.set_active(marked);
+        // A held dependency cannot be marked, and the button says why. A mark can always go.
+        let held = held.as_deref().filter(|_| !marked);
+        button.set_sensitive(held.is_none());
+        button.set_tooltip_text(held);
+        if marked {
+            button.set_child(Some(&selected()));
+        } else {
+            button.set_label(&tr!("gui-details-install"));
+        }
+    }
+}
+
+/// The content of a button whose package is in the selection.
+fn selected() -> adw::ButtonContent {
+    adw::ButtonContent::builder()
+        .icon_name("object-select-symbolic")
+        .label(tr!("gui-details-selected"))
+        .build()
+}
+
+/// Puts `info` in the widgets.
+fn fill(widgets: &mut DetailsWidgets, info: &Info, input: &Sender<DetailsInput>) {
+    widgets.name.set_label(&info.name);
+    widgets.description.set_label(&info.description);
+    widgets.description.set_visible(!info.description.is_empty());
+    widgets.meta.set_label(&info.meta);
+    widgets.website.set_visible(info.url.is_some());
+
+    widgets.properties.remove_all();
+    for (title, value) in info.properties.iter().filter(|(_, value)| !value.is_empty()) {
+        widgets.properties.append(&property(title, value));
+    }
+    if !info.groups.is_empty() {
+        widgets.properties.append(&groups_row(&info.groups));
+    }
+
+    widgets.depends_section.set_visible(!info.depends.is_empty());
+    widgets.depends.remove_all();
+    for relation in &info.depends {
+        widgets.depends.append(&name_row(relation));
+    }
+
+    widgets.optional.remove_all();
+    widgets.optional_marks.clear();
+    for optional in &info.optional {
+        let (row, mark) = optional_row(optional, input);
+        widgets.optional.append(&row);
+        widgets
+            .optional_marks
+            .extend(mark.map(|button| (optional.target.clone(), button, optional.held.clone())));
+    }
+    widgets.optional_section.set_visible(!info.optional.is_empty());
+
+    widgets.required_by.remove_all();
+    match &info.required_by {
+        Ok(names) => {
+            for name in names {
+                widgets.required_by.append(&name_row(name));
+            }
+            widgets.required_by_section.set_visible(!names.is_empty());
+        }
+        Err(reason) => {
+            widgets.required_by.append(&property(&tr!("gui-details-unreadable"), reason));
+            widgets.required_by_section.set_visible(true);
+        }
+    }
+    widgets.tabs.set_active_name(Some(OVERVIEW));
+    widgets.pages.set_visible_child_name(OVERVIEW);
+}
+
+/// A list in a card, whose rows do not stay selected.
+fn boxed_list() -> gtk::ListBox {
+    gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build()
+}
+
+/// The page of a tab, before it scrolls.
+fn column() -> gtk::Box {
+    gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(24)
+        .margin_top(12)
+        .margin_bottom(40)
+        .margin_start(28)
+        .margin_end(28)
+        .build()
+}
+
+/// `child` in a window that scrolls up and down.
+fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(child).build()
+}
+
+/// A section: a heading, above what the caller appends.
+fn section(title: &str) -> gtk::Box {
+    let heading = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .margin_start(4)
+        .margin_end(4)
+        .css_classes(["heading"])
+        .build();
+    let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
+    section.append(&heading);
+    section
+}
+
+/// A row of the overview: a title, and its value at the end.
+fn property(title: &str, value: &str) -> gtk::ListBoxRow {
+    let content = gtk::Box::builder()
+        .spacing(16)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    content.append(
+        &gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .valign(gtk::Align::Start)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    content.append(
+        &gtk::Label::builder()
+            .label(value)
+            .xalign(1.0)
+            .hexpand(true)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .justify(gtk::Justification::Right)
+            .build(),
+    );
+    gtk::ListBoxRow::builder().activatable(false).child(&content).build()
+}
+
+/// A small colored label.
+fn badge(text: &str, class: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .valign(gtk::Align::Center)
+        .css_classes(["badge", class])
+        .build()
+}
+
+/// The row of a dependency, or of a package that depends on the one shown: its name.
+fn name_row(name: &str) -> gtk::ListBoxRow {
+    let label = gtk::Label::builder()
+        .label(name)
+        .xalign(0.0)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(16)
+        .margin_end(16)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["monospace"])
+        .build();
+    gtk::ListBoxRow::builder().activatable(false).child(&label).build()
+}
+
+/// The row of the groups of the package: a link to each one, which shows it on the groups
+/// screen. In a dialog, the link closes the dialog too.
+fn groups_row(groups: &[String]) -> gtk::ListBoxRow {
+    let content = gtk::Box::builder()
+        .spacing(16)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    content.append(
+        &gtk::Label::builder()
+            .label(tr!("gui-details-groups"))
+            .xalign(0.0)
+            .valign(gtk::Align::Center)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    let links = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .halign(gtk::Align::End)
+        .hexpand(true)
+        .column_spacing(4)
+        .max_children_per_line(8)
+        .build();
+    for group in groups {
+        let link =
+            gtk::Button::builder().label(printable(group)).css_classes(["flat", "link"]).build();
+        link.set_tooltip_text(Some(&tr!("gui-details-show-group", group = printable(group))));
+        let name = group.clone();
+        link.connect_clicked(move |link| {
+            // The window answers the action. A dialog of the details is inside the window, so
+            // the action reaches it from there too.
+            let shown = link.activate_action(
+                &format!("win.{}", shortcuts::SHOW_GROUP),
+                Some(&name.to_variant()),
+            );
+            if shown.is_ok()
+                && let Some(dialog) =
+                    link.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>()
+            {
+                dialog.close();
+            }
+        });
+        links.append(&link);
+    }
+    content.append(&links);
+    gtk::ListBoxRow::builder().activatable(false).child(&content).build()
+}
+
+/// The row of one optional dependency: its name and reason, and whether it is installed. A
+/// missing one has a button, returned too, that sends `MarkOptional` to `input`.
+fn optional_row(
+    optional: &Optional,
+    input: &Sender<DetailsInput>,
+) -> (gtk::ListBoxRow, Option<gtk::ToggleButton>) {
+    let text = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .build();
+    text.append(
+        &gtk::Label::builder().label(&optional.name).xalign(0.0).css_classes(["monospace"]).build(),
+    );
+    if !optional.reason.is_empty() {
+        text.append(
+            &gtk::Label::builder()
+                .label(&optional.reason)
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+    }
+    let content = gtk::Box::builder()
+        .spacing(12)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    content.append(&text);
+    let mark = if optional.satisfied == Satisfied::Yes {
+        content.append(&badge(&tr!("gui-details-satisfied"), "success"));
+        None
+    } else {
+        let install = gtk::ToggleButton::builder()
+            .label(tr!("gui-details-install"))
+            .valign(gtk::Align::Center)
+            .build();
+        let input = input.clone();
+        let target = optional.target.clone();
+        install.connect_toggled(move |_| input.emit(DetailsInput::MarkOptional(target.clone())));
+        content.append(&install);
+        Some(install)
+    };
+    (gtk::ListBoxRow::builder().activatable(false).child(&content).build(), mark)
+}
+
+/// One file of the package, in the files tab.
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct FileRow(String);
+
+impl RelmListItem for FileRow {
+    type Root = gtk::Label;
+    type Widgets = ();
+
+    fn setup(_item: &gtk::ListItem) -> (gtk::Label, ()) {
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .margin_start(28)
+            .margin_end(28)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .css_classes(["monospace"])
+            .build();
+        (label, ())
+    }
+
+    fn bind(&mut self, _widgets: &mut (), root: &mut gtk::Label) {
+        root.set_label(&self.0);
+    }
+}
+
+/// Opens the details of `key` in a dialog over `parent`.
+pub(crate) fn present(system: &Arc<System>, key: &PackageKey, parent: &impl IsA<gtk::Widget>) {
+    let details = Details::builder().launch(()).detach();
+    details.emit(DetailsInput::Show(Arc::clone(system), key.clone()));
+    let view = adw::ToolbarView::builder().content(details.widget()).build();
+    view.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
+    let dialog = adw::Dialog::builder().content_width(820).content_height(720).child(&view).build();
+    // The component stops when the dialog closes.
+    let keep = RefCell::new(Some(details));
+    dialog.connect_closed(move |_| {
+        keep.borrow_mut().take();
+    });
+    dialog.present(Some(parent));
+}
+
+/// The dependencies of a package, as it writes them, escaped.
+fn dependencies(depends: &[RelationOrSoname]) -> Vec<String> {
+    depends.iter().map(|each| printable(&each.to_string())).collect()
+}
+
+/// The optional dependencies of a package, each with whether it is installed.
+pub(crate) fn optionals(
+    system: &System,
+    optional: &[alpm_types::OptionalDependency],
+) -> Vec<Optional> {
+    let installable = system.installable();
+    optional
+        .iter()
+        .map(|each| {
+            let target = each.package_relation().name.to_string();
+            let satisfied = match installed_satisfier(&system.local, each.package_relation()) {
+                Ok(Some(_)) => Satisfied::Yes,
+                Ok(None) => Satisfied::No,
+                Err(_) => Satisfied::Unknown,
+            };
+            let held = match satisfied {
+                Satisfied::Yes => None,
+                Satisfied::No | Satisfied::Unknown => installable.held_target(&target),
+            };
+            Optional {
+                name: printable(&each.package_relation().to_string()),
+                target,
+                reason: each.description().as_deref().map(printable).unwrap_or_default(),
+                satisfied,
+                held,
+            }
+        })
+        .collect()
+}
+
+/// `key` in `system`: an installed package that a transaction removed becomes the package of
+/// the first repository that has its name, so the details still show it.
+fn current_key(system: &System, key: PackageKey) -> PackageKey {
+    match key {
+        PackageKey::Installed(name) if system.local.get_str(&name).is_none() => {
+            let index = (0..system.repositories.len()).find(|index| {
+                system.database(*index).is_some_and(|database| database.get_str(&name).is_some())
+            });
+            match index {
+                Some(index) => PackageKey::Repository(index, name),
+                None => PackageKey::Installed(name),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The details of `key`, or `None` when its database no longer has it.
+fn info(system: &System, key: &PackageKey) -> Option<Info> {
+    match key {
+        PackageKey::Installed(name) => {
+            system.local.get_str(name).map(|package| installed(system, package))
+        }
+        PackageKey::Repository(index, name) => {
+            let repository = system.repositories.get(*index)?.name.clone();
+            let package = system.database(*index)?.get_str(name)?;
+            Some(available(system, package, &repository))
+        }
+    }
+}
+
+/// A timestamp in the time zone of the machine, or nothing.
+fn date(system: &System, epoch: Option<i64>) -> String {
+    epoch.map(|epoch| piko_txn::history::render_timestamp(epoch, system.zone)).unwrap_or_default()
+}
+
+/// The values of a list, separated by commas, escaped.
+fn list<T: std::fmt::Display>(values: &[T]) -> String {
+    values.iter().map(|value| printable(&value.to_string())).collect::<Vec<_>>().join(", ")
+}
+
+impl Info {
+    /// The details of `name` before its database is read.
+    fn new(name: String, installed: bool, required_by: Result<Vec<String>, String>) -> Self {
+        Self {
+            name,
+            description: String::new(),
+            meta: String::new(),
+            url: None,
+            installed,
+            held: None,
+            properties: Vec::new(),
+            groups: Vec::new(),
+            depends: Vec::new(),
+            optional: Vec::new(),
+            required_by,
+        }
+    }
+}
+
+/// The installed packages whose `%DEPENDS%` requires `name`, as `pacman -Qi` lists them under
+/// "Required By", or why the local database cannot be read. None, for a package not installed.
+fn required_by(system: &System, name: &str) -> Result<Vec<String>, String> {
+    let dependents =
+        piko_db::solve::dependents(&system.local, name).map_err(|error| i18n::localized(&error))?;
+    Ok(dependents.required_by.iter().map(|each| printable(each.as_ref())).collect())
+}
+
+/// The details of an installed package.
+fn installed(system: &System, package: &LocalPackage) -> Info {
+    let name = package.name().to_string();
+    let version = package.version().to_string();
+    let available = system.repositories.iter().find_map(|repository| {
+        let database = repository.database.as_ref().ok()?;
+        database.get_str(&name).map(|each| (repository.name.clone(), each))
+    });
+    let mut info = Info::new(name.clone(), true, required_by(system, &name));
+    let (desc, eager) = match package.desc().and_then(|desc| Ok((desc, package.eager()?))) {
+        Ok(read) => read,
+        Err(error) => {
+            info.meta = version;
+            info.properties.push((tr!("gui-details-unreadable"), i18n::localized(&*error)));
+            return info;
+        }
+    };
+    info.description = printable(desc.description());
+    let architecture = desc.architecture().to_string();
+    info.meta = match &available {
+        Some((repository, _)) => tr!(
+            "gui-details-meta-installed",
+            version = version.as_str(),
+            repository = repository.as_str(),
+            architecture = architecture
+        ),
+        None => {
+            tr!("gui-details-meta-local", version = version.as_str(), architecture = architecture)
+        }
+    };
+    info.url = desc.url().map(ToString::to_string);
+    if let Some((repository, newer)) =
+        available.filter(|(_, available)| available.version() > package.version())
+    {
+        info.properties.push((
+            tr!("gui-details-update"),
+            tr!(
+                "gui-details-in-repository",
+                version = newer.version().to_string(),
+                repository = repository
+            ),
+        ));
+    }
+    let reason = match eager.install_reason() {
+        PackageInstallReason::Explicit => tr!("gui-reason-explicit"),
+        PackageInstallReason::Depend => tr!("gui-reason-dependency"),
+    };
+    info.properties.extend([
+        (tr!("gui-details-licenses"), list(desc.licenses().unwrap_or_default())),
+        (tr!("gui-details-installed-size"), i18n::size(eager.installed_size())),
+        (tr!("gui-details-reason"), reason),
+        (tr!("gui-details-install-date"), date(system, desc.install_date().ok())),
+        (tr!("gui-details-build-date"), date(system, desc.build_date().ok())),
+        (tr!("gui-details-conflicts"), conflicts(eager.conflicts())),
+        (tr!("gui-details-provides"), list(eager.provides())),
+        (
+            tr!("gui-details-packager"),
+            desc.packager().map(|each| printable(&each.to_string())).unwrap_or_default(),
+        ),
+    ]);
+    info.groups = eager.groups().iter().map(ToString::to_string).collect();
+    info.depends = dependencies(eager.depends());
+    info.optional = optionals(system, desc.optional_depends().unwrap_or_default());
+    info
+}
+
+/// The details of a repository package.
+fn available(system: &System, package: &RepoPackage, repository: &str) -> Info {
+    let version = package.version().to_string();
+    let local = system.local.get(package.name());
+    let name = package.name().to_string();
+    let required_by = required_by(system, &name);
+    let mut info = Info::new(name, local.is_some(), required_by);
+    if local.is_none() {
+        info.held = system.installable().held(package.name());
+    }
+    let desc = match package.desc() {
+        Ok(desc) => desc,
+        Err(error) => {
+            info.meta = version;
+            info.properties.push((tr!("gui-details-unreadable"), i18n::localized(&*error)));
+            return info;
+        }
+    };
+    info.description = printable(desc.description());
+    info.meta = match local {
+        Some(local) => tr!(
+            "gui-details-meta-other",
+            version = version,
+            repository = repository,
+            architecture = desc.architecture().to_string(),
+            installed = local.version().to_string()
+        ),
+        None => tr!(
+            "gui-details-meta-available",
+            version = version,
+            repository = repository,
+            architecture = desc.architecture().to_string()
+        ),
+    };
+    info.url = desc.url().map(ToString::to_string);
+    info.properties.extend([
+        (tr!("gui-details-licenses"), list(desc.licenses().unwrap_or_default())),
+        (tr!("gui-details-download-size"), i18n::size(package.compressed_size())),
+        (tr!("gui-details-installed-size"), i18n::size(package.installed_size())),
+        (tr!("gui-details-build-date"), date(system, desc.build_date().ok())),
+        (tr!("gui-details-conflicts"), conflicts(package.conflicts())),
+        (tr!("gui-details-provides"), list(package.provides())),
+        (
+            tr!("gui-details-packager"),
+            desc.packager().map(|each| printable(&each.to_string())).unwrap_or_default(),
+        ),
+    ]);
+    info.groups = package.groups().iter().map(ToString::to_string).collect();
+    info.depends = dependencies(package.depends().unwrap_or_default());
+    info.optional = optionals(system, desc.optional_depends().unwrap_or_default());
+    info
+}
+
+/// The conflicts of a package, or "none".
+fn conflicts<T: std::fmt::Display>(values: &[T]) -> String {
+    if values.is_empty() { tr!("gui-details-conflicts-none") } else { list(values) }
+}
+
+/// The files of `key`, or why they cannot be read. A repository package needs the `.files`
+/// database of its repository, which `pacman -Fy` downloads.
+fn files(system: &System, key: &PackageKey) -> Result<Vec<String>, String> {
+    match key {
+        PackageKey::Installed(name) => {
+            let Some(package) = system.local.get_str(name) else { return Ok(Vec::new()) };
+            let list = package.file_list().map_err(|error| i18n::localized(&*error))?;
+            Ok(list.map(|path| printable(&format!("/{path}"))).collect())
+        }
+        PackageKey::Repository(index, name) => {
+            let package = system.database(*index).and_then(|database| database.get_str(name));
+            let Some(package) = package else { return Ok(Vec::new()) };
+            let list = package.file_list().map_err(|error| i18n::localized(&*error))?;
+            Ok(list.map(|path| printable(&format!("/{}", path.display()))).collect())
+        }
+    }
+}

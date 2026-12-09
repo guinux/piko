@@ -10,9 +10,8 @@ Description=piko package management service
 Type=dbus
 BusName=org.manjaro.Piko1
 ExecStart=/usr/lib/piko/piko-daemon
-# /run/piko-daemon, mode 0700: where a transaction copies the package files a caller passes.
-RuntimeDirectory=piko-daemon
-RuntimeDirectoryMode=0700
+# The service copies the package files a caller passes into /var/cache/piko-daemon, which it
+# creates with mode 0700 for each copy. Not /run: a tmpfs holds the copies in memory.
 # A terminate request goes to the service alone. It cancels the transaction that runs, which
 # stops between two steps, and the service exits once it has ended. A scriptlet or a download
 # that runs is not interrupted by the request.

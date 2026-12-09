@@ -11,6 +11,118 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - piko reads xz-compressed packages and repository databases, as Arch published its packages
   from 2010 to 2020. An xz block that declares a dictionary larger than 128 MiB is refused before
   the dictionary is allocated. bzip2 and the other formats are still refused.
+- `piko-gui`, the start of a graphical frontend built with Relm4 over GTK 4 and libadwaita 1.7.
+  Its main window has a sidebar with the updates, search, installed packages, groups and
+  transaction screens, then the repositories, history, `.pacnew` files and keys screens. It
+  shows:
+  - the available updates by repository, with what they download and change on the disk, and
+    the ones `IgnorePkg` and `IgnoreGroup` hold back;
+  - a search of the installed and repository packages, filtered by repository;
+  - the installed packages, marked and filtered as explicit, dependencies, orphans or foreign,
+    with a count for each;
+  - each package group of the repositories and its members, as `pacman -Sg` lists them, with
+    how many are installed, and buttons that select the members to install or the installed
+    members to remove; each group in the details of a package opens its members;
+  - each repository and its packages, and the last 200 transactions of the history;
+  - the details of a package, with its dependencies and its files: beside the search results
+    and the installed packages, in a dialog elsewhere.
+
+  It reads everything as an ordinary user, on a worker thread. It changes the system through
+  `piko-daemon`, which asks polkit for each request: it installs or removes the packages the
+  user marks, updates the system, refreshes the repositories, and installs package files the
+  user chooses. A check box on each row of a package list, Space on the selected row, and the
+  install and remove buttons of the details mark a package. A bar under the page counts the
+  marked packages, lists them, and starts one transaction for all of them (Ctrl+Return); the
+  transaction screen, opened with packages marked, shows their plan too. A
+  selection holds packages to install or packages to remove, never both: a mark of the other
+  kind is refused, with an offer to replace the selection. The transaction screen asks the group and provider
+  questions, shows the plan to review, then the progress of each stage, the log with the
+  scriptlet output, and the end, with the errors, facts and remedies of a refusal. It says when
+  another transaction holds the lock, and offers to try again. The window follows the color
+  scheme of the desktop, and its text is in English or French, as the environment selects. It needs Rust 1.93
+  to build, and GTK 4.18 and libadwaita 1.7 or newer to run. The other crates still build with
+  Rust 1.90.
+- `piko-daemon` sends what scriptlets and hooks print as they print it: one `ScriptletLine`
+  signal per line of a scriptlet, with its package and function, and one `HookLine` per line
+  of a hook, with its file name. The `hooks` phase of `Progress` now also names each hook as it
+  starts, by its `Description`, with its index. `ScriptletOutput` still follows the commit, so
+  a client that shows the lines live reads only whether each scriptlet succeeded.
+- `piko_i18n::audit::calls` reads the message calls of a frontend's code, so a frontend checks
+  each call against its catalog as the `piko` command does.
+- `piko-daemon` describes each plan in a `PlanDetails` signal before `Planned`: each step with
+  its change (install, upgrade, downgrade, reinstall, remove), its versions, its download and
+  installed sizes, why it is in the plan and the package that cause names, and the change of the
+  disk use. `piko_db::solve::describe_steps` builds it from a solved plan. A removal with
+  `nodeps` has no details. The plan screen of `piko-gui` shows these values, and writes the
+  cause under each row: "required by", "replaces", "conflicts with" and the others.
+- `piko-daemon` plans with no password: `Install`, `Remove` and `Upgrade` ask polkit for the
+  new action `org.manjaro.Piko1.plan`, which an active session gets with no password, and
+  `Commit` asks for the change (`install`, `remove`, `upgrade`, and `overwrite` with patterns).
+  A client must expect `NotAuthorized` from `Commit`: the transaction then stays at its plan, to
+  commit again or cancel, for an hour at most from the plan. `InstallFiles` and the `refresh` option still ask for their action
+  before the plan, because they write as root before it. `piko-gui` shows the plan, and asks
+  for the password when the user applies it.
+- `Install`, `InstallFiles` and `Upgrade` take an `overwrite` option, a list of patterns as
+  `--overwrite` takes them. A list that is not empty asks polkit for the new action
+  `org.manjaro.Piko1.overwrite`, each time. When file conflicts refuse a commit, the service
+  sends the paths in a `FileConflicts` signal first, at most 4096 of them, with what is in the
+  way of each.
+- `piko-daemon` serves `ListPending`, `ReadPending` and `ResolvePending`, for the `.pacnew` and
+  `.pacsave` files. `ReadPending` and `ResolvePending` ask polkit for the new action
+  `org.manjaro.Piko1.merge`, reading too, because these files can hold what only root may read.
+  `ListPending` asks for `org.manjaro.Piko1.list-pending`, which an active session gets with no
+  password: the list holds paths, packages and verdicts, and no contents. `ReadPending` sends the bytes of
+  the installed file, of the pending file and of a signed three-way base, at most 8 MiB each:
+  the client computes the difference. `ResolvePending` removes the pending file, moves it over
+  the installed file, or writes merged contents the client sends. A resolution and a
+  transaction exclude each other, and a second `ListPending` while one runs gets
+  `org.manjaro.Piko1.Error.Busy`. `piko_txn::merge::read_pair` reads a pair for it.
+- A `piko_txn::merge::Problem` is a `piko_i18n::Message` too, in English and French.
+- The `.pacnew` screen of `piko-gui` lists the `.pacnew` and `.pacsave` files after an
+  administrator password, and compares each with the installed file. With the original version
+  from the package cache, it merges the changes of each side and asks only about the conflicts;
+  without it, it asks about each difference. It keeps your version, takes the new one, or saves
+  the merge, and removes the identical files in one click. A file that is not text is kept or
+  replaced as a whole.
+- `piko_txn::merge::merge_lines` compares a pending pair line by line and merges it against its
+  base with the rule of `diff3`; `Merged::resolve` builds the contents from a side chosen for
+  each conflict. It uses the `similar` crate, a new dependency, and bounds each comparison in
+  time.
+- The keys screen of `piko-gui` lists the keys of the keyring: the keys you added, the master
+  keys of each distribution keyring, the keyring's own key, and the packager keys, with the
+  fingerprint, the validity and the dates of each. It changes nothing: `piko key` does.
+- `piko-daemon` serves `ListKeys`, which lists the keys with where the trust of each comes from.
+  It asks polkit for the new action `org.manjaro.Piko1.list-keys`, which an active session gets
+  with no password: the keys are public, but the listing runs GnuPG as root. `KeyringAdmin::overview` decides the
+  origin of each key, and `KeyInfo` now carries its validity, its algorithm, its creation and
+  expiry dates, and whether the local key signed it.
+- When file conflicts refuse an install or an upgrade, the end page of `piko-gui` lists the
+  files, and offers "Overwrite and retry…": after a confirmation, it asks again with one pattern
+  per listed file, and releases no other file. `Overwrite::exact_pattern` builds such a pattern.
+- When installed packages need a package the user removes, the end page of `piko-gui` offers
+  "Plan with them": it plans the removal again with the `cascade` option, as `pacman -Rc`, and
+  shows each package it adds, with the package it needs, before anything is removed. The
+  service names the option in a new `RetryWith` signal, sent before `Finished` when the same
+  request with other options can succeed. `piko_txn::session::Refusal::cascade` decides it.
+- The review page of a removal in `piko-gui` has a switch that removes the dependencies nothing
+  else needs too, as `pacman -Rs`. It is off by default. Changing it plans the removal again,
+  and the plan lists each dependency it adds as "no longer needed".
+- `piko_sig_write::DEFAULT_KEYRINGS_DIR` names `/usr/share/pacman/keyrings/`, which
+  `piko key populate` reads by default.
+- `piko-gui` has keyboard shortcuts: Ctrl+F opens the search, Ctrl+R or F5 refreshes the
+  repositories, Ctrl+O installs package files, Alt+1 to Alt+9 show the screens in the order of
+  the sidebar, Ctrl+W closes the window and Ctrl+Q stops the application. On the search screen,
+  a key typed anywhere goes to the search field. Enter in a search or filter field moves to the
+  list below it. Each button that shows only an icon has a name a screen reader says, and the
+  icons beside a text are hidden from it.
+- The history screen of `piko-gui` groups the transactions by day, with the time, what each
+  one did and how it ended when it did not complete. It filters them by kind (installs,
+  updates, removals or incidents) and by the name of a package they changed. The
+  selected transaction shows beside the list: its changes with their versions, its command,
+  its hooks, the files it left, and why it did not complete.
+- `piko-gui` has a desktop file, `org.manjaro.Piko.desktop`, and an icon. `just gui-install`
+  installs the program, the desktop file and the icon; `just destdir=<dir> gui-install` puts
+  them in a package's staging directory.
 
 ### Changed
 
@@ -44,7 +156,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with it.
 - `piko-daemon` serves `Upgrade` (`-Su`), `Refresh` (`-Sy`) and `InstallFiles` (`-U`). A
   package file is passed as a descriptor the caller opened, at most 16 per call and 16 GiB
-  each, and the service copies it into `/run/piko-daemon` before it reads it. The file carries
+  each, and the service copies it into `/var/cache/piko-daemon` before it reads it. The copy
+  holds the length the file had when the call was checked, and is refused when its filesystem
+  cannot hold it. The file carries
   no `.sig`, so `LocalFileSigLevel` must accept an unsigned package. A refresh sends
   `DatabaseRefreshed` for each database, and ends `incomplete` when one failed.
 - Each method of `piko-daemon` takes boolean options: `needed`, `as-deps`, `as-explicit` and
@@ -59,8 +173,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   transaction that runs, which stops between two steps; the service exits once it has ended.
   The unit sends the request to the service alone (`KillMode=mixed`), gives a step up to 15
   minutes, and sets `UMask=0022`.
-- `piko-dbus` has an example terminal client, to drive a transaction of the service by hand:
-  `cargo run -p piko-dbus --example client -- remove <package>`.
 - Every sentence the service sends is a `piko_i18n::Message`, which the frontend renders in the
   language of its user. `piko_dbus::encode_message` and `piko_dbus::decode_message` carry one
   over D-Bus.

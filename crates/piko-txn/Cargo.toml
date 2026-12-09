@@ -22,6 +22,8 @@ piko-i18n.workspace = true
 piko-net.workspace = true
 piko-sig.workspace = true
 rustix.workspace = true
+# The line comparison of a `.pacnew` pair, for a frontend that cannot run `diff3`.
+similar.workspace = true
 # The `%SHA256SUM%` check. See `transaction::published`.
 sha2.workspace = true
 tar.workspace = true

@@ -50,6 +50,19 @@ const COMPARE_BLOCK_BYTES: usize = 64 * 1024;
 /// the unknown actually arriving as unknown. libalpm gets this wrong in `remove.c:536`: there,
 /// an uncomputable hash compares equal to the recorded one, and the file gets deleted.
 pub fn file_md5_at(dir: &impl AsFd, name: &OsStr, max: u64) -> Result<Option<Md5Checksum>> {
+    Ok(self::contents_at(dir, name, max)?.map(|contents| Md5Checksum::calculate_from(&contents)))
+}
+
+/// Reads the whole of `name` inside `dir`, within `max` bytes.
+///
+/// Returns `Ok(None)` when the file is not there. The open is the one [`file_md5_at`] makes:
+/// a symlink is not followed, a FIFO does not block, and only a regular file is read.
+///
+/// # Errors
+///
+/// [`Error::Io`] if the file exists but cannot be read, [`Error::UnusableSource`] if it is not
+/// a regular file, or [`Error::PackageLimitExceeded`] if it is larger than `max`.
+pub(crate) fn contents_at(dir: &impl AsFd, name: &OsStr, max: u64) -> Result<Option<Vec<u8>>> {
     let Some((mut file, size)) = self::open_regular_at(dir, name, max)? else {
         return Ok(None);
     };
@@ -57,7 +70,7 @@ pub fn file_md5_at(dir: &impl AsFd, name: &OsStr, max: u64) -> Result<Option<Md5
     let mut contents = Vec::with_capacity(usize::try_from(size.min(max)).unwrap_or(0));
     // Reading one byte past the cap distinguishes "exactly at the limit" from "truncated". This
     // is the same idiom as piko-db's `fs_util::read_capped`. A file that grew between the stat
-    // and the read must not be silently hashed short.
+    // and the read must not be silently read short.
     {
         use std::io::Read as _;
         file.by_ref()
@@ -68,8 +81,7 @@ pub fn file_md5_at(dir: &impl AsFd, name: &OsStr, max: u64) -> Result<Option<Md5
     if contents.len() as u64 > max {
         return Err(self::too_large(name, max));
     }
-
-    Ok(Some(Md5Checksum::calculate_from(&contents)))
+    Ok(Some(contents))
 }
 
 /// Reports whether `left` and `right` inside `dir` hold exactly the same bytes.

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Base: the tile's lower edge -->
+  <rect x="12" y="18" width="104" height="100" rx="26" fill="#0a4366"/>
+  <!-- Tile -->
+  <rect x="12" y="12" width="104" height="100" rx="26" fill="#0f5f8a"/>
+  <!-- The letter p: its stem and its bowl -->
+  <rect x="31" y="27" width="14" height="73" rx="7" fill="#8ccbeb"/>
+  <rect x="38" y="34" width="52" height="50" rx="20" fill="none" stroke="#8ccbeb" stroke-width="14"/>
+  <!-- The package inside the bowl -->
+  <rect x="55" y="50" width="18" height="18" rx="4" fill="#ffffff"/>
+</svg>

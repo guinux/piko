@@ -11,8 +11,9 @@
 //! | `size`    | the number, in bytes                          |
 //! | `message` | the number: the index of another node         |
 //!
-//! Node 0 is the message itself. A `message` argument names a node after its own, so the list
-//! holds no cycle, and a decoder can check it in one pass.
+//! Node 0 is the message itself. A `message` argument names a node after its own, and no node
+//! is named twice. So the list is a tree: it holds no cycle, and a decoder builds each node
+//! once.
 
 use piko_i18n::{Arg, Message};
 
@@ -79,19 +80,23 @@ fn push(message: &Message, nodes: &mut WireMessage) -> usize {
 /// # Errors
 ///
 /// [`Error::InvalidArguments`] when `wire` is empty, holds more than [`MAX_NODES`] nodes, has
-/// an argument of an unknown kind, or names a node that is not after its own.
+/// an argument of an unknown kind, names a node that is not after its own, or names a node a
+/// second time.
 pub fn decode(wire: &WireMessage) -> Result<Message, Error> {
     if wire.len() > MAX_NODES {
         return Err(invalid(format!("a message holds more than {MAX_NODES} nodes")));
     }
-    build(wire, 0)
+    let mut named = vec![false; wire.len()];
+    build(wire, 0, &mut named)
 }
 
-/// The message of node `index`, with every node it names.
+/// The message of node `index`, with every node it names. `named` marks each node an argument
+/// has named so far.
 ///
-/// The recursion is bounded: each call is for a node after its caller's, and there are at most
-/// [`MAX_NODES`] nodes.
-fn build(wire: &WireMessage, index: usize) -> Result<Message, Error> {
+/// The work is bounded. Each call is for a node after its caller's, so the depth is at most
+/// [`MAX_NODES`]. Each node is built once, because a node named twice is refused: a list where
+/// each node named the next one twice would otherwise build 2^255 messages.
+fn build(wire: &WireMessage, index: usize, named: &mut [bool]) -> Result<Message, Error> {
     let Some((id, args)) = wire.get(index) else {
         return Err(invalid(format!("a message names node {index}, which does not exist")));
     };
@@ -108,7 +113,18 @@ fn build(wire: &WireMessage, index: usize) -> Result<Message, Error> {
                         "node {index} names node {child}, which is not after it"
                     )));
                 }
-                Arg::Message(Box::new(build(wire, child)?))
+                match named.get_mut(child) {
+                    Some(true) => {
+                        return Err(invalid(format!("node {child} is named twice")));
+                    }
+                    Some(seen) => *seen = true,
+                    None => {
+                        return Err(invalid(format!(
+                            "a message names node {child}, which does not exist"
+                        )));
+                    }
+                }
+                Arg::Message(Box::new(build(wire, child, named)?))
             }
             other => return Err(invalid(format!("an argument has the unknown kind {other:?}"))),
         };
@@ -149,6 +165,33 @@ mod tests {
             vec![("a".to_owned(), vec![("x".to_owned(), MESSAGE.to_owned(), String::new(), 7)])];
         assert!(decode(&missing).is_err());
         assert!(decode(&Vec::new()).is_err());
+    }
+
+    /// A node named twice would be built twice, and a chain of them would double the work at
+    /// each node.
+    #[test]
+    fn a_node_named_twice_is_refused() {
+        let arg = |child: u64| ("x".to_owned(), MESSAGE.to_owned(), String::new(), child);
+        let twice = vec![("a".to_owned(), vec![arg(1), arg(1)]), ("b".to_owned(), Vec::new())];
+        assert!(decode(&twice).is_err());
+        let by_two = vec![
+            ("a".to_owned(), vec![arg(1), arg(2)]),
+            ("b".to_owned(), vec![arg(2)]),
+            ("c".to_owned(), Vec::new()),
+        ];
+        assert!(decode(&by_two).is_err());
+        let doubling: WireMessage = (0..MAX_NODES)
+            .map(|index| {
+                let next = u64::try_from(index).unwrap().saturating_add(1);
+                let args = if index.saturating_add(1) < MAX_NODES {
+                    vec![arg(next), arg(next)]
+                } else {
+                    Vec::new()
+                };
+                (format!("n{index}"), args)
+            })
+            .collect();
+        assert!(decode(&doubling).is_err());
     }
 
     #[test]

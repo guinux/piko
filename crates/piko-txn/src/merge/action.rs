@@ -123,6 +123,38 @@ pub fn is_identical(root: &RootDir, pending: &Pending, max: u64) -> Result<bool>
     Ok(hash::same_contents_at(resolved.dir(), resolved.name(), &pacname, max)? == Some(true))
 }
 
+/// The two files of a pending pair, as read now.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Pair {
+    /// The installed file's bytes. `None` when it is not there.
+    pub target: Option<Vec<u8>>,
+    /// The pending file's bytes. `None` when it is not there any more.
+    pub pacfile: Option<Vec<u8>>,
+}
+
+/// Reads both files of `pending`, each within `max` bytes, for a frontend that shows them.
+///
+/// Each file is opened as [`is_identical`] opens it: through the target's parent directory,
+/// with no symlink followed and no FIFO opened for long. A frontend in another process, which
+/// cannot read the files itself, gets the bytes the decision is about, and compares them on
+/// its side.
+///
+/// # Errors
+///
+/// [`Error::UnsafeArchivePath`] or [`Error::PathEscapesRoot`] if the target does not resolve
+/// inside the root, and, for either file, [`Error::Io`] if it cannot be read,
+/// [`Error::UnusableSource`] if it is not a regular file, or [`Error::PackageLimitExceeded`]
+/// if it is larger than `max`.
+pub fn read_pair(root: &RootDir, pending: &Pending, max: u64) -> Result<Pair> {
+    let resolved = root.resolve_parent(&pending.target)?;
+    let pacname = self::pacname(pending)?;
+    Ok(Pair {
+        target: hash::contents_at(resolved.dir(), resolved.name(), max)?,
+        pacfile: hash::contents_at(resolved.dir(), &pacname, max)?,
+    })
+}
+
 /// Deletes the pending file, and only if it still holds the target's bytes.
 ///
 /// [`apply`] does what it is told. This asks the question and acts on the answer through one
@@ -227,6 +259,32 @@ mod tests {
 
         std::fs::remove_file(dir.path().join("etc/foo.conf.pacnew")).unwrap();
         assert!(!is_identical(&root, &pending(), 1024).unwrap(), "a missing file is not the same");
+    }
+
+    #[test]
+    fn read_pair_reads_both_files_within_the_bound() {
+        let (dir, root) = root(b"mine", b"theirs");
+        let pair = read_pair(&root, &pending(), 1024).unwrap();
+        assert_eq!(pair.target.as_deref(), Some(&b"mine"[..]));
+        assert_eq!(pair.pacfile.as_deref(), Some(&b"theirs"[..]));
+
+        let err = read_pair(&root, &pending(), 4).unwrap_err();
+        assert!(matches!(err, Error::PackageLimitExceeded { .. }), "got {err:?}");
+
+        std::fs::remove_file(dir.path().join("etc/foo.conf")).unwrap();
+        let pair = read_pair(&root, &pending(), 1024).unwrap();
+        assert_eq!((pair.target, pair.pacfile.as_deref()), (None, Some(&b"theirs"[..])));
+    }
+
+    #[test]
+    fn read_pair_does_not_follow_a_symlinked_pacfile() {
+        let (dir, root) = root(b"mine", b"theirs");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"secret").unwrap();
+        let pacfile = dir.path().join("etc/foo.conf.pacnew");
+        std::fs::remove_file(&pacfile).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), &pacfile).unwrap();
+        assert!(read_pair(&root, &pending(), 1024).is_err());
     }
 
     #[test]

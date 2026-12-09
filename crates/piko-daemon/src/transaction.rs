@@ -4,11 +4,13 @@
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use piko_dbus::{Error, WireMessage};
+use piko_dbus::{ConflictEntry, Error, StepEntry, WireMessage};
 use piko_net::Cancel;
 use zbus::interface;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
+
+use crate::authority::Authority;
 
 /// What a call to the object tells the worker.
 #[derive(Debug)]
@@ -19,6 +21,9 @@ pub(crate) enum Control {
     Answer { id: u32, choices: Vec<u32> },
     /// `Commit`: run the planned transaction.
     Commit,
+    /// `Commit` asks polkit, or polkit refused it: wait for `Commit` again from now. The user
+    /// may take a while to authenticate, and the wait must not end while they do.
+    Wait,
     /// `Cancel`, or the caller left the bus.
     Cancel,
 }
@@ -34,6 +39,8 @@ pub(crate) enum Phase {
     Asking(u32),
     /// The plan is sent; waiting for `Commit`.
     Planned,
+    /// `Commit` asks polkit for the change. A refusal goes back to `Planned`.
+    Authorizing,
     /// Running.
     Running,
     /// Over. The object is about to be removed.
@@ -78,6 +85,11 @@ pub(crate) struct TransactionObject {
     pub(crate) phase: SharedPhase,
     pub(crate) control: Sender<Control>,
     pub(crate) cancel: Cancel,
+    /// What decides whether the caller may change the system.
+    pub(crate) authority: Arc<Authority>,
+    /// The polkit actions `Commit` asks for: the change itself, which planning did not ask
+    /// for, and `overwrite` when the request names patterns.
+    pub(crate) commit_actions: Vec<&'static str>,
 }
 
 impl TransactionObject {
@@ -126,10 +138,30 @@ impl TransactionObject {
         self.send(Control::Answer { id, choices })
     }
 
-    /// Runs the planned transaction.
+    /// Runs the planned transaction, once polkit allows the change.
+    ///
+    /// Planning asked polkit only for the plan action, so the user sees the plan before they
+    /// authenticate. A refusal leaves the plan: the caller may commit again, or cancel. A
+    /// `Cancel` while polkit asks ends the transaction, and this call then runs nothing.
     async fn commit(&self, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
         self.check_owner(&header)?;
-        self.phase.advance(Phase::Planned, Phase::Running, "Commit")?;
+        self.phase.advance(Phase::Planned, Phase::Authorizing, "Commit")?;
+        self.send(Control::Wait)?;
+        for action in &self.commit_actions {
+            if let Err(refused) = self.authority.check(&header, action).await {
+                // The transaction may have ended while polkit asked; then nothing is left to
+                // commit, and the refusal is the answer either way.
+                if self.phase.advance(Phase::Authorizing, Phase::Planned, "Commit").is_ok() {
+                    let _ = self.send(Control::Wait);
+                }
+                return Err(refused);
+            }
+        }
+        // A `Cancel` while polkit asked may not have reached the worker yet.
+        if self.cancel.is_requested() {
+            return Err(Error::InvalidState("the transaction is cancelled".to_owned()));
+        }
+        self.phase.advance(Phase::Authorizing, Phase::Running, "Commit")?;
         self.send(Control::Commit)
     }
 
@@ -189,6 +221,46 @@ impl TransactionObject {
         kind: &str,
         succeeded: bool,
         lines: &[String],
+    ) -> zbus::Result<()>;
+
+    /// The plan in detail.
+    #[zbus(signal)]
+    pub(crate) async fn plan_details(
+        emitter: &SignalEmitter<'_>,
+        steps: &[StepEntry],
+        disk_change: i64,
+    ) -> zbus::Result<()>;
+
+    /// The paths that refused the transaction.
+    #[zbus(signal)]
+    pub(crate) async fn file_conflicts(
+        emitter: &SignalEmitter<'_>,
+        conflicts: &[ConflictEntry],
+        total: u64,
+    ) -> zbus::Result<()>;
+
+    /// The options that can make the same request succeed.
+    #[zbus(signal)]
+    pub(crate) async fn retry_with(
+        emitter: &SignalEmitter<'_>,
+        options: &[&str],
+    ) -> zbus::Result<()>;
+
+    /// One line a package's scriptlet printed.
+    #[zbus(signal)]
+    pub(crate) async fn scriptlet_line(
+        emitter: &SignalEmitter<'_>,
+        package: &str,
+        kind: &str,
+        line: &str,
+    ) -> zbus::Result<()>;
+
+    /// One line a hook printed.
+    #[zbus(signal)]
+    pub(crate) async fn hook_line(
+        emitter: &SignalEmitter<'_>,
+        hook: &str,
+        line: &str,
     ) -> zbus::Result<()>;
 
     /// One database of a refresh is done.

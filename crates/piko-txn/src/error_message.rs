@@ -16,6 +16,7 @@ use crate::error::{
 };
 use crate::extract::decision::RefuseReason;
 use crate::journal::Unreadable;
+use crate::merge::Problem;
 use crate::rootfs::UnsafePath;
 use crate::source::{RejectedCacheDir, RejectionReason, SkipReason, Skipped};
 use crate::space::PartitionSpace;
@@ -443,6 +444,28 @@ impl Localize for Unreadable {
     }
 }
 
+impl Localize for Problem {
+    fn message(&self) -> Message {
+        match self {
+            Self::UnreadableEntry { package, reason } => Message::new("txn-merge-unreadable-entry")
+                .arg("package", said(package))
+                .arg("reason", said(reason)),
+            Self::Uncomparable { path, reason } => Message::new("txn-merge-uncomparable")
+                .arg("path", shown(path))
+                .arg("reason", said(reason)),
+            Self::OutsideRoot { path, reason } => Message::new("txn-merge-outside-root")
+                .arg("path", shown(path))
+                .arg("reason", said(reason)),
+            Self::UnlistableDirectory { path, reason } => Message::new("txn-merge-unlistable")
+                .arg("path", shown(path))
+                .arg("reason", said(reason)),
+            Self::UnusableNumber { path } => {
+                Message::new("txn-merge-unusable-number").arg("path", shown(path))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -793,6 +816,33 @@ mod tests {
         let catalog = Catalog::new(Language::English, Placeables::Plain);
         for error in every_error() {
             assert_eq!(catalog.try_format(&error.message()), Ok(error.to_string()));
+        }
+    }
+
+    /// One value of every variant of [`Problem`].
+    fn every_problem() -> Vec<Problem> {
+        let reason = "Permission denied".to_owned();
+        vec![
+            Problem::UnreadableEntry { package: "foo".to_owned(), reason: reason.clone() },
+            Problem::Uncomparable { path: path(), reason: reason.clone() },
+            Problem::OutsideRoot { path: path(), reason: reason.clone() },
+            Problem::UnlistableDirectory { path: path(), reason },
+            Problem::UnusableNumber { path: path() },
+        ]
+    }
+
+    #[test]
+    fn the_english_catalog_renders_each_merge_problem_as_display_does() {
+        for language in Language::ALL {
+            let catalog = Catalog::new(*language, Placeables::Plain);
+            for problem in every_problem() {
+                let rendered = catalog.try_format(&problem.message());
+                if *language == Language::English {
+                    assert_eq!(rendered, Ok(problem.to_string()));
+                } else {
+                    assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
+                }
+            }
         }
     }
 
