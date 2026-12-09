@@ -7,19 +7,24 @@ use std::{
 
 use alpm_mtree::Mtree;
 use alpm_types::{
-    FullVersion, Group, InstalledSize, Name, PackageInstallReason, PackageRelation,
-    RelationOrSoname,
+    FullVersion, Group, InstalledSize, Name, OptionalDependency, PackageInstallReason,
+    PackageRelation, RelationOrSoname,
 };
 
 use crate::{
     desc_compat::{UnknownSection, UnknownSectionPolicy},
+    eager::DescFieldError,
     entry_name::EntryName,
     error::{Error, IoAction, Result, SharedError},
     fs_util,
     lazy::Lazy,
     limits::{Limit, Limits},
     local::desc::{DescView, LocalDesc},
-    meta::files::{Backup, FilePaths, LocalFiles},
+    meta::{
+        desc::typed_comparable,
+        files::{Backup, FilePaths, LocalFiles},
+        section::Sections,
+    },
 };
 
 /// The gzip magic number. pacman stores `mtree` files gzip-compressed.
@@ -166,6 +171,22 @@ impl<'a> EagerView<'a> {
         self.inner.installed_size
     }
 
+    /// `%OPTDEPENDS%`, one entry at a time: an invalid line is an error of its own, and the
+    /// lines around it still read.
+    ///
+    /// Each line is parsed when the iterator reaches it, from the retained text, so this does
+    /// not force the full typed parse of [`LocalPackage::desc`]. A caller that matches the
+    /// entries of every installed package, such as `pacman -Qi`'s "Optional For", reads them
+    /// here: the full parse of 1325 `desc` files costs about 10 ms more.
+    pub fn optional_depends_each(
+        &self,
+    ) -> impl Iterator<Item = std::result::Result<OptionalDependency, DescFieldError>> + 'a {
+        Sections::new(self.text())
+            .filter(|section| section.keyword == "OPTDEPENDS")
+            .flat_map(|section| section.values())
+            .map(typed_comparable("OPTDEPENDS"))
+    }
+
     /// The whole `desc` text.
     pub(crate) fn text(&self) -> &'a str {
         &self.inner.text
@@ -184,6 +205,9 @@ impl<'a> EagerView<'a> {
 #[derive(Debug)]
 pub struct LocalPackage {
     entry: EntryName,
+    /// The database directory, opened once at the scan: every lazy read resolves beneath it.
+    root: fs_util::DirFd,
+    /// The entry directory, `root`'s path joined with the entry's name.
     dir: PathBuf,
     limits: Limits,
     policy: UnknownSectionPolicy,
@@ -196,15 +220,18 @@ pub struct LocalPackage {
 }
 
 impl LocalPackage {
-    /// Creates a package rooted at `dir`, without touching the filesystem.
+    /// Creates a package rooted at `dir`, an entry of the database `root`, without touching the
+    /// filesystem.
     pub(crate) fn new(
         entry: EntryName,
+        root: fs_util::DirFd,
         dir: PathBuf,
         limits: Limits,
         policy: UnknownSectionPolicy,
     ) -> Self {
         Self {
             entry,
+            root,
             dir,
             limits,
             policy,
@@ -295,7 +322,7 @@ impl LocalPackage {
     /// nothing to parse, so caching would only save a `stat` call.
     #[must_use]
     pub fn has_install_scriptlet(&self) -> bool {
-        fs_util::exists_in(&self.dir, INSTALL_FILE)
+        fs_util::exists_beneath(&self.root, &self.dir, INSTALL_FILE)
     }
 
     /// The paths owned by this package, relative to the installation root.
@@ -348,7 +375,8 @@ impl LocalPackage {
         if self.is_files_loaded() {
             return true;
         }
-        let Ok(text) = fs_util::read_capped_utf8_in(
+        let Ok(text) = fs_util::read_capped_utf8_beneath(
+            &self.root,
             &self.dir,
             FILES_FILE,
             Limit::Files,
@@ -460,7 +488,8 @@ impl LocalPackage {
 
     fn read_eager(&self) -> Result<LoadedEager> {
         let path = fs_util::join(&self.dir, DESC_FILE);
-        let text = fs_util::read_capped_utf8_in(
+        let text = fs_util::read_capped_utf8_beneath(
+            &self.root,
             &self.dir,
             DESC_FILE,
             Limit::Desc,
@@ -510,7 +539,8 @@ impl LocalPackage {
 
     fn read_files(&self) -> Result<LocalFiles> {
         let path = fs_util::join(&self.dir, FILES_FILE);
-        let text = fs_util::read_capped_utf8_in(
+        let text = fs_util::read_capped_utf8_beneath(
+            &self.root,
             &self.dir,
             FILES_FILE,
             Limit::Files,
@@ -529,11 +559,12 @@ impl LocalPackage {
         use std::str::FromStr as _;
 
         let path = fs_util::join(&self.dir, MTREE_FILE);
-        if !fs_util::exists_in(&self.dir, MTREE_FILE) {
+        if !fs_util::exists_beneath(&self.root, &self.dir, MTREE_FILE) {
             return Ok(None);
         }
 
-        let raw = fs_util::read_capped_in(
+        let raw = fs_util::read_capped_beneath(
+            &self.root,
             &self.dir,
             MTREE_FILE,
             Limit::MtreeCompressed,
@@ -586,6 +617,7 @@ mod tests {
     fn package_at(db: &DbFixture, entry: &str) -> LocalPackage {
         LocalPackage::new(
             EntryName::parse(entry).unwrap(),
+            crate::fs_util::DirFd::open(db.path()).unwrap(),
             db.path().join(entry),
             Limits::default(),
             UnknownSectionPolicy::default(),
@@ -705,6 +737,7 @@ mod tests {
 
         let pkg = LocalPackage::new(
             EntryName::parse("foo-1.0.0-1").unwrap(),
+            crate::fs_util::DirFd::open(db.path()).unwrap(),
             db.path().join("foo-1.0.0-1"),
             Limits { mtree_inflated_bytes: 64 * 1024, ..Limits::default() },
             UnknownSectionPolicy::default(),
@@ -835,6 +868,7 @@ mod tests {
         // MINIMAL_DESC_V1 declares %NAME% foo, so rename the directory's idea of it.
         let pkg = LocalPackage::new(
             EntryName::parse("bar-1.0.0-1").unwrap(),
+            crate::fs_util::DirFd::open(db.path()).unwrap(),
             db.path().join("foo-1.0.0-1"),
             Limits::default(),
             UnknownSectionPolicy::default(),
@@ -882,6 +916,7 @@ mod tests {
 
         let pkg = LocalPackage::new(
             EntryName::parse("foo-1.0.0-1").unwrap(),
+            crate::fs_util::DirFd::open(db.path()).unwrap(),
             db.path().join("foo-1.0.0-1"),
             Limits::default(),
             UnknownSectionPolicy::Reject,
@@ -897,6 +932,7 @@ mod tests {
 
         let pkg = LocalPackage::new(
             EntryName::parse("foo-1.0.0-1").unwrap(),
+            crate::fs_util::DirFd::open(db.path()).unwrap(),
             db.path().join("foo-1.0.0-1"),
             Limits { desc_bytes: 8, ..Limits::default() },
             UnknownSectionPolicy::default(),
@@ -967,6 +1003,7 @@ mod tests {
         db.package("foo-1.0.0-1").desc(MINIMAL_DESC_V1).files("%FILES%\nsrv/\n").build();
         let pkg = LocalPackage::new(
             EntryName::parse("foo-1.0.0-1").unwrap(),
+            crate::fs_util::DirFd::open(db.path()).unwrap(),
             db.path().join("foo-1.0.0-1"),
             Limits { files_bytes: 4, ..Limits::default() },
             UnknownSectionPolicy::default(),

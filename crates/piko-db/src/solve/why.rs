@@ -238,9 +238,12 @@ impl DependentsIndex {
             }
         }
 
+        // `%OPTDEPENDS%` is read from the eager tier, as `%DEPENDS%` is for "Required By". The
+        // two lists then count the same packages, and the full typed parse of every `desc` is
+        // not paid for one section.
         let mut unread = Vec::new();
         for package in local.iter() {
-            let desc = match package.desc() {
+            let desc = match package.eager() {
                 Ok(desc) => desc,
                 Err(error) => {
                     unread.push(Unread {
@@ -430,20 +433,22 @@ mod tests {
         );
     }
 
-    /// A package whose `desc` cannot be read is named, since it may name the target.
+    /// A package whose `desc` holds an invalid field outside the relations, such as `%ARCH%`,
+    /// still counts by its `%OPTDEPENDS%`, as it counts by its `%DEPENDS%` for "Required By".
     #[test]
-    fn optional_for_names_a_package_whose_desc_is_unreadable() {
+    fn optional_for_reads_a_package_whose_other_fields_are_invalid() {
         let db = crate::fixture::DbFixture::new();
         db.package("foo-1.0.0-1").with_defaults().build();
         let broken = crate::fixture::MINIMAL_DESC_V1
             .replacen("%NAME%\nfoo", "%NAME%\nbaz", 1)
-            .replacen("%ARCH%\nx86_64", "%ARCH%\nnot an arch", 1);
+            .replacen("%ARCH%\nx86_64", "%ARCH%\nnot an arch\n\n%OPTDEPENDS%\nfoo: x", 1);
         db.package("baz-1.0.0-1").desc(&broken).files(crate::fixture::MINIMAL_FILES).build();
         let local = LocalDatabase::open(db.path()).unwrap();
+        assert!(local.get_str("baz").unwrap().desc().is_err(), "the full parse refuses baz");
 
         let found = dependents(&local, "foo").unwrap();
-        let unread: Vec<&str> = found.unread.iter().map(|entry| entry.package.as_ref()).collect();
-        assert_eq!(unread, ["baz"], "{:?}", found.unread);
+        assert_eq!(as_strs(&found.optional_for), ["baz"]);
+        assert!(found.unread.is_empty(), "{:?}", found.unread);
     }
 
     /// The dependents of `target` computed alone, by a scan of the whole installed set: the
@@ -462,7 +467,7 @@ mod tests {
         let mut optional_for = Vec::new();
         let mut unread = Vec::new();
         for package in local.iter() {
-            let Ok(desc) = package.desc() else {
+            let Ok(desc) = package.eager() else {
                 unread.push(package.name().clone());
                 continue;
             };

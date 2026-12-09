@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko info` prints `Repository` right after `Version`. An installed package now prints it
   too: it names the first configured repository that holds a package of that name. A package
   that no repository holds prints no `Repository` line.
+- A repository database with no `.sig` is decided by its `SigLevel` before the keyring is
+  opened: `DatabaseOptional` accepts it and `DatabaseRequired` refuses it, with no GnuPG
+  program started. Each command that opens a repository is about 15 ms faster.
+- piko reads a file of the local database with one `openat2`, and so needs Linux 5.6 or later.
+  On an older kernel, each read of the local database fails.
+- "Optional For" reads `%OPTDEPENDS%` without a full parse of each installed `desc`. A package
+  whose other fields are invalid now counts there, as it already counted in "Required By".
 
 ## [1.0.0] - 2026-12-02
 

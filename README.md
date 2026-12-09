@@ -100,7 +100,7 @@ Keyring management (`piko key`, like `pacman-key`):
 
 ## Building the project
 
-piko needs Rust edition 2024 and MSRV 1.90.
+piko needs Rust edition 2024 and MSRV 1.90. It runs on Linux 5.6 or later.
 
 Build the workspace: `cargo build --workspace --release`
 

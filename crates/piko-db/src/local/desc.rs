@@ -287,7 +287,7 @@ impl<'a> DescView<'a> {
     pub fn optional_depends_each(
         &self,
     ) -> impl Iterator<Item = Result<OptionalDependency, DescFieldError>> + 'a {
-        self.section_values("OPTDEPENDS").into_iter().map(typed_comparable("OPTDEPENDS"))
+        self.eager.optional_depends_each()
     }
 
     /// `%XDATA%`, the extra data section. `Ok(None)` for a v1 `desc`, which has no such section.

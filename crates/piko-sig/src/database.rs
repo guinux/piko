@@ -128,4 +128,39 @@ mod tests {
             "{refusal:?}"
         );
     }
+
+    /// An archive with no `.sig` is decided without a keyring: `DatabaseOptional` accepts it
+    /// unverified, and a required signature refuses it. The keyring directory here does not
+    /// exist, so opening it would be an error.
+    #[test]
+    fn an_unsigned_archive_is_decided_without_a_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("core.db");
+        std::fs::write(&archive, b"anything").unwrap();
+        let no_keyring = dir.path().join("no-keyring");
+
+        let optional =
+            database_check(&no_keyring, SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL);
+        assert_eq!(optional(&archive).unwrap(), None);
+
+        let required = database_check(&no_keyring, SigLevel::DATABASE);
+        let refusal = required(&archive).unwrap_err().downcast::<DatabaseRefusal>().unwrap();
+        assert!(matches!(*refusal, DatabaseRefusal::Rejected { .. }), "{refusal:?}");
+    }
+
+    /// An archive with a `.sig` still opens the keyring: a keyring that cannot be opened makes
+    /// the check impossible, even under `DatabaseOptional`.
+    #[test]
+    fn a_signed_archive_still_needs_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("core.db");
+        std::fs::write(&archive, b"anything").unwrap();
+        std::fs::write(dir.path().join("core.db.sig"), b"not a signature").unwrap();
+        let no_keyring = dir.path().join("no-keyring");
+
+        let optional =
+            database_check(&no_keyring, SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL);
+        let refusal = optional(&archive).unwrap_err().downcast::<DatabaseRefusal>().unwrap();
+        assert!(matches!(*refusal, DatabaseRefusal::Uncheckable { .. }), "{refusal:?}");
+    }
 }

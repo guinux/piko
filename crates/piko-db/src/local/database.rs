@@ -262,6 +262,10 @@ impl LocalDatabase {
         options: OpenOptions,
         diagnostics: &mut Sink<Diagnostic>,
     ) -> Result<Vec<LocalPackage>> {
+        // Opened before the listing, so every entry the listing names is read beneath the
+        // directory that was listed.
+        let root_fd = fs_util::DirFd::open(root)
+            .map_err(|source| Error::io(root, IoAction::ReadDir, source))?;
         let entries =
             std::fs::read_dir(root).map_err(|source| Error::io(root, IoAction::ReadDir, source))?;
 
@@ -302,6 +306,7 @@ impl LocalDatabase {
                     }
                     packages.push(LocalPackage::new(
                         parsed,
+                        root_fd.clone(),
                         path,
                         options.limits,
                         options.unknown_sections,

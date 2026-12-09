@@ -315,6 +315,7 @@ mod tests {
     fn package_at(db: &DbFixture, entry: &str) -> LocalPackage {
         LocalPackage::new(
             EntryName::parse(entry).unwrap(),
+            crate::fs_util::DirFd::open(db.path()).unwrap(),
             db.path().join(entry),
             Limits::default(),
             UnknownSectionPolicy::default(),

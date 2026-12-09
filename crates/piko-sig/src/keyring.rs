@@ -261,13 +261,10 @@ impl Keyring {
         }
 
         let signature = signature_path(path);
-        // Only an absent `.sig` is "unsigned". Anything else at that path — a directory, a
-        // FIFO, a file that cannot be opened — is handed to `verify_detached`, which refuses
-        // it as an error. Under `Optional`, reading such a path as "no signature" would accept
-        // the file unverified.
-        let outcomes = match std::fs::metadata(&signature) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            _ => self.verify_detached(path, &signature)?,
+        let outcomes = if is_unsigned(&signature) {
+            Vec::new()
+        } else {
+            self.verify_detached(path, &signature)?
         };
         Ok(Checked::from_outcomes(&outcomes, policy))
     }
@@ -317,8 +314,18 @@ impl Checked {
     }
 }
 
+/// Whether `signature`, the `.sig` path of a file, is absent: the file is unsigned.
+///
+/// Only an absent `.sig` is "unsigned". Anything else at that path — a directory, a FIFO, a file
+/// that cannot be opened — is handed to GnuPG, which refuses it as an error. Under `Optional`,
+/// reading such a path as "no signature" would accept the file unverified.
+fn is_unsigned(signature: &Path) -> bool {
+    matches!(std::fs::metadata(signature), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Verifies `archive`, a repository database, against `sig_level`. It opens the keyring at
-/// `gpg_dir` only if the resulting policy actually asks for a check.
+/// `gpg_dir` only if the resulting policy actually asks for a check, and the archive has a
+/// `.sig` to check.
 ///
 /// This is the open-time half of "checked at download and again at open"
 /// The download half is `piko_net::Refresher::install`'s job.
@@ -329,6 +336,12 @@ impl Checked {
 /// first is what keeps that cost off a repository with `SigLevel = Never`, or a system with
 /// no configured `SigLevel` at all. Such a caller pays nothing rather than merely tolerating
 /// a slow path.
+///
+/// An archive with no `.sig` is decided by the policy alone, before the keyring is opened, as
+/// libalpm's `_alpm_gpgme_checksig` tests the `.sig` before `init_gpgme` (`signing.c:560`).
+/// `DatabaseOptional` then accepts it, and `DatabaseRequired` refuses it. Creating the first
+/// GPGME context runs `gpgconf` three times, `gpg` and `gpgsm`: 16 ms of each `piko info` run,
+/// on a system whose mirrors publish no database signature.
 ///
 /// # Errors
 ///
@@ -355,6 +368,9 @@ pub fn verify_database_dated(
     let policy = Policy::for_database(sig_level);
     if !policy.check {
         return Ok(Checked { verdict: Verdict::Accepted { verified: false }, signed_at: None });
+    }
+    if is_unsigned(&signature_path(archive)) {
+        return Ok(Checked::from_outcomes(&[], policy));
     }
     Keyring::open(gpg_dir)?.check_dated(archive, policy)
 }
