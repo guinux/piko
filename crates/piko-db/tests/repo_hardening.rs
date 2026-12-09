@@ -235,6 +235,21 @@ fn a_db_only_database_has_no_file_lists() {
     assert!(matches!(&*err, Error::FilesUnavailable { .. }), "got {err:?}");
 }
 
+/// An xz database opens like a gzip one, whatever its name says.
+#[test]
+fn an_xz_archive_opens() {
+    let fixture = RepoFixture::new();
+    let bytes = piko_db::fixture::xz_tar(&[(
+        &format!("{}/desc", entry("foo", "1.0.0-1")),
+        desc_for("foo", "1.0.0-1").as_bytes(),
+    )]);
+    let path = fixture.write_archive("core.db", &bytes);
+
+    let db = RepoDatabase::open(&path).unwrap();
+    assert_eq!(db.len(), 1);
+    assert!(db.get_str("foo").is_some());
+}
+
 #[test]
 fn a_with_files_archive_populates_everything_in_one_pass() {
     let fixture = RepoFixture::new();
@@ -632,16 +647,16 @@ fn a_zstd_archive_past_the_window_bound_is_refused() {
     assert_eq!(db.len(), 1, "a window at the bound must still open");
 }
 
-/// An xz or bzip2 database is refused before any decoder runs, and the error names the
+/// A bzip2 or lz4 database is refused before any decoder runs, and the error names the
 /// format, so a user can tell a refused format from a corrupt download.
 #[test]
-fn an_xz_or_bzip2_archive_is_refused_by_name() {
+fn a_bzip2_or_lz4_archive_is_refused_by_name() {
     use piko_db::compression::Unsupported;
 
     let fixture = RepoFixture::new();
     for (magic, expected) in [
-        (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00][..], Unsupported::Xz),
         (b"BZh91AY&SY".as_slice(), Unsupported::Bzip2),
+        (&[0x04, 0x22, 0x4d, 0x18, 0x64][..], Unsupported::Lz4),
     ] {
         let path = fixture.write_archive("core.db", magic);
         let err = RepoDatabase::open(&path).unwrap_err();

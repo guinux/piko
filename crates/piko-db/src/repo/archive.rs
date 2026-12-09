@@ -7,8 +7,9 @@
 //! 1. **Magic-byte sniffing, not extension detection.** The real files are named `core.db` —
 //!    extension `"db"`, which is not a compression suffix at all. Sniffing the header is both
 //!    necessary and stronger than trusting the name. [`crate::compression`] does it, and
-//!    decodes gzip and zstd only.
-//! 2. **Bounded decompression.** The decoder caps nothing but zstd's window.
+//!    decodes gzip, zstd and xz only.
+//! 2. **Bounded decompression.** The decoder caps nothing but zstd's window and xz's
+//!    dictionary.
 //!    [`BoundedReader`] wraps it and records the overrun in the shared [`Bounds`]. That record
 //!    is what tells a limit violation apart from a genuinely corrupt archive after `tar` fails.
 //! 3. **`tar::Archive` driven directly, not through `alpm-compress::TarballReader`.**
@@ -84,8 +85,8 @@ pub(crate) struct Skipped {
 ///
 /// # Errors
 ///
-/// - [`Error::UnsupportedCompression`] if the archive's header does not match gzip, zstd or
-///   an uncompressed tar.
+/// - [`Error::UnsupportedCompression`] if the archive's header does not match gzip, zstd, xz
+///   or an uncompressed tar.
 /// - [`Error::LimitExceeded`] if the archive's compressed size, its total inflated size, or a
 ///   single member's size exceeds the configured [`Limits`].
 /// - [`Error::Io`] for any other read failure, including a malformed tar stream.
@@ -998,14 +999,14 @@ mod tests {
         );
     }
 
-    /// xz and bzip2 are refused by name, before any decoder runs, so the rest of the file
+    /// bzip2 and lz4 are refused by name, before any decoder runs, so the rest of the file
     /// need not be a valid stream.
     #[test]
-    fn an_xz_or_bzip2_archive_is_refused_and_named() {
+    fn a_bzip2_or_lz4_archive_is_refused_and_named() {
         let dir = tempfile::tempdir().unwrap();
         for (magic, expected) in [
-            (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00][..], Unsupported::Xz),
             (b"BZh9".as_slice(), Unsupported::Bzip2),
+            (&[0x04, 0x22, 0x4d, 0x18][..], Unsupported::Lz4),
         ] {
             let path = write_archive(dir.path(), "core.db", magic);
             let err = walk(&path, &Limits::default(), |_| Ok(()), |_| {}).unwrap_err();

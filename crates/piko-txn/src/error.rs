@@ -389,7 +389,10 @@ pub enum Error {
     ///
     /// This is determined by sniffing the magic bytes, not by the file name. See
     /// [`piko_db::compression`] for which formats are decoded and why.
-    #[error("{} uses {format}; piko reads gzip, zstd and uncompressed packages only", shown(path))]
+    #[error(
+        "{} uses {format}; piko reads gzip, zstd, xz and uncompressed packages only",
+        shown(path)
+    )]
     UnsupportedCompression {
         /// The archive that was refused.
         path: PathBuf,
@@ -403,7 +406,7 @@ pub enum Error {
     /// publishes, or from the last component of a package URL, so the package is refused
     /// before it is downloaded. Each entry is the file name and the format it declares.
     #[error(
-        "cannot install {}: piko reads gzip, zstd and uncompressed packages only",
+        "cannot install {}: piko reads gzip, zstd, xz and uncompressed packages only",
         packages.iter().map(|(name, format)| format!("{name} ({format})"))
             .collect::<Vec<_>>().join(", ")
     )]

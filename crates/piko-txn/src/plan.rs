@@ -870,23 +870,33 @@ mod tests {
         assert_eq!(reasons, [PackageInstallReason::Explicit]);
     }
 
-    /// A dependency published as `.pkg.tar.xz` refuses the plan before anything is
+    /// A dependency published as `.pkg.tar.bz2` refuses the plan before anything is
     /// downloaded, and the error names the file and the format.
     #[test]
-    fn a_package_published_in_xz_is_refused_before_the_download() {
-        let lib = PackageSpec::new("lib", "1.0.0-1").extension("xz");
+    fn a_package_published_in_bzip2_is_refused_before_the_download() {
+        let lib = PackageSpec::new("lib", "1.0.0-1").extension("bz2");
         let repos = [core_config(piko_db::config::SigLevel::default())];
         let Err(err) = app_plan_with(&repos, &no_keyring(), lib) else {
-            panic!("an xz package must refuse the plan");
+            panic!("a bzip2 package must refuse the plan");
         };
         let Error::UnsupportedPackageCompression { packages } = &err else {
             panic!("got {err:?}");
         };
         assert_eq!(
             packages,
-            &[("lib-1.0.0-1-x86_64.pkg.tar.xz".to_owned(), compression::Unsupported::Xz)]
+            &[("lib-1.0.0-1-x86_64.pkg.tar.bz2".to_owned(), compression::Unsupported::Bzip2)]
         );
-        assert!(err.to_string().contains("lib-1.0.0-1-x86_64.pkg.tar.xz (xz compression)"));
+        assert!(err.to_string().contains("lib-1.0.0-1-x86_64.pkg.tar.bz2 (bzip2 compression)"));
+    }
+
+    /// A dependency published as `.pkg.tar.xz` is planned like any other.
+    #[test]
+    fn a_package_published_in_xz_is_planned() {
+        let lib = PackageSpec::new("lib", "1.0.0-1").extension("xz");
+        let repos = [core_config(piko_db::config::SigLevel::default())];
+        if let Err(err) = app_plan_with(&repos, &no_keyring(), lib) {
+            panic!("an xz package must be planned: {err:?}");
+        }
     }
 
     /// A dependency built for another architecture refuses the plan before anything is

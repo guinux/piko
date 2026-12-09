@@ -356,12 +356,12 @@ pub enum Error {
 
     /// A repository archive uses a compression format piko does not decode.
     ///
-    /// piko decodes gzip, zstd and an uncompressed tar. The [alpm-repo-db] spec allows seven
-    /// more, xz and bzip2 among them. See [`crate::compression`] for why they are refused.
+    /// piko decodes gzip, zstd, xz and an uncompressed tar. The [alpm-repo-db] spec allows six
+    /// more, bzip2 among them. See [`crate::compression`] for why they are refused.
     ///
     /// [alpm-repo-db]: https://alpm.archlinux.page/specifications/alpm-repo-db.7.html
     #[error(
-        "{} uses {format}; piko reads gzip, zstd and uncompressed archives only",
+        "{} uses {format}; piko reads gzip, zstd, xz and uncompressed archives only",
         path.display()
     )]
     UnsupportedCompression {

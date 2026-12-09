@@ -26,8 +26,8 @@ txn-error-unusable-member-owner = { $member } appartient à { $uid }:{ $gid }, q
 txn-error-unsafe-archive-path = { $path } n'est pas un chemin sûr à extraire{" "}: { $reason }
 txn-error-path-escapes-root = { $path } serait extrait hors de la racine d'installation{" "}: { $component } — { $reason }
 txn-error-package-limit-exceeded = { $path } dépasse la limite de { $limit } ({ $max })
-txn-error-unsupported-compression = { $path } utilise { $format }{" "}; piko ne lit que les paquets gzip, zstd et non compressés
-txn-error-unsupported-package-compression = impossible d'installer { $packages }{" "}: piko ne lit que les paquets gzip, zstd et non compressés
+txn-error-unsupported-compression = { $path } utilise { $format }{" "}; piko ne lit que les paquets gzip, zstd, xz et non compressés
+txn-error-unsupported-package-compression = impossible d'installer { $packages }{" "}: piko ne lit que les paquets gzip, zstd, xz et non compressés
 txn-error-extraction-refused = impossible d'extraire { $path }{" "}: { $reason }
 txn-error-file-conflicts =
     la transaction écraserait { $count ->

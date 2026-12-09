@@ -31,8 +31,8 @@ txn-error-unsafe-archive-path = { $path } is not a safe path to extract: { $reas
 txn-error-path-escapes-root = { $path } would be extracted outside the installation root: { $component } — { $reason }
 # $limit is a txn-limit message.
 txn-error-package-limit-exceeded = { $path } exceeds the { $limit } limit of { $max }
-txn-error-unsupported-compression = { $path } uses { $format }; piko reads gzip, zstd and uncompressed packages only
-txn-error-unsupported-package-compression = cannot install { $packages }: piko reads gzip, zstd and uncompressed packages only
+txn-error-unsupported-compression = { $path } uses { $format }; piko reads gzip, zstd, xz and uncompressed packages only
+txn-error-unsupported-package-compression = cannot install { $packages }: piko reads gzip, zstd, xz and uncompressed packages only
 txn-error-extraction-refused = cannot extract { $path }: { $reason }
 # $list is one conflict per line.
 txn-error-file-conflicts =

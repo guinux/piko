@@ -1,21 +1,25 @@
-//! The compression formats piko decodes: gzip, zstd, and none.
+//! The compression formats piko decodes: gzip, zstd, xz, and none.
 //!
 //! This is the one decoder for every archive piko reads, repository databases and package
 //! files alike, and [`BoundedReader`], the bound both put on what comes out of it.
 //!
-//! # Two formats, deliberately
+//! # Three formats, deliberately
 //!
 //! The [alpm-repo-db] spec allows nine compression suffixes, and says handling them is
 //! "specific to the package repository management tool". Arch publishes its databases in
-//! gzip and its packages in zstd. piko decodes those two and refuses the rest, xz and bzip2
-//! included. Each decoder is C code reading bytes a mirror chose, before any signature check
-//! when the policy asks for none. So each format kept is attack surface kept, and each one
-//! dropped removes a library from the binary. liblzma also allocates the dictionary its
-//! stream header declares, up to 4 GiB, before it decodes a byte.
+//! gzip and its packages in zstd, and published its packages in xz before 2020. piko decodes
+//! those three and refuses the rest, bzip2 included. Each decoder reads bytes a mirror chose,
+//! before any signature check when the policy asks for none. So each format kept is attack
+//! surface kept.
 //!
-//! Neither kept format lets a header decide an allocation. gzip decodes in a fixed window.
-//! zstd's window is capped at `ZSTD_WINDOW_LOG_MAX`, set here explicitly rather than left
-//! to the library's default.
+//! The xz decoder is `lzma-rust2`, built without its `optimization` feature, so it holds no
+//! unsafe code and no C code. gzip is Rust too. zstd is the one C decoder.
+//!
+//! No kept format lets a header decide an allocation. gzip decodes in a fixed window.
+//! zstd's window is capped at `ZSTD_WINDOW_LOG_MAX`, and xz's dictionary at
+//! [`XZ_MEMORY_MAX_KIB`], set here explicitly rather than left to each library's default.
+//! liblzma's default, and `lzma-rust2`'s, is no limit: an xz block header can declare a
+//! dictionary of up to 4 GiB.
 //!
 //! # Content decides, the name refuses early
 //!
@@ -51,6 +55,14 @@ pub(crate) const HEADER_LEN: usize = 262;
 #[doc(hidden)]
 pub const ZSTD_WINDOW_LOG_MAX: u32 = 27;
 
+/// The most memory the xz decoder may use, in KiB: 129 MiB.
+///
+/// This admits a dictionary of 128 MiB, the bound zstd's window has, plus the decoder's fixed
+/// state of about 100 KiB. Every xz preset fits: `xz -9` writes a 64 MiB dictionary. An xz block
+/// that declares a larger dictionary is refused before the dictionary is allocated.
+#[doc(hidden)]
+pub const XZ_MEMORY_MAX_KIB: u32 = 129 * 1024;
+
 /// A compression format piko decodes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
@@ -58,6 +70,8 @@ pub enum Format {
     Gzip,
     /// zstd, as Arch's packages are published.
     Zstd,
+    /// xz, as Arch's packages were published before 2020.
+    Xz,
     /// A tar archive with no compression.
     Uncompressed,
 }
@@ -71,8 +85,6 @@ pub enum Format {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Unsupported {
-    /// xz (`.xz`).
-    Xz,
     /// bzip2 (`.bz2`).
     Bzip2,
     /// Adaptive Lempel-Ziv coding, the `compress` command (`.Z`).
@@ -92,7 +104,6 @@ pub enum Unsupported {
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Xz => "xz compression",
             Self::Bzip2 => "bzip2 compression",
             Self::Compress => "compress (.Z) compression",
             Self::Lrzip => "lrzip compression",
@@ -113,8 +124,7 @@ impl fmt::Display for Unsupported {
 ///
 /// [`Unsupported`], naming the format when its magic is one piko knows and refuses.
 pub(crate) fn sniff(header: &[u8]) -> Result<Format, Unsupported> {
-    const REFUSED: [(&[u8], Unsupported); 7] = [
-        (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], Unsupported::Xz),
+    const REFUSED: [(&[u8], Unsupported); 6] = [
         (&[0x42, 0x5a, 0x68], Unsupported::Bzip2),
         (&[0x1f, 0x9d], Unsupported::Compress),
         (b"LRZI", Unsupported::Lrzip),
@@ -127,6 +137,8 @@ pub(crate) fn sniff(header: &[u8]) -> Result<Format, Unsupported> {
         Ok(Format::Gzip)
     } else if header.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Ok(Format::Zstd)
+    } else if header.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+        Ok(Format::Xz)
     } else if header.get(257..262) == Some(b"ustar".as_slice()) {
         Ok(Format::Uncompressed)
     } else {
@@ -172,7 +184,7 @@ pub const fn from_extension(
         None => Ok(Format::Uncompressed),
         Some(CompressionAlgorithmFileExtension::Gzip) => Ok(Format::Gzip),
         Some(CompressionAlgorithmFileExtension::Zstd) => Ok(Format::Zstd),
-        Some(CompressionAlgorithmFileExtension::Xz) => Err(Unsupported::Xz),
+        Some(CompressionAlgorithmFileExtension::Xz) => Ok(Format::Xz),
         Some(CompressionAlgorithmFileExtension::Bzip2) => Err(Unsupported::Bzip2),
         Some(CompressionAlgorithmFileExtension::Compress) => Err(Unsupported::Compress),
         Some(CompressionAlgorithmFileExtension::Lrzip) => Err(Unsupported::Lrzip),
@@ -184,7 +196,8 @@ pub const fn from_extension(
 
 /// The decompressed stream of one archive file.
 ///
-/// It bounds nothing but the zstd window. The caller wraps it in its own counting reader.
+/// It bounds nothing but the zstd window and the xz dictionary. The caller wraps it in its own
+/// counting reader.
 ///
 /// # Decoded ahead, on a thread of its own
 ///
@@ -243,11 +256,13 @@ enum AheadState {
 
 /// The decoder for each [`Format`].
 ///
-/// Each reads one stream: one gzip member, as `GzDecoder` does, and every frame of a zstd
-/// file, as `zstd`'s reader does.
+/// Each reads one stream: one gzip member, as `GzDecoder` does, every frame of a zstd file, as
+/// `zstd`'s reader does, and every stream of an xz file, as `xz -d` does.
 enum Inner {
     Gzip(flate2::bufread::GzDecoder<BufReader<File>>),
     Zstd(zstd::stream::read::Decoder<'static, BufReader<File>>),
+    /// Boxed: the reader holds a 4 KiB buffer, and would make every other variant as large.
+    Xz(Box<lzma_rust2::XzReader<BufReader<File>>>),
     Uncompressed(BufReader<File>),
 }
 
@@ -260,6 +275,11 @@ impl Inner {
                 decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
                 Self::Zstd(decoder)
             }
+            Format::Xz => Self::Xz(Box::new(lzma_rust2::XzReader::new_mem_limit(
+                BufReader::new(file),
+                true,
+                XZ_MEMORY_MAX_KIB,
+            ))),
             Format::Uncompressed => Self::Uncompressed(BufReader::new(file)),
         })
     }
@@ -268,6 +288,7 @@ impl Inner {
         match self {
             Self::Gzip(_) => Format::Gzip,
             Self::Zstd(_) => Format::Zstd,
+            Self::Xz(_) => Format::Xz,
             Self::Uncompressed(_) => Format::Uncompressed,
         }
     }
@@ -278,6 +299,7 @@ impl Read for Inner {
         match self {
             Self::Gzip(inner) => inner.read(buf),
             Self::Zstd(inner) => inner.read(buf),
+            Self::Xz(inner) => inner.read(buf),
             Self::Uncompressed(inner) => inner.read(buf),
         }
     }
@@ -305,7 +327,7 @@ impl Decoder {
         let inner = Inner::new(file, format)?;
         Ok(Self(match inner {
             Inner::Uncompressed(_) => Source::Direct(inner),
-            Inner::Gzip(_) | Inner::Zstd(_) => Ahead::start(inner),
+            Inner::Gzip(_) | Inner::Zstd(_) | Inner::Xz(_) => Ahead::start(inner),
         }))
     }
 }
@@ -526,14 +548,20 @@ impl<R: Read> Read for BoundedReader<R> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "test code; a panic is the failure report")]
+#[expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "test code; a panic is the failure report"
+)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sniffs_the_two_decoded_formats_and_a_bare_tar() {
+    fn sniffs_the_three_decoded_formats_and_a_bare_tar() {
         assert_eq!(sniff(&[0x1f, 0x8b, 0x08]), Ok(Format::Gzip));
         assert_eq!(sniff(&[0x28, 0xb5, 0x2f, 0xfd]), Ok(Format::Zstd));
+        assert_eq!(sniff(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), Ok(Format::Xz));
         let mut tar = [0_u8; HEADER_LEN];
         tar.get_mut(257..262).unwrap().copy_from_slice(b"ustar");
         assert_eq!(sniff(&tar), Ok(Format::Uncompressed));
@@ -541,7 +569,6 @@ mod tests {
 
     #[test]
     fn a_refused_format_is_named() {
-        assert_eq!(sniff(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), Err(Unsupported::Xz));
         assert_eq!(sniff(b"BZh9"), Err(Unsupported::Bzip2));
         assert_eq!(sniff(&[0x1f, 0x9d, 0x90]), Err(Unsupported::Compress));
         assert_eq!(sniff(&[0x04, 0x22, 0x4d, 0x18]), Err(Unsupported::Lz4));
@@ -561,7 +588,7 @@ mod tests {
         assert_eq!(from_extension(None), Ok(Format::Uncompressed));
         assert_eq!(from_extension(Some(Ext::Gzip)), Ok(Format::Gzip));
         assert_eq!(from_extension(Some(Ext::Zstd)), Ok(Format::Zstd));
-        assert_eq!(from_extension(Some(Ext::Xz)), Err(Unsupported::Xz));
+        assert_eq!(from_extension(Some(Ext::Xz)), Ok(Format::Xz));
         assert_eq!(from_extension(Some(Ext::Bzip2)), Err(Unsupported::Bzip2));
     }
 
@@ -614,7 +641,7 @@ mod tests {
     fn a_stream_decoded_ahead_is_the_stream() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = payload(CHUNK_BYTES.saturating_mul(AHEAD_CHUNKS.saturating_add(2)) + 12_345);
-        for compressed in [gzip(&bytes), zstd(&bytes)] {
+        for compressed in [gzip(&bytes), zstd(&bytes), crate::fixture::xz(&bytes)] {
             let mut decoder = decoder(&dir, &compressed);
             assert!(format!("{decoder:?}").contains("ahead: true"), "{decoder:?}");
             let (out, error) = drain(&mut decoder);
@@ -653,6 +680,84 @@ mod tests {
         decoder.read_exact(&mut first).unwrap();
         assert!(first == bytes.get(..4096).unwrap());
         drop(decoder);
+    }
+
+    /// `compressed`, an xz stream of one block, with the LZMA2 dictionary its block header
+    /// declares replaced by `property`, and the header's CRC32 recomputed.
+    ///
+    /// The property byte encodes `(2 | (property & 1)) << (property / 2 + 11)` bytes.
+    fn xz_declaring_dictionary(compressed: &[u8], property: u8) -> Vec<u8> {
+        const STREAM_HEADER: usize = 12;
+        let mut out = compressed.to_vec();
+        let header_len = (usize::from(out[STREAM_HEADER]) + 1) * 4;
+        let header = STREAM_HEADER..STREAM_HEADER + header_len;
+        let flags = out[STREAM_HEADER + 1];
+        assert_eq!(flags & 0x03, 0, "one filter");
+        // Skip the optional compressed and uncompressed sizes, each a multibyte integer.
+        let mut at = STREAM_HEADER + 2;
+        for present in [flags & 0x40 != 0, flags & 0x80 != 0] {
+            if present {
+                while out[at] & 0x80 != 0 {
+                    at += 1;
+                }
+                at += 1;
+            }
+        }
+        assert_eq!(out[at..at + 2], [0x21, 0x01], "an LZMA2 filter with one property byte");
+        out[at + 2] = property;
+        let crc_at = header.end - 4;
+        let mut crc = flate2::Crc::new();
+        crc.update(&out[header.start..crc_at]);
+        out[crc_at..header.end].copy_from_slice(&crc.sum().to_le_bytes());
+        out
+    }
+
+    /// Decodes `compressed` to the end, and returns the error, if any.
+    fn decode_xz(compressed: &[u8]) -> Option<std::io::Error> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.xz");
+        std::fs::write(&path, compressed).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let format = sniff_file(&mut file).unwrap().unwrap();
+        assert_eq!(format, Format::Xz);
+        let mut decoder = Decoder::new(file, format).unwrap();
+        std::io::copy(&mut decoder, &mut std::io::sink()).err()
+    }
+
+    #[test]
+    fn an_xz_dictionary_of_128_mib_is_decoded() {
+        let compressed = crate::fixture::xz(&payload(1 << 16));
+        // 30 encodes 2 << 26 bytes: 128 MiB.
+        let error = decode_xz(&xz_declaring_dictionary(&compressed, 30));
+        assert!(error.is_none(), "{error:?}");
+    }
+
+    #[test]
+    fn an_xz_dictionary_past_the_memory_bound_is_refused() {
+        let compressed = crate::fixture::xz(&payload(1 << 16));
+        // 31 encodes 3 << 26 bytes: 192 MiB. 40 encodes the largest, 4 GiB.
+        for property in [31, 40] {
+            let error = decode_xz(&xz_declaring_dictionary(&compressed, property)).unwrap();
+            assert!(error.to_string().contains("mem_limit"), "got {error}");
+        }
+    }
+
+    /// A corrupt xz stream is an error, not a panic, read directly or ahead.
+    #[test]
+    fn a_corrupt_or_truncated_xz_stream_is_an_error() {
+        let bytes = payload(CHUNK_BYTES.saturating_mul(2));
+        let compressed = crate::fixture::xz(&bytes);
+        let mut flipped = compressed.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 0xff;
+        let cut = compressed.get(..middle).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        for broken in [flipped.as_slice(), cut] {
+            assert!(decode_xz(broken).is_some());
+            let (_, error) = drain(&mut decoder(&dir, broken));
+            assert!(error.is_some());
+        }
     }
 
     #[test]

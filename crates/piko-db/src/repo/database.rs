@@ -306,8 +306,8 @@ impl RepoDatabase {
     ///
     /// - [`Error::UnrecognisedArchiveName`] if `path`'s file name is not `<repo>.db` or
     ///   `<repo>.files`.
-    /// - [`Error::UnsupportedCompression`] if the archive's compression is not gzip, zstd or
-    ///   none.
+    /// - [`Error::UnsupportedCompression`] if the archive's compression is not gzip, zstd, xz
+    ///   or none.
     /// - [`Error::LimitExceeded`] if the archive, or any one member, exceeds the configured
     ///   [`Limits`].
     /// - [`Error::TooManyEntries`] if the archive holds more packages than

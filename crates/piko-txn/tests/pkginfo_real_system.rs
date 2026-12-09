@@ -39,7 +39,7 @@ fn every_cached_pkginfo_agrees_with_alpm_pkginfo() {
             continue;
         }
         let Ok((ours, raw)) = load_pkginfo(&path, &PackageLimits::default()) else {
-            // An archive piko does not decode (xz, say), or one piko refuses: the second case
+            // An archive piko does not decode (bzip2, say), or one piko refuses: the second case
             // is checked against the raw text below when it can be read.
             unreadable += 1;
             continue;

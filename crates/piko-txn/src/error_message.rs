@@ -601,10 +601,10 @@ mod tests {
                 target: PathBuf::from("etc/shadow"),
             },
             Error::UnusableMemberOwner { member: PathBuf::from("usr/a"), uid: 1 << 40, gid: 7 },
-            Error::UnsupportedCompression { path: path(), format: Unsupported::Xz },
+            Error::UnsupportedCompression { path: path(), format: Unsupported::Bzip2 },
             Error::UnsupportedPackageCompression {
                 packages: vec![
-                    ("a.pkg.tar.xz".to_owned(), Unsupported::Xz),
+                    ("a.pkg.tar.lz4".to_owned(), Unsupported::Lz4),
                     ("b.pkg.tar.bz2".to_owned(), Unsupported::Bzip2),
                 ],
             },

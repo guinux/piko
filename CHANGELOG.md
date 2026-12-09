@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- piko reads xz-compressed packages and repository databases, as Arch published its packages
+  from 2010 to 2020. An xz block that declares a dictionary larger than 128 MiB is refused before
+  the dictionary is allocated. bzip2 and the other formats are still refused.
+
 ### Changed
+
+- `piko_db::compression::Format` has a new variant, `Xz`, and `piko_db::compression::Unsupported`
+  no longer has one. A frontend that matches `Format` must add an arm for `Xz`.
 
 - `piko info` prints `Repository` right after `Version`. An installed package now prints it
   too: it names the first configured repository that holds a package of that name. A package

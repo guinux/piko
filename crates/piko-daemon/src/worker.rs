@@ -796,6 +796,7 @@ fn copy_one(dir: &Path, index: usize, file: &File) -> Result<PathBuf, Message> {
     let suffix = match piko_db::compression::sniff_file(&mut reopened).map_err(read_error)? {
         Ok(Format::Zstd) => "pkg.tar.zst",
         Ok(Format::Gzip) => "pkg.tar.gz",
+        Ok(Format::Xz) => "pkg.tar.xz",
         Ok(Format::Uncompressed) => "pkg.tar",
         Err(unsupported) => return Err(unsupported.message()),
     };

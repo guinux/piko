@@ -658,9 +658,9 @@ mod tests {
     /// A URL naming an xz package is refused before the download, even when a copy is
     /// already cached: the bytes would be refused after it anyway.
     #[test]
-    fn a_url_naming_an_xz_package_is_refused_before_any_io() {
+    fn a_url_naming_a_bzip2_package_is_refused_before_any_io() {
         let dir = tempfile::tempdir().unwrap();
-        let name = "foo-1.0.0-1-x86_64.pkg.tar.xz";
+        let name = "foo-1.0.0-1-x86_64.pkg.tar.bz2";
         std::fs::write(dir.path().join(name), b"cached").unwrap();
         let cache = CacheDirSource::new([dir.path().to_path_buf()]).unwrap();
         let cancel = piko_net::Cancel::new();
@@ -678,7 +678,7 @@ mod tests {
         let Error::UnsupportedPackageCompression { packages } = &error else {
             panic!("got {error:?}");
         };
-        assert_eq!(packages, &[(name.to_owned(), piko_db::compression::Unsupported::Xz)]);
+        assert_eq!(packages, &[(name.to_owned(), piko_db::compression::Unsupported::Bzip2)]);
     }
 
     /// `alpm_fetch_pkgurl`'s cache rule: a cached copy is used, but only if the signature the

@@ -5,8 +5,9 @@
 //!
 //! 1. **Magic-byte sniffing, not extension detection.** A package is usually named
 //!    `.pkg.tar.zst`, but the name is not a guarantee. [`piko_db::compression`] reads the
-//!    bytes, and decodes gzip and zstd only.
-//! 2. **Bounded decompression.** The decoder caps nothing but zstd's window. A bounded reader
+//!    bytes, and decodes gzip, zstd and xz only.
+//! 2. **Bounded decompression.** The decoder caps nothing but zstd's window and xz's
+//!    dictionary. A bounded reader
 //!    wraps it and trips a shared flag on overrun. This flag is what tells a bound violation
 //!    apart from a corrupt archive, after `tar` fails.
 //! 3. **`tar::Archive` driven directly**, over the bounded reader.
@@ -927,21 +928,37 @@ mod tests {
         );
     }
 
-    /// An xz package is refused by its bytes and named, whatever its file name says.
+    /// A bzip2 package is refused by its bytes and named, whatever its file name says.
     #[test]
-    fn refuses_an_xz_package_and_names_the_format() {
+    fn refuses_a_bzip2_package_and_names_the_format() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo-1-1-any.pkg.tar.zst");
-        std::fs::write(&path, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0, 0]).unwrap();
+        std::fs::write(&path, b"BZh91AY&SY").unwrap();
 
         let err = walk(&path, &PackageLimits::default(), |_, _| Ok(())).unwrap_err();
         assert!(
             matches!(
                 err,
-                Error::UnsupportedCompression { format: compression::Unsupported::Xz, .. }
+                Error::UnsupportedCompression { format: compression::Unsupported::Bzip2, .. }
             ),
             "got {err:?}"
         );
+    }
+
+    /// An xz package is read by its bytes, whatever its file name says.
+    #[test]
+    fn reads_an_xz_package() {
+        let tar = tarball(|builder| {
+            file_entry(builder, "usr/bin/tool", b"#!/bin/sh\n", 0o755);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo-1-1-any.pkg.tar.zst");
+        std::fs::write(&path, piko_db::fixture::xz(&std::fs::read(&tar).unwrap())).unwrap();
+
+        let members = collect(&path);
+        let paths: Vec<_> = members.iter().map(|(member, _)| member.path.clone()).collect();
+        assert_eq!(paths, [PathBuf::from("usr/bin/tool")]);
+        assert_eq!(members.first().unwrap().1, b"#!/bin/sh\n");
     }
 
     /// A package file named on the command line is read here first, by `file_target::load`. A

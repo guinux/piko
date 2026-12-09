@@ -196,7 +196,6 @@ impl Localize for Distrust {
 impl Localize for Unsupported {
     fn message(&self) -> Message {
         Message::new(match self {
-            Self::Xz => "db-compression-xz",
             Self::Bzip2 => "db-compression-bzip2",
             Self::Compress => "db-compression-compress",
             Self::Lrzip => "db-compression-lrzip",
@@ -329,7 +328,7 @@ mod tests {
             Error::UnsafeMtreePath { mtree: path(), entry: PathBuf::from("../etc/shadow") },
             Error::UnrecognisedArchiveName { path: path() },
             Error::ArchiveRefused { source: "the signature is invalid".into() },
-            Error::UnsupportedCompression { path: path(), format: Unsupported::Xz },
+            Error::UnsupportedCompression { path: path(), format: Unsupported::Bzip2 },
             Error::FilesUnavailable { repo: RepoName::parse("core").unwrap() },
             Error::RepoDescUnparsable { entry: "foo-1-1".to_owned(), source: desc_field() },
             Error::FilesMissingForPackage { name: name() },
@@ -427,7 +426,6 @@ mod tests {
             Limit::TimeZone,
         ];
         let formats = [
-            Unsupported::Xz,
             Unsupported::Bzip2,
             Unsupported::Compress,
             Unsupported::Lrzip,

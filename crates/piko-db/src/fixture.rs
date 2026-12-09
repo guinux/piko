@@ -263,6 +263,20 @@ pub fn gzip(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().expect("failed to finish gzipping fixture data")
 }
 
+/// Xz-compresses `bytes` at preset 6, as `makepkg` did before Arch moved to zstd.
+///
+/// # Panics
+///
+/// If compression fails, which for an in-memory writer means an allocation failure.
+#[expect(clippy::expect_used, reason = "fixture setup failures are not recoverable")]
+#[must_use]
+pub fn xz(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6))
+        .expect("failed to start the xz fixture stream");
+    encoder.write_all(bytes).expect("failed to xz fixture data");
+    encoder.finish().expect("failed to finish the xz fixture stream")
+}
+
 /// Builds a gzip stream that inflates to `size` bytes of zeroes.
 ///
 /// Used to check that decompression is bounded. At the default limits this compresses to a
@@ -346,8 +360,23 @@ pub fn gzip_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
 ///
 /// As [`gzip_tar`].
 #[must_use]
-#[expect(clippy::expect_used, reason = "fixture setup failures are not recoverable")]
 pub fn gzip_tar_at(entries: &[(&str, &[u8])], mtime: u64) -> Vec<u8> {
+    gzip(&tar_at(entries, mtime))
+}
+
+/// As [`gzip_tar`], xz-compressed.
+///
+/// # Panics
+///
+/// As [`gzip_tar`].
+#[must_use]
+pub fn xz_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    xz(&tar_at(entries, 0))
+}
+
+/// The uncompressed tar archive of `entries`, every member dated `mtime`.
+#[expect(clippy::expect_used, reason = "fixture setup failures are not recoverable")]
+fn tar_at(entries: &[(&str, &[u8])], mtime: u64) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for (path, content) in entries {
         let mut header = tar::Header::new_gnu();
@@ -357,8 +386,7 @@ pub fn gzip_tar_at(entries: &[(&str, &[u8])], mtime: u64) -> Vec<u8> {
         header.set_cksum();
         builder.append_data(&mut header, path, *content).expect("failed to append a tar entry");
     }
-    let tar_bytes = builder.into_inner().expect("failed to finish the tar archive");
-    gzip(&tar_bytes)
+    builder.into_inner().expect("failed to finish the tar archive")
 }
 
 /// A temporary directory for repository archive fixtures.

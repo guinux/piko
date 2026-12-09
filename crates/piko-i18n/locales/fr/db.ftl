@@ -41,7 +41,7 @@ db-error-repo-desc-fields = impossible de lire les dépendances de { $package }
 db-error-invalid-verify-root = { $path } n'est pas utilisable comme racine d'installation
 db-error-unsafe-mtree-path = { $mtree } liste { $entry }, qui n'est pas sous la racine d'installation
 db-error-archive-name = { $path } n'est pas nommé <repo>.db ou <repo>.files
-db-error-unsupported-compression = { $path } utilise { $format }{"\u00A0"}; piko ne lit que les archives gzip, zstd et non compressées
+db-error-unsupported-compression = { $path } utilise { $format }{"\u00A0"}; piko ne lit que les archives gzip, zstd, xz et non compressées
 db-error-files-unavailable = { $repo } n'a pas d'archive { $repo }.files à côté{"\u00A0"}; les listes de fichiers sont indisponibles
 db-error-repo-desc-unparsable = { $entry }{"\u00A0"}: impossible de lire desc
 db-error-files-missing = { $name } n'est pas présent dans l'archive .files
@@ -93,7 +93,6 @@ db-limit-time-zone = fichier de fuseau horaire
 
 ## Un format de compression que piko ne lit pas.
 
-db-compression-xz = la compression xz
 db-compression-bzip2 = la compression bzip2
 db-compression-compress = la compression compress (.Z)
 db-compression-lrzip = la compression lrzip

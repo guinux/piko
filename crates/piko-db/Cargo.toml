@@ -16,7 +16,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 # Exposes the test-fixture builder to downstream crates and integration tests.
-fixture = ["dep:tempfile"]
+fixture = ["dep:tempfile", "lzma-rust2/encoder"]
 
 [dependencies]
 alpm-common.workspace = true
@@ -33,6 +33,8 @@ tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 # The zstd half of `compression`; flate2 above is the gzip half.
 zstd.workspace = true
+# The xz half of `compression`.
+lzma-rust2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # `openat`, so a read inside a database entry follows no symbolic link at any level, and the
