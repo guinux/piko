@@ -17,10 +17,11 @@
 //!
 //! [`read`] parses the file back, whoever wrote it, and [`sessions`] groups the lines into
 //! transactions. That is what lets `piko history` show pacman's transactions beside piko's:
-//! the file is the shared record, and neither tool owns it.
+//! the file is the shared record, and neither tool owns it. [`last_refresh`] finds the last
+//! refresh of the repository databases, whichever tool ran it.
 
 use std::{
-    io::{BufRead as _, Read as _, Write as _},
+    io::{BufRead as _, Read as _, Seek as _, Write as _},
     path::Path,
 };
 
@@ -31,6 +32,17 @@ pub(crate) const CALLER: &str = "PIKO";
 
 /// The bracketed name a scriptlet's copied output is written under.
 pub(crate) const SCRIPTLET_CALLER: &str = "PIKO-SCRIPTLET";
+
+/// The message a frontend writes when it starts to refresh the repository databases. pacman
+/// writes it under `PACMAN` (`sync.c`), pamac under `PAMAC`, and piko under `CALLER`.
+pub const SYNCHRONIZING: &str = "synchronizing package lists";
+
+/// How much of the end of a log [`last_refresh`] reads.
+///
+/// A transaction writes a few dozen lines, and a refresh comes before most of them. So 4 MiB
+/// holds thousands of transactions. A last refresh older than that is not found, and a caller
+/// falls back on what else dates the databases.
+const REFRESH_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Mode a log file is created with, matching `log.c`.
 const LOG_MODE: u32 = 0o644;
@@ -208,6 +220,37 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Line>> {
     Ok(lines)
 }
 
+/// The last line of the log at `path` that starts a refresh of the repository databases
+/// ([`SYNCHRONIZING`]), whichever tool wrote it.
+///
+/// Only the last `REFRESH_TAIL_BYTES` of the file are read. The line the window starts in is
+/// dropped, since the seek can land inside it. A line that is not UTF-8 is read lossily: it
+/// cannot be the line this looks for, and it must not hide the lines after it.
+///
+/// The line is written when a refresh starts, by every tool. It dates a refresh that was
+/// attempted, not one that succeeded.
+///
+/// # Errors
+///
+/// [`std::io::Error`] if the file cannot be opened or read. A missing file is an error too:
+/// the caller knows whether `LogFile` should exist.
+pub fn last_refresh(path: &Path) -> std::io::Result<Option<Line>> {
+    let mut file = super::open_for_reading(path)?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(REFRESH_TAIL_BYTES);
+    file.seek(std::io::SeekFrom::Start(start))?;
+    let mut window = Vec::new();
+    file.take(REFRESH_TAIL_BYTES).read_to_end(&mut window)?;
+    let mut lines = window.split(|byte| *byte == b'\n');
+    if start > 0 {
+        lines.next();
+    }
+    Ok(lines
+        .rev()
+        .filter_map(|line| Line::parse(&String::from_utf8_lossy(line)))
+        .find(|line| line.message == SYNCHRONIZING))
+}
+
 /// Groups parsed lines into transactions, newest last.
 ///
 /// A session runs from `transaction started` to `transaction completed`/`transaction failed`.
@@ -319,6 +362,28 @@ mod tests {
 
     fn temp() -> tempfile::TempDir {
         tempfile::tempdir().expect("a temporary directory")
+    }
+
+    /// The last refresh is the last `synchronizing package lists` line, whichever tool wrote
+    /// it, and a line that is not UTF-8 does not hide the lines after it.
+    #[test]
+    fn the_last_refresh_is_the_last_synchronizing_line_of_any_tool() {
+        let dir = temp();
+        let path = dir.path().join("pacman.log");
+        let mut text = b"[2026-12-09T18:38:09+0100] [PIKO] synchronizing package lists\n\
+            [2026-12-10T07:09:58+0100] [PAMAC] synchronizing package lists\n"
+            .to_vec();
+        text.extend_from_slice(b"[2026-12-10T07:10:01+0100] [ALPM-SCRIPTLET] \xff\xfe\n");
+        text.extend_from_slice(b"[2026-12-10T07:10:02+0100] [PAMAC] transaction completed\n");
+        std::fs::write(&path, text).unwrap();
+
+        let line = last_refresh(&path).unwrap().unwrap();
+        assert_eq!(line.caller, "PAMAC");
+        assert_eq!(line.timestamp, time_fmt::parse("2026-12-10T07:09:58+0100"));
+
+        std::fs::write(&path, "[2026-12-10T07:10:02+0100] [PACMAN] Running 'pacman -S foo'\n")
+            .unwrap();
+        assert_eq!(last_refresh(&path).unwrap(), None);
     }
 
     /// The log is appended to as root. A symbolic link at its name would send those lines into

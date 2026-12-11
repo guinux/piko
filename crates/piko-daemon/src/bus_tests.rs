@@ -83,9 +83,11 @@ impl Drop for Bus {
 }
 
 /// A stand-in for polkit's authority: an answer for each action, and a record of the kind of
-/// each subject it was asked about, with the action.
+/// each subject it was asked about, with the action. `dismissed` marks each refusal as a
+/// dismissed authentication dialog, as polkit does.
 struct Polkit {
     authorize: fn(&str) -> bool,
+    dismissed: bool,
     subjects: Arc<Mutex<Vec<(String, String)>>>,
 }
 
@@ -101,7 +103,11 @@ impl Polkit {
     ) -> ((bool, bool, HashMap<String, String>),) {
         let authorized = (self.authorize)(&action);
         self.subjects.lock().unwrap().push((subject.0, action));
-        ((authorized, false, HashMap::new()),)
+        let mut details = HashMap::new();
+        if !authorized && self.dismissed {
+            details.insert("polkit.dismissed".to_owned(), "true".to_owned());
+        }
+        ((authorized, false, details),)
     }
 }
 
@@ -118,9 +124,13 @@ fn serve(bus: &Bus, system: &System, authorize: bool) -> Served {
 
 /// The service, served on `bus`, with polkit answering `authorize` for each action.
 fn serve_with(bus: &Bus, system: &System, authorize: fn(&str) -> bool) -> Served {
-    let subjects = Arc::new(Mutex::new(Vec::new()));
+    serve_polkit(bus, system, Polkit { authorize, dismissed: false, subjects: Arc::default() })
+}
+
+/// The service, served on `bus`, with `stand_in` as polkit.
+fn serve_polkit(bus: &Bus, system: &System, stand_in: Polkit) -> Served {
+    let subjects = Arc::clone(&stand_in.subjects);
     let polkit = bus.connect();
-    let stand_in = Polkit { authorize, subjects: Arc::clone(&subjects) };
     zbus::block_on(async {
         polkit.object_server().at("/org/freedesktop/PolicyKit1/Authority", stand_in).await?;
         polkit.request_name("org.freedesktop.PolicyKit1").await
@@ -190,6 +200,35 @@ fn polkit_is_asked_about_the_callers_bus_name() {
     let remove = piko_dbus::action::REMOVE.to_owned();
     assert_eq!(error, Error::NotAuthorized(remove.clone()));
     assert_eq!(*served.subjects.lock().unwrap(), [(bus_name.clone(), plan), (bus_name, remove)]);
+}
+
+/// A dismissed authentication dialog answers `Dismissed`, not `NotAuthorized`, and leaves the
+/// plan to commit again.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_dismissed_dialog_answers_dismissed_and_keeps_the_plan() {
+    let _guard = Guard::new();
+    let (bus, system) = (Bus::start(), System::new());
+    let authorize = |action: &str| action == piko_dbus::action::PLAN;
+    let _served = serve_polkit(
+        &bus,
+        &system,
+        Polkit { authorize, dismissed: true, subjects: Arc::default() },
+    );
+    let caller = bus.connect();
+    let (first, second) = zbus::block_on(async {
+        let transaction = transaction(&caller, remove_foo(&caller).await.unwrap()).await;
+        let mut planned = transaction.receive_planned().await.unwrap();
+        transaction.start().await.unwrap();
+        next(&mut planned).await;
+        let first = Error::from(transaction.commit().await.unwrap_err());
+        let second = Error::from(transaction.commit().await.unwrap_err());
+        transaction.cancel().await.unwrap();
+        (first, second)
+    });
+    let remove = piko_dbus::action::REMOVE.to_owned();
+    assert_eq!(first, Error::Dismissed(remove.clone()));
+    assert_eq!(second, Error::Dismissed(remove));
 }
 
 /// Only the caller that created a transaction may call it, and its signals reach that caller

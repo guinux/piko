@@ -638,14 +638,12 @@ impl RepoDatabase {
     ///
     /// A package must match **all** of `terms` (AND, not OR) to be included at all. Searching
     /// `["firefox", "browser"]` only returns packages that independently satisfy both. See
-    /// [`crate::search::MatchKind`] for the six ways a single term can match, and their relative ranking.
-    /// Highest first: an exact name match, then an exact match against one of its `%PROVIDES%`.
-    /// Then a name prefix, a name substring, a description substring, and an exact group match.
-    /// Comparisons are
+    /// [`crate::search::MatchKind`] for the ways a single term can match, and
+    /// [`crate::search::Relevance`] for how two matches of one tier compare. Comparisons are
     /// case-insensitive. Blank terms are dropped; if nothing is left after that, nothing matches.
-    /// Each package appears at most once, scored by the single highest [`crate::search::MatchKind`] any one
-    /// of its terms achieved. Results are sorted most-relevant-first, then by name to break ties
-    /// deterministically.
+    /// Each package appears at most once, scored by the single highest
+    /// [`crate::search::Relevance`] any one of its terms achieved. Results are sorted
+    /// most-relevant-first, then by name to break ties deterministically.
     #[must_use]
     pub fn search<'q>(&self, terms: impl IntoIterator<Item = &'q str>) -> Vec<SearchHit<'_>> {
         search::search(&self.packages, terms)

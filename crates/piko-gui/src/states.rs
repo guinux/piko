@@ -61,6 +61,12 @@ impl States {
         self
     }
 
+    /// Puts `child` under the text of the empty state, as a button that offers what to do.
+    pub(crate) fn empty_child(self, child: &impl IsA<gtk::Widget>) -> Self {
+        self.empty.set_child(Some(child));
+        self
+    }
+
     /// The stack, to put in the screen.
     pub(crate) const fn widget(&self) -> &gtk::Stack {
         &self.stack

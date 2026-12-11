@@ -5,8 +5,14 @@ use std::path::Path;
 use piko_db::config::PacmanConfig;
 use piko_db_write::DbLock;
 use piko_net::{
-    Cancel, Concurrency, DatabaseKind, DownloadSettings, Event, FreshnessPolicy, RefreshTargets,
-    Refreshed, Refresher,
+    Cancel, Concurrency, DatabaseKind, DownloadSettings, Event, FreshnessPolicy, Outcome,
+    RefreshTargets, Refreshed, Refresher,
+};
+
+use crate::history::{
+    self, Problem, Recording,
+    pacman_log::SYNCHRONIZING,
+    sync::{self, Check, Checked},
 };
 
 /// The directory below `DBPath` that holds the repository databases.
@@ -23,6 +29,10 @@ pub struct RefreshRequest<'a> {
     pub force: bool,
     /// Whether an older database is accepted, and how old one may be before a note says so.
     pub freshness: FreshnessPolicy,
+    /// The `LogFile` the refresh writes its [`SYNCHRONIZING`] line to, as pacman's frontend
+    /// does. `None` writes no line. The record of the checked databases
+    /// ([`crate::history::sync`]) is written either way.
+    pub recording: Option<&'a Recording>,
 }
 
 /// One archive of a refresh, and what happened to it.
@@ -59,6 +69,9 @@ pub struct RefreshReport {
     /// Why `db.lck` is still on disk after the lock was released. See
     /// [`super::Executed::lock_not_removed`].
     pub lock_not_removed: Option<piko_db_write::Error>,
+    /// The records the refresh could not write: its line in the `LogFile`, or the record of the
+    /// checked databases. Neither fails the refresh. A frontend reports each one.
+    pub problems: Vec<Problem>,
 }
 
 impl RefreshReport {
@@ -127,14 +140,56 @@ pub fn refresh(
     observer: &dyn RefreshObserver,
 ) -> Result<RefreshReport, RefreshFailure> {
     let lock = DbLock::acquire(dbpath).map_err(RefreshFailure::Lock)?;
+    // The line is written once the lock is held: a refresh the lock refuses synchronizes
+    // nothing. The record of the checked databases takes the same time, so a reader can tell
+    // that both name one refresh.
+    let started = history::now();
+    let mut problems = Vec::new();
+    if let Some(recording) = request.recording
+        && let Err(problem) = history::note_at(recording, started, SYNCHRONIZING)
+    {
+        problems.push(problem);
+    }
     let refreshed = refresh_locked(config, dbpath, &lock, request, cancel, observer);
+    if let Ok((databases, _, _)) = &refreshed {
+        let zone = request.recording.map_or(history::LocalZone::UTC, |recording| recording.zone);
+        let checks = checks(databases, started, cancel.is_requested());
+        if !checks.is_empty()
+            && let Err(error) = sync::record(dbpath, &checks, zone)
+        {
+            problems.push(Problem::Sync { path: sync::path(dbpath), reason: error.to_string() });
+        }
+    }
     let lock_not_removed = lock.release().err();
     refreshed.map(|(databases, unknown, unsynced)| RefreshReport {
         databases,
         unknown,
         unsynced,
         lock_not_removed,
+        problems,
     })
+}
+
+/// What the refresh that started at `started` found for each archive. A cancelled refresh
+/// records only the archives it finished: the others were not checked, and did not fail.
+fn checks(databases: &[DatabaseRefresh], started: i64, cancelled: bool) -> Vec<Check> {
+    databases
+        .iter()
+        .filter_map(|database| {
+            let result = match &database.result {
+                Ok(refreshed) => match refreshed.outcome {
+                    Outcome::UpToDate => Checked::UpToDate,
+                    Outcome::Kept => Checked::Kept,
+                    // `Updated`, and an outcome this build does not know: the refresh
+                    // succeeded, and the database may have changed.
+                    _ => Checked::Updated,
+                },
+                Err(_) if cancelled => return None,
+                Err(_) => Checked::Failed,
+            };
+            Some(Check { file: database.file_name(), at: started, result })
+        })
+        .collect()
 }
 
 /// The lists of a [`RefreshReport`]: the archives, the unknown names, the skipped names.
@@ -207,6 +262,7 @@ mod tests {
             files: false,
             force: false,
             freshness: FreshnessPolicy::new(std::time::SystemTime::now()),
+            recording: None,
         }
     }
 
@@ -221,6 +277,46 @@ mod tests {
 
         let Err(RefreshFailure::Lock(_)) = refused else { panic!("{refused:?}") };
         held.release().unwrap();
+    }
+
+    /// A refresh writes its line once it holds the lock, under piko's own caller, and a refresh
+    /// the lock refuses writes none: it synchronized nothing.
+    #[test]
+    fn the_synchronizing_line_is_written_once_the_lock_is_held() {
+        let (dir, config) = parse("[options]\nSigLevel = Never\n[core]\n");
+        let dbpath = dir.path().join("db");
+        let log = dir.path().join("pacman.log");
+        let recording = Recording::new(&dbpath, Some(log.clone()), history::LocalZone::UTC);
+        let only = ["nowhere".to_owned()];
+        let logged = RefreshRequest { recording: Some(&recording), ..request(&only) };
+
+        let held = DbLock::acquire(&dbpath).unwrap();
+        refresh(&config, &dbpath, logged, &Cancel::new(), &()).unwrap_err();
+        held.release().unwrap();
+        assert!(!log.exists());
+
+        let report = refresh(&config, &dbpath, logged, &Cancel::new(), &()).unwrap();
+        assert!(report.problems.is_empty());
+        let line = history::pacman_log::last_refresh(&log).unwrap().unwrap();
+        assert_eq!(line.caller, "PIKO");
+        assert_eq!(line.message, SYNCHRONIZING);
+    }
+
+    /// Each archive a refresh tried is recorded with what it found, at the time of its line.
+    /// A cancelled refresh records no failure for the archives it did not finish.
+    #[test]
+    fn each_archive_is_recorded_with_what_the_refresh_found() {
+        let failed = DatabaseRefresh {
+            repository: "core".to_owned(),
+            kind: DatabaseKind::Db,
+            result: Err(piko_net::Error::Cancelled),
+        };
+        let databases = [failed];
+        assert_eq!(
+            checks(&databases, 1_000, false),
+            [Check { file: "core.db".to_owned(), at: 1_000, result: Checked::Failed }]
+        );
+        assert_eq!(checks(&databases, 1_000, true), []);
     }
 
     /// A name no section configures is reported, makes the refresh incomplete, and the lock is

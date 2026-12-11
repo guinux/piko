@@ -654,7 +654,7 @@ fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Entry {
         started.as_ref().map_or_else(|| tr!("gui-history-unknown-day"), |time| day(time, today));
     let time = format("%H:%M").unwrap_or_else(|| "--:--".to_owned());
     let date = format("%-d %B %Y");
-    let tool = printable(&record.tool);
+    let (tool, command) = origin(record);
     let when = match date {
         Some(date) => tr!("gui-history-when", date = date, time = time.clone(), tool = tool),
         None => tr!("gui-history-when-unknown", tool = tool),
@@ -673,7 +673,7 @@ fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Entry {
         when,
         problem,
         changes: record.actions.iter().map(change).collect(),
-        command: record.command.as_deref().map(printable),
+        command,
         hooks: record.hooks.iter().map(|hook| printable(hook)).collect(),
         left: record
             .pacnew
@@ -682,6 +682,28 @@ fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Entry {
             .map(|path| printable(&path.display().to_string()))
             .collect(),
     }
+}
+
+/// The tool that ran `record`, as the user knows it, and the command line to show.
+///
+/// The service and the `piko` command write the history under one caller, so the command line
+/// tells them apart. The service's own line names its process and repeats the changes: it is
+/// not shown.
+fn origin(record: &Record) -> (String, Option<String>) {
+    let command = record.command.as_deref();
+    let service = command.is_some_and(piko_dbus::is_service_command);
+    let tool = if record.tool.eq_ignore_ascii_case("piko") {
+        match command {
+            Some(_) if service => tr!("gui-history-tool-application"),
+            Some(_) => tr!("gui-history-tool-terminal"),
+            None => "piko".to_owned(),
+        }
+    } else if record.tool.eq_ignore_ascii_case("pacman") {
+        "pacman".to_owned()
+    } else {
+        printable(&record.tool)
+    };
+    (tool, command.filter(|_| !service).map(printable))
 }
 
 /// The heading of the day of `time`: today, yesterday, or its date with its weekday.
@@ -886,6 +908,43 @@ mod tests {
         assert!(history(Filter::All, "linux").shows(&entry));
         assert!(!history(Filter::All, "gimp").shows(&entry));
         assert!(!history(Filter::Kind(Kind::Removal), "linux").shows(&entry));
+    }
+
+    fn record(tool: &str, command: Option<&str>) -> Record {
+        Record {
+            id: None,
+            tool: tool.to_owned(),
+            started: None,
+            finished: None,
+            command: command.map(str::to_owned),
+            actions: vec![removed("gedit")],
+            hooks: Vec::new(),
+            pacnew: Vec::new(),
+            pacsave: Vec::new(),
+            outcome: Outcome::Completed,
+            detailed: true,
+        }
+    }
+
+    #[test]
+    fn a_transaction_says_where_it_came_from_and_hides_the_service_command() {
+        let (tool, command) = origin(&record("PIKO", Some("piko-daemon remove gedit")));
+        assert_eq!(tool, tr!("gui-history-tool-application"));
+        assert_eq!(command, None);
+
+        let (tool, command) = origin(&record("PIKO", Some("piko remove gedit")));
+        assert_eq!(tool, tr!("gui-history-tool-terminal"));
+        assert_eq!(command.as_deref(), Some("piko remove gedit"));
+
+        let (tool, command) = origin(&record("PIKO", None));
+        assert_eq!((tool.as_str(), command), ("piko", None));
+
+        let (tool, command) = origin(&record("PACMAN", Some("pacman -R gedit")));
+        assert_eq!(tool, "pacman");
+        assert_eq!(command.as_deref(), Some("pacman -R gedit"));
+
+        let (tool, _) = origin(&record("PAMAC", None));
+        assert_eq!(tool, "PAMAC");
     }
 
     fn entry_like(entry: &Entry) -> Entry {

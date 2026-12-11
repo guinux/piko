@@ -2,15 +2,20 @@
 //! `IgnorePkg` and `IgnoreGroup` hold back.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use piko_db::printable;
+use piko_db::repo::freshness::{self, DEFAULT_MAX_AGE, Publication, Staleness};
 use piko_db::resolve::IgnoreReason;
+use piko_txn::history::pacman_log::Line;
+use piko_txn::history::sync::{Check, Checked};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::details;
 use crate::i18n::{self, tr};
 use crate::package_list::PackageKey;
+use crate::shortcuts;
 use crate::states::States;
 use crate::system::{Loaded, System};
 use crate::transaction::{self, client::Request};
@@ -28,6 +33,8 @@ pub(crate) struct Updates {
     system: Option<Arc<System>>,
     /// The updates held back, for the dialog that lists them.
     held: Vec<Held>,
+    /// How many updates are available, once they are found.
+    count: Option<usize>,
 }
 
 /// What the updates screen is asked to do.
@@ -39,6 +46,9 @@ pub(crate) enum UpdatesInput {
     Open(PackageKey),
     /// List the updates held back, with the rule that holds each one.
     ShowHeld,
+    /// The screen is shown: say again how old the repository databases are, as the clock reads
+    /// now.
+    Shown,
 }
 
 /// One available update.
@@ -101,6 +111,10 @@ pub(crate) struct UpdatesWidgets {
     states: States,
     /// The updates held back.
     banner: adw::Banner,
+    /// The repository databases that are too old, or dated in the future.
+    freshness: adw::Banner,
+    /// The date of the newest repository database, under the summary.
+    dated: gtk::Label,
     /// How many updates are available.
     title: gtk::Label,
     /// What the upgrade downloads, and what it changes on the disk.
@@ -134,10 +148,17 @@ impl Component for Updates {
             .build();
         let input = sender.input_sender().clone();
         banner.connect_button_clicked(move |_| input.emit(UpdatesInput::ShowHeld));
+        let freshness = adw::Banner::builder().use_markup(false).revealed(false).build();
 
         let title = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["title-1"]).build();
         let summary =
             gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim-label"]).build();
+        let dated = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .css_classes(["dim-label", "caption"])
+            .build();
         let heading = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(4)
@@ -146,6 +167,7 @@ impl Component for Updates {
             .build();
         heading.append(&title);
         heading.append(&summary);
+        heading.append(&dated);
         let upgrade = gtk::Button::builder()
             .child(
                 &adw::ButtonContent::builder()
@@ -181,11 +203,21 @@ impl Component for Updates {
             .child(&clamp)
             .build();
 
-        let states = States::new(&scrolled, "object-select-symbolic").success_icon();
+        // The empty state says the system is up to date, which holds only as far as the
+        // repository databases are recent: it offers to refresh them.
+        let refresh = gtk::Button::builder()
+            .label(tr!("gui-refresh"))
+            .action_name(format!("win.{}", shortcuts::REFRESH))
+            .halign(gtk::Align::Center)
+            .css_classes(["pill"])
+            .build();
+        let states =
+            States::new(&scrolled, "object-select-symbolic").success_icon().empty_child(&refresh);
         root.append(&banner);
+        root.append(&freshness);
         root.append(states.widget());
-        let widgets = UpdatesWidgets { states, banner, title, summary, groups };
-        ComponentParts { model: Self { system: None, held: Vec::new() }, widgets }
+        let widgets = UpdatesWidgets { states, banner, freshness, dated, title, summary, groups };
+        ComponentParts { model: Self { system: None, held: Vec::new(), count: None }, widgets }
     }
 
     fn update_with_view(
@@ -198,6 +230,7 @@ impl Component for Updates {
         match input {
             UpdatesInput::Loaded(Ok(system)) => {
                 widgets.states.loading();
+                self.count = None;
                 self.system = Some(Arc::clone(&system));
                 sender.spawn_oneshot_command(move || find(&system));
             }
@@ -208,6 +241,7 @@ impl Component for Updates {
                 }
             }
             UpdatesInput::ShowHeld => present_held(&self.held, root),
+            UpdatesInput::Shown => self.show_freshness(widgets),
         }
     }
 
@@ -233,8 +267,9 @@ impl Component for Updates {
             groups.iter().map(|group| group.updates.len()).fold(0_usize, usize::saturating_add);
         // The window has gone when nothing receives the output, and nothing remains to show.
         let _ = sender.output(count);
+        self.count = Some(count);
+        self.show_freshness(widgets);
         if count == 0 {
-            widgets.states.empty(&tr!("gui-updates-none"), None);
             return;
         }
         let download = groups
@@ -251,6 +286,212 @@ impl Component for Updates {
             widgets.groups.append(&group_widget(group, &sender));
         }
         widgets.states.content();
+    }
+}
+
+impl Updates {
+    /// Says how recent the repository databases are: when they were last refreshed, under the
+    /// summary or under the title of the empty state, and a banner for each database the last
+    /// refresh could not check, too old, or dated in the future. `piko_db::repo::freshness`
+    /// judges each age.
+    fn show_freshness(&self, widgets: &UpdatesWidgets) {
+        let Some(system) = &self.system else { return };
+        let dates: Vec<(String, Option<Publication>)> = system
+            .repositories
+            .iter()
+            .map(|repository| {
+                let publication =
+                    repository.database.as_ref().ok().and_then(|database| database.publication());
+                (repository.name.clone(), publication)
+            })
+            .collect();
+        let judged = judge(&dates, SystemTime::now());
+        let refreshed = last_refresh(system.last_refresh.as_ref(), &system.checks);
+        let mut warnings = Vec::new();
+        if !refreshed.failed.is_empty() {
+            warnings.push(tr!(
+                "gui-updates-refresh-failed",
+                count = refreshed.failed.len(),
+                names = refreshed.failed.join(", ")
+            ));
+        }
+        warnings.push(judged.warning());
+        let warning = warnings.join(" ").trim().to_owned();
+        widgets.freshness.set_title(&warning);
+        widgets.freshness.set_revealed(!warning.is_empty());
+        // The date of the newest database stands in for a refresh no record dates.
+        let dated = match refreshed.last {
+            Some((at, tool)) => refreshed_text(at, &tool),
+            None => judged.newest.map(dated_text).unwrap_or_default(),
+        };
+        widgets.dated.set_label(&dated);
+        widgets.dated.set_visible(!dated.is_empty());
+        if self.count == Some(0) {
+            widgets
+                .states
+                .empty(&tr!("gui-updates-none"), (!dated.is_empty()).then_some(dated.as_str()));
+        }
+    }
+}
+
+/// What the ages of the repository databases say.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Judged {
+    /// The publication of the newest database, apart from one dated in the future. A refresh
+    /// that changed anything dates it, as most repositories change every day.
+    newest: Option<Publication>,
+    /// The repositories whose database is older than `DEFAULT_MAX_AGE`.
+    stale: Vec<String>,
+    /// The repositories whose database is dated in the future.
+    future: Vec<String>,
+}
+
+impl Judged {
+    /// The text of the banner: what is wrong with the dates, or nothing.
+    fn warning(&self) -> String {
+        let days = DEFAULT_MAX_AGE.as_secs() / 86_400;
+        let mut sentences = Vec::new();
+        if !self.stale.is_empty() {
+            sentences.push(tr!(
+                "gui-updates-stale",
+                count = self.stale.len(),
+                names = self.stale.join(", "),
+                days = days
+            ));
+        }
+        if !self.future.is_empty() {
+            sentences.push(tr!(
+                "gui-updates-future",
+                count = self.future.len(),
+                names = self.future.join(", ")
+            ));
+        }
+        sentences.join(" ")
+    }
+}
+
+/// What the records say of the last refresh of the repository databases.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct LastRefresh {
+    /// When it started, and the tool that ran it, in lowercase: `pacman`, `pamac`, `piko`.
+    last: Option<(i64, String)>,
+    /// The repositories whose databases it could not check, when piko ran it.
+    failed: Vec<String>,
+}
+
+/// Dates the last refresh from the `synchronizing package lists` line of the `LogFile`, which
+/// every tool writes, and from piko's own record of each database it checked.
+///
+/// The later of the two dates the refresh; piko writes both at one time, so a refresh piko ran
+/// is the same instant in both. The record names the databases that piko's last refresh could
+/// not check. They are named only when no other tool refreshed after it: a later refresh by
+/// pacman or pamac may have checked them.
+fn last_refresh(log: Option<&Line>, checks: &[Check]) -> LastRefresh {
+    let logged = log.and_then(|line| Some((line.timestamp?, line.caller.to_lowercase())));
+    let recorded = checks.iter().map(|check| check.at).max();
+    let last = match (logged, recorded) {
+        (Some(logged), Some(at)) if at > logged.0 => Some((at, "piko".to_owned())),
+        (Some(logged), _) => Some(logged),
+        (None, Some(at)) => Some((at, "piko".to_owned())),
+        (None, None) => None,
+    };
+    let mut failed: Vec<String> = Vec::new();
+    if let (Some(at), Some((last, _))) = (recorded, &last)
+        && at >= *last
+    {
+        let files = checks.iter().filter(|check| check.at == at && check.result == Checked::Failed);
+        for check in files {
+            // The record names a file, `core.db` or `core.files`; the user knows the repository.
+            let repository = check
+                .file
+                .strip_suffix(".db")
+                .or_else(|| check.file.strip_suffix(".files"))
+                .unwrap_or(&check.file);
+            let repository = printable(repository);
+            if !failed.contains(&repository) {
+                failed.push(repository);
+            }
+        }
+    }
+    LastRefresh { last: last.map(|(at, tool)| (at, printable(&tool))), failed }
+}
+
+/// A moment, as a sentence of the updates screen names it.
+enum Moment {
+    /// Today, at this time.
+    Today(String),
+    /// Yesterday, at this time.
+    Yesterday(String),
+    /// This date, this many days ago.
+    Day(String, u64),
+}
+
+/// `at`, in epoch seconds, as a moment in the time zone of the machine. `None` when it cannot
+/// be shown.
+fn moment(at: i64) -> Option<Moment> {
+    let time = gtk::glib::DateTime::from_unix_local(at).ok()?;
+    let format = |pattern: &str| time.format(pattern).map(|text| text.to_string()).ok();
+    let clock = format("%H:%M").unwrap_or_default();
+    if let Ok(today) = gtk::glib::DateTime::now_local() {
+        if today.ymd() == time.ymd() {
+            return Some(Moment::Today(clock));
+        }
+        if today.add_days(-1).is_ok_and(|yesterday| yesterday.ymd() == time.ymd()) {
+            return Some(Moment::Yesterday(clock));
+        }
+    }
+    let age = u64::try_from(at).ok().and_then(|at| {
+        let then = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(at))?;
+        SystemTime::now().duration_since(then).ok()
+    });
+    let days = age.map(|age| age.as_secs() / 86_400).unwrap_or_default();
+    Some(Moment::Day(format("%-d %B %Y").unwrap_or_default(), days))
+}
+
+/// "The repositories were last refreshed today at 07:09, by pamac.", or nothing when the date
+/// cannot be shown.
+fn refreshed_text(at: i64, tool: &str) -> String {
+    match moment(at) {
+        Some(Moment::Today(time)) => tr!("gui-updates-refreshed-today", time = time, tool = tool),
+        Some(Moment::Yesterday(time)) => {
+            tr!("gui-updates-refreshed-yesterday", time = time, tool = tool)
+        }
+        Some(Moment::Day(date, days)) => {
+            tr!("gui-updates-refreshed", date = date, days = days, tool = tool)
+        }
+        None => String::new(),
+    }
+}
+
+/// Judges the publication of each repository database at `now`. A repository with no date
+/// counts for nothing.
+fn judge(dates: &[(String, Option<Publication>)], now: SystemTime) -> Judged {
+    let mut judged = Judged::default();
+    for (name, publication) in dates {
+        let Some(publication) = *publication else { continue };
+        match freshness::staleness(publication, now, Some(DEFAULT_MAX_AGE)) {
+            Staleness::FromTheFuture { .. } => {
+                judged.future.push(name.clone());
+                continue;
+            }
+            Staleness::Stale { .. } => judged.stale.push(name.clone()),
+            Staleness::Fresh => {}
+        }
+        if judged.newest.is_none_or(|newest| newest.at < publication.at) {
+            judged.newest = Some(publication);
+        }
+    }
+    judged
+}
+
+/// "The newest repository database dates from today at 14:02.", in the time zone of the
+/// machine, or nothing when the date cannot be shown.
+fn dated_text(publication: Publication) -> String {
+    match i64::try_from(publication.at).ok().and_then(moment) {
+        Some(Moment::Today(time)) => tr!("gui-updates-dated-today", time = time),
+        Some(Moment::Yesterday(time)) => tr!("gui-updates-dated-yesterday", time = time),
+        Some(Moment::Day(date, days)) => tr!("gui-updates-dated", date = date, days = days),
+        None => String::new(),
     }
 }
 
@@ -512,6 +753,60 @@ fn find(system: &System) -> Found {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_later_record_dates_the_last_refresh_and_names_what_piko_could_not_check() {
+        let line = |text: &str| Line::parse(text).unwrap();
+        let at = |text: &str| piko_txn::history::parse_timestamp(text).unwrap();
+        let check =
+            |file: &str, when: &str, result| Check { file: file.to_owned(), at: at(when), result };
+        let piko = "2026-12-10T07:09:58+0100";
+        let checks = [
+            check("core.db", piko, Checked::UpToDate),
+            check("extra.db", piko, Checked::Failed),
+            check("extra.files", piko, Checked::Failed),
+            check("multilib.db", "2026-12-01T10:00:00+0100", Checked::Failed),
+        ];
+
+        // piko's refresh is the last one: the log line and the record name the same instant.
+        let logged = line(&format!("[{piko}] [PIKO] synchronizing package lists"));
+        let found = last_refresh(Some(&logged), &checks);
+        assert_eq!(found.last, Some((at(piko), "piko".to_owned())));
+        assert_eq!(found.failed, ["extra"]);
+
+        // pamac refreshed after it: pamac dates the refresh, and may have checked extra.db.
+        let pamac = line("[2026-12-10T09:00:00+0100] [PAMAC] synchronizing package lists");
+        let found = last_refresh(Some(&pamac), &checks);
+        assert_eq!(found.last, Some((at("2026-12-10T09:00:00+0100"), "pamac".to_owned())));
+        assert!(found.failed.is_empty());
+
+        // No line in the log: the record dates piko's refresh.
+        assert_eq!(last_refresh(None, &checks).last, Some((at(piko), "piko".to_owned())));
+        assert_eq!(last_refresh(None, &[]), LastRefresh::default());
+    }
+
+    #[test]
+    fn the_newest_database_dates_the_repositories_and_each_wrong_age_is_named() {
+        use piko_db::repo::freshness::Tier;
+        const DAY: u64 = 86_400;
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100 * DAY);
+        let at = |days: u64| Some(Publication { at: days * DAY, tier: Tier::Unauthenticated });
+        let dates = vec![
+            ("core".to_owned(), at(93)),
+            ("extra".to_owned(), at(99)),
+            ("old".to_owned(), at(10)),
+            ("ahead".to_owned(), at(150)),
+            ("broken".to_owned(), None),
+        ];
+        let judged = judge(&dates, now);
+        assert_eq!(judged.newest, at(99));
+        assert_eq!(judged.stale, ["old"]);
+        assert_eq!(judged.future, ["ahead"]);
+
+        let fresh = judge(&dates.iter().take(2).cloned().collect::<Vec<_>>(), now);
+        assert_eq!(fresh.warning(), "");
+        assert_eq!(judge(&[], now), Judged::default());
+    }
 
     #[test]
     fn the_summary_says_whether_the_disk_use_grows_or_shrinks() {

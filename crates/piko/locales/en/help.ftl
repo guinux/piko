@@ -32,7 +32,7 @@ help-list-long-about =
 
     With neither `--repos` nor `--repo`, lists every installed package, same as `--installed`. This shows directory names only; no package metadata is opened. `--repo <NAME>` lists that repository's packages instead. `--repos` lists the repositories configured in pacman.conf instead, one per line, in file order. No database is opened for that case. Ends with a one-line summary, unless `--quiet` is given.
 
-    `-e/--explicit`, `-o/--orphans` and `-m/--foreign` each replace the plain installed listing with a different filter: `pacman -Qe`/`-Qdtt`/`-Qm` respectively. Each is rejected together with `--repos`, `--repo`, and with the others.
+    `-e/--explicit`, `-o/--orphans` and `-m/--foreign` each replace the plain installed listing with a different filter: `pacman -Qe`/`-Qdt`/`-Qm` respectively. Each is rejected together with `--repos`, `--repo`, and with the others.
 
     `-g/--groups` lists groups rather than packages. It is the one filter that reads either side. It lists installed packages by default (`pacman -Qg`). With `--repos` it reads every configured repository, and with `--repo <NAME>` just that one (`pacman -Sg`).
 help-list-arg-installed =
@@ -44,7 +44,7 @@ help-list-arg-repo =
 help-list-arg-explicit =
     List only explicitly-installed packages — never pulled in as another package's dependency, `pacman -Qe`
 help-list-arg-orphans =
-    List installed packages that were pulled in only as a dependency and that no installed package still requires via `%DEPENDS%`. `%OPTDEPENDS%` never counts, which matches `piko why`/`piko plan -R -s`. Equivalent to `pacman -Qdtt`
+    List installed packages that were pulled in only as a dependency and that no installed package still requires, through `%DEPENDS%` or `%OPTDEPENDS%`. This matches `piko why`. Equivalent to `pacman -Qdt`
 help-list-arg-foreign =
     List installed packages whose name is not found in any configured repository, `pacman -Qm`
 help-list-arg-groups =
@@ -122,11 +122,11 @@ help-search-about =
 help-search-long-about =
     Search installed and available packages.
 
-    Every term must match for a package to be included (e.g. `firefox browser` only finds packages matching both). Quote a multi-word phrase (`"web browser"`) to search for it as a single term instead. Results are ranked most-relevant-first. An exact name match ranks first, then an exact `provides` match, then a name prefix. A name substring ranks next, then a description substring, then an exact group match. A package matching several terms is ranked by the best of those matches. A package whose `desc` cannot be read is skipped unless it matches by name alone.
+    Every term must match for a package to be included (e.g. `firefox browser` only finds packages matching both). Quote a multi-word phrase (`"web browser"`) to search for it as a single term instead. Results are ranked most-relevant-first. An exact name match ranks first, then an exact `provides` match, then a name prefix, then a name substring. An exact group match ranks next, then a description substring. Within a name prefix or substring, a term that starts a word of the name ranks first, then the shorter name. Within a description, a whole word ranks first. A package matching several terms is ranked by the best of those matches. A package whose `desc` cannot be read is skipped unless it matches by name alone.
 
-    With neither `--installed` nor `--repos`, both are searched. Every matching installed package is printed first, tagged `[Installed]`, followed by every matching repository package that is not installed. A package that is both installed and in a repository is shown once, from the installed side, never twice.
+    With neither `--installed` nor `--repos`, both are searched. At equal relevance, an installed package, tagged `[Installed]`, comes before a repository package, and the packages then follow by name. A package that is both installed and in a repository is shown once, from the installed side, never twice.
 
-    `--installed` searches only installed packages, and opens no repository at all. `--repos` searches only the configured repositories. It prints every match regardless of install status, one repository after another in file (priority) order, mirroring `pacman -Ss`.
+    `--installed` searches only installed packages, and opens no repository at all. `--repos` searches only the configured repositories. It prints every match regardless of install status, ranked across the repositories. One name that two repositories hold follows their file (priority) order.
 
     `--repo` restricts the search to a single named repository, e.g. `core`, and implies `--repos`. A specific repository is itself a repos-only request. Otherwise a package's `[Installed]` line would show up identically whichever repository was named. Being installed has nothing to do with any one repository. Every configured repository whose `Usage` includes `Search` is searched, in file (priority) order, when `--repo` is omitted. It conflicts with `--installed`.
 

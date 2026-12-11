@@ -26,8 +26,12 @@ pub(crate) enum Request {
     Remove(Vec<String>),
     /// Upgrade every package the repositories have moved on from.
     Upgrade,
-    /// Download the repository databases again.
-    Refresh,
+    /// Download the repository databases again: those the mirror changed, or every one when
+    /// `force` is set, as `pacman -Syy` does.
+    Refresh {
+        /// Whether every database is downloaded, changed or not.
+        force: bool,
+    },
 }
 
 /// The options of a request, apart from its targets.
@@ -156,6 +160,8 @@ pub(crate) enum Failure {
     Busy,
     /// polkit did not authorize the user.
     NotAuthorized,
+    /// The user dismissed the authentication dialog of polkit.
+    Dismissed,
     /// The service cannot be reached: the reason, in English, as the bus gives it.
     Unavailable(String),
     /// A package file cannot be opened: its path and the reason.
@@ -185,6 +191,10 @@ pub(crate) enum Event {
     /// The options that can make the same request succeed, each a key of `piko_dbus::option`,
     /// sent before the end of a refused plan.
     RetryWith(Vec<String>),
+    /// The `.pacnew` and `.pacsave` files the commit left, absolute, sent before the end.
+    PendingLeft(Vec<String>),
+    /// The installed packages that call for a restart, sent before the end.
+    RestartAdvised(Vec<String>),
     /// How far the transaction is.
     Progress(Progress),
     /// What a scriptlet printed, once the commit is over.
@@ -281,7 +291,12 @@ async fn call(
         Request::Install(targets) => manager.install(&names(targets), options).await,
         Request::Remove(targets) => manager.remove(&names(targets), options).await,
         Request::Upgrade => manager.upgrade(options).await,
-        Request::Refresh => manager.refresh(options).await,
+        Request::Refresh { force } => {
+            if *force {
+                options.insert(piko_dbus::option::FORCE, Variant::from(true));
+            }
+            manager.refresh(options).await
+        }
         Request::InstallFiles(paths) => {
             // Each file is opened with the rights of the user, and only its descriptor goes to
             // the service.
@@ -349,6 +364,8 @@ fn event(message: &zbus::Message) -> zbus::Result<Option<Event>> {
             Event::FileConflicts(conflicts, total)
         }
         "RetryWith" => Event::RetryWith(body.deserialize()?),
+        "PendingLeft" => Event::PendingLeft(body.deserialize()?),
+        "RestartAdvised" => Event::RestartAdvised(body.deserialize()?),
         "Progress" => {
             let (phase, subject, done, total) = body.deserialize()?;
             Event::Progress(Progress { phase, subject, done, total })
@@ -380,6 +397,7 @@ pub(crate) fn failure(error: zbus::Error) -> Failure {
     match piko_dbus::Error::from(error) {
         piko_dbus::Error::Busy(_) => Failure::Busy,
         piko_dbus::Error::NotAuthorized(_) => Failure::NotAuthorized,
+        piko_dbus::Error::Dismissed(_) => Failure::Dismissed,
         piko_dbus::Error::ZBus(zbus::Error::MethodError(name, text, _))
             if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
                 || name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>

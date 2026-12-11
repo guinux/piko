@@ -7,13 +7,14 @@ use crate::accessible;
 use crate::i18n::tr;
 use crate::screen::{Screen, Section};
 
+/// The screens whose row counts something.
+const COUNTED: [Screen; 2] = [Screen::Updates, Screen::Merge];
+
 /// The list of screens. It reports the screen the user selects.
 #[derive(Debug)]
 pub(crate) struct Sidebar {
-    /// The number of available updates, at the end of the updates row.
-    updates: gtk::Label,
-    /// The badge of the transaction row, shown while a transaction runs.
-    transaction: gtk::Label,
+    /// The badge at the end of each row that counts something: the updates, the pending files.
+    badges: Vec<(Screen, gtk::Label)>,
     /// The list of the rows.
     list: gtk::ListBox,
 }
@@ -21,12 +22,10 @@ pub(crate) struct Sidebar {
 /// What the sidebar is asked to show.
 #[derive(Debug)]
 pub(crate) enum SidebarInput {
-    /// The number of available updates. The badge is hidden for zero.
-    Updates(usize),
+    /// The number of things to see on this screen. The badge is hidden for zero.
+    Count(Screen, usize),
     /// Select the row of this screen.
     Select(Screen),
-    /// Whether a transaction runs.
-    Transaction(bool),
 }
 
 impl SimpleComponent for Sidebar {
@@ -48,23 +47,19 @@ impl SimpleComponent for Sidebar {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let updates = gtk::Label::builder()
-            .visible(false)
-            .valign(gtk::Align::Center)
-            .css_classes(["count-badge", "numeric"])
-            .build();
-        let transaction = gtk::Label::builder()
-            .label("1")
-            .visible(false)
-            .valign(gtk::Align::Center)
-            .css_classes(["count-badge", "neutral", "numeric"])
-            .build();
+        let badges: Vec<(Screen, gtk::Label)> = COUNTED
+            .into_iter()
+            .map(|screen| {
+                let badge = gtk::Label::builder()
+                    .visible(false)
+                    .valign(gtk::Align::Center)
+                    .css_classes(["count-badge", "numeric"])
+                    .build();
+                (screen, badge)
+            })
+            .collect();
         for screen in Screen::ALL {
-            let badge = match screen {
-                Screen::Updates => Some(&updates),
-                Screen::Transaction => Some(&transaction),
-                _ => None,
-            };
+            let badge = badges.iter().find(|(each, _)| *each == screen).map(|(_, badge)| badge);
             root.append(&row(screen, badge));
         }
         let system = tr!("gui-section-system");
@@ -87,17 +82,18 @@ impl SimpleComponent for Sidebar {
                 let _ = sender.output(screen);
             }
         });
-        ComponentParts { model: Self { updates, transaction, list: root }, widgets: () }
+        ComponentParts { model: Self { badges, list: root }, widgets: () }
     }
 
     fn update(&mut self, input: Self::Input, _sender: ComponentSender<Self>) {
         match input {
-            SidebarInput::Updates(count) => {
-                self.updates.set_label(&count.to_string());
-                self.updates.set_visible(count > 0);
+            SidebarInput::Count(screen, count) => {
+                if let Some((_, badge)) = self.badges.iter().find(|(each, _)| *each == screen) {
+                    badge.set_label(&count.to_string());
+                    badge.set_visible(count > 0);
+                }
             }
             SidebarInput::Select(screen) => select(&self.list, screen),
-            SidebarInput::Transaction(running) => self.transaction.set_visible(running),
         }
     }
 }

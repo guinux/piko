@@ -234,9 +234,11 @@ owns-no-owner = No package owns { $path }
 
 why-explicit = { $package } was installed explicitly
 why-orphan = { $package } is installed as a dependency, and nothing installed requires it
-why-orphan-note = (an orphan by hard dependencies; `piko plan -R -s` would sweep it. It may still be an optional dependency of something — `pacman -Qdt` counts those as required, `pacman -Qdtt` does not.)
+why-orphan-note = (an orphan: no installed package names it as an optional dependency either)
 why-required-by = { $package } is installed as a dependency, required by:
 why-group-orphaned = but no explicitly-installed package requires it, directly or indirectly — this whole group is orphaned
+why-optional = { $package } is installed as a dependency, and no explicitly-installed package requires it. It is optional for:
+why-optional-required-by = It is also required by:
 why-chain-root = { $package } (explicitly installed)
 why-chain-requires = requires { $package }
 
@@ -497,6 +499,7 @@ report-lock-held = A running piko or pacman also holds it: remove it only if nei
 
 ## Further messages of a transaction.
 
+txn-restart-advised = Restart advised: the system runs the old version of { $packages } until it restarts.
 txn-siglevel-never-hint = set SigLevel = Never in pacman.conf to install without checking signatures
 txn-questions-withheld =
     { $count ->

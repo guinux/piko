@@ -101,7 +101,7 @@ Keyring management (`piko key`, like `pacman-key`):
 ## Building the project
 
 piko needs Rust edition 2024 and MSRV 1.90. The graphical frontend, `piko-gui`, needs 1.93,
-and the system libraries GTK 4.18 and libadwaita 1.7 or newer. It runs on Linux 5.6 or later.
+and the system libraries GTK 4.20 and libadwaita 1.8 or newer. It runs on Linux 5.6 or later.
 
 Build the workspace: `cargo build --workspace --release`
 

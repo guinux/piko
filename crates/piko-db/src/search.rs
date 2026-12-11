@@ -1,9 +1,12 @@
 //! How a package matched a search query.
 //!
-//! [`MatchKind`] is shared between the local and repository searches, so both rank hits the same
-//! way. The ordering a user sees does not depend on which database answered. The searches
-//! themselves differ, because the two package types do, and live in `local::search` and
-//! `repo::search`. [`hide_installed`] combines the two.
+//! [`MatchKind`] and [`Relevance`] are shared between the local and repository searches, so both
+//! rank hits the same way. The ordering a user sees does not depend on which database answered.
+//! The searches themselves differ, because the two package types do, and live in
+//! `local::search` and `repo::search`. [`hide_installed`] combines the two, and [`compare`]
+//! orders their hits in one list.
+
+use std::cmp::{Ordering, Reverse};
 
 use alpm_types::{Name, RelationOrSoname};
 
@@ -23,10 +26,12 @@ use crate::repo::{RepoDatabase, RepoPackage, SearchHit};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum MatchKind {
-    /// The query exactly matches one of the package's `%GROUPS%`.
-    ExactGroup,
     /// The package's `%DESC%` contains the query.
     DescriptionContains,
+    /// The query exactly matches one of the package's `%GROUPS%`. It ranks above a description:
+    /// a user who types `xorg` looks for the members of the group, not for every description
+    /// that names it.
+    ExactGroup,
     /// The package name contains the query.
     NameContains,
     /// The package name starts with the query.
@@ -47,6 +52,97 @@ pub enum MatchKind {
     ExactProvides,
     /// The query exactly matches the package name.
     ExactName,
+}
+
+/// How well a package matched a search: its [`MatchKind`], then how closely it matched within
+/// that tier. A greater value is more relevant.
+///
+/// Within a name tier ([`MatchKind::NameStartsWith`], [`MatchKind::NameContains`]), a term that
+/// starts a segment of the name (`-`, `_`, `.` and `+` separate them) ranks first: `python-vim`
+/// before `neovim`. Then the shorter name ranks first: `vim-ale` before `vim-spell-af`, because
+/// fewer characters were not asked for. Within [`MatchKind::DescriptionContains`], a term found
+/// as a whole word ranks first. The other tiers compare by their kind alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub struct Relevance {
+    /// The tier of the match.
+    pub kind: MatchKind,
+    /// Whether the term starts a segment of the name, or is a whole word of the description.
+    pub at_word: bool,
+    /// The length of the name in characters, in a name tier; 0 otherwise. Reversed, so the
+    /// shorter name is the greater value.
+    length: Reverse<usize>,
+}
+
+impl Relevance {
+    /// The relevance of a match of `kind` for `term`, against the lowercased `name` and
+    /// `searchable`.
+    fn of(kind: MatchKind, name: &str, searchable: Option<&Searchable>, term: &Term) -> Self {
+        let Term::Text(query) = term else {
+            return Self { kind, at_word: false, length: Reverse(0) };
+        };
+        let (at_word, length) = match kind {
+            MatchKind::NameStartsWith => (true, name.chars().count()),
+            MatchKind::NameContains => (starts_a_segment(name, query), name.chars().count()),
+            MatchKind::DescriptionContains => {
+                let whole = searchable.is_some_and(|each| is_a_word(&each.description, query));
+                (whole, 0)
+            }
+            _ => (false, 0),
+        };
+        Self { kind, at_word, length: Reverse(length) }
+    }
+}
+
+/// Whether `query` occurs in `name` at the start of a segment: at its start, or after `-`,
+/// `_`, `.` or `+`.
+fn starts_a_segment(name: &str, query: &str) -> bool {
+    name.match_indices(query).any(|(at, _)| {
+        name.get(..at)
+            .is_none_or(|before| before.chars().next_back().is_none_or(|c| "-_.+".contains(c)))
+    })
+}
+
+/// Whether `query` occurs in `text` as a whole word: with no letter or digit just before or
+/// just after it.
+fn is_a_word(text: &str, query: &str) -> bool {
+    text.match_indices(query).any(|(at, found)| {
+        let before = text.get(..at).and_then(|before| before.chars().next_back());
+        let after =
+            text.get(at.saturating_add(found.len())..).and_then(|after| after.chars().next());
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// Where a search hit comes from, as [`compare`] orders it in a list that holds the hits of the
+/// local database and of every repository.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Placement<'a> {
+    /// How well the package matched.
+    pub relevance: Relevance,
+    /// Whether the hit is an installed package.
+    pub installed: bool,
+    /// The package name.
+    pub name: &'a str,
+    /// The position of its repository in `pacman.conf`. An installed hit can carry any value:
+    /// [`hide_installed`] leaves no repository hit of the same name.
+    pub repository: usize,
+}
+
+/// Orders two search hits of one list: the more relevant first, then an installed package, then
+/// by name across every repository, then by repository priority for one name that two
+/// repositories hold.
+///
+/// Repository priority comes last on purpose. A result list read by name is what a user scans,
+/// and the priority matters only to tell two copies of one package apart.
+#[must_use]
+pub fn compare(left: &Placement<'_>, right: &Placement<'_>) -> Ordering {
+    right
+        .relevance
+        .cmp(&left.relevance)
+        .then_with(|| right.installed.cmp(&left.installed))
+        .then_with(|| left.name.cmp(right.name))
+        .then_with(|| left.repository.cmp(&right.repository))
 }
 
 /// One search term, prepared once for a whole search.
@@ -89,7 +185,7 @@ pub(crate) fn prepare<'q>(terms: impl IntoIterator<Item = &'q str>) -> Vec<Term>
 }
 
 /// Scores every package in `packages` against `terms`, returning only those that matched
-/// **every** term.
+/// **every** term, each with its [`Relevance`].
 ///
 /// Comparisons are case-insensitive. Blank (or all-whitespace) terms are dropped. If nothing
 /// is left after that, nothing matches. That covers an empty `terms` and every term blank
@@ -97,7 +193,7 @@ pub(crate) fn prepare<'q>(terms: impl IntoIterator<Item = &'q str>) -> Vec<Term>
 ///
 /// A term carrying `*`, `?` or `[` is a glob pattern. It is matched against the whole name,
 /// `%PROVIDES%` name or `%GROUPS%` entry. See [`MatchKind::Glob`]. Each package appears at most
-/// once, scored by the single highest [`MatchKind`] any one of its (all-matching) terms
+/// once, scored by the single highest [`Relevance`] any one of its (all-matching) terms
 /// achieved. The AND requirement above already guarantees every term matched *something*, so
 /// this score is purely a ranking signal. A package that matches one term exactly stays ranked
 /// at [`MatchKind::ExactName`], even if a second term only matched its description. Results are
@@ -110,13 +206,13 @@ pub(crate) fn rank<'a, 'q, P>(
     terms: impl IntoIterator<Item = &'q str>,
     name: impl Fn(&P) -> &Name,
     searchable: impl Fn(&P) -> Option<Searchable>,
-) -> Vec<(&'a P, MatchKind)> {
+) -> Vec<(&'a P, Relevance)> {
     let terms = prepare(terms);
     if terms.is_empty() {
         return Vec::new();
     }
 
-    let mut hits: Vec<(&'a P, MatchKind)> = packages
+    let mut hits: Vec<(&'a P, Relevance)> = packages
         .iter()
         .filter_map(|package| {
             combined_match(name(package), || searchable(package), &terms)
@@ -130,7 +226,7 @@ pub(crate) fn rank<'a, 'q, P>(
     hits
 }
 
-/// The best [`MatchKind`] achieved across `terms`, if the package matches every one of them.
+/// The best [`Relevance`] achieved across `terms`, if the package matches every one of them.
 ///
 /// `terms` must be non-empty. Returns `None` as soon as any term fails to match at all, which
 /// is the AND requirement, without evaluating the remaining terms.
@@ -144,17 +240,18 @@ fn combined_match(
     name: &Name,
     searchable: impl FnOnce() -> Option<Searchable>,
     terms: &[Term],
-) -> Option<MatchKind> {
+) -> Option<Relevance> {
     let name = name.as_ref().to_lowercase();
 
     // An exact name match outranks everything and needs nothing from `desc`. A search whose
     // every term hits the name never builds a `Searchable`.
     let searchable = if every_term_is_the_name(terms, &name) { None } else { searchable() };
 
-    let mut best: Option<MatchKind> = None;
+    let mut best: Option<Relevance> = None;
     for term in terms {
         let kind = best_match(&name, searchable.as_ref(), term)?;
-        best = Some(best.map_or(kind, |current| current.max(kind)));
+        let relevance = Relevance::of(kind, &name, searchable.as_ref(), term);
+        best = Some(best.map_or(relevance, |current| current.max(relevance)));
     }
     best
 }
@@ -309,6 +406,41 @@ pub fn repository_of<'a>(dbs: &'a [RepoDatabase], name: &str) -> Option<&'a Repo
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use super::*;
+
+    /// A placement of `name`, matched by its name prefix.
+    fn placed(name: &str, installed: bool, repository: usize) -> Placement<'_> {
+        let relevance =
+            Relevance::of(MatchKind::NameStartsWith, name, None, &Term::Text("vim".to_owned()));
+        Placement { relevance, installed, name, repository }
+    }
+
+    /// One list orders its hits by relevance, then installed first, then by name across the
+    /// repositories, then by repository for one name.
+    #[test]
+    fn hits_are_ordered_by_relevance_then_installed_then_name_then_repository() {
+        let mut hits = [
+            placed("vim-ab", false, 0),
+            placed("vim-zz", false, 0),
+            placed("vim-aa", false, 1),
+            placed("vim-zz", true, 2),
+            placed("vim-ab", false, 1),
+            placed("vim-longer", false, 0),
+        ];
+        hits.sort_by(compare);
+        let order: Vec<(&str, bool, usize)> =
+            hits.iter().map(|hit| (hit.name, hit.installed, hit.repository)).collect();
+        assert_eq!(
+            order,
+            [
+                ("vim-zz", true, 2),
+                ("vim-aa", false, 1),
+                ("vim-ab", false, 0),
+                ("vim-ab", false, 1),
+                ("vim-zz", false, 0),
+                ("vim-longer", false, 0),
+            ]
+        );
+    }
     use crate::fixture::{DbFixture, RepoFixture};
     use crate::repo::RepoDatabase;
 

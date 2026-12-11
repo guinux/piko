@@ -1,4 +1,4 @@
-//! The pages of the transaction screen, and its dialogs: the plan to review, the progress of the
+//! The pages of the transaction dialog, and the dialogs it presents: the plan to review, the progress of the
 //! commit or of a refresh, the end, a question of the service, and the lock.
 
 use std::cell::RefCell;
@@ -12,7 +12,6 @@ use relm4::{Sender, adw, gtk};
 use crate::accessible;
 use crate::details::{Satisfied, optionals};
 use crate::i18n::{self, tr};
-use crate::screen::Screen;
 use crate::system::System;
 use crate::transaction::client::{
     Conflict, Failure, Planned, Progress, Question, Request, Scriptlet,
@@ -32,8 +31,6 @@ const VISIBLE_CONFLICTS: usize = 3;
 
 /// The names of the pages in the stack.
 mod page {
-    /// No transaction.
-    pub(super) const IDLE: &str = "idle";
     /// The service is asked, or plans.
     pub(super) const WAITING: &str = "waiting";
     /// The plan to review.
@@ -97,11 +94,31 @@ pub(crate) struct Outcome<'a> {
     pub(crate) overwrite: bool,
     /// Whether the removal can be planned again with the packages that need a target.
     pub(crate) cascade: bool,
+    /// The `.pacnew` and `.pacsave` files the commit left, absolute.
+    pub(crate) left: &'a [String],
+    /// The installed packages that call for a restart.
+    pub(crate) restart: &'a [String],
 }
 
-/// The pages of the transaction screen, and the widgets they change.
+/// What the end page says of a transaction, in the words a notification uses.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Ending {
+    /// The title of the end page.
+    pub(crate) heading: String,
+    /// The sentence under it, or a pointer to the history when that sentence speaks of the
+    /// messages of the end page. It can be empty.
+    pub(crate) body: String,
+    /// Whether the transaction did what the user asked.
+    pub(crate) succeeded: bool,
+}
+
+/// The pages of the transaction dialog, and the widgets they change.
 #[derive(Debug)]
 pub(crate) struct Pages {
+    /// The pages under their header bar.
+    view: adw::ToolbarView,
+    /// The header bar, whose close button shows while the dialog can close.
+    header: adw::HeaderBar,
     /// The pages, one visible at a time.
     stack: gtk::Stack,
     /// The page shown while the service is asked.
@@ -128,6 +145,9 @@ pub(crate) struct Pages {
     progress_cancel: gtk::Button,
     /// Why the commit can no longer be cancelled.
     cancel_note: gtk::Label,
+    /// The buttons that hide the window while the transaction runs on its own: on the
+    /// progress page, and on the refresh page.
+    background: [gtk::Button; 2],
     /// The databases of a refresh.
     databases: gtk::ListBox,
     /// The row of each database.
@@ -138,24 +158,17 @@ pub(crate) struct Pages {
     optional_box: RefCell<Option<gtk::Box>>,
     /// What the service said about the transaction, as the report button copies it.
     report: RefCell<String>,
-    /// The inputs of the screen.
+    /// The inputs of the dialog.
     input: Sender<TransactionInput>,
 }
 
 impl Pages {
-    /// The pages, on the idle one. Each button sends its input to `input`.
+    /// The pages, on the waiting one. Each button sends its input to `input`.
     pub(crate) fn new(input: &Sender<TransactionInput>) -> Self {
         let stack = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
             .vexpand(true)
             .build();
-
-        let idle = adw::StatusPage::builder()
-            .icon_name(Screen::Transaction.icon())
-            .title(tr!("gui-transaction-idle"))
-            .description(tr!("gui-transaction-idle-detail"))
-            .build();
-        stack.add_named(&idle, Some(page::IDLE));
 
         let waiting_cancel = pill(&tr!("gui-transaction-cancel"), &[]);
         let sent = input.clone();
@@ -220,8 +233,10 @@ impl Pages {
             .visible(false)
             .css_classes(["dim-label", "caption"])
             .build();
+        let progress_background = background_button(input);
         let cancel_row = gtk::Box::builder().spacing(12).build();
         cancel_row.append(&progress_cancel);
+        cancel_row.append(&progress_background);
         cancel_row.append(&cancel_note);
         let heading =
             gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
@@ -239,21 +254,31 @@ impl Pages {
 
         let databases = boxed_list();
         let refresh_cancel = pill(&tr!("gui-transaction-cancel"), &[]);
-        refresh_cancel.set_halign(gtk::Align::Start);
         let sent = input.clone();
         refresh_cancel.connect_clicked(move |_| sent.emit(TransactionInput::Cancel));
+        let refresh_background = background_button(input);
+        refresh_background.add_css_class("pill");
+        let refresh_buttons = gtk::Box::builder().spacing(12).halign(gtk::Align::Start).build();
+        refresh_buttons.append(&refresh_cancel);
+        refresh_buttons.append(&refresh_background);
         let refresh = column();
         refresh.append(&heading_box(&tr!("gui-refresh-title"), &tr!("gui-refresh-detail")));
         refresh.append(&databases);
         refresh.append(&note(&tr!("gui-refresh-note")));
-        refresh.append(&refresh_cancel);
+        refresh.append(&refresh_buttons);
         stack.add_named(&scrolled(&refresh), Some(page::REFRESH));
 
         let end = column();
         stack.add_named(&scrolled(&end), Some(page::END));
-        stack.set_visible_child_name(page::IDLE);
+        stack.set_visible_child_name(page::WAITING);
+
+        let header = adw::HeaderBar::new();
+        let view = adw::ToolbarView::builder().content(&stack).build();
+        view.add_top_bar(&header);
 
         Self {
+            view,
+            header,
             stack,
             waiting,
             waiting_cancel,
@@ -267,6 +292,7 @@ impl Pages {
             log,
             progress_cancel,
             cancel_note,
+            background: [progress_background, refresh_background],
             databases,
             database_rows: RefCell::new(Vec::new()),
             end,
@@ -276,15 +302,39 @@ impl Pages {
         }
     }
 
-    /// The pages, to put in the screen.
-    pub(crate) const fn widget(&self) -> &gtk::Stack {
-        &self.stack
+    /// The pages under their header bar, to put in the dialog.
+    pub(crate) const fn widget(&self) -> &adw::ToolbarView {
+        &self.view
     }
 
-    /// Shows that no transaction runs.
+    /// Forgets the end page, once the dialog closes.
     pub(crate) fn idle(&self) {
         self.optional_box.replace(None);
-        self.stack.set_visible_child_name(page::IDLE);
+    }
+
+    /// Shows the close button of the header bar while the transaction waits for the user, and
+    /// the buttons that hide the window while it runs on its own.
+    pub(crate) fn set_unattended(&self, unattended: bool) {
+        self.header.set_show_end_title_buttons(!unattended);
+        for button in &self.background {
+            button.set_visible(unattended);
+        }
+    }
+
+    /// Shows the page `name`, and keeps the focus in the dialog.
+    fn show(&self, name: &str) {
+        self.stack.set_visible_child_name(name);
+        self.keep_focus();
+    }
+
+    /// Gives the focus to the first widget of the dialog when no widget of it has the focus.
+    /// A page that hides the focused widget leaves the window with no focus, and Escape then
+    /// never reaches the dialog.
+    pub(crate) fn keep_focus(&self) {
+        let Some(root) = self.view.root() else { return };
+        if !root.focus().is_some_and(|focus| focus.is_ancestor(&self.view)) {
+            self.view.child_focus(gtk::DirectionType::TabForward);
+        }
     }
 
     /// Shows a spinner under `title`, while the service is asked. `cancellable` when the user
@@ -293,7 +343,7 @@ impl Pages {
         self.waiting.set_title(title);
         self.waiting.set_description(Some(&tr!("gui-transaction-authorizing")));
         self.waiting_cancel.set_visible(cancellable);
-        self.stack.set_visible_child_name(page::WAITING);
+        self.show(page::WAITING);
     }
 
     /// Says that the service plans the transaction.
@@ -416,7 +466,7 @@ impl Pages {
         };
         self.apply.set_label(&label);
         self.apply.set_css_classes(&["pill", style]);
-        self.stack.set_visible_child_name(page::PLAN);
+        self.show(page::PLAN);
     }
 
     /// Shows the commit of `planned`, at its start.
@@ -433,7 +483,7 @@ impl Pages {
         self.progress_cancel.set_sensitive(true);
         self.cancel_note.set_visible(false);
         self.update_progress(summary, tracker, planned, None);
-        self.stack.set_visible_child_name(page::PROGRESS);
+        self.show(page::PROGRESS);
     }
 
     /// Shows where the commit is. `before` is the stage that ran before the last signal.
@@ -526,7 +576,7 @@ impl Pages {
         for repository in system.map(|system| system.repositories.as_slice()).unwrap_or_default() {
             self.database_row(&repository.name);
         }
-        self.stack.set_visible_child_name(page::REFRESH);
+        self.show(page::REFRESH);
     }
 
     /// Adds the row of the repository `name`.
@@ -584,8 +634,8 @@ impl Pages {
         });
     }
 
-    /// Shows the end of a transaction.
-    pub(crate) fn end(&self, outcome: &Outcome<'_>) {
+    /// Shows the end of a transaction, and returns what it says.
+    pub(crate) fn end(&self, outcome: &Outcome<'_>) -> Ending {
         clear(&self.end);
         self.optional_box.replace(None);
         self.report.replace(report(outcome.notices));
@@ -594,8 +644,8 @@ impl Pages {
             .iter()
             .find(|(level, _)| level == piko_dbus::level::ERROR)
             .map(|(_, text)| text.clone());
-        let refresh = *outcome.request == Request::Refresh;
-        let (icon, style, heading, detail, finished) = match outcome.outcome {
+        let refresh = matches!(outcome.request, Request::Refresh { .. });
+        let (icon, style, heading, detail, succeeded) = match outcome.outcome {
             piko_dbus::outcome::COMMITTED if refresh => (
                 "object-select-symbolic",
                 "success",
@@ -668,6 +718,9 @@ impl Pages {
             ),
         };
         self.end.append(&hero(icon, style, &heading, &detail));
+        if !outcome.restart.is_empty() {
+            self.end.append(&restart(outcome.restart));
+        }
         if !outcome.conflicts.0.is_empty() {
             self.end.append(&self.conflicts(
                 outcome.conflicts.0,
@@ -698,6 +751,9 @@ impl Pages {
                 list.append(&row);
             }
             self.end.append(&list);
+        }
+        if !outcome.left.is_empty() {
+            self.end.append(&self.left(outcome.left));
         }
         if !outcome.refreshed.is_empty() {
             let list = boxed_list();
@@ -787,7 +843,7 @@ impl Pages {
         }
 
         let buttons = gtk::Box::builder().spacing(12).build();
-        if finished {
+        if succeeded {
             let done = pill(&tr!("gui-end-done"), &["suggested-action"]);
             let sent = self.input.clone();
             done.connect_clicked(move |_| sent.emit(TransactionInput::Close));
@@ -813,7 +869,42 @@ impl Pages {
             buttons.append(&copy);
         }
         self.end.append(&buttons);
-        self.stack.set_visible_child_name(page::END);
+        self.show(page::END);
+        Ending { body: notification_body(outcome.outcome, detail), heading, succeeded }
+    }
+
+    /// The configuration files the commit left to examine, each with a button that shows it on
+    /// the `.pacnew` screen.
+    fn left(&self, paths: &[String]) -> gtk::Box {
+        let left = section(&tr!("gui-end-pending", count = paths.len()), None);
+        let list = boxed_list();
+        for path in paths {
+            // A commit leaves a `.pacsave` when it removes the package of a file the user
+            // changed, and a `.pacnew` otherwise.
+            let subtitle = if path.ends_with(".pacsave") {
+                tr!("gui-end-pending-pacsave")
+            } else {
+                tr!("gui-end-pending-pacnew")
+            };
+            let row = adw::ActionRow::builder()
+                .use_markup(false)
+                .title(printable(path))
+                .subtitle(subtitle)
+                .build();
+            let button = gtk::Button::builder()
+                .label(tr!("gui-end-pending-show"))
+                .valign(gtk::Align::Center)
+                .css_classes(["pill"])
+                .build();
+            let input = self.input.clone();
+            let path = path.clone();
+            button
+                .connect_clicked(move |_| input.emit(TransactionInput::ShowPending(path.clone())));
+            row.add_suffix(&button);
+            list.append(&row);
+        }
+        left.append(&list);
+        left
     }
 
     /// The offer to plan a refused removal again with the packages that need a target. The
@@ -901,13 +992,14 @@ impl Pages {
     }
 
     /// Shows why the service could not be asked.
-    pub(crate) fn failed(&self, failure: &Failure) {
+    pub(crate) fn failed(&self, failure: &Failure) -> Ending {
         clear(&self.end);
         self.optional_box.replace(None);
         let (heading, detail) = match failure {
             Failure::NotAuthorized => {
                 (tr!("gui-failed-not-authorized"), tr!("gui-failed-nothing-changed"))
             }
+            Failure::Dismissed => (tr!("gui-failed-dismissed"), tr!("gui-failed-nothing-changed")),
             Failure::Busy => (tr!("gui-locked-title"), tr!("gui-locked-busy")),
             Failure::Unavailable(reason) => (tr!("gui-failed-unavailable"), printable(reason)),
             Failure::File(path, reason) => (
@@ -928,7 +1020,8 @@ impl Pages {
         buttons.append(&retry);
         buttons.append(&close);
         self.end.append(&buttons);
-        self.stack.set_visible_child_name(page::END);
+        self.show(page::END);
+        Ending { heading, body: detail, succeeded: false }
     }
 
     /// Lists, on the end page, the optional dependencies of `targets` that nothing installed
@@ -1000,7 +1093,7 @@ pub(crate) fn title(request: &Request) -> String {
             _ => tr!("gui-request-install-files", count = paths.len()),
         },
         Request::Upgrade => tr!("gui-request-upgrade"),
-        Request::Refresh => tr!("gui-refresh-title"),
+        Request::Refresh { .. } => tr!("gui-refresh-title"),
     }
 }
 
@@ -1017,7 +1110,7 @@ fn committed_title(request: &Request) -> String {
             _ => tr!("gui-end-removed", count = names.len()),
         },
         Request::Upgrade => tr!("gui-end-upgraded"),
-        Request::Refresh => tr!("gui-end-refreshed"),
+        Request::Refresh { .. } => tr!("gui-end-refreshed"),
     }
 }
 
@@ -1031,6 +1124,7 @@ pub(crate) fn failure_text(failure: &Failure) -> String {
     let reason = match failure {
         Failure::Busy => tr!("gui-locked-busy"),
         Failure::NotAuthorized => tr!("gui-failed-not-authorized"),
+        Failure::Dismissed => tr!("gui-failed-dismissed"),
         Failure::Unavailable(reason) | Failure::Other(reason) | Failure::File(_, reason) => {
             printable(reason)
         }
@@ -1494,6 +1588,27 @@ fn log_expander(buffer: &gtk::TextBuffer) -> gtk::Expander {
     gtk::Expander::builder().label(tr!("gui-progress-log")).child(&scrolled).build()
 }
 
+/// The body of the notification of a transaction that ended with `outcome`: `detail`, the
+/// sentence under the title of the end page, unless that sentence tells the user to read the
+/// messages below it. A notification has no such messages, and the history keeps the changes.
+fn notification_body(outcome: &str, detail: String) -> String {
+    match outcome {
+        piko_dbus::outcome::PART_WAY | piko_dbus::outcome::INCOMPLETE => {
+            tr!("gui-notification-see-history")
+        }
+        _ => detail,
+    }
+}
+
+/// The button that hides the window while the transaction runs on its own. It shows only then.
+fn background_button(input: &Sender<TransactionInput>) -> gtk::Button {
+    let button =
+        gtk::Button::builder().label(tr!("gui-transaction-background")).visible(false).build();
+    let sent = input.clone();
+    button.connect_clicked(move |_| sent.emit(TransactionInput::Background));
+    button
+}
+
 /// A large icon, a title and a sentence: the top of the end page.
 fn hero(icon: &str, style: &str, heading: &str, detail: &str) -> gtk::Box {
     let top = gtk::Box::builder().spacing(20).build();
@@ -1602,6 +1717,20 @@ fn section(heading: &str, summary: Option<&gtk::Label>) -> gtk::Box {
     section
 }
 
+/// The advice to restart, for the installed packages the running system keeps in memory.
+fn restart(packages: &[String]) -> gtk::ListBox {
+    let names: Vec<String> = packages.iter().map(|name| printable(name)).collect();
+    let row = adw::ActionRow::builder()
+        .use_markup(false)
+        .title(tr!("gui-end-restart"))
+        .subtitle(tr!("gui-end-restart-detail", packages = names.join(", ")))
+        .build();
+    row.add_prefix(&gtk::Image::from_icon_name("system-reboot-symbolic"));
+    let list = boxed_list();
+    list.append(&row);
+    list
+}
+
 /// A list drawn as a card.
 fn boxed_list() -> gtk::ListBox {
     gtk::ListBox::builder()
@@ -1678,6 +1807,16 @@ mod tests {
             "Nothing to install, 1 package to update, 2 packages to reinstall, nothing to remove."
         );
         assert_eq!(plain(disk(Change::Grows(0))), "No change");
+    }
+
+    #[test]
+    fn a_notification_points_to_the_history_instead_of_the_messages_of_the_end_page() {
+        let detail = || "Nothing changed on the system.".to_owned();
+        let history = tr!("gui-notification-see-history");
+        assert_eq!(notification_body(piko_dbus::outcome::PART_WAY, detail()), history);
+        assert_eq!(notification_body(piko_dbus::outcome::INCOMPLETE, detail()), history);
+        assert_eq!(notification_body(piko_dbus::outcome::COMMITTED, detail()), detail());
+        assert_eq!(notification_body(piko_dbus::outcome::REFUSED, detail()), detail());
     }
 
     #[test]

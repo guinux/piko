@@ -16,8 +16,12 @@
 //! the color scheme of the desktop, and its text follows the language of the session. Keyboard
 //! shortcuts start the search, the refresh, the file dialog, the transaction of the selection
 //! and each screen.
+//! Closing the window while a transaction runs asks first, and only hides it: the transaction
+//! ends in the background, and a notification says how it ended. A notification also says it
+//! when the window is not the active one.
 
 mod accessible;
+mod background;
 mod details;
 mod i18n;
 mod package_list;
@@ -37,7 +41,10 @@ mod window;
 /// the session bus. The service owns `org.manjaro.Piko1` on the system bus, so the two never
 /// meet. The desktop file and the icon in `data/` have this name, so the desktop finds the
 /// file of the window.
-const APPLICATION_ID: &str = "org.manjaro.Piko";
+pub(crate) const APPLICATION_ID: &str = "org.manjaro.Piko";
+
+/// Where the icons the frontend carries are, in its resources.
+const ICONS: &str = "/org/manjaro/Piko/icons";
 
 /// The few styles libadwaita has no class for. Each color is a libadwaita named color, so the
 /// dark scheme needs no rule of its own.
@@ -52,13 +59,13 @@ const STYLE: &str = "
 .badge.error { color: var(--error-color); background-color: alpha(var(--error-bg-color), 0.15); }
 .badge.purple { color: var(--purple-3); background-color: alpha(var(--purple-3), 0.15); }
 .count-badge { min-width: 22px; min-height: 22px; padding: 0 7px; border-radius: 11px; color: var(--accent-fg-color); background-color: var(--accent-bg-color); font-size: 0.85em; font-weight: 600; }
-.count-badge.neutral { color: var(--window-fg-color); background-color: alpha(currentColor, 0.15); }
 statuspage.success-icon .icon { color: var(--success-color); opacity: 1; }
 .tile { padding: 14px 16px; }
 .status-card { padding: 14px 16px; border-radius: 12px; }
 .status-card.status-error { background-color: alpha(var(--error-bg-color), 0.15); }
 .status-card.status-warning { background-color: alpha(var(--warning-bg-color), 0.15); }
 listview.package-list { background: none; }
+listview.file-list > row { padding: 0; min-height: 0; }
 listview.package-list > row, listview.package-list > row:hover, listview.package-list > row:selected { padding: 0; background: none; outline: none; }
 .package-row { padding: 8px 12px; margin: 0 16px; color: var(--card-fg-color); background-color: var(--card-bg-color); border: 0 solid var(--card-shade-color); border-width: 0 1px 1px 1px; }
 .package-row.first { margin-top: 12px; border-top-width: 1px; border-top-left-radius: 12px; border-top-right-radius: 12px; }
@@ -71,6 +78,10 @@ listview.package-list > row:focus-visible > .package-row { outline: 2px solid al
 ";
 
 fn main() {
+    // The icons the frontend carries, which the window adds to the icon theme.
+    if let Err(error) = relm4::gtk::gio::resources_register_include!("piko-gui.gresource") {
+        eprintln!("piko-gui: the icons of the frontend cannot be read: {error}");
+    }
     let app = relm4::RelmApp::new(APPLICATION_ID);
     relm4::set_global_css(STYLE);
     app.run::<window::Window>(());

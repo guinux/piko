@@ -66,7 +66,8 @@ pub(crate) struct PackageRow {
     pub(crate) badge: Option<Badge>,
     /// Whether the package was installed explicitly. `None` when the screen does not say.
     pub(crate) explicit: Option<bool>,
-    /// Whether the package is an orphan: installed as a dependency, and required by nothing.
+    /// Whether the package is an orphan: installed as a dependency, and required by nothing,
+    /// not even optionally.
     pub(crate) orphan: bool,
     /// Whether the package is foreign: installed, and in no configured repository.
     pub(crate) foreign: bool,
@@ -224,7 +225,7 @@ pub(crate) enum Reason {
     All,
     /// The packages installed explicitly.
     Explicit,
-    /// The orphans: installed as a dependency, and required by nothing.
+    /// The orphans: installed as a dependency, and required by nothing, not even optionally.
     Orphan,
     /// The foreign packages: in no configured repository.
     Foreign,

@@ -32,7 +32,7 @@ help-list-long-about =
 
     Sans `--repos` ni `--repo`, liste chaque paquet installé, comme `--installed`. Seuls les noms de répertoires sont lus{" "}; aucune métadonnée de paquet n'est ouverte. `--repo <NAME>` liste à la place les paquets de ce dépôt. `--repos` liste à la place les dépôts configurés dans pacman.conf, un par ligne, dans l'ordre du fichier. Aucune base n'est ouverte dans ce cas. Se termine par un résumé d'une ligne, sauf avec `--quiet`.
 
-    `-e/--explicit`, `-o/--orphans` et `-m/--foreign` remplacent chacun la liste des paquets installés par un autre filtre{" "}: respectivement `pacman -Qe`, `-Qdtt` et `-Qm`. Chacun est refusé avec `--repos`, avec `--repo` et avec les autres.
+    `-e/--explicit`, `-o/--orphans` et `-m/--foreign` remplacent chacun la liste des paquets installés par un autre filtre{" "}: respectivement `pacman -Qe`, `-Qdt` et `-Qm`. Chacun est refusé avec `--repos`, avec `--repo` et avec les autres.
 
     `-g/--groups` liste des groupes plutôt que des paquets. C'est le seul filtre qui lit l'un ou l'autre côté. Il lit les paquets installés par défaut (`pacman -Qg`). Avec `--repos`, il lit chaque dépôt configuré, et avec `--repo <NAME>` ce seul dépôt (`pacman -Sg`).
 help-list-arg-installed =
@@ -44,7 +44,7 @@ help-list-arg-repo =
 help-list-arg-explicit =
     Liste seulement les paquets installés explicitement — jamais tirés comme dépendance d'un autre paquet, `pacman -Qe`
 help-list-arg-orphans =
-    Liste les paquets installés seulement comme dépendance et qu'aucun paquet installé ne demande plus par `%DEPENDS%`. `%OPTDEPENDS%` ne compte jamais, comme pour `piko why` et `piko plan -R -s`. Équivaut à `pacman -Qdtt`
+    Liste les paquets installés seulement comme dépendance et qu'aucun paquet installé ne demande plus, par `%DEPENDS%` ou par `%OPTDEPENDS%`. C'est la règle de `piko why`. Équivaut à `pacman -Qdt`
 help-list-arg-foreign =
     Liste les paquets installés dont le nom n'est dans aucun dépôt configuré, `pacman -Qm`
 help-list-arg-groups =
@@ -122,11 +122,11 @@ help-search-about =
 help-search-long-about =
     Cherche parmi les paquets installés et disponibles.
 
-    Chaque terme doit correspondre pour qu'un paquet soit retenu (par exemple, `firefox browser` ne trouve que les paquets qui correspondent aux deux). Mettez une expression de plusieurs mots entre guillemets (`"web browser"`) pour la chercher comme un seul terme. Les résultats sont classés du plus pertinent au moins pertinent. Un nom exact vient en premier, puis un `provides` exact, puis un préfixe du nom. Une sous-chaîne du nom vient ensuite, puis une sous-chaîne de la description, puis un groupe exact. Un paquet qui correspond à plusieurs termes est classé selon la meilleure de ces correspondances. Un paquet dont le `desc` est illisible est sauté, sauf s'il correspond par son seul nom.
+    Chaque terme doit correspondre pour qu'un paquet soit retenu (par exemple, `firefox browser` ne trouve que les paquets qui correspondent aux deux). Mettez une expression de plusieurs mots entre guillemets (`"web browser"`) pour la chercher comme un seul terme. Les résultats sont classés du plus pertinent au moins pertinent. Un nom exact vient en premier, puis un `provides` exact, puis un préfixe du nom, puis une sous-chaîne du nom. Un groupe exact vient ensuite, puis une sous-chaîne de la description. Parmi les préfixes et les sous-chaînes du nom, un terme qui commence un mot du nom vient d'abord, puis le nom le plus court. Dans une description, un mot entier vient d'abord. Un paquet qui correspond à plusieurs termes est classé selon la meilleure de ces correspondances. Un paquet dont le `desc` est illisible est sauté, sauf s'il correspond par son seul nom.
 
-    Sans `--installed` ni `--repos`, les deux sont cherchés. Chaque paquet installé qui correspond est affiché d'abord, marqué comme installé, puis chaque paquet de dépôt qui correspond et n'est pas installé. Un paquet à la fois installé et dans un dépôt est affiché une fois, côté installé, jamais deux.
+    Sans `--installed` ni `--repos`, les deux sont cherchés. À pertinence égale, un paquet installé, marqué comme tel, vient avant un paquet de dépôt, et les paquets suivent ensuite l'ordre de leur nom. Un paquet à la fois installé et dans un dépôt est affiché une fois, côté installé, jamais deux.
 
-    `--installed` ne cherche que parmi les paquets installés, et n'ouvre aucun dépôt. `--repos` ne cherche que dans les dépôts configurés. Il affiche chaque correspondance, installée ou non, un dépôt après l'autre dans l'ordre du fichier (la priorité), comme `pacman -Ss`.
+    `--installed` ne cherche que parmi les paquets installés, et n'ouvre aucun dépôt. `--repos` ne cherche que dans les dépôts configurés. Il affiche chaque correspondance, installée ou non, classée sur l'ensemble des dépôts. Un même nom présent dans deux dépôts suit l'ordre du fichier (la priorité).
 
     `--repo` limite la recherche à un seul dépôt nommé, par exemple `core`, et implique `--repos`. Un dépôt précis est en soi une demande limitée aux dépôts. Sinon, la ligne d'un paquet installé serait la même quel que soit le dépôt nommé. Être installé ne dépend d'aucun dépôt en particulier. Sans `--repo`, chaque dépôt configuré dont le `Usage` comprend `Search` est cherché, dans l'ordre du fichier (la priorité). Il est incompatible avec `--installed`.
 

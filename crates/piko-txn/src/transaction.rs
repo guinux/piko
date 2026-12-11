@@ -138,6 +138,12 @@ pub struct Report {
     /// Returned rather than raised. The package is going away either way, so a file left in
     /// place is a warning about that file rather than a broken transaction.
     pub backup_problems: Vec<BackupProblem>,
+    /// The installed packages that call for a restart, by name, in step order.
+    ///
+    /// Each replaced an installed version that the running system keeps in memory: the
+    /// running kernel, CPU microcode, `glibc` or `systemd`. Empty for a root other than `/`,
+    /// where nothing runs. libalpm has no counterpart.
+    pub restart_advised: Vec<String>,
 }
 
 /// Why a backup file could not be preserved the way a removal intended.
@@ -1936,6 +1942,10 @@ impl Transaction<Staged<'_>> {
                 .push(hook::Problem::PostTransactionNotRun { reason: error.to_string() });
         }
 
+        report.restart_advised = crate::restart::advised(
+            &state.summary.added,
+            crate::restart::running(&self.root_path).as_deref(),
+        );
         state.journal.finish()?;
         Ok(report)
     }

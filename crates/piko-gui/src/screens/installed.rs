@@ -1,5 +1,9 @@
-//! The installed screen: every installed package, filtered by text and by kind, beside the
-//! details of the selected one.
+//! The installed screen: every installed package, filtered by text and by kind, sorted by
+//! name, by installed size or by install date, beside the details of the selected one.
+//!
+//! A row has a badge only when its package is an orphan or foreign: the filter tells the
+//! explicit packages from the dependencies. With the orphans shown, a button marks each of them
+//! to remove, as the button of a group does.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,8 +14,10 @@ use piko_db::solve::{Universe, UniverseOptions, orphans};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
+use crate::accessible;
 use crate::i18n::{self, tr};
 use crate::package_list::{Badge, OpenOn, PackageKey, PackageList, PackageRow, Reason};
+use crate::selection::{self, Kind};
 use crate::side_pane::SidePane;
 use crate::states::States;
 use crate::system::{Loaded, System};
@@ -25,6 +31,40 @@ pub(crate) struct Installed {
     list: PackageList,
     /// The list beside the details of the selected package.
     pane: SidePane,
+    /// Each installed package, as read last.
+    entries: Vec<Entry>,
+    /// The order of the rows.
+    sort: Sort,
+    /// The kind of package the list keeps.
+    reason: Reason,
+}
+
+/// How the rows are sorted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Sort {
+    /// By name.
+    #[default]
+    Name,
+    /// The largest installed size first. The end of a row shows the size.
+    Size,
+    /// The latest install first. The end of a row shows the date.
+    Date,
+}
+
+/// The sorts, in the order of the menu.
+const SORTS: [Sort; 3] = [Sort::Name, Sort::Size, Sort::Date];
+
+/// One installed package, with what sorts it.
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    /// The row, whose detail is the size.
+    row: PackageRow,
+    /// The installed size in bytes; 0 when the `desc` cannot be read.
+    size: u64,
+    /// When it was installed, in seconds since the epoch; `None` when the `desc` cannot say.
+    installed_on: Option<i64>,
+    /// The install date, as the end of a row shows it.
+    date: String,
 }
 
 /// What the installed screen is asked to do.
@@ -36,6 +76,10 @@ pub(crate) enum InstalledInput {
     Filter(String),
     /// Keep the rows of this kind.
     Reason(Reason),
+    /// Sort the rows this way.
+    Sort(Sort),
+    /// Mark each orphan to remove it.
+    MarkOrphans,
     /// Show the details of a package.
     Open(PackageKey),
 }
@@ -43,8 +87,8 @@ pub(crate) enum InstalledInput {
 /// The installed packages, as a worker thread reads them.
 #[derive(Debug)]
 pub(crate) struct Found {
-    /// A row for each package, in name order.
-    rows: Vec<PackageRow>,
+    /// Each package, in name order.
+    entries: Vec<Entry>,
     /// Why the orphans cannot be found, when they cannot.
     orphans_unknown: Option<String>,
 }
@@ -58,6 +102,8 @@ pub(crate) struct InstalledWidgets {
     toggles: adw::ToggleGroup,
     /// Why the orphans cannot be found.
     orphans_unknown: gtk::Label,
+    /// The button that marks each orphan to remove it.
+    mark_orphans: gtk::Button,
 }
 
 /// The kinds of the filter, each with the name of its toggle.
@@ -113,6 +159,25 @@ impl Component for Installed {
             let reason = REASONS.iter().find(|(name, _)| active.as_deref() == Some(*name));
             input.emit(InstalledInput::Reason(reason.map_or(Reason::All, |(_, reason)| *reason)));
         });
+        let sort = gtk::DropDown::from_strings(&[
+            &tr!("gui-installed-sort-name"),
+            &tr!("gui-installed-sort-size"),
+            &tr!("gui-installed-sort-date"),
+        ]);
+        sort.set_valign(gtk::Align::Center);
+        accessible::name(&sort, &tr!("gui-installed-sort"));
+        let input = sender.input_sender().clone();
+        sort.connect_selected_notify(move |sort| {
+            let chosen = usize::try_from(sort.selected()).ok().and_then(|index| SORTS.get(index));
+            input.emit(InstalledInput::Sort(chosen.copied().unwrap_or_default()));
+        });
+        let mark_orphans = gtk::Button::builder()
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .css_classes(["destructive-action"])
+            .build();
+        let input = sender.input_sender().clone();
+        mark_orphans.connect_clicked(move |_| input.emit(InstalledInput::MarkOrphans));
         // The filters go under the field when the window is too narrow for both.
         let bar = adw::WrapBox::builder()
             .child_spacing(12)
@@ -124,6 +189,8 @@ impl Component for Installed {
             .build();
         bar.append(&entry);
         bar.append(&toggles);
+        bar.append(&sort);
+        bar.append(&mark_orphans);
         let orphans_unknown = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
@@ -143,8 +210,15 @@ impl Component for Installed {
         let states = States::new(&content, "package-x-generic-symbolic");
         root.append(states.widget());
         ComponentParts {
-            model: Self { system: None, list, pane },
-            widgets: InstalledWidgets { states, toggles, orphans_unknown },
+            model: Self {
+                system: None,
+                list,
+                pane,
+                entries: Vec::new(),
+                sort: Sort::Name,
+                reason: Reason::All,
+            },
+            widgets: InstalledWidgets { states, toggles, orphans_unknown, mark_orphans },
         }
     }
 
@@ -164,7 +238,16 @@ impl Component for Installed {
             }
             InstalledInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
             InstalledInput::Filter(text) => self.list.set_text(&text),
-            InstalledInput::Reason(reason) => self.list.set_reason(reason),
+            InstalledInput::Reason(reason) => {
+                self.reason = reason;
+                self.list.set_reason(reason);
+                self.show_mark_orphans(widgets);
+            }
+            InstalledInput::Sort(sort) => {
+                self.sort = sort;
+                self.list.set_rows(rows(&self.entries, sort));
+            }
+            InstalledInput::MarkOrphans => selection::mark_all(&self.orphans(), Kind::Remove),
             InstalledInput::Open(key) => {
                 if let Some(system) = &self.system {
                     self.pane.show(system, key);
@@ -180,12 +263,12 @@ impl Component for Installed {
         _sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
-        if found.rows.is_empty() {
+        if found.entries.is_empty() {
             widgets.states.empty(&tr!("gui-installed-none"), None);
             return;
         }
         for (name, reason) in REASONS {
-            let count = found.rows.iter().filter(|row| reason.keeps(row)).count();
+            let count = found.entries.iter().filter(|entry| reason.keeps(&entry.row)).count();
             if let Some(toggle) = widgets.toggles.toggle_by_name(name) {
                 toggle.set_label(Some(&label(reason, Some(count))));
             }
@@ -196,9 +279,69 @@ impl Component for Installed {
                 .orphans_unknown
                 .set_label(&tr!("gui-installed-orphans-unknown", reason = reason.as_str()));
         }
-        self.list.set_rows(found.rows);
+        self.entries = found.entries;
+        self.list.set_rows(rows(&self.entries, self.sort));
+        self.show_mark_orphans(widgets);
         widgets.states.content();
     }
+}
+
+impl Installed {
+    /// The name of each orphan.
+    fn orphans(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.row.orphan)
+            .map(|entry| entry.row.name.clone())
+            .collect()
+    }
+
+    /// Shows the button that marks the orphans while the list keeps them, and names their
+    /// count.
+    fn show_mark_orphans(&self, widgets: &InstalledWidgets) {
+        let count = self.entries.iter().filter(|entry| entry.row.orphan).count();
+        widgets.mark_orphans.set_visible(self.reason == Reason::Orphan && count > 0);
+        widgets.mark_orphans.set_label(&tr!("gui-installed-mark-orphans", count = count));
+    }
+}
+
+/// The rows of `entries`, sorted by `sort`. A sort by date shows the date at the end of each
+/// row, in place of the size. Each sort ends by name, so two equal sizes keep one order.
+fn rows(entries: &[Entry], sort: Sort) -> Vec<PackageRow> {
+    let mut sorted: Vec<&Entry> = entries.iter().collect();
+    match sort {
+        Sort::Name => sorted.sort_by(|left, right| left.row.name.cmp(&right.row.name)),
+        Sort::Size => sorted.sort_by(|left, right| {
+            right.size.cmp(&left.size).then_with(|| left.row.name.cmp(&right.row.name))
+        }),
+        Sort::Date => sorted.sort_by(|left, right| {
+            right
+                .installed_on
+                .cmp(&left.installed_on)
+                .then_with(|| left.row.name.cmp(&right.row.name))
+        }),
+    }
+    sorted
+        .into_iter()
+        .enumerate()
+        .map(|(order, entry)| {
+            let mut row = entry.row.clone();
+            row.order = order;
+            if sort == Sort::Date {
+                row.detail.clone_from(&entry.date);
+            }
+            row
+        })
+        .collect()
+}
+
+/// The install date of `epoch`, in the short form of the language.
+fn short_date(epoch: Option<i64>) -> String {
+    epoch
+        .and_then(|epoch| gtk::glib::DateTime::from_unix_local(epoch).ok())
+        .and_then(|time| time.format("%x").ok())
+        .map(|text| text.to_string())
+        .unwrap_or_default()
 }
 
 /// The label of a toggle, with its count once the packages are read.
@@ -219,25 +362,20 @@ fn label(reason: Reason, count: Option<usize>) -> String {
     }
 }
 
-/// The badge of a row: orphan, foreign, then the install reason.
-fn badge(explicit: Option<bool>, orphan: bool, foreign: bool) -> Option<Badge> {
+/// The badge of a row: orphan, then foreign, and nothing for the others. About a thousand
+/// rows are dependencies, and a badge on each would say nothing the filter does not.
+fn badge(orphan: bool, foreign: bool) -> Option<Badge> {
     if orphan {
         return Some(Badge { text: tr!("gui-badge-orphan"), style: "warning" });
     }
-    if foreign {
-        return Some(Badge { text: tr!("gui-badge-foreign"), style: "purple" });
-    }
-    match explicit? {
-        true => Some(Badge { text: tr!("gui-badge-explicit"), style: "accent" }),
-        false => Some(Badge { text: tr!("gui-badge-dependency"), style: "neutral" }),
-    }
+    foreign.then(|| Badge { text: tr!("gui-badge-foreign"), style: "purple" })
 }
 
-/// A row for each installed package, in name order. A package whose `desc` cannot be read keeps
-/// its row, with the reason as its description.
+/// An entry for each installed package, in name order. A package whose `desc` cannot be read
+/// keeps its row, with the reason as its description.
 ///
 /// The orphans are [`piko_db::solve::orphans`] over the installed set alone, as
-/// `piko list --orphans` finds them (`pacman -Qdtt`). The foreign packages are
+/// `piko list --orphans` finds them (`pacman -Qdt`). The foreign packages are
 /// [`piko_db::local::LocalDatabase::foreign`] over the repositories that opened (`pacman -Qm`).
 fn find(system: &System) -> Found {
     let (orphaned, orphans_unknown) =
@@ -258,41 +396,43 @@ fn find(system: &System) -> Found {
         .into_iter()
         .map(|package| package.name().to_string())
         .collect();
-    let rows = system
+    let entries = system
         .local
         .iter()
         .enumerate()
         .map(|(order, package)| {
             let name = package.name().to_string();
             let read = package.desc().and_then(|desc| Ok((desc, package.eager()?)));
-            let (description, size, explicit) = match &read {
+            let (description, size, installed_on, explicit) = match &read {
                 Ok((desc, eager)) => (
                     printable(desc.description()),
-                    i18n::size(eager.installed_size()),
+                    eager.installed_size(),
+                    desc.install_date().ok(),
                     Some(eager.install_reason() == PackageInstallReason::Explicit),
                 ),
-                Err(error) => (i18n::localized(&**error), String::new(), None),
+                Err(error) => (i18n::localized(&**error), 0, None, None),
             };
             let orphan = orphaned.contains(&name);
             let foreign = foreign.contains(&name);
-            PackageRow {
+            let row = PackageRow {
                 order,
                 key: PackageKey::Installed(name.clone()),
                 name,
                 version: package.version().to_string(),
                 description,
-                detail: size,
-                badge: badge(explicit, orphan, foreign),
+                detail: if read.is_ok() { i18n::size(size) } else { String::new() },
+                badge: badge(orphan, foreign),
                 explicit,
                 orphan,
                 foreign,
                 installed: true,
                 repository: None,
                 held: None,
-            }
+            };
+            Entry { row, size, installed_on, date: short_date(installed_on) }
         })
         .collect();
-    Found { rows, orphans_unknown }
+    Found { entries, orphans_unknown }
 }
 
 #[cfg(test)]
@@ -301,13 +441,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_orphan_or_a_foreign_package_shows_that_before_its_reason() {
-        let style = |explicit, orphan, foreign| badge(explicit, orphan, foreign).map(|b| b.style);
-        assert_eq!(style(Some(false), true, false), Some("warning"));
-        assert_eq!(style(Some(true), false, true), Some("purple"));
-        assert_eq!(style(Some(true), false, false), Some("accent"));
-        assert_eq!(style(Some(false), false, false), Some("neutral"));
-        assert_eq!(style(None, false, false), None);
+    fn only_an_orphan_or_a_foreign_package_has_a_badge() {
+        let style = |orphan, foreign| badge(orphan, foreign).map(|b| b.style);
+        assert_eq!(style(true, false), Some("warning"));
+        assert_eq!(style(true, true), Some("warning"));
+        assert_eq!(style(false, true), Some("purple"));
+        assert_eq!(style(false, false), None);
+    }
+
+    /// An entry of `name`, `size` bytes, installed at `installed_on`.
+    fn entry(name: &str, size: u64, installed_on: Option<i64>) -> Entry {
+        let row = PackageRow {
+            order: 0,
+            key: PackageKey::Installed(name.to_owned()),
+            name: name.to_owned(),
+            version: "1-1".to_owned(),
+            description: String::new(),
+            detail: format!("{size} B"),
+            badge: None,
+            explicit: Some(true),
+            orphan: false,
+            foreign: false,
+            installed: true,
+            repository: None,
+            held: None,
+        };
+        Entry { row, size, installed_on, date: format!("day {installed_on:?}") }
+    }
+
+    #[test]
+    fn each_sort_orders_the_rows_and_ends_by_name() {
+        let entries = [
+            entry("b", 10, Some(100)),
+            entry("a", 30, Some(100)),
+            entry("c", 30, Some(300)),
+            entry("d", 20, None),
+        ];
+        let names = |sort| -> Vec<String> {
+            rows(&entries, sort).into_iter().map(|row| row.name).collect()
+        };
+        assert_eq!(names(Sort::Name), ["a", "b", "c", "d"]);
+        assert_eq!(names(Sort::Size), ["a", "c", "d", "b"]);
+        assert_eq!(names(Sort::Date), ["c", "a", "b", "d"]);
+        let sorted = rows(&entries, Sort::Date);
+        assert!(sorted.windows(2).all(|pair| pair.first() < pair.last()));
+    }
+
+    #[test]
+    fn a_sort_by_date_shows_the_date_in_place_of_the_size() {
+        let entries = [entry("a", 30, Some(100))];
+        let detail = |sort| rows(&entries, sort).first().map(|row| row.detail.clone());
+        assert_eq!(detail(Sort::Name).as_deref(), Some("30 B"));
+        assert_eq!(detail(Sort::Size).as_deref(), Some("30 B"));
+        assert_eq!(detail(Sort::Date).as_deref(), Some("day Some(100)"));
     }
 
     #[test]
@@ -316,7 +502,7 @@ mod tests {
         let system = System::load().unwrap();
         let found = find(&system);
         assert_eq!(found.orphans_unknown, None);
-        let rows = found.rows;
+        let rows: Vec<PackageRow> = found.entries.into_iter().map(|entry| entry.row).collect();
         assert_eq!(rows.len(), system.local.iter().count());
         assert!(rows.iter().all(|row| row.explicit.is_some()), "a desc could not be read");
         assert!(rows.iter().any(|row| row.explicit == Some(true)));

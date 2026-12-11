@@ -239,6 +239,20 @@ impl TransactionObject {
         total: u64,
     ) -> zbus::Result<()>;
 
+    /// The `.pacnew` and `.pacsave` files the commit left, absolute.
+    #[zbus(signal)]
+    pub(crate) async fn pending_left(
+        emitter: &SignalEmitter<'_>,
+        paths: &[String],
+    ) -> zbus::Result<()>;
+
+    /// The installed packages that call for a restart.
+    #[zbus(signal)]
+    pub(crate) async fn restart_advised(
+        emitter: &SignalEmitter<'_>,
+        packages: &[String],
+    ) -> zbus::Result<()>;
+
     /// The options that can make the same request succeed.
     #[zbus(signal)]
     pub(crate) async fn retry_with(

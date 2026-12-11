@@ -10,6 +10,10 @@ use piko_dbus::Error;
 use zbus::message::Header;
 use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 
+/// The detail polkit sets, to a string that is not empty, in an answer that refuses because the
+/// user dismissed the authentication dialog.
+const DISMISSED: &str = "polkit.dismissed";
+
 /// What decides whether a caller may run an action.
 #[derive(Debug)]
 pub(crate) enum Authority {
@@ -85,6 +89,8 @@ impl Authority {
     ///
     /// [`Error::NotAuthorized`] when polkit refuses, when the message names no sender, and when
     /// polkit cannot be asked at all. Each refuses: the check fails closed.
+    /// [`Error::Dismissed`] when polkit refuses because the user dismissed its authentication
+    /// dialog.
     pub(crate) async fn check(&self, header: &Header<'_>, action: &str) -> Result<(), Error> {
         match self {
             Self::Polkit(proxy) => {
@@ -108,7 +114,15 @@ impl Authority {
                 if answer.is_authorized {
                     Ok(())
                 } else {
-                    Err(Error::NotAuthorized(action.to_owned()))
+                    let dismissed = answer
+                        .details
+                        .iter()
+                        .any(|(key, value)| key.as_str() == DISMISSED && !value.is_empty());
+                    if dismissed {
+                        Err(Error::Dismissed(action.to_owned()))
+                    } else {
+                        Err(Error::NotAuthorized(action.to_owned()))
+                    }
                 }
             }
             #[cfg(test)]

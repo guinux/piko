@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The icons the frontend carries, for the icons no system theme is sure to have. -->
+<gresources>
+  <gresource prefix="/org/manjaro/Piko/icons/scalable/actions">
+    <file alias="funnel-symbolic.svg" preprocess="xml-stripblanks">icons/scalable/actions/funnel-symbolic.svg</file>
+  </gresource>
+  <!-- The icon of the application, for the about dialog of a frontend that is not installed. -->
+  <gresource prefix="/org/manjaro/Piko/icons/scalable/apps">
+    <file alias="org.manjaro.Piko.svg" preprocess="xml-stripblanks">icons/org.manjaro.Piko.svg</file>
+  </gresource>
+</gresources>

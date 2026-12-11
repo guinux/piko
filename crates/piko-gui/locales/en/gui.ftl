@@ -3,7 +3,6 @@ gui-screen-updates = Updates
 gui-screen-search = Search
 gui-screen-installed = Installed
 gui-screen-groups = Groups
-gui-screen-transaction = Transaction
 gui-screen-repositories = Repositories
 gui-screen-history = History
 gui-screen-merge = .pacnew files
@@ -76,9 +75,41 @@ gui-held-group-via = { $name } { $from } → { $to }: IgnoreGroup = { $pattern }
 gui-held-other = { $name } { $from } → { $to }: { $reason }
 gui-held-close = Close
 gui-updates-failed = The updates cannot be found
+gui-updates-dated-today = The newest repository database dates from today at { $time }.
+gui-updates-dated-yesterday = The newest repository database dates from yesterday at { $time }.
+gui-updates-dated = { $days ->
+    [one] The newest repository database dates from { $date }, { $days } day ago.
+   *[other] The newest repository database dates from { $date }, { $days } days ago.
+}
+gui-updates-stale = { $count ->
+    [one] The database of { $names } is more than { $days } days old. Refresh the repositories to see the recent updates.
+   *[other] The databases of { $names } are more than { $days } days old. Refresh the repositories to see the recent updates.
+}
+gui-updates-future = { $count ->
+    [one] The database of { $names } is dated in the future. Check the clock of the system.
+   *[other] The databases of { $names } are dated in the future. Check the clock of the system.
+}
+gui-updates-refreshed-today = The repositories were last refreshed today at { $time }, by { $tool }.
+gui-updates-refreshed-yesterday = The repositories were last refreshed yesterday at { $time }, by { $tool }.
+gui-updates-refreshed = { $days ->
+    [one] The repositories were last refreshed on { $date }, { $days } day ago, by { $tool }.
+   *[other] The repositories were last refreshed on { $date }, { $days } days ago, by { $tool }.
+}
+gui-updates-refresh-failed = { $count ->
+    [one] The last refresh could not check { $names }. Its updates can be missing.
+   *[other] The last refresh could not check { $names }. Their updates can be missing.
+}
 
 # The installed screen.
 gui-installed-filter = Filter the installed packages
+gui-installed-sort = Sort
+gui-installed-sort-name = Name
+gui-installed-sort-size = Size
+gui-installed-sort-date = Install date
+gui-installed-mark-orphans = { $count ->
+    [one] Remove the orphan
+   *[other] Remove the { $count } orphans
+}
 gui-installed-all = All
 gui-installed-explicit = Explicit
 gui-installed-none = No package is installed
@@ -162,6 +193,8 @@ gui-history-yesterday = Yesterday
 gui-history-unknown-day = Unknown date
 gui-history-when = { $date } at { $time } · { $tool }
 gui-history-when-unknown = Unknown date · { $tool }
+gui-history-tool-application = piko, from the application
+gui-history-tool-terminal = piko, in a terminal
 gui-history-title-install = { $others ->
     [0] Install { $name }
     [one] Install { $name } and 1 other package
@@ -203,6 +236,12 @@ gui-change-removed = removed
 gui-details-update = Update
 gui-details-in-repository = { $version } in { $repository }
 gui-details-reason = Install reason
+gui-details-back = Back
+gui-details-why = Why is it installed?
+gui-why-required-by = Required by
+gui-why-optional-for = Optional for
+gui-why-only-required-by = Required only by packages nothing keeps:
+gui-why-nothing = Nothing requires it
 gui-reason-explicit = Installed explicitly
 gui-reason-dependency = Installed as a dependency
 gui-details-licenses = Licenses
@@ -234,6 +273,7 @@ gui-details-gone = This package is no longer in its database
 gui-details-website = Website
 gui-details-install = Install
 gui-details-remove = Remove
+gui-details-reinstall = Reinstall
 gui-details-selected = Selected
 gui-details-meta-available = { $version } · { $repository } · { $architecture } · not installed
 gui-details-meta-other = { $version } · { $repository } · { $architecture } · { $installed } installed
@@ -243,6 +283,8 @@ gui-details-overview = Overview
 gui-details-dependencies = Dependencies
 gui-details-files = Files
 gui-details-files-none = This package installs no file
+gui-details-files-none-kept = No file matches this filter
+gui-details-files-filter = Filter the files
 gui-details-files-unreadable = The files cannot be read
 gui-details-satisfied = Installed
 gui-details-conflicts = Conflicts
@@ -256,24 +298,36 @@ gui-installed-explicit-count = Explicit { $count }
 gui-installed-orphan-count = Orphans { $count }
 gui-installed-foreign-count = Foreign { $count }
 gui-installed-orphans-unknown = The orphans cannot be found: { $reason }
-gui-badge-explicit = Explicit
-gui-badge-dependency = Dependency
 gui-badge-orphan = Orphan
 gui-badge-foreign = Foreign
 
 # The menu of the sidebar.
 gui-menu = Main menu
 gui-menu-install-files = Install package files…
+gui-menu-about = About piko
+gui-about-comments = Install, remove and update the packages of the system
+gui-about-license = piko is distributed under the Apache License 2.0 or the MIT license, at your choice.
+gui-shortcuts = Keyboard shortcuts
+gui-shortcuts-general = General
+gui-shortcuts-packages = Packages
+gui-shortcuts-screens = Screens
+gui-shortcut-search = Search for packages
+gui-shortcut-install-files = Install package files
+gui-shortcut-close = Close the window
+gui-shortcut-quit = Quit
+gui-shortcut-mark = Mark the selected package
+gui-shortcut-apply = Apply the selection
+gui-shortcut-back = Go back in the details
 gui-files-title = Install package files
 gui-files-accept = Install
 gui-files-filter = Package files
 
 # The transaction screen.
-gui-transaction-idle = No transaction
-gui-transaction-idle-detail = Install, remove or update a package to start a transaction.
+gui-transaction-title = Transaction
 gui-transaction-authorizing = The service asks for your authorization.
 gui-transaction-planning = The service plans the transaction.
 gui-transaction-cancel = Cancel
+gui-transaction-background = Continue in the background
 gui-transaction-cancelling = Cancelling the transaction…
 gui-commit-not-authorized = The authorization was refused. Nothing changed.
 gui-transaction-unreadable = The service sent a message that this version cannot read.
@@ -482,13 +536,30 @@ gui-end-scriptlets = Scriptlets that failed
 gui-end-optional = Optional dependencies of { $name }
 gui-end-done = Done
 gui-end-history = See the history
+gui-end-restart = Restart advised
+gui-end-restart-detail = The system runs the old version of { $packages } until it restarts.
+gui-end-pending = { $count ->
+    [one] One configuration file to review
+   *[other] { $count } configuration files to review
+}
+gui-end-pending-pacnew = New version shipped by the package, beside your changed file
+gui-end-pending-pacsave = Your changed version, kept when the package was removed
+gui-end-pending-show = Review
 gui-end-close = Close
 gui-end-copy = Copy the report
 gui-duration-seconds = { $seconds } s
 gui-duration-minutes = { $minutes } min { $seconds } s
 
+# Closing the window while a transaction runs on its own, and the notification of its end.
+gui-background-title = A transaction is running
+gui-background-body = If you close the window, the transaction continues in the background. A notification tells you when it ends.
+gui-background-keep = Keep the window
+gui-background-close = Close the window
+gui-notification-see-history = The history of piko shows what the transaction changed.
+
 # The service could not be asked.
 gui-failed-not-authorized = The authorization was refused
+gui-failed-dismissed = The authentication was cancelled
 gui-failed-nothing-changed = Nothing changed on the system.
 gui-failed-unavailable = The piko service is not available
 gui-failed-file = The package file { $path } cannot be opened
@@ -577,17 +648,13 @@ gui-merge-identical = { $count ->
 gui-merge-remove-identical = Remove the identical files
 gui-merge-failed = The file was not changed
 gui-merge-unreadable = This pair cannot be read. The note under the list says why.
-gui-merge-tag-identical = Identical
 gui-merge-tag-missing = Installed file missing
 gui-merge-tag-unreadable = Unreadable
-gui-merge-tag-differs = Differs
 gui-merge-detail-missing = The installed file is gone. Only the pending file is left.
 gui-merge-detail-binary = These files are not text. Keep one or the other as a whole.
 gui-merge-detail-identical = Both files hold the same bytes. Removing the pending file loses nothing.
-gui-merge-detail-pacnew = New version shipped by { $package } { $version }.
-gui-merge-detail-pacsave = Your former version, saved by { $package } { $version }.
-gui-merge-detail-base = The original version is in the cache: only the conflicts are left to settle.
-gui-merge-detail-no-base = No original version is in the cache: each difference is yours to settle.
+gui-merge-detail-pacnew = { $file } is the version of { $package } { $version }.
+gui-merge-detail-pacsave = { $file } is your former version, saved by { $package } { $version }.
 gui-merge-too-many = { $count } differences are too many to show here. Keep one file as a whole, or merge them with piko merge.
 gui-merge-tally-conflicts = { $count ->
     [one] conflict to settle
@@ -620,7 +687,47 @@ gui-merge-keep = Keep my version
 gui-merge-take = Take the new version
 gui-merge-remove-pacsave = Remove the saved copy
 gui-merge-restore-pacsave = Restore the saved copy
-gui-merge-save = Save the merge
+gui-merge-remove-pending = Remove the pending file
+gui-merge-tag-removable = Can be removed
+gui-merge-tag-review = To review
+gui-merge-options = What to keep?
+gui-merge-recommended = Recommended
+gui-merge-option-merge = Merge
+gui-merge-option-merge-changes = Keeps { $ours ->
+    [0] your file
+    [one] your change
+   *[other] your { $ours } changes
+} and adds { $theirs ->
+    [0] the shared lines
+    [one] the change
+   *[other] the { $theirs } changes
+} of the package.
+gui-merge-option-conflicts = { $count ->
+    [0] No conflict to settle.
+    [one] One conflict to settle below.
+   *[other] { $count } conflicts to settle below.
+}
+gui-merge-option-merge-differences = No original version is in the cache: for each difference below, choose the version to keep.
+gui-merge-option-remove = Removes { $file }.
+gui-merge-option-take = Replaces your file. Your changes are lost.
+gui-merge-option-restore = Replaces the installed file with this copy. The changes of the installed file are lost.
+gui-merge-conflicts-heading = For each conflict, choose the version to keep
+gui-merge-preview = Show the resulting file
+gui-merge-preview-pending = { $count ->
+    [one] Settle the last conflict to see the resulting file.
+   *[other] Settle the { $count } conflicts left to see the resulting file.
+}
+gui-merge-apply = Apply
+gui-merge-bar-choose = Choose what to keep
+gui-merge-bar-no-conflict = No conflict to settle
+gui-merge-bar-conflicts = { $decided } of { $total } { $total ->
+    [one] conflict
+   *[other] conflicts
+} settled
+gui-merge-bar-differences = { $decided } of { $total } { $total ->
+    [one] difference
+   *[other] differences
+} settled
 
 # The paths that refused a transaction.
 gui-conflicts-title = Conflicting files
@@ -652,4 +759,4 @@ gui-cascade = Remove the packages that need them
 gui-cascade-detail = The plan lists them before anything is removed.
 gui-cascade-button = Plan with them
 gui-merge-choose = Choose a file
-gui-merge-choose-detail = Its comparison with the installed file shows here. Reading the two files asks for an administrator password.
+gui-merge-choose-detail = A package shipped a new version of a configuration file you changed. Choose a file to compare the two versions and decide what to keep. Reading the two files asks for an administrator password.

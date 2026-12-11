@@ -40,6 +40,7 @@
 
 pub mod pacman_log;
 pub mod store;
+pub mod sync;
 mod time_fmt;
 
 use std::path::{Path, PathBuf};
@@ -267,6 +268,15 @@ pub enum Problem {
     #[error("cannot write the transaction history at {}: {reason}", path.display())]
     Store {
         /// The history file that was tried.
+        path: PathBuf,
+        /// The underlying failure.
+        reason: String,
+    },
+    /// The record of the repository databases a refresh checked could not be written. See
+    /// [`sync`].
+    #[error("cannot write the record of the refreshed databases at {}: {reason}", path.display())]
+    Sync {
+        /// The record that was tried.
         path: PathBuf,
         /// The underlying failure.
         reason: String,
@@ -527,12 +537,22 @@ impl From<Entry> for Record {
 /// [`Problem::Log`] if the line cannot be written. Callers report it; nothing here may fail
 /// what the user actually asked for.
 pub fn note(recording: &Recording, message: &str) -> Result<(), Problem> {
+    self::note_at(recording, now(), message)
+}
+
+/// As [`note`], stamped with `epoch` rather than the current time: a caller that records the
+/// same instant elsewhere gives both records one time.
+///
+/// # Errors
+///
+/// [`Problem::Log`] if the line cannot be written.
+pub fn note_at(recording: &Recording, epoch: i64, message: &str) -> Result<(), Problem> {
     let Some(path) = recording.log_file.as_ref() else {
         return Ok(());
     };
     let mut log = PacmanLog::open(path, recording.zone)
         .map_err(|error| Problem::Log { path: path.clone(), reason: error.to_string() })?;
-    log.line(CALLER, message)
+    log.line_at(epoch, CALLER, message)
         .map_err(|error| Problem::Log { path: path.clone(), reason: error.to_string() })
 }
 

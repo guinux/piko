@@ -42,11 +42,14 @@
 //!    `Planned`: the steps, the packages `HoldPkg` covers, and the download size. It waits
 //!    for `Commit`. A frontend that shows held packages asks the user about them before
 //!    it commits, as pacman does. `Commit` asks polkit for the action of the change, and the
-//!    user may have to authenticate. A refusal answers [`Error::NotAuthorized`] and leaves the
-//!    transaction at this step: the caller may call `Commit` again, or `Cancel`.
+//!    user may have to authenticate. A refusal answers [`Error::NotAuthorized`], and a dismissed
+//!    authentication dialog [`Error::Dismissed`]. Both leave the transaction at this step: the
+//!    caller may call `Commit` again, or `Cancel`.
 //! 4. It runs the transaction, with `Progress` on the way, and ends with `Finished`. When file
-//!    conflicts refuse the commit, `FileConflicts` names the paths first. The object is then
-//!    removed.
+//!    conflicts refuse the commit, `FileConflicts` names the paths first. When the commit left
+//!    `.pacnew` or `.pacsave` files, `PendingLeft` names them first. When it installed
+//!    a package the running system keeps in memory, `RestartAdvised` names it first. The object
+//!    is then removed.
 //!
 //! A refused plan ends with `Finished` too. When the same request with other options can
 //! succeed, `RetryWith` names those options first: a `Remove` that installed packages refuse
@@ -141,6 +144,19 @@ pub const MAX_PENDING_BYTES: u64 = 8 << 20;
 
 /// The most entries one `FileConflicts` signal lists. Its `total` counts them all.
 pub const MAX_CONFLICTS: usize = 4096;
+
+/// The first word of each command line the service records in the transaction history, as
+/// `piko-daemon remove gedit`.
+///
+/// The service writes the history with the same caller as the `piko` command, so this word is
+/// what tells its transactions from those run in a terminal. [`is_service_command`] reads it.
+pub const HISTORY_COMMAND: &str = "piko-daemon";
+
+/// Whether `command`, a command line of the transaction history, is one the service recorded.
+#[must_use]
+pub fn is_service_command(command: &str) -> bool {
+    command.split(' ').next() == Some(HISTORY_COMMAND)
+}
 
 /// The polkit action IDs, one per kind of change.
 ///
@@ -469,6 +485,10 @@ pub enum Error {
     /// polkit did not authorize the caller for this action, or the caller does not own the
     /// transaction it called. The message names the action.
     NotAuthorized(String),
+    /// The user dismissed the authentication dialog that polkit opened for this action, so
+    /// nothing is authorized. A frontend shows no refusal: the user chose it. The message
+    /// names the action.
+    Dismissed(String),
     /// The arguments are refused before anything else is done. The message says which one.
     InvalidArguments(String),
     /// The method exists, but this version of the service does not carry it out yet.
@@ -554,7 +574,8 @@ pub trait Transaction {
     fn answer(&self, id: u32, choices: &[u32]) -> zbus::Result<()>;
 
     /// Runs the planned transaction, once polkit allows the change. A refusal is
-    /// [`Error::NotAuthorized`], and leaves the plan to commit again or to cancel.
+    /// [`Error::NotAuthorized`], a dismissed authentication dialog [`Error::Dismissed`], and
+    /// both leave the plan to commit again or to cancel.
     fn commit(&self) -> zbus::Result<()>;
 
     /// Stops the transaction, at whatever step it is.
@@ -617,6 +638,22 @@ pub trait Transaction {
     #[zbus(signal)]
     fn file_conflicts(&self, conflicts: Vec<ConflictEntry>, total: u64) -> zbus::Result<()>;
 
+    /// The `.pacnew` and `.pacsave` files a committed transaction left, absolute, as
+    /// `ListPending` names them: the `.pacnew` files first, each in step order. Sent before
+    /// [`finished`], and only when the list is not empty.
+    ///
+    /// [`finished`]: TransactionProxy::receive_finished
+    #[zbus(signal)]
+    fn pending_left(&self, paths: Vec<String>) -> zbus::Result<()>;
+
+    /// The installed packages that call for a restart, in step order: an update of the running
+    /// kernel, CPU microcode, `glibc` or `systemd`. The running system keeps the old version of each until it
+    /// restarts. Sent before [`finished`], and only when the list is not empty.
+    ///
+    /// [`finished`]: TransactionProxy::receive_finished
+    #[zbus(signal)]
+    fn restart_advised(&self, packages: Vec<String>) -> zbus::Result<()>;
+
     /// The options of [`option`] that can make the same request succeed, sent after the notices
     /// of a refused plan and before [`finished`]. Each is a boolean the caller sets to true
     /// when it asks again. A `Remove` that installed packages refuse names
@@ -651,6 +688,16 @@ pub trait Transaction {
 mod tests {
     use super::*;
 
+    /// Only the first word of a command line says that the service recorded it.
+    #[test]
+    fn a_service_command_starts_with_the_history_word() {
+        assert!(is_service_command("piko-daemon remove gedit"));
+        assert!(is_service_command("piko-daemon upgrade"));
+        assert!(!is_service_command("piko remove gedit"));
+        assert!(!is_service_command("pacman -R piko-daemon"));
+        assert!(!is_service_command("piko-daemonx remove gedit"));
+    }
+
     /// Every action ID is under the bus name, so the policy file of one service cannot declare
     /// the action of another.
     #[test]
@@ -668,5 +715,7 @@ mod tests {
             zbus::DBusError::name(&error).as_str(),
             format!("{ERROR_PREFIX}.NotImplemented")
         );
+        let error = Error::Dismissed(action::INSTALL.to_owned());
+        assert_eq!(zbus::DBusError::name(&error).as_str(), format!("{ERROR_PREFIX}.Dismissed"));
     }
 }

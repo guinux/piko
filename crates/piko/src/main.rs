@@ -487,7 +487,6 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 &record,
                 &format!("Running '{}'", record.command.as_deref().unwrap_or("piko")),
             );
-            cmd::txn::note(&record, "synchronizing package lists");
             let (cancel, _mode) = crate::signal::install_cancel_handler();
             cmd::refresh::refresh(
                 parsed,
@@ -500,6 +499,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 },
                 &cancel,
                 zone,
+                &record,
             )
         }
         Command::Report => {
@@ -732,14 +732,14 @@ fn sync(
         cmd::txn::note(&record, "starting full system upgrade");
     }
     let pre_cancel = if args.refresh {
-        cmd::txn::note(&record, "synchronizing package lists");
         let (cancel, mode) = crate::signal::install_cancel_handler();
         let options = cmd::refresh::Options {
             force: args.force,
             files: false,
             freshness: freshness_policy(args.accept_older, args.max_age),
         };
-        let code = cmd::refresh::refresh(parsed, &dbpath, &[], options, &cancel, args.zone);
+        let code =
+            cmd::refresh::refresh(parsed, &dbpath, &[], options, &cancel, args.zone, &record);
         if code != ExitCode::SUCCESS {
             return Ok(code);
         }

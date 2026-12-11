@@ -232,9 +232,11 @@ owns-no-owner = Aucun paquet ne possède { $path }
 
 why-explicit = { $package } a été installé explicitement
 why-orphan = { $package } est installé comme dépendance, et rien d'installé n'en dépend
-why-orphan-note = (orphelin au sens des dépendances strictes{"\u00A0"}; `piko plan -R -s` le supprimerait. Il peut encore être une dépendance optionnelle d'un autre paquet — `pacman -Qdt` les compte comme requises, `pacman -Qdtt` non.)
+why-orphan-note = (orphelin{"\u00A0"}: aucun paquet installé ne le compte non plus parmi ses dépendances optionnelles)
 why-required-by = { $package } est installé comme dépendance, requis par{"\u00A0"}:
 why-group-orphaned = mais aucun paquet installé explicitement n'en dépend, directement ou indirectement — tout ce groupe est orphelin
+why-optional = { $package } est installé comme dépendance, et aucun paquet installé explicitement n'en dépend. Il est optionnel pour{"\u00A0"}:
+why-optional-required-by = Il est aussi requis par{"\u00A0"}:
 why-chain-root = { $package } (installé explicitement)
 why-chain-requires = dépend de { $package }
 
@@ -527,6 +529,7 @@ report-lock-held = Un piko ou un pacman en cours d'exécution le détient aussi{
 
 ## Autres messages d'une transaction.
 
+txn-restart-advised = Redémarrage conseillé{"\u00A0"}: le système utilise l'ancienne version de { $packages } jusqu'au redémarrage.
 txn-siglevel-never-hint = mettez SigLevel = Never dans pacman.conf pour installer sans vérifier les signatures
 txn-questions-withheld =
     { $count ->

@@ -4,12 +4,12 @@
 //! user sees one ordering regardless of which database answered.
 
 use crate::local::package::LocalPackage;
-use crate::search::{MatchKind, Searchable, rank};
+use crate::search::{Relevance, Searchable, rank};
 
 /// One installed package that matched a search query, together with why it matched.
 ///
 /// See [`LocalDatabase::search`](crate::local::LocalDatabase::search).
-pub(crate) type LocalSearchHit<'a> = (&'a LocalPackage, MatchKind);
+pub(crate) type LocalSearchHit<'a> = (&'a LocalPackage, Relevance);
 
 /// Ranks `packages` against `terms`, as [`crate::search::rank`] documents.
 ///
@@ -41,8 +41,7 @@ fn searchable_from(desc: &crate::local::desc::DescView<'_>) -> Searchable {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
-    use super::*;
-    use crate::{fixture::DbFixture, local::database::LocalDatabase};
+    use crate::{fixture::DbFixture, local::database::LocalDatabase, search::MatchKind};
 
     /// A minimal, valid v1 `desc` — every mandatory field — with `name`/`description`
     /// substituted in, and optional `%PROVIDES%`/`%GROUPS%` sections appended.
@@ -101,7 +100,7 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
     }
 
     #[test]
@@ -111,7 +110,7 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["FOO"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
     }
 
     #[test]
@@ -123,7 +122,10 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactProvides));
+        assert_eq!(
+            hits.first().map(|(_, relevance)| relevance.kind),
+            Some(MatchKind::ExactProvides)
+        );
     }
 
     #[test]
@@ -133,7 +135,10 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::NameStartsWith));
+        assert_eq!(
+            hits.first().map(|(_, relevance)| relevance.kind),
+            Some(MatchKind::NameStartsWith)
+        );
     }
 
     #[test]
@@ -143,7 +148,10 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::NameContains));
+        assert_eq!(
+            hits.first().map(|(_, relevance)| relevance.kind),
+            Some(MatchKind::NameContains)
+        );
     }
 
     #[test]
@@ -153,7 +161,10 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::DescriptionContains));
+        assert_eq!(
+            hits.first().map(|(_, relevance)| relevance.kind),
+            Some(MatchKind::DescriptionContains)
+        );
     }
 
     #[test]
@@ -163,7 +174,7 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactGroup));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactGroup));
     }
 
     #[test]
@@ -172,7 +183,10 @@ pgp
         let fixture = open_with_packages(&[("libfoobar", &text)]);
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
-        assert_eq!(db.search(["lib*"]).first().map(|(_, kind)| *kind), Some(MatchKind::Glob));
+        assert_eq!(
+            db.search(["lib*"]).first().map(|(_, relevance)| relevance.kind),
+            Some(MatchKind::Glob)
+        );
         assert!(db.search(["lib*x"]).is_empty(), "a pattern is anchored to the whole name");
     }
 
@@ -196,7 +210,7 @@ pgp
         let hits = db.search(["ba*"]);
         let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
         assert_eq!(names, ["bad"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::Glob));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::Glob));
     }
 
     #[test]
@@ -227,19 +241,20 @@ pgp
     }
 
     #[test]
-    fn search_sorts_most_relevant_first_then_by_name() {
+    fn search_sorts_most_relevant_first_then_shorter_then_by_name() {
         let fixture = open_with_packages(&[
             ("foobar", &desc_text("foobar", "unrelated", "")),
             ("foo", &desc_text("foo", "unrelated", "")),
             ("fooalpha", &desc_text("fooalpha", "unrelated", "")),
+            ("fooabc", &desc_text("fooabc", "unrelated", "")),
         ]);
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
         let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
 
-        assert_eq!(names, ["foo", "fooalpha", "foobar"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(names, ["foo", "fooabc", "foobar", "fooalpha"]);
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
     }
 
     #[test]
@@ -273,7 +288,7 @@ pgp
         let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
 
         assert_eq!(names, ["firefox", "other"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
     }
 
     #[test]
@@ -299,7 +314,7 @@ pgp
         let db = LocalDatabase::open(fixture.path()).unwrap();
 
         let hits = db.search(["foo"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
 
         let foo = db.get_str("foo").unwrap();
         assert!(!foo.is_desc_loaded(), "an exact name match must not force a desc read");
@@ -314,7 +329,7 @@ pgp
 
         let hits = db.search(["foo", "browser"]);
         assert_eq!(
-            hits.first().map(|(_, kind)| *kind),
+            hits.first().map(|(_, relevance)| relevance.kind),
             Some(MatchKind::ExactName),
             "the best tier across terms still wins"
         );
@@ -334,6 +349,6 @@ pgp
         let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
 
         assert_eq!(names, ["bad"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
     }
 }

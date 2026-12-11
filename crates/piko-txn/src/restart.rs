@@ -1,0 +1,130 @@
+//! Which installed packages call for a restart.
+//!
+//! A running system keeps some code in memory until it restarts: the kernel, the CPU
+//! microcode loaded at boot, the C library every process maps, and the init system that is
+//! process 1. A transaction that replaces one of them changes the files, and the system goes on
+//! running the old copy. libalpm and pacman say nothing about this. piko names the packages, so
+//! that each frontend can advise a restart with the same rule.
+
+use std::path::{Component, Path};
+
+use crate::hook::trigger::Added;
+
+/// The packages that call for a restart by their name: the C library and the init system.
+///
+/// These two are known by name because no file of theirs tells them apart from a package that
+/// only adds a library or a unit.
+const BY_NAME: [&str; 2] = ["glibc", "systemd"];
+
+/// The packages of `added` that call for a restart, in step order, each once.
+///
+/// `running` is the release of the running kernel, as `uname -r` gives it, when the transaction
+/// changes the running system. It is `None` for another root: nothing that runs there is
+/// running now, so nothing calls for a restart.
+///
+/// A package calls for a restart only when it replaces an installed version, because the
+/// running system has nothing of a package it did not have. Then it calls for one when it is
+/// `glibc` or `systemd`, when the version it replaces holds the image of the running kernel
+/// (`usr/lib/modules/<running>/vmlinuz`), or when that version holds CPU microcode
+/// (`boot/<vendor>-ucode.img`). A kernel is found by its image, not by its name, because a
+/// distribution can name its kernels freely (`linux-lts`, `linux612`). An update of a kernel
+/// that does not run calls for none.
+pub(crate) fn advised(added: &[Added], running: Option<&str>) -> Vec<String> {
+    let Some(running) = running else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for package in added {
+        if package.replaces_installed
+            && !names.contains(&package.name)
+            && (BY_NAME.contains(&package.name.as_str())
+                || package.old_files.iter().any(|path| in_memory(Path::new(path), running)))
+        {
+            names.push(package.name.clone());
+        }
+    }
+    names
+}
+
+/// The release of the running kernel, when `root` is the running system's root: `/`, by any
+/// spelling. `None` for another root, and for a release that is not UTF-8.
+pub(crate) fn running(root: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(root).ok()?;
+    if canonical != Path::new("/") {
+        return None;
+    }
+    rustix::system::uname().release().to_str().ok().map(str::to_owned)
+}
+
+/// Whether `path`, relative to the root, is a file the running system read when it started: the
+/// image of the `running` kernel, or CPU microcode.
+fn in_memory(path: &Path, running: &str) -> bool {
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    match parts.as_slice() {
+        ["usr", "lib", "modules", release, "vmlinuz"] => *release == running,
+        ["boot", file] => file.ends_with("-ucode.img"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUNNING: &str = "6.12.1-1-MANJARO";
+
+    fn added(name: &str, old_files: &[&str]) -> Added {
+        Added {
+            name: name.to_owned(),
+            old_files: old_files.iter().map(|path| (*path).to_owned()).collect(),
+            replaces_installed: true,
+            ..Added::default()
+        }
+    }
+
+    #[test]
+    fn an_update_of_the_running_kernel_microcode_glibc_and_systemd_advises_a_restart() {
+        let added = [
+            added("nano", &["usr/", "usr/bin/", "usr/bin/nano"]),
+            added("linux612", &["usr/lib/modules/6.12.1-1-MANJARO/vmlinuz"]),
+            added("intel-ucode", &["boot/", "boot/intel-ucode.img"]),
+            added("glibc", &["usr/lib/libc.so.6"]),
+            added("systemd", &["usr/lib/systemd/systemd"]),
+            added("linux612-headers", &["usr/lib/modules/6.12.1-1-MANJARO/build/"]),
+        ];
+
+        assert_eq!(advised(&added, Some(RUNNING)), ["linux612", "intel-ucode", "glibc", "systemd"]);
+    }
+
+    #[test]
+    fn a_fresh_install_and_a_kernel_that_does_not_run_advise_no_restart() {
+        let fresh = Added {
+            name: "linux-lts".to_owned(),
+            files: vec!["usr/lib/modules/6.6.60-1-lts/vmlinuz".to_owned()],
+            ..Added::default()
+        };
+        let other_kernel = added("linux-lts", &["usr/lib/modules/6.6.59-1-lts/vmlinuz"]);
+        let fresh_glibc = Added { name: "glibc".to_owned(), ..Added::default() };
+
+        assert!(advised(&[fresh, other_kernel, fresh_glibc], Some(RUNNING)).is_empty());
+    }
+
+    #[test]
+    fn another_root_advises_no_restart() {
+        assert!(advised(&[added("glibc", &["usr/lib/libc.so.6"])], None).is_empty());
+    }
+
+    #[test]
+    fn only_a_kernel_image_at_its_place_counts() {
+        assert!(in_memory(Path::new("usr/lib/modules/6.12.1-1-MANJARO/vmlinuz"), RUNNING));
+        assert!(!in_memory(Path::new("usr/lib/modules/6.12.1-1-MANJARO/kernel/vmlinuz"), RUNNING));
+        assert!(!in_memory(Path::new("usr/share/doc/vmlinuz"), RUNNING));
+        assert!(!in_memory(Path::new("boot/grub/intel-ucode.img"), RUNNING));
+    }
+}

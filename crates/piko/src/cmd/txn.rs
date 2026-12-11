@@ -1000,8 +1000,23 @@ fn run(
     // this reads only the report.
     if let Some(report) = report.filter(|_| settings.report_pending) {
         crate::cmd::merge::report_pending(root, &report, out);
+        report_restart(&report, out);
     }
     code
+}
+
+/// Advises a restart when the transaction installed a package the running system keeps in
+/// memory, as [`piko_txn::Report::restart_advised`] names them. A report, like the files left to
+/// merge: printed whatever the flags say, and it never changes the exit code.
+fn report_restart(report: &piko_txn::Report, out: &mut impl std::io::Write) {
+    if report.restart_advised.is_empty() {
+        return;
+    }
+    let names: Vec<String> =
+        report.restart_advised.iter().map(|name| piko_db::printable(name)).collect();
+    let line = crate::i18n::tr!("txn-restart-advised", packages = names.join(", "));
+    let _ = writeln!(out, "\n{line}");
+    let _ = out.flush();
 }
 
 /// Renders a running [`piko_txn::session::execute`] on the live step list.

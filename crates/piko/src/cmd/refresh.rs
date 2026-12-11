@@ -52,12 +52,13 @@ pub fn refresh(
     options: Options,
     cancel: &Cancel,
     zone: piko_txn::history::LocalZone,
+    recording: &piko_txn::history::Recording,
 ) -> ExitCode {
     let Options { force, files, freshness } = options;
     // One list holds every repository's row, rather than one list per repository. With
     // several refreshes in flight there is no longer a single row at a time to draw.
     let rows = Rows { steps: crate::progress::StepList::new(), rows: OnceLock::new() };
-    let request = RefreshRequest { only, files, force, freshness };
+    let request = RefreshRequest { only, files, force, freshness, recording: Some(recording) };
     let refreshed = match session::refresh(config, dbpath, request, cancel, &rows) {
         Ok(refreshed) => refreshed,
         Err(RefreshFailure::Targets(piko_net::Error::KeyringUnusable { source })) => {
@@ -79,6 +80,9 @@ pub fn refresh(
             return ExitCode::FAILURE;
         }
     };
+    for problem in &refreshed.problems {
+        crate::output::warn(problem);
+    }
     let steps = &rows.steps;
     let drawn = rows.rows.get().map_or(&[][..], Vec::as_slice);
 

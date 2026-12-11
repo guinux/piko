@@ -1,7 +1,8 @@
 //! `piko search`: installed packages, configured repositories, or both together.
 //!
 //! The three modes ([`installed`], [`repos_only`], [`merged`]) all rank hits identically
-//! ([`piko_db::search::MatchKind`]). What differs is which database or databases are read.
+//! ([`piko_db::search::Relevance`]), and order the hits of several databases in one list with
+//! [`piko_db::search::compare`]. What differs is which database or databases are read.
 //! [`merged`] also drops a repository hit for an already-installed package rather than showing
 //! it twice. See [`piko_db::search::hide_installed`].
 //!
@@ -16,8 +17,9 @@
 
 use std::process::ExitCode;
 
+use piko_db::local::LocalDatabase;
 use piko_db::repo::RepoDatabase;
-use piko_db::{local::LocalDatabase, search::hide_installed};
+use piko_db::search::{Placement, Relevance, compare, hide_installed};
 
 use crate::output::{emit, escaped};
 use crate::style::checkmark;
@@ -35,6 +37,34 @@ struct Row {
     /// `%DESC%`, escaped by [`escaped`]. A mirror or a package chose it.
     description: String,
     installed: bool,
+}
+
+/// A [`Row`] with what orders it among the rows of other databases.
+struct Ranked {
+    /// How well the package matched.
+    relevance: Relevance,
+    /// The position of its repository in `pacman.conf`; 0 for an installed package.
+    repository: usize,
+    /// The line itself.
+    row: Row,
+}
+
+/// `ranked` as rows, in the order [`compare`] gives.
+fn ordered(mut ranked: Vec<Ranked>) -> Vec<Row> {
+    ranked.sort_by(|left, right| compare(&left.placement(), &right.placement()));
+    ranked.into_iter().map(|each| each.row).collect()
+}
+
+impl Ranked {
+    /// What [`compare`] orders this row by.
+    fn placement(&self) -> Placement<'_> {
+        Placement {
+            relevance: self.relevance,
+            installed: self.row.installed,
+            name: &self.row.name,
+            repository: self.repository,
+        }
+    }
 }
 
 /// Whether every term in `terms` is blank, which the search drops.
@@ -118,18 +148,22 @@ fn print_rows(
 ///
 /// `installed` is always `true`, and there is no repository prefix, since being installed has
 /// nothing to do with any one repository.
-fn local_rows(db: &LocalDatabase, terms: &[String]) -> Vec<Row> {
+fn local_rows(db: &LocalDatabase, terms: &[String]) -> Vec<Ranked> {
     db.search(terms.iter().map(String::as_str))
         .into_iter()
-        .map(|(package, _)| Row {
-            prefix: String::new(),
-            name: package.name().to_string(),
-            version: package.version().to_string(),
-            description: package.desc().map_or_else(
-                |_| crate::i18n::tr!("search-desc-unavailable"),
-                |d| escaped(d.description()),
-            ),
-            installed: true,
+        .map(|(package, relevance)| Ranked {
+            relevance,
+            repository: 0,
+            row: Row {
+                prefix: String::new(),
+                name: package.name().to_string(),
+                version: package.version().to_string(),
+                description: package.desc().map_or_else(
+                    |_| crate::i18n::tr!("search-desc-unavailable"),
+                    |d| escaped(d.description()),
+                ),
+                installed: true,
+            },
         })
         .collect()
 }
@@ -153,11 +187,11 @@ fn repo_row(db: &RepoDatabase, package: &piko_db::repo::RepoPackage) -> Row {
     }
 }
 
-/// Every hit `db` produces for `terms`, as [`Row`]s.
-fn repo_rows(db: &RepoDatabase, terms: &[String]) -> Vec<Row> {
+/// Every hit `db`, at position `repository` in `pacman.conf`, produces for `terms`.
+fn repo_rows(db: &RepoDatabase, repository: usize, terms: &[String]) -> Vec<Ranked> {
     db.search(terms.iter().map(String::as_str))
         .into_iter()
-        .map(|(package, _)| repo_row(db, package))
+        .map(|(package, relevance)| Ranked { relevance, repository, row: repo_row(db, package) })
         .collect()
 }
 
@@ -168,13 +202,13 @@ pub fn installed(
     quiet: bool,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    print_rows(&local_rows(db, terms), None, quiet, out)
+    print_rows(&ordered(local_rows(db, terms)), None, quiet, out)
 }
 
-/// `piko search --repos`: repository packages only, across every database in `dbs`, in priority
-/// order.
+/// `piko search --repos`: repository packages only, ranked across every database in `dbs`. One
+/// name that two databases hold follows their priority order.
 ///
-/// Mirrors `pacman -Ss` searching every configured sync database. No installed status is shown:
+/// Searches every configured sync database, as `pacman -Ss` does. No installed status is shown:
 /// this mode never opens the local database at all.
 pub fn repos_only(
     dbs: &[RepoDatabase],
@@ -182,12 +216,13 @@ pub fn repos_only(
     quiet: bool,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    let rows: Vec<Row> = dbs.iter().flat_map(|db| repo_rows(db, terms)).collect();
-    print_rows(&rows, None, quiet, out)
+    let ranked = dbs.iter().enumerate().flat_map(|(index, db)| repo_rows(db, index, terms));
+    print_rows(&ordered(ranked.collect()), None, quiet, out)
 }
 
-/// `piko search` with neither `--installed` nor `--repos`: every matching installed package,
-/// then every matching repository package that is not installed.
+/// `piko search` with neither `--installed` nor `--repos`: every matching installed package and
+/// every matching repository package that is not installed, in one ranked list. At equal
+/// relevance, an installed package comes first.
 pub fn merged(
     local: &LocalDatabase,
     repos: &[RepoDatabase],
@@ -195,13 +230,17 @@ pub fn merged(
     quiet: bool,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    let mut rows = local_rows(local, terms);
-    let installed_count = rows.len();
-    for db in repos {
+    let mut ranked = local_rows(local, terms);
+    let installed_count = ranked.len();
+    for (repository, db) in repos.iter().enumerate() {
         let hits = hide_installed(db.search(terms.iter().map(String::as_str)), local);
-        rows.extend(hits.into_iter().map(|(package, _)| repo_row(db, package)));
+        ranked.extend(hits.into_iter().map(|(package, relevance)| Ranked {
+            relevance,
+            repository,
+            row: repo_row(db, package),
+        }));
     }
-    print_rows(&rows, Some(installed_count), quiet, out)
+    print_rows(&ordered(ranked), Some(installed_count), quiet, out)
 }
 
 #[cfg(test)]

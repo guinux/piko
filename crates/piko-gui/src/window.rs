@@ -2,7 +2,7 @@
 //!
 //! The window reads the system once, on a worker thread, and gives the result to each screen.
 //! Under the page, a bar shows the packages the selection marks, and starts the transaction
-//! that installs or removes them.
+//! that installs or removes them. A transaction shows in a dialog over the window.
 
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use relm4::{
 };
 
 use crate::accessible;
+use crate::background::{self, Unattended};
 use crate::i18n::tr;
 use crate::screen::Screen;
 use crate::screens::groups::{Groups, GroupsInput};
@@ -25,9 +26,9 @@ use crate::screens::updates::{Updates, UpdatesInput};
 use crate::selection::{self, Kind};
 use crate::shortcuts;
 use crate::sidebar::{Sidebar, SidebarInput};
-use crate::system::{Loaded, System};
+use crate::system::{self, Loaded, System};
 use crate::transaction::client::Request;
-use crate::transaction::{self, TransactionInput, TransactionOutput, TransactionScreen};
+use crate::transaction::{self, TransactionDialog, TransactionInput, TransactionOutput};
 
 /// The screen the window opens on.
 const FIRST: Screen = Screen::Updates;
@@ -41,9 +42,13 @@ const COLLAPSE_BELOW: &str = "max-width: 600sp";
 pub(crate) struct Window {
     /// The screen the window shows.
     screen: Screen,
-    /// The screen shown before the transaction screen, which the window shows again when the
-    /// user leaves a transaction.
-    previous: Screen,
+    /// The last read of the system.
+    latest: Option<Loaded>,
+    /// The screens that have not had the last read of the system. Each gets it when it shows.
+    stale: Vec<Screen>,
+    /// Whether a transaction runs to its end with no more answer from the user, which the
+    /// close handler of the window reads.
+    unattended: Unattended,
     /// The components of the window. A component stops when its controller is dropped.
     parts: Parts,
 }
@@ -69,25 +74,37 @@ struct Parts {
     merge: Controller<Merge>,
     /// The keys screen.
     keys: Controller<Keys>,
-    /// The transaction screen.
-    transaction: Controller<TransactionScreen>,
+    /// The transaction dialog.
+    transaction: Controller<TransactionDialog>,
 }
 
 impl Parts {
-    /// Gives `loaded` to each screen that reads the system.
-    fn load(&self, loaded: &Loaded) {
-        self.updates.emit(UpdatesInput::Loaded(loaded.clone()));
-        self.search.emit(SearchInput::Loaded(loaded.clone()));
-        self.installed.emit(InstalledInput::Loaded(loaded.clone()));
-        self.groups.emit(GroupsInput::Loaded(loaded.clone()));
-        self.repositories.emit(RepositoriesInput::Loaded(loaded.clone()));
-        self.history.emit(HistoryInput::Loaded(loaded.clone()));
+    /// Gives `loaded` to `screen`, when it reads the system.
+    fn load(&self, screen: Screen, loaded: &Loaded) {
+        match screen {
+            Screen::Updates => self.updates.emit(UpdatesInput::Loaded(loaded.clone())),
+            Screen::Search => self.search.emit(SearchInput::Loaded(loaded.clone())),
+            Screen::Installed => self.installed.emit(InstalledInput::Loaded(loaded.clone())),
+            Screen::Groups => self.groups.emit(GroupsInput::Loaded(loaded.clone())),
+            Screen::Repositories => {
+                self.repositories.emit(RepositoriesInput::Loaded(loaded.clone()));
+            }
+            Screen::History => self.history.emit(HistoryInput::Loaded(loaded.clone())),
+            // These screens ask the service, when they show.
+            Screen::Keys | Screen::Merge => {}
+        }
+    }
+
+    /// Gives `loaded` to the transaction dialog, and tells the screens that ask the service to
+    /// ask again.
+    fn reload(&self, loaded: &Loaded) {
         self.transaction.emit(TransactionInput::Loaded(loaded.clone()));
         // A transaction can change the keyring: a keyring package runs `pacman-key` in its
         // scriptlet.
         self.keys.emit(KeysInput::Reload);
-        // A transaction can leave a `.pacnew`. The list asks for a password, so it is asked
-        // for again only when the screen is shown.
+        // A transaction can leave a `.pacnew`. The screen counts the files again for the
+        // sidebar, when the service lists them with no password, and asks for the list itself
+        // only when it is shown.
         self.merge.emit(MergeInput::Reload);
     }
 }
@@ -101,7 +118,7 @@ pub(crate) enum WindowInput {
     Select(Screen),
     /// Show the members of the group of this name: a link of the details asks for it.
     ShowGroup(String),
-    /// What the transaction screen reports.
+    /// What the transaction dialog reports.
     Transaction(TransactionOutput),
     /// The selection changed, or refused a mark.
     Selection(selection::Event),
@@ -116,8 +133,6 @@ pub(crate) struct WindowWidgets {
     content: adw::NavigationPage,
     /// The sidebar and the page.
     split: adw::NavigationSplitView,
-    /// The button that refreshes the repositories, in the header bar of the updates screen.
-    refresh: gtk::Button,
     /// The header bar of the page.
     header: adw::HeaderBar,
     /// The search field of the search screen, the title of the header bar on that screen.
@@ -159,6 +174,11 @@ impl Component for Window {
     fn init_root() -> Self::Root {
         // The icon the desktop file names, which `data/icons/` installs.
         gtk::Window::set_default_icon_name(crate::APPLICATION_ID);
+        // The icons the frontend carries (`data/piko-gui.gresource.xml`), which `main`
+        // registers. The icon theme does not read them by itself.
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::IconTheme::for_display(&display).add_resource_path(crate::ICONS);
+        }
         adw::ApplicationWindow::builder()
             .title("piko")
             .default_width(1280)
@@ -177,16 +197,19 @@ impl Component for Window {
             Sidebar::builder().launch(FIRST).forward(sender.input_sender(), WindowInput::Show);
         let stack =
             gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
-        let updates =
-            Updates::builder().launch(()).forward(sidebar.sender(), SidebarInput::Updates);
+        let updates = Updates::builder()
+            .launch(())
+            .forward(sidebar.sender(), |count| SidebarInput::Count(Screen::Updates, count));
         let search = Search::builder().launch(()).detach();
         let installed = Installed::builder().launch(()).detach();
         let groups = Groups::builder().launch(()).detach();
         let repositories = Repositories::builder().launch(()).detach();
         let history = History::builder().launch(()).detach();
-        let merge = Merge::builder().launch(()).detach();
+        let merge = Merge::builder()
+            .launch(())
+            .forward(sidebar.sender(), |count| SidebarInput::Count(Screen::Merge, count));
         let keys = Keys::builder().launch(()).detach();
-        let transaction = TransactionScreen::builder()
+        let transaction = TransactionDialog::builder()
             .launch_with_broker((), &transaction::REQUESTS)
             .forward(sender.input_sender(), WindowInput::Transaction);
         for screen in Screen::ALL {
@@ -197,7 +220,6 @@ impl Component for Window {
                 Screen::Groups => groups.widget().clone().upcast(),
                 Screen::Repositories => repositories.widget().clone().upcast(),
                 Screen::History => history.widget().clone().upcast(),
-                Screen::Transaction => transaction.widget().clone().upcast(),
                 Screen::Keys => keys.widget().clone().upcast(),
                 Screen::Merge => merge.widget().clone().upcast(),
             };
@@ -213,17 +235,10 @@ impl Component for Window {
         sidebar_header.pack_end(&main_menu());
         let sidebar_page =
             adw::NavigationPage::builder().title("piko").child(&sidebar_view).build();
-        let refresh = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .action_name(format!("win.{}", shortcuts::REFRESH))
-            .visible(FIRST == Screen::Updates)
-            .build();
-        accessible::name(&refresh, &tr!("gui-refresh"));
         let (content_view, header) = toolbar(&stack);
         let (bar, selection_bar) = selection_bar();
         content_view.add_bottom_bar(&bar);
         content_view.set_reveal_bottom_bars(false);
-        header.pack_start(&refresh);
         let (search_entry, search_filters) = search.model().header();
         search_filters.set_visible(FIRST == Screen::Search);
         header.pack_start(&search_filters);
@@ -243,6 +258,8 @@ impl Component for Window {
             root.add_breakpoint(breakpoint);
         }
 
+        let unattended = Unattended::default();
+        background::install(&root, &unattended);
         add_actions(&root, &sender);
         shortcuts::install(&relm4::main_application());
         let input = sender.input_sender().clone();
@@ -263,12 +280,11 @@ impl Component for Window {
             transaction,
         };
         ComponentParts {
-            model: Self { screen: FIRST, previous: FIRST, parts },
+            model: Self { screen: FIRST, latest: None, stale: Vec::new(), unattended, parts },
             widgets: WindowWidgets {
                 stack,
                 content,
                 split,
-                refresh,
                 header,
                 search_entry,
                 search_filters,
@@ -288,41 +304,48 @@ impl Component for Window {
         _root: &Self::Root,
     ) {
         match input {
-            WindowInput::Show(screen) => {
-                self.show(widgets, screen);
-                plan_selection(screen);
-            }
-            WindowInput::Select(screen) => {
-                self.select(widgets, screen);
-                plan_selection(screen);
-            }
+            WindowInput::Show(screen) => self.show(widgets, screen),
+            WindowInput::Select(screen) => self.select(widgets, screen),
             WindowInput::ShowGroup(name) => {
                 self.select(widgets, Screen::Groups);
                 self.parts.groups.emit(GroupsInput::Show(name));
             }
             WindowInput::Transaction(TransactionOutput::Started) => {
-                if self.screen != Screen::Transaction {
-                    self.previous = self.screen;
+                let dialog = self.parts.transaction.widget();
+                // A dialog that shows is in the window already.
+                if dialog.parent().is_none() {
+                    dialog.present(Some(&widgets.window));
+                    self.parts.transaction.emit(TransactionInput::Presented);
                 }
-                self.parts.sidebar.emit(SidebarInput::Transaction(true));
-                self.select(widgets, Screen::Transaction);
             }
-            WindowInput::Transaction(TransactionOutput::Ended { changed }) => {
-                self.parts.sidebar.emit(SidebarInput::Transaction(false));
+            WindowInput::Transaction(TransactionOutput::Unattended) => self.unattended.start(),
+            WindowInput::Transaction(TransactionOutput::Away) => {
+                background::confirm(&widgets.window, &self.unattended);
+            }
+            WindowInput::Transaction(TransactionOutput::Hide) => {
+                background::hide(&widgets.window, &self.unattended);
+            }
+            WindowInput::Transaction(TransactionOutput::Ended { changed, ending }) => {
+                background::ended(&widgets.window, &self.unattended, ending.as_ref());
                 // The screens show the system as the transaction left it.
                 if changed {
                     sender.spawn_oneshot_command(|| System::load().map(Arc::new));
                 }
             }
+            // The dialog cannot close on its own: it decided to close.
             WindowInput::Transaction(TransactionOutput::Leave) => {
-                if self.screen == Screen::Transaction {
-                    self.select(widgets, self.previous);
-                }
+                self.parts.transaction.widget().force_close();
             }
             WindowInput::Transaction(TransactionOutput::History) => {
+                self.parts.transaction.widget().force_close();
                 self.select(widgets, Screen::History);
             }
-            WindowInput::Selection(selection::Event::Changed) => self.show_selection(widgets),
+            WindowInput::Transaction(TransactionOutput::ShowPending(path)) => {
+                self.parts.transaction.widget().force_close();
+                self.parts.merge.emit(MergeInput::Reveal(path));
+                self.select(widgets, Screen::Merge);
+            }
+            WindowInput::Selection(selection::Event::Changed) => Self::show_selection(widgets),
             WindowInput::Selection(selection::Event::Refused { names, kind }) => {
                 let title = match kind {
                     Kind::Install => tr!("gui-selection-holds-removals"),
@@ -356,7 +379,24 @@ impl Component for Window {
         if let Ok(system) = &loaded {
             selection::prune(|name| system.local.get_str(name).is_some());
         }
-        self.parts.load(&loaded);
+        self.parts.reload(&loaded);
+        let first = self.latest.is_none();
+        if let Some(Ok(replaced)) = self.latest.replace(loaded) {
+            system::release(replaced);
+        }
+        // The first read fills every screen, while the window opens. A later one follows a
+        // transaction, whose end page shows: only the screen behind it reads the system now,
+        // and each other screen when it shows. Rebuilding every list at once, about 1500
+        // installed packages and the groups of every repository, stops the main loop for
+        // half a second.
+        self.stale = Screen::ALL.to_vec();
+        if first {
+            for screen in Screen::ALL {
+                self.refresh(screen);
+            }
+        } else {
+            self.refresh(self.screen);
+        }
     }
 }
 
@@ -366,17 +406,17 @@ impl Window {
         self.screen = screen;
         widgets.stack.set_visible_child_name(screen.name());
         widgets.content.set_title(&screen.title());
-        widgets.refresh.set_visible(screen == Screen::Updates);
         let searching = screen == Screen::Search;
         widgets.search_filters.set_visible(searching);
         widgets.header.set_title_widget(searching.then_some(&widgets.search_entry));
+        self.refresh(screen);
         // On the search screen, a key typed anywhere in the window goes to the field.
         widgets.search_entry.set_key_capture_widget(searching.then_some(&widgets.window));
         if searching {
             widgets.search_entry.grab_focus();
         }
-        self.reveal_selection(widgets, !selection::current().is_empty());
         match screen {
+            Screen::Updates => self.parts.updates.emit(UpdatesInput::Shown),
             Screen::Keys => self.parts.keys.emit(KeysInput::Shown),
             Screen::Merge => self.parts.merge.emit(MergeInput::Shown),
             _ => {}
@@ -385,20 +425,24 @@ impl Window {
         widgets.split.set_show_content(true);
     }
 
+    /// Gives `screen` the last read of the system, when it has not had it.
+    fn refresh(&mut self, screen: Screen) {
+        if let Some(index) = self.stale.iter().position(|each| *each == screen) {
+            self.stale.swap_remove(index);
+            if let Some(loaded) = &self.latest {
+                self.parts.load(screen, loaded);
+            }
+        }
+    }
+
     /// Shows `screen`, and selects its row in the sidebar.
     fn select(&mut self, widgets: &WindowWidgets, screen: Screen) {
         self.show(widgets, screen);
         self.parts.sidebar.emit(SidebarInput::Select(screen));
     }
 
-    /// Shows the bar of the selection when a package is marked, apart from on the transaction
-    /// screen.
-    fn reveal_selection(&self, widgets: &WindowWidgets, marked: bool) {
-        widgets.content_view.set_reveal_bottom_bars(marked && self.screen != Screen::Transaction);
-    }
-
     /// Sets the bar of the selection from the selection.
-    fn show_selection(&self, widgets: &WindowWidgets) {
+    fn show_selection(widgets: &WindowWidgets) {
         let current = selection::current();
         let bar = &widgets.selection;
         let count = current.len();
@@ -418,21 +462,8 @@ impl Window {
         if bar.popover.is_visible() {
             fill_selection_list(&bar.list);
         }
-        self.reveal_selection(widgets, !current.is_empty());
-    }
-}
-
-/// Asks for the transaction of the selection when the user opens the transaction screen with
-/// packages marked, so the screen shows their plan. The service plans with no password.
-///
-/// Only a navigation of the user calls it: the screen shows itself when a transaction starts,
-/// and a request from there would ask again. A transaction that runs keeps the screen, which
-/// shows it rather than the new request.
-fn plan_selection(screen: Screen) {
-    if screen == Screen::Transaction
-        && let Some(request) = selection::current().request()
-    {
-        transaction::ask(request);
+        // The bar shows while a package is marked.
+        widgets.content_view.set_reveal_bottom_bars(!current.is_empty());
     }
 }
 
@@ -513,8 +544,12 @@ fn add_actions(window: &adw::ApplicationWindow, sender: &ComponentSender<Window>
     window.add_action(&search);
 
     let refresh = gtk::gio::SimpleAction::new(shortcuts::REFRESH, None);
-    refresh.connect_activate(|_, _| transaction::ask(Request::Refresh));
+    refresh.connect_activate(|_, _| transaction::ask(Request::Refresh { force: false }));
     window.add_action(&refresh);
+
+    let force_refresh = gtk::gio::SimpleAction::new(shortcuts::FORCE_REFRESH, None);
+    force_refresh.connect_activate(|_, _| transaction::ask(Request::Refresh { force: true }));
+    window.add_action(&force_refresh);
 
     let apply = gtk::gio::SimpleAction::new(shortcuts::APPLY_SELECTION, None);
     apply.connect_activate(|_, _| {
@@ -549,21 +584,43 @@ fn add_actions(window: &adw::ApplicationWindow, sender: &ComponentSender<Window>
     });
     window.add_action(&group);
 
+    let shortcuts_dialog = gtk::gio::SimpleAction::new(shortcuts::SHORTCUTS, None);
+    let parent = window.clone();
+    shortcuts_dialog.connect_activate(move |_, _| shortcuts::dialog().present(Some(&parent)));
+    window.add_action(&shortcuts_dialog);
+
+    let about = gtk::gio::SimpleAction::new(shortcuts::ABOUT, None);
+    let parent = window.clone();
+    about.connect_activate(move |_, _| about_dialog().present(Some(&parent)));
+    window.add_action(&about);
+
     let application = relm4::main_application();
     let quit = gtk::gio::SimpleAction::new(shortcuts::QUIT, None);
     let app = application.clone();
-    quit.connect_activate(move |_, _| app.quit());
+    // Closing the window stops the application, and asks first while a transaction runs on its
+    // own.
+    quit.connect_activate(move |_, _| match app.active_window() {
+        Some(window) => window.close(),
+        None => app.quit(),
+    });
     application.add_action(&quit);
 }
 
-/// The menu of the sidebar. Each item shows its shortcut.
+/// The menu of the sidebar. Each item shows its shortcut. The actions on the system come
+/// first, then the help, as the GNOME guidelines order a main menu.
 fn main_menu() -> gtk::MenuButton {
-    let menu = gtk::gio::Menu::new();
-    menu.append(
+    let system = gtk::gio::Menu::new();
+    system.append(
         Some(&tr!("gui-menu-install-files")),
         Some(&format!("win.{}", shortcuts::INSTALL_FILES)),
     );
-    menu.append(Some(&tr!("gui-refresh")), Some(&format!("win.{}", shortcuts::REFRESH)));
+    system.append(Some(&tr!("gui-refresh")), Some(&format!("win.{}", shortcuts::FORCE_REFRESH)));
+    let help = gtk::gio::Menu::new();
+    help.append(Some(&tr!("gui-shortcuts")), Some(&format!("win.{}", shortcuts::SHORTCUTS)));
+    help.append(Some(&tr!("gui-menu-about")), Some(&format!("win.{}", shortcuts::ABOUT)));
+    let menu = gtk::gio::Menu::new();
+    menu.append_section(None, &system);
+    menu.append_section(None, &help);
     let button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
@@ -571,6 +628,27 @@ fn main_menu() -> gtk::MenuButton {
         .build();
     accessible::name(&button, &tr!("gui-menu"));
     button
+}
+
+/// The author of piko, whom the about dialog names.
+const AUTHOR: &str = "Guillaume Benoit";
+
+/// The about dialog: the name, the icon and the version of the application, and where its
+/// source and its issues are.
+fn about_dialog() -> adw::AboutDialog {
+    let repository = env!("CARGO_PKG_REPOSITORY");
+    adw::AboutDialog::builder()
+        .application_name("piko")
+        .application_icon(crate::APPLICATION_ID)
+        .version(env!("CARGO_PKG_VERSION"))
+        .developer_name(AUTHOR)
+        .developers([AUTHOR])
+        .copyright(format!("© 2026 {AUTHOR}"))
+        .comments(tr!("gui-about-comments"))
+        .website(repository)
+        .issue_url(format!("{repository}/issues"))
+        .license(tr!("gui-about-license"))
+        .build()
 }
 
 /// Asks the user for package files, and asks the service to install them.

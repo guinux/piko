@@ -384,19 +384,13 @@ impl LocalDatabase {
     ///
     /// A package must match **all** of `terms` (AND, not OR) to be included at all.
     /// Searching `["firefox", "browser"]` only returns packages that independently satisfy
-    /// both. See [`search::MatchKind`](crate::search::MatchKind) for the six ways a single
-    /// term can match. Their ranking runs highest first:
-    ///
-    /// 1. an exact name match,
-    /// 2. an exact match against one of its `%PROVIDES%`,
-    /// 3. a name prefix,
-    /// 4. a name substring,
-    /// 5. a description substring,
-    /// 6. an exact group match.
+    /// both. See [`search::MatchKind`](crate::search::MatchKind) for the ways a single term
+    /// can match, and [`search::Relevance`](crate::search::Relevance) for how two matches of
+    /// one tier compare.
     ///
     /// Comparisons are case-insensitive. Blank terms are dropped. If nothing is left, nothing
     /// matches. Each package appears at most once, scored by the single highest
-    /// [`search::MatchKind`](crate::search::MatchKind) any one of its terms achieved. Results
+    /// [`search::Relevance`](crate::search::Relevance) any one of its terms achieved. Results
     /// are sorted most-relevant-first, then by name to break ties deterministically.
     ///
     /// A package whose `desc` cannot be read is excluded from anything beyond an exact name

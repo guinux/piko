@@ -6,17 +6,21 @@
 //! lock once they are open.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 
-use alpm_types::{Name, PackageRelation, RelationOrSoname};
+use alpm_types::{FullVersion, Name, PackageRelation, RelationOrSoname};
 use piko_db::config::{DbUsage, PacmanConfig};
 use piko_db::local::LocalDatabase;
 use piko_db::printable;
 use piko_db::repo::RepoDatabase;
 use piko_db::resolve::{IgnoreList, IgnoreReason, SyncRepo, SyncRepos};
 use piko_txn::history::LocalZone;
+use piko_txn::history::pacman_log::{self, Line};
+use piko_txn::history::sync::{self, Check};
 
 use crate::i18n::{self, tr};
+use crate::package_list::PackageKey;
 
 /// The configuration file pacman and piko read by default.
 const CONFIG_PATH: &str = "/etc/pacman.conf";
@@ -26,6 +30,47 @@ const LOCAL_DIR: &str = "local";
 
 /// What [`System::load`] gives each screen: the system, or why it could not be read.
 pub(crate) type Loaded = Result<Arc<System>, String>;
+
+/// Drops `system` on a thread of its own, once nothing else holds it.
+///
+/// The screens hold the system the window read last, and each lets it go when it gets the
+/// next one. Whatever holds the last reference drops the databases, with every value they
+/// read since: up to 60 ms for an Arch system once the screens have read it. The window gives
+/// each system it replaces to this function, so that reference is the last, and the drop never
+/// stops the main loop.
+pub(crate) fn release(system: Arc<System>) {
+    static RELEASER: OnceLock<Option<Sender<Arc<System>>>> = OnceLock::new();
+    let sender = RELEASER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("release".to_owned());
+        thread.spawn(move || drop_when_free(&receiver)).ok().map(|_| sender)
+    });
+    // With no thread, the system is dropped here, as it would be with no release at all.
+    if let Some(sender) = sender {
+        let _ = sender.send(system);
+    }
+}
+
+/// Holds each system `receiver` gives, and drops it once nothing else holds it.
+fn drop_when_free(receiver: &Receiver<Arc<System>>) {
+    /// How long a system another holder keeps waits before the next look.
+    const AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
+    let mut held: Vec<Arc<System>> = Vec::new();
+    loop {
+        let next = if held.is_empty() {
+            receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            receiver.recv_timeout(AGAIN)
+        };
+        match next {
+            Ok(system) => held.push(system),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        // A system held here alone has no other holder that could take it again.
+        held.retain(|system| Arc::strong_count(system) > 1);
+    }
+}
 
 /// The system as the window reads it.
 #[derive(Debug)]
@@ -42,6 +87,12 @@ pub(crate) struct System {
     pub(crate) dbpath: PathBuf,
     /// The time zone a timestamp is shown in.
     pub(crate) zone: LocalZone,
+    /// The last line of the `LogFile` that starts a refresh, whichever tool wrote it. `None`
+    /// when the log holds none, or cannot be read.
+    pub(crate) last_refresh: Option<Line>,
+    /// What piko's refreshes found for each database (`<dbpath>/piko-sync`). Empty when piko
+    /// never refreshed, or the record cannot be read.
+    pub(crate) checks: Vec<Check>,
 }
 
 /// A repository `pacman.conf` registers.
@@ -86,6 +137,10 @@ impl System {
             })
             .collect();
         let ignores = IgnoreList::new(&config.options.ignore_pkg, &config.options.ignore_group);
+        // Both only date the last refresh. One that cannot be read leaves the screen to date it
+        // another way, so its error is not shown.
+        let last_refresh = pacman_log::last_refresh(&config.options.log_file).ok().flatten();
+        let checks = sync::read(&dbpath).unwrap_or_default();
         Ok(Self {
             local,
             repositories,
@@ -93,6 +148,8 @@ impl System {
             log_file: config.options.log_file.clone(),
             dbpath,
             zone: LocalZone::capture(),
+            last_refresh,
+            checks,
         })
     }
 
@@ -115,6 +172,15 @@ impl System {
             self.ignores.clone(),
         )
     }
+}
+
+/// Whether an install of an installed package reinstalls it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Reinstall {
+    /// The package an install of its name resolves to has the installed version.
+    Offered,
+    /// `pacman.conf` holds the name back: the rule that holds it.
+    Held(String),
 }
 
 /// Which package names a transaction installs when the user names them.
@@ -169,6 +235,43 @@ impl<'a> Installable<'a> {
             .filter_map(|database| database.get(name))
             .find_map(|package| self.ignores.reason_for(package));
         Some(reason.map_or_else(|| tr!("gui-held-back-usage"), held_back))
+    }
+
+    /// Whether naming the installed package `name`, at `version`, in an install reinstalls it,
+    /// as `pacman -S` does. `None` when no repository whose `Usage` allows an install has that
+    /// version: a newer one is an update, and a foreign package has none.
+    pub(crate) fn reinstall(&self, name: &Name, version: &FullVersion) -> Option<Reinstall> {
+        let relation = PackageRelation::new(name.clone(), None);
+        if let Some(found) = self.repositories.find_literal_satisfier(&relation) {
+            return (found.package().version() == version).then_some(Reinstall::Offered);
+        }
+        let same = self
+            .installing
+            .iter()
+            .filter_map(|database| database.get(name))
+            .any(|package| package.version() == version);
+        if same { self.held(name).map(Reinstall::Held) } else { None }
+    }
+
+    /// The repository package that satisfies `dependency` in `system`, for the details to show
+    /// it: the one a transaction installs for it (`SyncRepos::find_satisfiers`), or else the
+    /// first package of that name, which `pacman.conf` holds back.
+    pub(crate) fn satisfier(
+        &self,
+        system: &System,
+        dependency: &RelationOrSoname,
+    ) -> Option<PackageKey> {
+        if let Some(found) = self.repositories.find_satisfiers(dependency).into_iter().next() {
+            let repository = found.repo().to_string();
+            let index = system.repositories.iter().position(|each| each.name == repository)?;
+            return Some(PackageKey::Repository(index, found.package().name().to_string()));
+        }
+        let RelationOrSoname::Relation(relation) = dependency else { return None };
+        let name = relation.name.to_string();
+        let index = (0..system.repositories.len()).find(|index| {
+            system.database(*index).is_some_and(|database| database.get_str(&name).is_some())
+        })?;
+        Some(PackageKey::Repository(index, name))
     }
 
     /// Why an install that names `target`, an optional dependency, would install nothing, or
@@ -289,6 +392,34 @@ mod tests {
         assert_eq!(installable.held_target("gimp-extras"), None);
         assert!(installable.held_target("gs-runtime").unwrap().contains("ghostscript"));
         assert!(installable.held_target("absent").is_some());
+    }
+
+    /// An installed package is offered a reinstall only at the version a repository has, and a
+    /// held one says which rule holds it.
+    #[test]
+    fn a_reinstall_needs_the_installed_version_in_a_repository() {
+        let scenario = Scenario::new()
+            .repo(
+                "extra",
+                [
+                    PackageSpec::new("vim", "1.0.0-1"),
+                    PackageSpec::new("nano", "2.0.0-1"),
+                    PackageSpec::new("emacs", "1.0.0-1"),
+                ],
+            )
+            .build();
+        let repositories = scenario.repos().iter().map(|db| (DbUsage::ALL, db));
+        let installable = Installable::new(repositories, ignores(&["emacs"], &[]));
+        let version = |text: &str| text.parse::<FullVersion>().unwrap();
+
+        assert_eq!(
+            installable.reinstall(&name("vim"), &version("1.0.0-1")),
+            Some(Reinstall::Offered)
+        );
+        assert_eq!(installable.reinstall(&name("nano"), &version("1.0.0-1")), None);
+        assert_eq!(installable.reinstall(&name("absent"), &version("1.0.0-1")), None);
+        let held = installable.reinstall(&name("emacs"), &version("1.0.0-1"));
+        assert!(matches!(held, Some(Reinstall::Held(rule)) if rule.contains("emacs")));
     }
 
     #[test]

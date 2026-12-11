@@ -7,17 +7,20 @@
 //! reverse-dependency graph breadth-first from the target, so the chain it returns is the
 //! shortest explanation there is.
 //!
-//! Only `%DEPENDS%` is followed, never `%OPTDEPENDS%`. That matches how the rest of the
+//! A chain follows `%DEPENDS%` only, never `%OPTDEPENDS%`. That matches how the rest of the
 //! planner treats them, since libalpm reports optional dependencies and never resolves them.
-//! The verdict therefore agrees with `pacman -Qdtt` rather than `pacman -Qdt`, which counts an
-//! optional dependency as requiring. This measures identical to `-Qdttq` across a real system's
-//! such packages. `piko plan -R -s` sweeps by the same rule (`crate::solve::recurse_unneeded`),
-//! so the two agree with each other. That matters more than agreeing with whichever `-Qdt`
-//! spelling a user reaches for.
+//!
+//! `%OPTDEPENDS%` still keeps a package off the orphan list. An installed package that names it
+//! optionally gets a feature from it, so calling it an orphan invites a removal that takes the
+//! feature away. The orphans therefore agree with `pacman -Qdtq`, not with `pacman -Qdttq`, and
+//! [`explain_why_installed`] answers [`WhyResult::Optional`] for such a package. The sweep of
+//! `piko plan -R -s` (`crate::solve::recurse_unneeded`) follows `%DEPENDS%` only, as
+//! `pacman -Rs` does: it removes what the removed packages needed, and an optional dependency
+//! was never needed.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use alpm_types::{Name, RelationOrSoname};
+use alpm_types::{Name, OptionalDependency, RelationOrSoname};
 
 use crate::local::LocalDatabase;
 use crate::solve::{Solvable, SolvableId, Universe, UniverseOptions};
@@ -30,15 +33,27 @@ pub enum WhyResult {
     /// The shortest chain from an explicitly-installed package down to the target, root first,
     /// target last.
     Chain(Vec<SolvableId>),
-    /// No explicitly-installed package requires the target, directly or indirectly. Carries
-    /// whatever installed packages directly depend on it, empty for a leaf with no dependents
-    /// at all. The two are different situations. `arrow` required only by `python-pyarrow`,
-    /// itself required by nothing, is not the same claim as "nothing requires `arrow`".
+    /// No explicitly-installed package requires the target, directly or indirectly, and no
+    /// installed package names it in `%OPTDEPENDS%`. Carries whatever installed packages
+    /// directly depend on it, empty for a leaf with no dependents at all. The two are different
+    /// situations. `arrow` required only by `python-pyarrow`, itself required by nothing, is not
+    /// the same claim as "nothing requires `arrow`".
     Orphan {
         /// The target itself.
         target: SolvableId,
         /// Installed packages that directly require the target.
         direct: Vec<SolvableId>,
+    },
+    /// No explicitly-installed package requires the target, directly or indirectly, but
+    /// installed packages name it in `%OPTDEPENDS%`. It is not an orphan: each of them gets a
+    /// feature from it.
+    Optional {
+        /// The target itself.
+        target: SolvableId,
+        /// Installed packages that directly require the target, as for [`Self::Orphan`].
+        direct: Vec<SolvableId>,
+        /// Installed packages that name the target in `%OPTDEPENDS%`.
+        optional_for: Vec<SolvableId>,
     },
 }
 
@@ -68,6 +83,46 @@ fn required_by_index(universe: &Universe<'_>) -> HashMap<SolvableId, Vec<Solvabl
         }
     }
     required_by
+}
+
+/// The optional-dependent index. For each installed package, it holds every other installed
+/// package that names it in `%OPTDEPENDS%`. A line that does not parse names nothing here:
+/// [`DependentsIndex`] reports it.
+fn optional_for_index(universe: &Universe<'_>) -> HashMap<SolvableId, Vec<SolvableId>> {
+    let mut optional_for: HashMap<SolvableId, Vec<SolvableId>> = HashMap::new();
+    for solvable in universe.iter().filter(Solvable::is_installed) {
+        let Some(eager) = solvable.installed_eager() else { continue };
+        let optdeps = eager.optional_depends_each().filter_map(Result::ok);
+        for target in optional_targets(universe, optdeps) {
+            if target != solvable.id() {
+                optional_for.entry(target).or_default().push(solvable.id());
+            }
+        }
+    }
+    optional_for
+}
+
+/// The packages of `universe` that `optdeps` name, each once, however many entries it satisfies.
+///
+/// It goes through [`Universe::satisfiers`], the same depcmp machinery `%DEPENDS%` matches
+/// through, rather than a literal name comparison. An `%OPTDEPENDS%` entry carries a full
+/// [`alpm_types::PackageRelation`] just like `%DEPENDS%` does, with a description suffix
+/// stripped by the parser. libalpm's own `find_requiredby` (`package.c`) matches both lists
+/// identically.
+fn optional_targets(
+    universe: &Universe<'_>,
+    optdeps: impl Iterator<Item = OptionalDependency>,
+) -> Vec<SolvableId> {
+    let mut targets: Vec<SolvableId> = Vec::new();
+    for optdep in optdeps {
+        let relation = RelationOrSoname::Relation(optdep.package_relation().clone());
+        for satisfier in universe.satisfiers(&relation) {
+            if !targets.contains(&satisfier) {
+                targets.push(satisfier);
+            }
+        }
+    }
+    targets
 }
 
 /// Explains why `target` is installed, or `None` if it isn't.
@@ -106,7 +161,11 @@ pub fn explain_why_installed(universe: &Universe<'_>, target: &str) -> Option<Wh
 
     let Some(root) = root else {
         let direct = required_by.get(&wanted.id()).cloned().unwrap_or_default();
-        return Some(WhyResult::Orphan { target: wanted.id(), direct });
+        let optional_for = optional_for_index(universe).remove(&wanted.id()).unwrap_or_default();
+        if optional_for.is_empty() {
+            return Some(WhyResult::Orphan { target: wanted.id(), direct });
+        }
+        return Some(WhyResult::Optional { target: wanted.id(), direct, optional_for });
     };
 
     // Walk back down the parent links to get root -> ... -> target.
@@ -121,17 +180,16 @@ pub fn explain_why_installed(universe: &Universe<'_>, target: &str) -> Option<Wh
 }
 
 /// Every installed package with `PackageInstallReason::Depend` that no installed package
-/// requires via `%DEPENDS%`. This is the batch form of [`WhyResult::Orphan`] with an empty
-/// `direct`, matching `pacman -Qdttq`.
+/// requires via `%DEPENDS%` or names in `%OPTDEPENDS%`. This is the batch form of
+/// [`WhyResult::Orphan`] with an empty `direct`, matching `pacman -Qdtq`.
 ///
-/// See the module docs for why only hard dependencies count. A package that is only ever
-/// someone's `%OPTDEPENDS%` still counts as an orphan here, the same as
-/// [`explain_why_installed`] would report.
+/// See the module docs for why an optional dependency keeps a package off this list.
 ///
 /// Sorted by name, the same order [`crate::local::LocalDatabase`] iterates in.
 #[must_use]
 pub fn orphans(universe: &Universe<'_>) -> Vec<SolvableId> {
     let required_by = required_by_index(universe);
+    let optional_for = optional_for_index(universe);
 
     let mut found: Vec<Solvable<'_>> = universe
         .iter()
@@ -140,6 +198,7 @@ pub fn orphans(universe: &Universe<'_>) -> Vec<SolvableId> {
             solvable.install_reason() == Some(alpm_types::PackageInstallReason::Depend)
         })
         .filter(|solvable| required_by.get(&solvable.id()).is_none_or(Vec::is_empty))
+        .filter(|solvable| optional_for.get(&solvable.id()).is_none_or(Vec::is_empty))
         .collect();
 
     found.sort_by_key(Solvable::name);
@@ -196,13 +255,9 @@ pub fn dependents(local: &LocalDatabase, target: &str) -> crate::Result<Dependen
 /// [`orphans`] use. So the caller needs nothing but the local database, never
 /// `Universe`/`UniverseOptions` directly.
 ///
-/// `optional_for` reuses [`Universe::satisfiers`], the same depcmp machinery `required_by`
-/// matches through, rather than a literal name comparison. An `%OPTDEPENDS%` entry carries a
-/// full [`alpm_types::PackageRelation`] just like `%DEPENDS%` does, with a description suffix
-/// stripped by the parser. libalpm's own `find_requiredby` (`package.c`) matches both lists
-/// identically. `Universe` never resolves `%OPTDEPENDS%` on its own, because the planner has no
-/// use for it. So this walks [`LocalDatabase::iter`] directly instead of going through a
-/// `Solvable` accessor.
+/// `optional_for` matches through [`Universe::satisfiers`], as `required_by` does. It walks
+/// [`LocalDatabase::iter`] rather than the universe, so a package whose `desc` cannot be read
+/// is reported in `unread` rather than skipped.
 #[derive(Clone, Debug, Default)]
 pub struct DependentsIndex {
     /// Every installed package, by name, with what requires it and what names it optionally.
@@ -253,20 +308,10 @@ impl DependentsIndex {
                     continue;
                 }
             };
-            // A package is listed once for a target, however many of its `%OPTDEPENDS%`
-            // entries that target satisfies.
-            let mut targets: Vec<SolvableId> = Vec::new();
+            let mut optdeps = Vec::new();
             for optdep in desc.optional_depends_each() {
                 match optdep {
-                    Ok(optdep) => {
-                        let relation =
-                            RelationOrSoname::Relation(optdep.package_relation().clone());
-                        for satisfier in universe.satisfiers(&relation) {
-                            if !targets.contains(&satisfier) {
-                                targets.push(satisfier);
-                            }
-                        }
-                    }
+                    Ok(optdep) => optdeps.push(optdep),
                     Err(error) => {
                         unread.push(Unread {
                             package: package.name().clone(),
@@ -275,6 +320,7 @@ impl DependentsIndex {
                     }
                 }
             }
+            let targets = optional_targets(&universe, optdeps.into_iter());
             for target in targets.iter().filter_map(name_of) {
                 if let Some((_, optional_for)) = by_target.get_mut(target.as_ref()) {
                     optional_for.push(package.name().clone());
@@ -301,7 +347,11 @@ impl DependentsIndex {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+#[expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a failing assertion in a test should abort it loudly"
+)]
 mod tests {
     use alpm_types::PackageInstallReason;
 
@@ -348,18 +398,60 @@ mod tests {
         assert!(orphans(&universe).is_empty());
     }
 
-    /// %OPTDEPENDS%` never counts as "required".
-    /// A dependency-reason package that is only ever someone's optional
-    /// dependency is still reported as an orphan, matching `pacman -Qdtt`, not `-Qdt`.
+    /// A dependency-reason package that is only ever someone's optional dependency is not an
+    /// orphan, matching `pacman -Qdt`, not `-Qdtt`.
     #[test]
-    fn an_optional_dependency_does_not_save_a_package_from_being_an_orphan() {
+    fn an_optional_dependency_is_not_an_orphan() {
         let scenario = Scenario::new()
             .installed(PackageSpec::new("foo", "1.0.0-1").reason(PackageInstallReason::Depend))
             .installed(PackageSpec::new("bar", "1.0.0-1").optdepends(["foo: some reason"]))
             .build();
         let universe = universe(&scenario);
 
+        assert!(orphans(&universe).is_empty());
+        let Some(WhyResult::Optional { target, direct, optional_for }) =
+            explain_why_installed(&universe, "foo")
+        else {
+            panic!("foo is optional for bar");
+        };
+        assert_eq!(names(&universe, &[target]), ["foo"]);
+        assert!(direct.is_empty());
+        assert_eq!(names(&universe, &optional_for), ["bar"]);
+    }
+
+    /// A package that names itself optionally is still an orphan.
+    #[test]
+    fn a_package_optional_for_itself_is_an_orphan() {
+        let scenario = Scenario::new()
+            .installed(
+                PackageSpec::new("foo", "1.0.0-1")
+                    .reason(PackageInstallReason::Depend)
+                    .optdepends(["foo: itself"]),
+            )
+            .build();
+        let universe = universe(&scenario);
+
         assert_eq!(names(&universe, &orphans(&universe)), ["foo"]);
+        assert!(matches!(
+            explain_why_installed(&universe, "foo"),
+            Some(WhyResult::Orphan { direct, .. }) if direct.is_empty()
+        ));
+    }
+
+    /// A chain through `%DEPENDS%` wins over an optional dependent.
+    #[test]
+    fn a_chain_wins_over_an_optional_dependent() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("foo", "1.0.0-1").reason(PackageInstallReason::Depend))
+            .installed(PackageSpec::new("bar", "1.0.0-1").depends(["foo"]))
+            .installed(PackageSpec::new("baz", "1.0.0-1").optdepends(["foo"]))
+            .build();
+        let universe = universe(&scenario);
+
+        let Some(WhyResult::Chain(chain)) = explain_why_installed(&universe, "foo") else {
+            panic!("bar requires foo");
+        };
+        assert_eq!(names(&universe, &chain), ["bar", "foo"]);
     }
 
     #[test]

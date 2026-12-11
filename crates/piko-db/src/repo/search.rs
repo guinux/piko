@@ -4,12 +4,12 @@
 //! implementation this mirrors.
 
 use super::package::RepoPackage;
-use crate::search::{MatchKind, Searchable, rank};
+use crate::search::{Relevance, Searchable, rank};
 
 /// One package that matched a search query, together with why it matched.
 ///
 /// See [`super::RepoDatabase::search`].
-pub(crate) type SearchHit<'a> = (&'a RepoPackage, MatchKind);
+pub(crate) type SearchHit<'a> = (&'a RepoPackage, Relevance);
 
 /// Ranks `packages` against `terms`, as [`crate::search::rank`] documents.
 pub(crate) fn search<'a, 'q>(
@@ -54,7 +54,7 @@ mod tests {
         eager::RelationBudget,
         entry_name::EntryName,
         limits::Limits,
-        search::{best_match, prepare},
+        search::{MatchKind, best_match, prepare},
     };
 
     /// Builds a package the way [`super::super::database`] does: eager fields parsed now, and
@@ -136,7 +136,7 @@ Foobar McFooface <foobar@mcfooface.org>
         let packages = [package("foo", &text)];
 
         let hits = search(&packages, ["FOO"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
     }
 
     #[test]
@@ -226,7 +226,7 @@ Foobar McFooface <foobar@mcfooface.org>
         let packages = [package("python-foo", &text)];
 
         let hits = search(&packages, ["PYTHON-*"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::Glob));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::Glob));
     }
 
     /// The tier sits below the two exact ones and above the two unanchored name ones. That is
@@ -242,7 +242,7 @@ Foobar McFooface <foobar@mcfooface.org>
 
         let hits = search(&packages, ["foo", "fo*"]);
         let scored: Vec<(&str, MatchKind)> =
-            hits.iter().map(|(pkg, kind)| (pkg.name().as_ref(), *kind)).collect();
+            hits.iter().map(|(pkg, kind)| (pkg.name().as_ref(), kind.kind)).collect();
 
         assert_eq!(scored, [("foo", MatchKind::ExactName), ("foobar", MatchKind::Glob)]);
     }
@@ -254,7 +254,7 @@ Foobar McFooface <foobar@mcfooface.org>
         let packages = [package("foo", &desc_text("foo", "unrelated", ""))];
 
         let hits = search(&packages, ["fo*"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::Glob));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::Glob));
     }
 
     #[test]
@@ -299,17 +299,60 @@ Foobar McFooface <foobar@mcfooface.org>
     }
 
     #[test]
-    fn search_sorts_most_relevant_first_then_by_name() {
+    fn search_sorts_most_relevant_first_then_shorter_then_by_name() {
         let exact = package("foo", &desc_text("foo", "unrelated", ""));
         let prefix_b = package("foobar", &desc_text("foobar", "unrelated", ""));
         let prefix_a = package("fooalpha", &desc_text("fooalpha", "unrelated", ""));
-        let packages = [prefix_b, exact, prefix_a];
+        let prefix_c = package("fooabc", &desc_text("fooabc", "unrelated", ""));
+        let packages = [prefix_b, exact, prefix_a, prefix_c];
 
         let hits = search(&packages, ["foo"]);
         let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
 
-        assert_eq!(names, ["foo", "fooalpha", "foobar"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(names, ["foo", "fooabc", "foobar", "fooalpha"]);
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
+    }
+
+    /// A term that starts a segment of the name ranks before one inside a word, whatever the
+    /// lengths.
+    #[test]
+    fn a_term_that_starts_a_segment_ranks_before_one_inside_a_word() {
+        let inside = package("neovim", &desc_text("neovim", "unrelated", ""));
+        let segment = package("python-vim", &desc_text("python-vim", "unrelated", ""));
+        let packages = [inside, segment];
+
+        let hits = search(&packages, ["vim"]);
+        let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
+
+        assert_eq!(names, ["python-vim", "neovim"]);
+        assert!(hits.iter().all(|(_, relevance)| relevance.kind == MatchKind::NameContains));
+    }
+
+    /// A description that holds the term as a whole word ranks before one that holds it inside
+    /// a word.
+    #[test]
+    fn a_whole_word_of_the_description_ranks_before_a_part_of_a_word() {
+        let part = package("aaa", &desc_text("aaa", "an editorial tool", ""));
+        let word = package("zzz", &desc_text("zzz", "a text editor", ""));
+        let packages = [part, word];
+
+        let hits = search(&packages, ["editor"]);
+        let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
+
+        assert_eq!(names, ["zzz", "aaa"]);
+    }
+
+    /// An exact group ranks above a description that names the group.
+    #[test]
+    fn an_exact_group_ranks_above_a_description() {
+        let described = package("aaa", &desc_text("aaa", "a tool for xorg", ""));
+        let member = package("zzz", &desc_text("zzz", "unrelated", "%GROUPS%\nxorg\n\n"));
+        let packages = [described, member];
+
+        let hits = search(&packages, ["xorg"]);
+        let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
+
+        assert_eq!(names, ["zzz", "aaa"]);
     }
 
     #[test]
@@ -353,6 +396,6 @@ Foobar McFooface <foobar@mcfooface.org>
         let names: Vec<&str> = hits.iter().map(|(pkg, _)| pkg.name().as_ref()).collect();
 
         assert_eq!(names, ["firefox", "other"]);
-        assert_eq!(hits.first().map(|(_, kind)| *kind), Some(MatchKind::ExactName));
+        assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
     }
 }

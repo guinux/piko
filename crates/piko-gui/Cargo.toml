@@ -27,6 +27,8 @@ piko-txn.workspace = true
 relm4.workspace = true
 # The connection to the system bus, and the signals of a transaction.
 zbus.workspace = true
+# polkit's authority, asked whether a listing would need a password before it is asked for.
+zbus_polkit.workspace = true
 
 [dev-dependencies]
 # `fixture`: the tests build throwaway databases in a temporary directory, never read the system.

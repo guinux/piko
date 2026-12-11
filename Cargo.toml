@@ -80,7 +80,7 @@ lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "x
 # `openat`-based path resolution for extraction, and the open flags (`O_NOFOLLOW`, `O_NONBLOCK`)
 # every audited open passes. `unsafe_code = "forbid"` rules out calling `libc::openat` directly.
 # `process` is for `chroot` and `umask`. See `piko_txn::exec`.
-rustix = { version = "1.1", default-features = false, features = ["fs", "process"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "process", "system"] }
 # The download sandbox's two kernel restrictions. See `piko_net::sandbox`.
 landlock = "0.4"
 # The same C library libalpm filters system calls with, so a name resolves to the same number on
@@ -123,13 +123,13 @@ zbus = { version = "6.5", default-features = false, features = ["default-rt"] }
 zbus_polkit = "7.1"
 # The graphical frontend: Relm4 over GTK 4 and libadwaita, both linked from the system.
 # 0.11 asks for Rust 1.93, so `piko-gui` alone has that `rust-version`; the libraries keep theirs.
-# `gnome_48` asks the system for GTK 4.18 and libadwaita 1.7 (`AdwToggleGroup`,
-# `AdwInlineViewSwitcher`), and no newer: a newer feature raises what a distribution must ship.
+# `gnome_49` asks the system for GTK 4.20 and libadwaita 1.8 (`AdwShortcutsDialog`), and no
+# newer: a newer feature raises what a distribution must ship.
 # The default `css` feature is left out: the frontend uses libadwaita's own style classes.
+relm4 = { version = "0.11", default-features = false, features = ["macros", "libadwaita", "gnome_49"] }
 # The line comparison of a `.pacnew` pair, which `piko_txn::merge::merge_lines` merges like
 # `diff3`. Without the default `text` feature: piko compares its own line slices.
 similar = { version = "3.2", default-features = false, features = ["std"] }
-relm4 = { version = "0.11", default-features = false, features = ["macros", "libadwaita", "gnome_48"] }
 
 piko-db = { path = "crates/piko-db", version = "1.0.0" }
 piko-db-write = { path = "crates/piko-db-write", version = "1.0.0" }

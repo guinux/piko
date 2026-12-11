@@ -152,7 +152,8 @@ pub fn explicit(db: &LocalDatabase, quiet: bool, out: &mut impl std::io::Write) 
 /// `piko list -o`/`--orphans`: every installed package pulled in only as a dependency that nothing
 /// installed still requires via `%DEPENDS%`.
 ///
-/// Matches `pacman -Qdttq`. `%OPTDEPENDS%` never counts; see [`piko_db::solve::orphans`].
+/// Matches `pacman -Qdtq`: an optional dependency counts as required. See
+/// [`piko_db::solve::orphans`].
 ///
 /// Builds a [`Universe`] over the installed set alone, the same as `piko why`. No repository
 /// is opened, since the question is only about what is already installed.

@@ -3,7 +3,10 @@
 //! Each call opens its own connection to the system bus. The service answers with the values it
 //! decided; this module only carries them, and turns a bus error into a [`Failure`].
 
-use piko_dbus::{KeyList, ManagerProxy, PendingContents, PendingEntry, WireMessage};
+use std::collections::HashMap;
+
+use piko_dbus::{KeyList, ManagerProxy, PendingContents, PendingEntry, WireMessage, action};
+use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 
 use crate::transaction::client::{Failure, failure};
 
@@ -26,6 +29,35 @@ pub(crate) async fn list_keys() -> Result<KeyList, Failure> {
 /// The pending files, and the problems met while looking for them.
 pub(crate) async fn list_pending() -> Result<(Vec<PendingEntry>, Vec<WireMessage>), Failure> {
     manager().await?.list_pending().await.map_err(failure)
+}
+
+/// How many pending files the service lists, when it lists them with no password.
+///
+/// polkit is asked first, with no interaction, whether this process may list them. A user
+/// outside an active session would otherwise see a password dialog that nothing asked for.
+/// `None` when the listing would need a password, or fails.
+pub(crate) async fn count_pending() -> Option<usize> {
+    if !allowed_quietly(action::LIST_PENDING).await {
+        return None;
+    }
+    list_pending().await.ok().map(|(entries, _)| entries.len())
+}
+
+/// Whether polkit grants `action` to this process with no authentication.
+async fn allowed_quietly(action: &str) -> bool {
+    let Ok(connection) = zbus::Connection::system().await else { return false };
+    let Ok(authority) = AuthorityProxy::new(&connection).await else { return false };
+    let Ok(subject) = Subject::new_for_pid(std::process::id(), None, None) else { return false };
+    authority
+        .check_authorization(
+            &subject,
+            action,
+            &HashMap::new(),
+            CheckAuthorizationFlags::empty(),
+            "",
+        )
+        .await
+        .is_ok_and(|answer| answer.is_authorized)
 }
 
 /// The two files of `pacfile`, and the base of a three-way merge.

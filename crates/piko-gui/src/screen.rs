@@ -13,8 +13,6 @@ pub(crate) enum Screen {
     Installed,
     /// The package groups of the repositories, and the members of each.
     Groups,
-    /// The transaction that runs, or the last one.
-    Transaction,
     /// The configured repositories, and the packages of each one.
     Repositories,
     /// The transaction history.
@@ -36,12 +34,11 @@ pub(crate) enum Section {
 
 impl Screen {
     /// Every screen, in the order of the sidebar.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Updates,
         Self::Search,
         Self::Installed,
         Self::Groups,
-        Self::Transaction,
         Self::Repositories,
         Self::History,
         Self::Merge,
@@ -60,7 +57,6 @@ impl Screen {
             Self::Search => "search",
             Self::Installed => "installed",
             Self::Groups => "groups",
-            Self::Transaction => "transaction",
             Self::Repositories => "repositories",
             Self::History => "history",
             Self::Merge => "merge",
@@ -80,7 +76,6 @@ impl Screen {
             Self::Search => tr!("gui-screen-search"),
             Self::Installed => tr!("gui-screen-installed"),
             Self::Groups => tr!("gui-screen-groups"),
-            Self::Transaction => tr!("gui-screen-transaction"),
             Self::Repositories => tr!("gui-screen-repositories"),
             Self::History => tr!("gui-screen-history"),
             Self::Merge => tr!("gui-screen-merge"),
@@ -95,7 +90,6 @@ impl Screen {
             Self::Search => "system-search-symbolic",
             Self::Installed => "package-x-generic-symbolic",
             Self::Groups => "view-grid-symbolic",
-            Self::Transaction => "system-run-symbolic",
             Self::Repositories => "network-server-symbolic",
             Self::History => "document-open-recent-symbolic",
             Self::Merge => "document-edit-symbolic",
@@ -106,9 +100,7 @@ impl Screen {
     /// The section of the sidebar that holds the screen.
     pub(crate) const fn section(self) -> Section {
         match self {
-            Self::Updates | Self::Search | Self::Installed | Self::Groups | Self::Transaction => {
-                Section::Packages
-            }
+            Self::Updates | Self::Search | Self::Installed | Self::Groups => Section::Packages,
             Self::Repositories | Self::History | Self::Merge | Self::Keys => Section::System,
         }
     }
@@ -122,8 +114,8 @@ mod tests {
     fn a_row_index_names_the_screen_at_that_position() {
         assert_eq!(Screen::at(0), Some(Screen::Updates));
         assert_eq!(Screen::at(3), Some(Screen::Groups));
-        assert_eq!(Screen::at(8), Some(Screen::Keys));
-        assert_eq!(Screen::at(9), None);
+        assert_eq!(Screen::at(7), Some(Screen::Keys));
+        assert_eq!(Screen::at(8), None);
         assert_eq!(Screen::at(-1), None);
     }
 

@@ -23,7 +23,7 @@ use piko_db::solve::{
     Ambiguity, GroupChoice, GroupTarget, InstallQuestions, NoCache, SolvableId, StepDetail,
     Universe, describe_steps,
 };
-use piko_dbus::{level, outcome, phase, question, refreshed, step};
+use piko_dbus::{HISTORY_COMMAND, level, outcome, phase, question, refreshed, step};
 use piko_i18n::{Localize, Message};
 use piko_net::{Cancel, FreshnessPolicy, Outcome};
 use piko_txn::conflict::Overwrite;
@@ -101,14 +101,16 @@ impl Request {
     fn command(&self) -> String {
         match self {
             Self::Install { targets, files, .. } if files.is_empty() => {
-                format!("piko-daemon install {}", targets.join(" "))
+                format!("{HISTORY_COMMAND} install {}", targets.join(" "))
             }
             Self::Install { files, .. } => {
-                format!("piko-daemon install {} package files", files.len())
+                format!("{HISTORY_COMMAND} install {} package files", files.len())
             }
-            Self::Remove { targets, .. } => format!("piko-daemon remove {}", targets.join(" ")),
-            Self::Upgrade { .. } => "piko-daemon upgrade".to_owned(),
-            Self::Refresh { .. } => "piko-daemon refresh".to_owned(),
+            Self::Remove { targets, .. } => {
+                format!("{HISTORY_COMMAND} remove {}", targets.join(" "))
+            }
+            Self::Upgrade { .. } => format!("{HISTORY_COMMAND} upgrade"),
+            Self::Refresh { .. } => format!("{HISTORY_COMMAND} refresh"),
         }
     }
 
@@ -305,11 +307,19 @@ impl Worker {
     ///
     /// `COMMITTED` when every database was refreshed, `INCOMPLETE` when one was not.
     fn refresh(&self, system: &System, force: bool, files: bool) -> &'static str {
+        // The refresh writes its line to the `LogFile`, as `piko refresh` and pacman do, and
+        // records the databases it checked.
+        let recording = piko_txn::history::Recording::new(
+            &system.dbpath,
+            Some(system.settings.log_file.clone()),
+            self.service.config.zone,
+        );
         let request = RefreshRequest {
             only: &[],
             files,
             force,
             freshness: FreshnessPolicy::new(std::time::SystemTime::now()),
+            recording: Some(&recording),
         };
         let observer = RefreshSignals { emitter: &self.emitter };
         let report = match session::refresh(
@@ -541,6 +551,13 @@ impl Worker {
                         &run.outcome.output,
                     );
                 }
+                let left = left_behind(&system.root, &report.pacnews, &report.pacsaves);
+                if !left.is_empty() {
+                    self.emitter.pending_left(&left);
+                }
+                if !report.restart_advised.is_empty() {
+                    self.emitter.restart_advised(&report.restart_advised);
+                }
                 outcome::COMMITTED
             }
             Err(stopped) => {
@@ -558,6 +575,16 @@ impl Worker {
             }
         }
     }
+}
+
+/// The `.pacnew` and `.pacsave` files a commit left, as `PendingLeft` carries them: joined onto
+/// `root`, as `ListPending` names them, the `.pacnew` files first, each in step order.
+fn left_behind(root: &Path, pacnews: &[PathBuf], pacsaves: &[PathBuf]) -> Vec<String> {
+    pacnews
+        .iter()
+        .chain(pacsaves)
+        .map(|path| root.join(path).to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Each step of `plan`, as `Planned` carries it: an action, a name and a version.
@@ -913,6 +940,18 @@ fn copy_one(dir: &Path, index: usize, file: &PackageFile) -> Result<PathBuf, Mes
 mod tests {
     use super::*;
     use crate::tests::{Guard, connect, next, unused_service};
+
+    /// A pending file is named as `ListPending` names it: under the root, the `.pacnew` files
+    /// first.
+    #[test]
+    fn the_files_a_commit_left_are_named_under_the_root() {
+        let left = left_behind(
+            Path::new("/mnt"),
+            &[PathBuf::from("etc/a.conf.pacnew")],
+            &[PathBuf::from("etc/b.conf.pacsave")],
+        );
+        assert_eq!(left, ["/mnt/etc/a.conf.pacnew", "/mnt/etc/b.conf.pacsave"]);
+    }
 
     /// The copy holds the length the call checked, even when the file grew since, and goes
     /// into a directory of its own, made again with mode 0700 over what a killed process left.

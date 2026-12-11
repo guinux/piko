@@ -2,7 +2,7 @@
 //!
 //! The graph walk itself lives in [`piko_db::solve::explain_why_installed`]. It is a pure
 //! question over the installed set, with no terminal output of its own. So any frontend gets
-//! the same answer `why` is verified against, which is `pacman -Qdttq`. This module only
+//! the same answer `why` is verified against, which is `pacman -Qdtq`. This module only
 //! renders a [`piko_db::solve::WhyResult`].
 
 use std::process::ExitCode;
@@ -52,6 +52,18 @@ pub fn why(local: &LocalDatabase, target: &str, out: &mut impl std::io::Write) -
                 emit!(out, "  {}", show(*id));
             }
             emit!(out, "{}", crate::i18n::tr!("why-group-orphaned"));
+        }
+        WhyResult::Optional { target, direct, optional_for } => {
+            emit!(out, "{}", crate::i18n::tr!("why-optional", package = show(target)));
+            for id in &optional_for {
+                emit!(out, "  {}", show(*id));
+            }
+            if !direct.is_empty() {
+                emit!(out, "{}", crate::i18n::tr!("why-optional-required-by"));
+                for id in &direct {
+                    emit!(out, "  {}", show(*id));
+                }
+            }
         }
         WhyResult::Chain(chain) => {
             for (depth, id) in chain.iter().enumerate() {

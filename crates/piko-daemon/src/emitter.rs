@@ -81,6 +81,17 @@ impl Emitter {
         self.send(TransactionObject::file_conflicts(&self.emitter, &entries, total));
     }
 
+    /// The `.pacnew` and `.pacsave` files the commit left, absolute.
+    pub(crate) fn pending_left(&self, paths: &[String]) {
+        self.send(TransactionObject::pending_left(&self.emitter, paths));
+    }
+
+    /// The installed packages that call for a restart, as `piko_txn::Report::restart_advised`
+    /// names them.
+    pub(crate) fn restart_advised(&self, packages: &[String]) {
+        self.send(TransactionObject::restart_advised(&self.emitter, packages));
+    }
+
     /// The options that can make the same request succeed, each a key of `piko_dbus::option`.
     pub(crate) fn retry_with(&self, options: &[&str]) {
         self.send(TransactionObject::retry_with(&self.emitter, options));

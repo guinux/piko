@@ -11,36 +11,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - piko reads xz-compressed packages and repository databases, as Arch published its packages
   from 2010 to 2020. An xz block that declares a dictionary larger than 128 MiB is refused before
   the dictionary is allocated. bzip2 and the other formats are still refused.
-- `piko-gui`, the start of a graphical frontend built with Relm4 over GTK 4 and libadwaita 1.7.
-  Its main window has a sidebar with the updates, search, installed packages, groups and
-  transaction screens, then the repositories, history, `.pacnew` files and keys screens. It
-  shows:
+- `piko-gui`, the start of a graphical frontend built with Relm4 over GTK 4 and libadwaita 1.8.
+  Its main window has a sidebar with the updates, search, installed packages and groups
+  screens, then the repositories, history, `.pacnew` files and keys screens. It shows:
   - the available updates by repository, with what they download and change on the disk, and
     the ones `IgnorePkg` and `IgnoreGroup` hold back;
   - a search of the installed and repository packages, filtered by repository;
-  - the installed packages, marked and filtered as explicit, dependencies, orphans or foreign,
-    with a count for each;
+  - the installed packages, filtered as explicit, orphans or foreign, with a count for each, a
+    badge on an orphan and on a foreign package only, a sort by name, by installed size or by
+    install date, and a button that marks every orphan to remove it;
   - each package group of the repositories and its members, as `pacman -Sg` lists them, with
     how many are installed, and buttons that select the members to install or the installed
     members to remove; each group in the details of a package opens its members;
   - each repository and its packages, and the last 200 transactions of the history;
-  - the details of a package, with its dependencies and its files: beside the search results
-    and the installed packages, in a dialog elsewhere.
+  - the details of a package, with its dependencies and its files, which a field filters by
+    path: beside the search results and the installed packages, in a dialog elsewhere. Each dependency and each package that
+    requires it opens its own details, and a back button (Alt+Left) returns. An installed
+    dependency says why it is installed: the explicitly installed package that requires it,
+    what it is optional for, or that nothing requires it.
 
   It reads everything as an ordinary user, on a worker thread. It changes the system through
   `piko-daemon`, which asks polkit for each request: it installs or removes the packages the
   user marks, updates the system, refreshes the repositories, and installs package files the
   user chooses. A check box on each row of a package list, Space on the selected row, and the
   install and remove buttons of the details mark a package. A bar under the page counts the
-  marked packages, lists them, and starts one transaction for all of them (Ctrl+Return); the
-  transaction screen, opened with packages marked, shows their plan too. A
+  marked packages, lists them, and starts one transaction for all of them (Ctrl+Return). A
   selection holds packages to install or packages to remove, never both: a mark of the other
-  kind is refused, with an offer to replace the selection. The transaction screen asks the group and provider
+  kind is refused, with an offer to replace the selection. A transaction shows in a dialog over
+  the window. Closing the dialog cancels a transaction that waits for the user, and leaves the
+  end of one that ended; while a transaction runs on its own, the dialog stays. The dialog asks the group and provider
   questions, shows the plan to review, then the progress of each stage, the log with the
   scriptlet output, and the end, with the errors, facts and remedies of a refusal. It says when
   another transaction holds the lock, and offers to try again. The window follows the color
   scheme of the desktop, and its text is in English or French, as the environment selects. It needs Rust 1.93
-  to build, and GTK 4.18 and libadwaita 1.7 or newer to run. The other crates still build with
+  to build, and GTK 4.20 and libadwaita 1.8 or newer to run. The other crates still build with
   Rust 1.90.
 - `piko-daemon` sends what scriptlets and hooks print as they print it: one `ScriptletLine`
   signal per line of a scriptlet, with its package and function, and one `HookLine` per line
@@ -58,8 +62,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko-daemon` plans with no password: `Install`, `Remove` and `Upgrade` ask polkit for the
   new action `org.manjaro.Piko1.plan`, which an active session gets with no password, and
   `Commit` asks for the change (`install`, `remove`, `upgrade`, and `overwrite` with patterns).
-  A client must expect `NotAuthorized` from `Commit`: the transaction then stays at its plan, to
-  commit again or cancel, for an hour at most from the plan. `InstallFiles` and the `refresh` option still ask for their action
+  A client must expect `NotAuthorized` from `Commit`, and `Dismissed` when the user dismissed
+  the authentication dialog: the transaction then stays at its plan, to commit again or cancel,
+  for an hour at most from the plan. Every method that asks polkit answers `Dismissed` the same
+  way. `InstallFiles` and the `refresh` option still ask for their action
   before the plan, because they write as root before it. `piko-gui` shows the plan, and asks
   for the password when the user applies it.
 - `Install`, `InstallFiles` and `Upgrade` take an `overwrite` option, a list of patterns as
@@ -109,17 +115,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and the plan lists each dependency it adds as "no longer needed".
 - `piko_sig_write::DEFAULT_KEYRINGS_DIR` names `/usr/share/pacman/keyrings/`, which
   `piko key populate` reads by default.
+- The updates screen of `piko-gui` says when the repositories were last refreshed, and by which
+  tool: pacman, pamac or piko. It has a "Refresh the repositories" button when the system is up
+  to date, and no refresh button in its header bar: the menu, Ctrl+R and F5 refresh. A banner
+  names each repository whose database the last refresh of piko could not check, and each
+  database that is more than 40 days old or dated in the future, as `piko check-updates` warns.
+- A refresh by `piko refresh`, `piko update` or the service writes
+  `synchronizing package lists` to the `LogFile`, as pacman does, once it holds the database
+  lock. It also records, in `<dbpath>/piko-sync`, when it checked each repository database and
+  what it found: `updated`, `up-to-date`, `kept` or `failed`.
+- Closing the window of `piko-gui` while a transaction runs does not cancel it. Once the
+  progress of a transaction shows, a dialog asks first, and says that the transaction continues
+  in the background. Closing the dialog of the transaction asks the same. A "Continue in the
+  background" button next to Cancel hides the window with no question. The window then
+  hides, and a desktop notification says how the transaction ended. When no notification
+  server runs, a transaction that fails shows the window again. A notification also says
+  it when the window is not the active window.
 - `piko-gui` has keyboard shortcuts: Ctrl+F opens the search, Ctrl+R or F5 refreshes the
-  repositories, Ctrl+O installs package files, Alt+1 to Alt+9 show the screens in the order of
-  the sidebar, Ctrl+W closes the window and Ctrl+Q stops the application. On the search screen,
+  repositories, Ctrl+O installs package files, Alt+1 to Alt+8 show the screens in the order of
+  the sidebar, Ctrl+W closes the window and Ctrl+Q stops the application. While a dialog shows,
+  Ctrl+W and Ctrl+Q close the dialog first. On the search screen,
   a key typed anywhere goes to the search field. Enter in a search or filter field moves to the
   list below it. Each button that shows only an icon has a name a screen reader says, and the
   icons beside a text are hidden from it.
 - The history screen of `piko-gui` groups the transactions by day, with the time, what each
   one did and how it ended when it did not complete. It filters them by kind (installs,
   updates, removals or incidents) and by the name of a package they changed. The
-  selected transaction shows beside the list: its changes with their versions, its command,
-  its hooks, the files it left, and why it did not complete.
+  selected transaction shows beside the list: its changes with their versions, the command
+  typed in a terminal, its hooks, the files it left, and why it did not complete. Each
+  transaction says where it came from: piko from the application, piko in a terminal, or
+  pacman.
+- The `.pacnew` screen of `piko-gui` says what a pending file is, and lists what can be done
+  with one above its differences: merge, keep your version, or take the new one, each with
+  what it does to the files, and the recommended one marked. A bar under the comparison
+  applies the choice. No side of a conflict is chosen for you, and the merged file can be
+  read before it is written.
+- The details of an installed package in `piko-gui` have a "Reinstall" button, when a
+  repository has the installed version. It marks the package in the selection, as the other
+  buttons of the details do.
+- The end page of a transaction in `piko-gui` lists the `.pacnew` and `.pacsave` files the
+  transaction left, each with a button that opens it on the `.pacnew` screen. The service
+  names them in a new signal, `PendingLeft`, sent before `Finished`.
+- The main menu of `piko-gui` has "Keyboard shortcuts" (Ctrl+?), which lists each shortcut of
+  the window, and "About piko", with the author, the version, the license and the address of
+  the project. "Refresh the repositories" in that menu downloads every database, as
+  `pacman -Syy` does; Ctrl+R, F5 and the button of the updates screen download only those the
+  mirror changed.
+- A transaction that updates the running kernel, CPU microcode, `glibc` or `systemd` advises a
+  restart: `piko install` and `piko update` print a line after the transaction, and the end page
+  of `piko-gui` shows it. The running system keeps the old version of these packages until it
+  restarts. A fresh install advises nothing. `piko_txn::Report::restart_advised` names the
+  packages, and the service sends them in a new signal, `RestartAdvised`, before `Finished`.
+- The sidebar of `piko-gui` counts the `.pacnew` and `.pacsave` files on the row of their
+  screen, as it counts the updates. The count is asked for at start and after each
+  transaction, only when the service lists the files with no password.
 - `piko-gui` has a desktop file, `org.manjaro.Piko.desktop`, and an icon. `just gui-install`
   installs the program, the desktop file and the icon; `just destdir=<dir> gui-install` puts
   them in a package's staging directory.
@@ -137,6 +186,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   program started. Each command that opens a repository is about 15 ms faster.
 - piko reads a file of the local database with one `openat2`, and so needs Linux 5.6 or later.
   On an older kernel, each read of the local database fails.
+- A search orders its results more closely. An exact group match now ranks above a
+  description match. Within a name prefix or substring, a term that starts a word of the name
+  ranks first, then the shorter name; within a description, a whole word ranks first.
+  `piko search` and `piko-gui` then order every database in one list: an installed package
+  first at equal relevance, then by name across the repositories. `piko search --repos` no
+  longer lists one repository after another. `LocalDatabase::search` and
+  `RepoDatabase::search` return a `piko_db::search::Relevance` in place of a `MatchKind`; its
+  field `kind` holds the tier, and `piko_db::search::compare` orders hits of several
+  databases.
+- A package that an installed package names in `%OPTDEPENDS%` is no longer an orphan.
+  `piko list --orphans`, `piko_db::solve::orphans` and the orphan filter of `piko-gui` now
+  match `pacman -Qdt` rather than `pacman -Qdtt`. `piko why` says what such a package is
+  optional for, through a new variant `piko_db::solve::WhyResult::Optional`: a frontend that
+  matches `WhyResult` must add an arm for it. `piko plan -R -s` still sweeps an optional
+  dependency, as `pacman -Rs` does.
 - "Optional For" reads `%OPTDEPENDS%` without a full parse of each installed `desc`. A package
   whose other fields are invalid now counts there, as it already counted in "Required By".
 

@@ -200,6 +200,15 @@ impl<'a> Solvable<'a> {
         }
     }
 
+    /// The eager view of an installed candidate's `desc`, or `None` for a repository or file
+    /// candidate. `solve::why` reads `%OPTDEPENDS%` through it, a section the planner never uses.
+    pub(crate) const fn installed_eager(&self) -> Option<EagerView<'a>> {
+        match self.source {
+            Source::Local { eager, .. } => Some(eager),
+            Source::Repo { .. } | Source::File { .. } => None,
+        }
+    }
+
     /// `%PROVIDES%`.
     #[must_use]
     pub fn provides(&self) -> &'a [RelationOrSoname] {

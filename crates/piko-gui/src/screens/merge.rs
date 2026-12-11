@@ -7,7 +7,7 @@
 //! screen lists the files once it is shown, and reads a file only once the user selects it. The comparison and the merge are
 //! `piko_txn::merge::merge_lines`, run here: the service never starts a program for a caller.
 
-use piko_db::printable;
+use piko_db::{printable, printable_lines};
 use piko_dbus::{PendingContents, PendingEntry, WireMessage, decode_message, resolution, verdict};
 use piko_txn::merge::{Block, Merged, Side, as_text, merge_lines};
 use relm4::adw::prelude::*;
@@ -82,6 +82,60 @@ pub(crate) fn offers(entry: &Entry) -> Offers {
     Offers { remove: true, overwrite: both, merge: both }
 }
 
+/// The resolutions the screen offers for `entry` once `comparison` is known: those of
+/// [`offers`], with no merge for a pair that is not text or has too many differences to show.
+fn offered(entry: &Entry, comparison: &Comparison) -> Offers {
+    let mut offered = offers(entry);
+    offered.merge &= mergeable(comparison).is_some();
+    offered
+}
+
+/// The comparison a merge can be built from: a pair of text with at most `MAX_BLOCKS`
+/// differences.
+fn mergeable(comparison: &Comparison) -> Option<&Merged> {
+    match comparison {
+        Comparison::Read { merged: Some(merged), .. } if differences(merged) <= MAX_BLOCKS => {
+            Some(merged)
+        }
+        _ => None,
+    }
+}
+
+/// How many blocks of `merged` differ between the two files.
+fn differences(merged: &Merged) -> usize {
+    merged.blocks.iter().filter(|block| !matches!(block, Block::Same { .. })).count()
+}
+
+/// The resolution the screen recommends for `entry`: removal for a file identical to the
+/// installed one, and the merge when a base tells each change from a conflict. Otherwise none:
+/// the user must read the differences.
+fn recommended(entry: &Entry, comparison: &Comparison) -> Option<&'static str> {
+    if entry.verdict == verdict::IDENTICAL {
+        return Some(resolution::REMOVE);
+    }
+    let three_way = mergeable(comparison).is_some_and(|merged| merged.three_way);
+    (three_way && offered(entry, comparison).merge).then_some(resolution::MERGE)
+}
+
+/// The side of each conflict, once the user chose one for each.
+fn sides(choices: &[Option<Side>]) -> Option<Vec<Side>> {
+    choices.iter().copied().collect()
+}
+
+/// Whether the resolution `chosen` can be applied: a merge needs a side for each conflict.
+fn can_apply(chosen: Option<&str>, choices: &[Option<Side>]) -> bool {
+    match chosen {
+        None => false,
+        Some(resolution::MERGE) => sides(choices).is_some(),
+        Some(_) => true,
+    }
+}
+
+/// The last component of `path`.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 /// The first line of each block in the installed file, counting from 1.
 pub(crate) fn first_lines(merged: &Merged) -> Vec<usize> {
     let mut line = 1_usize;
@@ -124,8 +178,6 @@ pub(crate) enum Comparison {
     Read {
         /// Whether the installed file is there.
         target_found: bool,
-        /// Whether a base was found, for a three-way merge.
-        base_found: bool,
         /// The comparison, when both files are text.
         merged: Option<Merged>,
     },
@@ -142,7 +194,7 @@ fn compare(contents: PendingContents) -> Comparison {
         (Some(ours), Some(theirs)) if target_found => Some(merge_lines(base, ours, theirs)),
         _ => None,
     };
-    Comparison::Read { target_found, base_found: base.is_some(), merged }
+    Comparison::Read { target_found, merged }
 }
 
 /// A message of the service, rendered.
@@ -160,14 +212,18 @@ pub(crate) struct Merge {
     generation: u64,
     /// The pending files.
     entries: Vec<Entry>,
+    /// The file to show once the list comes, absolute.
+    wanted: Option<String>,
     /// The file shown.
     selected: Option<usize>,
     /// The number of the last read. An answer of an older one is dropped.
     read: u64,
     /// The comparison of the file shown.
     comparison: Option<Comparison>,
-    /// The side chosen for each conflict, in order.
-    choices: Vec<Side>,
+    /// The side chosen for each conflict, in order: none until the user chooses one.
+    choices: Vec<Option<Side>>,
+    /// The resolution the user chose for the file shown: one of `piko_dbus::resolution`.
+    chosen: Option<&'static str>,
     /// Whether a resolution runs.
     resolving: bool,
 }
@@ -179,12 +235,16 @@ pub(crate) enum MergeInput {
     Shown,
     /// A transaction ended: the list is to be asked for again.
     Reload,
+    /// List the files again, and show this one, absolute, once listed.
+    Reveal(String),
     /// Show the file at this index.
     Open(usize),
     /// Take this side for the conflict at this index.
     Choose(usize, Side),
-    /// Resolve the file shown: one of `piko_dbus::resolution`.
-    Resolve(&'static str),
+    /// Choose how to resolve the file shown: one of `piko_dbus::resolution`.
+    Pick(&'static str),
+    /// Apply the resolution chosen for the file shown.
+    Apply,
     /// Remove every pending file identical to its installed file.
     RemoveIdentical,
 }
@@ -200,6 +260,9 @@ pub(crate) enum MergeCommand {
     Compared(u64, Comparison),
     /// Each resolution is done: why each one that failed failed.
     Resolved(Vec<String>),
+    /// The number of pending files of the count of this number, if the service listed them
+    /// with no password.
+    Counted(u64, Option<usize>),
 }
 
 /// The widgets the screen changes.
@@ -215,11 +278,22 @@ pub(crate) struct MergeWidgets {
     detail: gtk::Box,
     /// The problems met while listing.
     problems: gtk::Box,
+    /// The bar under the comparison: what the chosen resolution needs, and its button.
+    bar: gtk::ActionBar,
+    /// What the chosen resolution still needs.
+    bar_status: gtk::Label,
+    /// The button that applies the chosen resolution.
+    bar_button: gtk::Button,
+    /// The choice of the merge, which choosing a side of a conflict selects.
+    merge_check: Option<gtk::CheckButton>,
+    /// The file the merge writes, as the sides chosen make it.
+    preview: Option<gtk::Label>,
 }
 
 impl Component for Merge {
     type Input = MergeInput;
-    type Output = ();
+    /// The number of pending files, each time it is known.
+    type Output = usize;
     type Init = ();
     type Root = gtk::Box;
     type Widgets = MergeWidgets;
@@ -278,12 +352,28 @@ impl Component for Merge {
         let clamp = adw::Clamp::builder().maximum_size(CONTENT_WIDTH).child(&detail).build();
         let detail_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
             .child(&clamp)
             .build();
+        let bar_status = gtk::Label::builder()
+            .xalign(0.0)
+            .margin_start(6)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label"])
+            .build();
+        let bar_button = gtk::Button::builder().css_classes(["pill"]).build();
+        let input = sender.input_sender().clone();
+        bar_button.connect_clicked(move |_| input.emit(MergeInput::Apply));
+        let bar = gtk::ActionBar::builder().revealed(false).build();
+        bar.pack_start(&bar_status);
+        bar.pack_end(&bar_button);
+        let detail_side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        detail_side.append(&detail_scroll);
+        detail_side.append(&bar);
         let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&list_scroll)
-            .end_child(&detail_scroll)
+            .end_child(&detail_side)
             .shrink_start_child(false)
             .shrink_end_child(false)
             .position(LIST_WIDTH)
@@ -296,13 +386,27 @@ impl Component for Merge {
             stale: true,
             generation: 0,
             entries: Vec::new(),
+            wanted: None,
             selected: None,
             read: 0,
             comparison: None,
             choices: Vec::new(),
+            chosen: None,
             resolving: false,
         };
-        ComponentParts { model, widgets: MergeWidgets { states, banner, list, detail, problems } }
+        let widgets = MergeWidgets {
+            states,
+            banner,
+            list,
+            detail,
+            problems,
+            bar,
+            bar_status,
+            bar_button,
+            merge_check: None,
+            preview: None,
+        };
+        ComponentParts { model, widgets }
     }
 
     fn update_with_view(
@@ -315,7 +419,16 @@ impl Component for Merge {
         match input {
             MergeInput::Shown if self.stale => self.list(widgets, &sender),
             MergeInput::Shown => {}
-            MergeInput::Reload => self.stale = true,
+            MergeInput::Reload => {
+                self.stale = true;
+                self.count(&sender);
+            }
+            // The list is asked for again even when it is not stale: the transaction that left
+            // the file can end before the window reads the system again.
+            MergeInput::Reveal(pacfile) => {
+                self.wanted = Some(pacfile);
+                self.list(widgets, &sender);
+            }
             MergeInput::Open(index) => {
                 if self.selected == Some(index) && self.comparison.is_some() {
                     return;
@@ -324,10 +437,26 @@ impl Component for Merge {
             }
             MergeInput::Choose(index, side) => {
                 if let Some(choice) = self.choices.get_mut(index) {
-                    *choice = side;
+                    *choice = Some(side);
+                }
+                // A side of a conflict is a choice for the merge. Selecting its row sends
+                // `Pick`, which shows the decision.
+                match &widgets.merge_check {
+                    Some(check) if !check.is_active() => check.set_active(true),
+                    _ => self.show_decision(widgets),
                 }
             }
-            MergeInput::Resolve(chosen) => self.resolve(widgets, chosen, &sender),
+            MergeInput::Pick(chosen) => {
+                self.chosen = Some(chosen);
+                self.show_decision(widgets);
+            }
+            MergeInput::Apply => {
+                if let Some(chosen) = self.chosen
+                    && can_apply(Some(chosen), &self.choices)
+                {
+                    self.resolve(widgets, chosen, &sender);
+                }
+            }
             MergeInput::RemoveIdentical => {
                 let identical: Vec<String> = self
                     .entries
@@ -361,6 +490,13 @@ impl Component for Merge {
         match command {
             MergeCommand::Listed(generation, listed) if generation == self.generation => {
                 self.listed(widgets, listed);
+                if !self.stale {
+                    // The sidebar is gone only when the window is.
+                    let _ = sender.output(self.entries.len());
+                }
+            }
+            MergeCommand::Counted(generation, Some(count)) if generation == self.generation => {
+                let _ = sender.output(count);
             }
             MergeCommand::Read(read, contents) if read == self.read => match contents {
                 Ok(contents) => {
@@ -376,7 +512,7 @@ impl Component for Merge {
             MergeCommand::Compared(read, comparison) if read == self.read => {
                 self.choices = match &comparison {
                     Comparison::Read { merged: Some(merged), .. } => {
-                        vec![Side::Ours; merged.conflicts()]
+                        vec![None; merged.conflicts()]
                     }
                     _ => Vec::new(),
                 };
@@ -386,6 +522,7 @@ impl Component for Merge {
             MergeCommand::Resolved(failures) => {
                 self.resolving = false;
                 widgets.detail.set_sensitive(true);
+                widgets.bar.set_sensitive(true);
                 widgets.banner.set_sensitive(true);
                 if !failures.is_empty() {
                     let dialog = adw::AlertDialog::builder()
@@ -403,6 +540,16 @@ impl Component for Merge {
 }
 
 impl Merge {
+    /// Counts the pending files for the sidebar, if the service lists them with no password.
+    /// The list itself is asked for only when the screen is shown.
+    fn count(&mut self, sender: &ComponentSender<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        sender.oneshot_command(async move {
+            MergeCommand::Counted(generation, service::count_pending().await)
+        });
+    }
+
     /// Asks the service for the pending files.
     fn list(&mut self, widgets: &MergeWidgets, sender: &ComponentSender<Self>) {
         self.stale = false;
@@ -426,14 +573,15 @@ impl Merge {
                 // The next time the screen is shown, the list is asked for again.
                 self.stale = true;
                 widgets.banner.set_revealed(false);
+                widgets.bar.set_revealed(false);
                 widgets.states.error(&tr!("gui-merge-unavailable"), &failure_text(&failure));
                 return;
             }
         };
-        let shown = self
-            .selected
-            .and_then(|index| self.entries.get(index))
-            .map(|entry| entry.pacfile.clone());
+        // The file asked for from the end of a transaction, or else the file shown before.
+        let shown = self.wanted.take().or_else(|| {
+            self.selected.and_then(|index| self.entries.get(index)).map(|e| e.pacfile.clone())
+        });
         self.entries = entries.into_iter().map(Entry::from_entry).collect();
         clear(&widgets.problems);
         for problem in &problems {
@@ -457,6 +605,7 @@ impl Merge {
         widgets.banner.set_revealed(identical > 0);
         if self.entries.is_empty() {
             self.selected = None;
+            widgets.bar.set_revealed(false);
             widgets.states.empty(&tr!("gui-merge-none"), Some(&tr!("gui-merge-none-detail")));
             return;
         }
@@ -464,7 +613,8 @@ impl Merge {
         self.selected = None;
         self.comparison = None;
         // Reading a file asks for a password, so no file is opened until the user selects one.
-        // The file shown before stays shown: its password was just given.
+        // The file shown before stays shown: its password was just given. A file the end of a
+        // transaction asked for opens too: the user chose it there.
         let index = shown
             .and_then(|pacfile| self.entries.iter().position(|entry| entry.pacfile == pacfile));
         let row = index.and_then(|index| widgets.list.row_at_index(i32::try_from(index).ok()?));
@@ -473,6 +623,7 @@ impl Merge {
             Some(row) => widgets.list.select_row(Some(&row)),
             None => {
                 clear(&widgets.detail);
+                widgets.bar.set_revealed(false);
                 let status = adw::StatusPage::builder()
                     .icon_name("document-edit-symbolic")
                     .title(tr!("gui-merge-choose"))
@@ -485,11 +636,13 @@ impl Merge {
     }
 
     /// Reads the pair of the file at `index`.
-    fn open(&mut self, widgets: &MergeWidgets, index: usize, sender: &ComponentSender<Self>) {
+    fn open(&mut self, widgets: &mut MergeWidgets, index: usize, sender: &ComponentSender<Self>) {
         let Some(entry) = self.entries.get(index) else { return };
         self.selected = Some(index);
         self.comparison = None;
         self.choices.clear();
+        self.chosen = None;
+        widgets.bar.set_revealed(false);
         self.read = self.read.wrapping_add(1);
         let read = self.read;
         clear(&widgets.detail);
@@ -506,26 +659,90 @@ impl Merge {
         });
     }
 
-    /// Shows the comparison of the file shown.
-    fn show(&self, widgets: &MergeWidgets, sender: &ComponentSender<Self>) {
+    /// Shows the comparison of the file shown: what it is, the resolutions to choose from, then
+    /// the differences, and the file a merge writes.
+    fn show(&self, widgets: &mut MergeWidgets, sender: &ComponentSender<Self>) {
         clear(&widgets.detail);
+        widgets.merge_check = None;
+        widgets.preview = None;
+        widgets.bar.set_revealed(false);
         let Some(entry) = self.selected.and_then(|index| self.entries.get(index)) else { return };
         let Some(comparison) = &self.comparison else { return };
         widgets.detail.append(&heading(entry, Some(comparison)));
-        let mut offers = offers(entry);
+        let offers = offered(entry, comparison);
+        if offers != Offers::default() {
+            let (options, merge_check) =
+                options(entry, comparison, offers, self.chosen, sender.input_sender());
+            widgets.detail.append(&options);
+            widgets.merge_check = merge_check;
+        }
         if let Comparison::Read { merged: Some(merged), .. } = comparison {
-            let blocks =
-                merged.blocks.iter().filter(|block| !matches!(block, Block::Same { .. })).count();
+            let blocks = differences(merged);
             if blocks > MAX_BLOCKS {
-                offers.merge = false;
                 widgets.detail.append(&note(&tr!("gui-merge-too-many", count = blocks)));
             } else {
-                append_comparison(&widgets.detail, entry, merged, sender);
+                append_comparison(&widgets.detail, entry, merged, &self.choices, sender);
+                if offers.merge {
+                    let preview = code("", None);
+                    let expander = gtk::Expander::builder()
+                        .label(tr!("gui-merge-preview"))
+                        .child(&card(&preview))
+                        .build();
+                    widgets.detail.append(&expander);
+                    widgets.preview = Some(preview);
+                }
             }
-        } else {
-            offers.merge = false;
         }
-        widgets.detail.append(&buttons(entry, offers, sender));
+        widgets.bar.set_revealed(offers != Offers::default());
+        self.show_decision(widgets);
+    }
+
+    /// Shows what the chosen resolution needs in the bar, and the file the merge writes.
+    fn show_decision(&self, widgets: &MergeWidgets) {
+        let entry = self.selected.and_then(|index| self.entries.get(index));
+        let merged = self.comparison.as_ref().and_then(mergeable);
+        let total = self.choices.len();
+        let decided = self.choices.iter().flatten().count();
+        if let (Some(preview), Some(merged)) = (&widgets.preview, merged) {
+            match sides(&self.choices).and_then(|sides| merged.resolve(&sides)) {
+                Some(contents) => {
+                    preview.set_label(&printable_lines(
+                        contents.strip_suffix('\n').unwrap_or(&contents),
+                    ));
+                    preview.remove_css_class("dim-label");
+                }
+                None => {
+                    let left = total.saturating_sub(decided);
+                    preview.set_label(&tr!("gui-merge-preview-pending", count = left));
+                    preview.add_css_class("dim-label");
+                }
+            }
+        }
+        let three_way = merged.is_some_and(|merged| merged.three_way);
+        let status = match self.chosen {
+            None => tr!("gui-merge-bar-choose"),
+            Some(resolution::MERGE) if total == 0 => tr!("gui-merge-bar-no-conflict"),
+            Some(resolution::MERGE) if three_way => {
+                tr!("gui-merge-bar-conflicts", decided = decided, total = total)
+            }
+            Some(resolution::MERGE) => {
+                tr!("gui-merge-bar-differences", decided = decided, total = total)
+            }
+            Some(_) => String::new(),
+        };
+        widgets.bar_status.set_label(&status);
+        let label = match (self.chosen, entry) {
+            (Some(chosen), Some(entry)) => option_title(entry, chosen),
+            _ => tr!("gui-merge-apply"),
+        };
+        widgets.bar_button.set_label(&label);
+        widgets.bar_button.set_sensitive(can_apply(self.chosen, &self.choices));
+        let destructive = self.chosen == Some(resolution::OVERWRITE);
+        widgets.bar_button.set_css_classes(if destructive {
+            &["pill", "destructive-action"]
+        } else {
+            &["pill", "suggested-action"]
+        });
     }
 
     /// Resolves the file shown as `chosen` says.
@@ -543,7 +760,8 @@ impl Merge {
             let Some(Comparison::Read { merged: Some(merged), .. }) = &self.comparison else {
                 return;
             };
-            let Some(contents) = merged.resolve(&self.choices) else { return };
+            let Some(sides) = sides(&self.choices) else { return };
+            let Some(contents) = merged.resolve(&sides) else { return };
             contents.into_bytes()
         } else {
             Vec::new()
@@ -560,6 +778,7 @@ impl Merge {
     fn start_resolving(&mut self, widgets: &MergeWidgets) {
         self.resolving = true;
         widgets.detail.set_sensitive(false);
+        widgets.bar.set_sensitive(false);
         widgets.banner.set_sensitive(false);
     }
 }
@@ -608,11 +827,10 @@ fn entry_row(entry: &Entry) -> gtk::ListBoxRow {
 /// The tag of a file in the list: how it compares, and its style class.
 fn tag(entry: &Entry) -> (String, &'static str) {
     match entry.verdict.as_str() {
-        verdict::IDENTICAL => (tr!("gui-merge-tag-identical"), "success"),
+        verdict::IDENTICAL => (tr!("gui-merge-tag-removable"), "success"),
         verdict::TARGET_MISSING => (tr!("gui-merge-tag-missing"), "neutral"),
         verdict::UNREADABLE => (tr!("gui-merge-tag-unreadable"), "error"),
-        _ if entry.is_pacsave() => (printable(&entry.kind), "neutral"),
-        _ => (tr!("gui-merge-tag-differs"), "warning"),
+        _ => (tr!("gui-merge-tag-review"), "warning"),
     }
 }
 
@@ -639,18 +857,13 @@ fn heading(entry: &Entry, comparison: Option<&Comparison>) -> gtk::Box {
         Some(Comparison::Read { .. }) if entry.verdict == verdict::IDENTICAL => {
             tr!("gui-merge-detail-identical")
         }
-        Some(Comparison::Read { base_found, .. }) => {
-            let origin = if entry.is_pacsave() {
-                tr!("gui-merge-detail-pacsave", package = package, version = version)
+        Some(Comparison::Read { .. }) => {
+            let file = printable(file_name(&entry.pacfile));
+            if entry.is_pacsave() {
+                tr!("gui-merge-detail-pacsave", file = file, package = package, version = version)
             } else {
-                tr!("gui-merge-detail-pacnew", package = package, version = version)
-            };
-            let base = if *base_found {
-                tr!("gui-merge-detail-base")
-            } else {
-                tr!("gui-merge-detail-no-base")
-            };
-            format!("{origin} {base}")
+                tr!("gui-merge-detail-pacnew", file = file, package = package, version = version)
+            }
         }
     };
     if !detail.is_empty() {
@@ -671,6 +884,7 @@ fn append_comparison(
     container: &gtk::Box,
     entry: &Entry,
     merged: &Merged,
+    choices: &[Option<Side>],
     sender: &ComponentSender<Merge>,
 ) {
     let (conflicts, theirs, ours, both) = tally(merged);
@@ -710,6 +924,15 @@ fn append_comparison(
     };
     let lines = first_lines(merged);
     let mut conflict = 0_usize;
+    if conflicts > 0 {
+        let heading = gtk::Label::builder()
+            .label(tr!("gui-merge-conflicts-heading"))
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["heading"])
+            .build();
+        container.append(&heading);
+    }
     let changes = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list"])
@@ -720,6 +943,7 @@ fn append_comparison(
                 let card = conflict_card(
                     conflict,
                     line,
+                    choices.get(conflict).copied().flatten(),
                     (ours, &ours_label),
                     (theirs, &theirs_label),
                     sender,
@@ -768,10 +992,11 @@ fn append_comparison(
     }
 }
 
-/// A conflict: the two sides, one chosen.
+/// A conflict: the two sides, and the one chosen, if the user chose one.
 fn conflict_card(
     index: usize,
     line: usize,
+    chosen: Option<Side>,
     ours: (&str, &str),
     theirs: (&str, &str),
     sender: &ComponentSender<Merge>,
@@ -809,7 +1034,7 @@ fn conflict_card(
             .margin_end(14)
             .build();
         let check = gtk::CheckButton::builder()
-            .active(side == Side::Ours)
+            .active(chosen == Some(side))
             .valign(gtk::Align::Center)
             .build();
         check.set_group(group.as_ref());
@@ -871,7 +1096,7 @@ fn change_row(source: &str, style: &str, line: usize, before: &str, after: &str)
 fn code(lines: &str, style: Option<&str>) -> gtk::Label {
     let text = lines.strip_suffix('\n').unwrap_or(lines);
     let label = gtk::Label::builder()
-        .label(if text.is_empty() { tr!("gui-merge-no-line") } else { printable(text) })
+        .label(if text.is_empty() { tr!("gui-merge-no-line") } else { printable_lines(text) })
         .xalign(0.0)
         .hexpand(true)
         .wrap(true)
@@ -909,37 +1134,116 @@ fn tile(value: &str, label: &str, style: &str) -> gtk::Box {
     tile
 }
 
-/// The buttons of the resolutions `offers` allows.
-fn buttons(entry: &Entry, offers: Offers, sender: &ComponentSender<Merge>) -> gtk::Box {
-    let buttons = gtk::Box::builder().spacing(10).build();
-    let (remove, overwrite) = if entry.is_pacsave() {
-        (tr!("gui-merge-remove-pacsave"), tr!("gui-merge-restore-pacsave"))
-    } else {
-        (tr!("gui-merge-keep"), tr!("gui-merge-take"))
-    };
-    for (label, chosen, offered) in [
-        (remove, resolution::REMOVE, offers.remove),
-        (overwrite, resolution::OVERWRITE, offers.overwrite),
+/// The title of the resolution `chosen` for `entry`, as its choice and the button of the bar
+/// name it.
+fn option_title(entry: &Entry, chosen: &str) -> String {
+    match chosen {
+        resolution::MERGE => tr!("gui-merge-option-merge"),
+        resolution::OVERWRITE if entry.is_pacsave() => tr!("gui-merge-restore-pacsave"),
+        resolution::OVERWRITE => tr!("gui-merge-take"),
+        _ if entry.is_pacsave() => tr!("gui-merge-remove-pacsave"),
+        _ if entry.verdict == verdict::TARGET_MISSING => tr!("gui-merge-remove-pending"),
+        _ => tr!("gui-merge-keep"),
+    }
+}
+
+/// What the resolution `chosen` does to the files of `entry`.
+fn option_subtitle(entry: &Entry, comparison: &Comparison, chosen: &str) -> String {
+    let file = printable(file_name(&entry.pacfile));
+    match chosen {
+        resolution::MERGE => match mergeable(comparison) {
+            Some(merged) if merged.three_way => {
+                let (conflicts, theirs, ours, _) = tally(merged);
+                let changes = tr!("gui-merge-option-merge-changes", ours = ours, theirs = theirs);
+                let conflicts = tr!("gui-merge-option-conflicts", count = conflicts);
+                format!("{changes} {conflicts}")
+            }
+            _ => tr!("gui-merge-option-merge-differences"),
+        },
+        resolution::OVERWRITE if entry.is_pacsave() => tr!("gui-merge-option-restore"),
+        resolution::OVERWRITE => tr!("gui-merge-option-take"),
+        _ => tr!("gui-merge-option-remove", file = file),
+    }
+}
+
+/// The resolutions `offers` allows, one row each to choose from, with the one
+/// [`recommended`] marked. The check button of the merge, if offered, comes back too.
+fn options(
+    entry: &Entry,
+    comparison: &Comparison,
+    offers: Offers,
+    chosen: Option<&'static str>,
+    input: &relm4::Sender<MergeInput>,
+) -> (gtk::Box, Option<gtk::CheckButton>) {
+    let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
+    section.append(
+        &gtk::Label::builder()
+            .label(tr!("gui-merge-options"))
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let recommended = recommended(entry, comparison);
+    let mut group: Option<gtk::CheckButton> = None;
+    let mut merge_check = None;
+    for (resolution, offered) in [
+        (resolution::MERGE, offers.merge),
+        (resolution::REMOVE, offers.remove),
+        (resolution::OVERWRITE, offers.overwrite),
     ] {
-        if offered {
-            let button = gtk::Button::builder().label(label).build();
-            let input = sender.input_sender().clone();
-            button.connect_clicked(move |_| input.emit(MergeInput::Resolve(chosen)));
-            buttons.append(&button);
+        if !offered {
+            continue;
+        }
+        let check = gtk::CheckButton::builder()
+            .active(chosen == Some(resolution))
+            .valign(gtk::Align::Center)
+            .build();
+        check.set_group(group.as_ref());
+        group.get_or_insert_with(|| check.clone());
+        let sender = input.clone();
+        check.connect_toggled(move |check| {
+            if check.is_active() {
+                sender.emit(MergeInput::Pick(resolution));
+            }
+        });
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(option_title(entry, resolution))
+            .subtitle(option_subtitle(entry, comparison, resolution))
+            .activatable_widget(&check)
+            .build();
+        row.add_prefix(&check);
+        if recommended == Some(resolution) {
+            row.add_suffix(
+                &gtk::Label::builder()
+                    .label(tr!("gui-merge-recommended"))
+                    .valign(gtk::Align::Center)
+                    .css_classes(["badge", "success"])
+                    .build(),
+            );
+        }
+        list.append(&row);
+        if resolution == resolution::MERGE {
+            merge_check = Some(check);
         }
     }
-    if offers.merge {
-        let button = gtk::Button::builder()
-            .label(tr!("gui-merge-save"))
-            .hexpand(true)
-            .halign(gtk::Align::End)
-            .css_classes(["pill", "suggested-action"])
-            .build();
-        let input = sender.input_sender().clone();
-        button.connect_clicked(move |_| input.emit(MergeInput::Resolve(resolution::MERGE)));
-        buttons.append(&button);
-    }
-    buttons
+    section.append(&list);
+    (section, merge_check)
+}
+
+/// `child` in a card, with the padding of a tile.
+fn card(child: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(8)
+        .css_classes(["card", "tile"])
+        .build();
+    card.append(child);
+    card
 }
 
 /// A sentence in small dim text.
@@ -987,6 +1291,38 @@ mod tests {
         assert_eq!(offers(&entry("pacnew", verdict::IDENTICAL)), remove);
         assert_eq!(offers(&entry("pacnew", verdict::TARGET_MISSING)), remove);
         assert_eq!(offers(&entry("pacnew", verdict::UNREADABLE)), Offers::default());
+    }
+
+    /// Nothing is chosen for the user: no resolution, and no side of a conflict. A merge is
+    /// applied only once each conflict has its side.
+    #[test]
+    fn a_merge_waits_for_a_side_for_each_conflict() {
+        assert!(!can_apply(None, &[]));
+        assert!(can_apply(Some(resolution::REMOVE), &[None]));
+        assert!(can_apply(Some(resolution::OVERWRITE), &[None]));
+        assert!(!can_apply(Some(resolution::MERGE), &[Some(Side::Ours), None]));
+        assert!(can_apply(Some(resolution::MERGE), &[Some(Side::Ours), Some(Side::Theirs)]));
+        assert!(can_apply(Some(resolution::MERGE), &[]));
+        assert_eq!(sides(&[Some(Side::Theirs)]), Some(vec![Side::Theirs]));
+        assert_eq!(sides(&[Some(Side::Theirs), None]), None);
+    }
+
+    /// The screen recommends removing an identical file, and the merge only when a base tells
+    /// each change from a conflict.
+    #[test]
+    fn the_recommendation_follows_what_the_pair_allows() {
+        let read = |base: Option<&str>| Comparison::Read {
+            target_found: true,
+            merged: Some(merge_lines(base, "a\nB\n", "a\nC\n")),
+        };
+        let differs = entry("pacnew", verdict::DIFFERS);
+        assert_eq!(recommended(&differs, &read(Some("a\nb\n"))), Some(resolution::MERGE));
+        assert_eq!(recommended(&differs, &read(None)), None);
+        let binary = Comparison::Read { target_found: true, merged: None };
+        assert_eq!(recommended(&differs, &binary), None);
+        assert!(!offered(&differs, &binary).merge);
+        let identical = entry("pacnew", verdict::IDENTICAL);
+        assert_eq!(recommended(&identical, &read(None)), Some(resolution::REMOVE));
     }
 
     /// A block's line is where it starts in the installed file.

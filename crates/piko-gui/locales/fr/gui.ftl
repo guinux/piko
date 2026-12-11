@@ -3,7 +3,6 @@ gui-screen-updates = Mises à jour
 gui-screen-search = Rechercher
 gui-screen-installed = Installés
 gui-screen-groups = Groupes
-gui-screen-transaction = Transaction
 gui-screen-repositories = Dépôts
 gui-screen-history = Historique
 gui-screen-merge = Fichiers .pacnew
@@ -76,9 +75,41 @@ gui-held-group-via = { $name } { $from } → { $to }{"\u00A0"}: IgnoreGroup = { 
 gui-held-other = { $name } { $from } → { $to }{"\u00A0"}: { $reason }
 gui-held-close = Fermer
 gui-updates-failed = Les mises à jour ne peuvent pas être trouvées
+gui-updates-dated-today = La base de dépôt la plus récente date d'aujourd'hui à { $time }.
+gui-updates-dated-yesterday = La base de dépôt la plus récente date d'hier à { $time }.
+gui-updates-dated = { $days ->
+    [one] La base de dépôt la plus récente date du { $date }, il y a { $days } jour.
+   *[other] La base de dépôt la plus récente date du { $date }, il y a { $days } jours.
+}
+gui-updates-stale = { $count ->
+    [one] La base de { $names } a plus de { $days } jours. Rafraîchissez les dépôts pour voir les mises à jour récentes.
+   *[other] Les bases de { $names } ont plus de { $days } jours. Rafraîchissez les dépôts pour voir les mises à jour récentes.
+}
+gui-updates-future = { $count ->
+    [one] La base de { $names } est datée dans le futur. Vérifiez l'horloge du système.
+   *[other] Les bases de { $names } sont datées dans le futur. Vérifiez l'horloge du système.
+}
+gui-updates-refreshed-today = Dernier rafraîchissement des dépôts : aujourd'hui à { $time }, par { $tool }.
+gui-updates-refreshed-yesterday = Dernier rafraîchissement des dépôts : hier à { $time }, par { $tool }.
+gui-updates-refreshed = { $days ->
+    [one] Dernier rafraîchissement des dépôts : le { $date }, il y a { $days } jour, par { $tool }.
+   *[other] Dernier rafraîchissement des dépôts : le { $date }, il y a { $days } jours, par { $tool }.
+}
+gui-updates-refresh-failed = { $count ->
+    [one] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Ses mises à jour peuvent manquer.
+   *[other] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Leurs mises à jour peuvent manquer.
+}
 
 # L'écran des paquets installés.
 gui-installed-filter = Filtrer les paquets installés
+gui-installed-sort = Trier
+gui-installed-sort-name = Nom
+gui-installed-sort-size = Taille
+gui-installed-sort-date = Date d'installation
+gui-installed-mark-orphans = { $count ->
+    [one] Supprimer l'orphelin
+   *[other] Supprimer les { $count } orphelins
+}
 gui-installed-all = Tous
 gui-installed-explicit = Explicites
 gui-installed-none = Aucun paquet n'est installé
@@ -174,6 +205,8 @@ gui-history-yesterday = Hier
 gui-history-unknown-day = Date inconnue
 gui-history-when = { $date } à { $time } · { $tool }
 gui-history-when-unknown = Date inconnue · { $tool }
+gui-history-tool-application = piko, depuis l'application
+gui-history-tool-terminal = piko, dans un terminal
 gui-history-title-install = { $others ->
     [0] Installer { $name }
     [one] Installer { $name } et 1 autre paquet
@@ -224,6 +257,12 @@ gui-change-removed = supprimé
 gui-details-update = Mise à jour
 gui-details-in-repository = { $version } dans { $repository }
 gui-details-reason = Raison de l'installation
+gui-details-back = Retour
+gui-details-why = Pourquoi est-il installé{"\u00A0"}?
+gui-why-required-by = Requis par
+gui-why-optional-for = Optionnel pour
+gui-why-only-required-by = Requis seulement par des paquets que rien ne retient{"\u00A0"}:
+gui-why-nothing = Rien ne le requiert
 gui-reason-explicit = Installé explicitement
 gui-reason-dependency = Installé comme dépendance
 gui-details-licenses = Licences
@@ -255,6 +294,7 @@ gui-details-gone = Ce paquet n'est plus dans sa base
 gui-details-website = Site web
 gui-details-install = Installer
 gui-details-remove = Supprimer
+gui-details-reinstall = Réinstaller
 gui-details-selected = Sélectionné
 gui-details-meta-available = { $version } · { $repository } · { $architecture } · non installé
 gui-details-meta-other = { $version } · { $repository } · { $architecture } · { $installed } installé
@@ -264,6 +304,8 @@ gui-details-overview = Aperçu
 gui-details-dependencies = Dépendances
 gui-details-files = Fichiers
 gui-details-files-none = Ce paquet n'installe aucun fichier
+gui-details-files-none-kept = Aucun fichier ne correspond à ce filtre
+gui-details-files-filter = Filtrer les fichiers
 gui-details-files-unreadable = Les fichiers ne peuvent pas être lus
 gui-details-satisfied = Installé
 gui-details-conflicts = Conflits
@@ -277,24 +319,36 @@ gui-installed-explicit-count = Explicites { $count }
 gui-installed-orphan-count = Orphelins { $count }
 gui-installed-foreign-count = Étrangers { $count }
 gui-installed-orphans-unknown = Les orphelins ne peuvent pas être trouvés{"\u00A0"}: { $reason }
-gui-badge-explicit = Explicite
-gui-badge-dependency = Dépendance
 gui-badge-orphan = Orphelin
 gui-badge-foreign = Étranger
 
 # Le menu du panneau latéral.
 gui-menu = Menu principal
 gui-menu-install-files = Installer des fichiers de paquets…
+gui-menu-about = À propos de piko
+gui-about-comments = Installer, supprimer et mettre à jour les paquets du système
+gui-about-license = piko est distribué sous la licence Apache 2.0 ou la licence MIT, au choix.
+gui-shortcuts = Raccourcis clavier
+gui-shortcuts-general = Général
+gui-shortcuts-packages = Paquets
+gui-shortcuts-screens = Écrans
+gui-shortcut-search = Rechercher des paquets
+gui-shortcut-install-files = Installer des fichiers de paquets
+gui-shortcut-close = Fermer la fenêtre
+gui-shortcut-quit = Quitter
+gui-shortcut-mark = Marquer le paquet sélectionné
+gui-shortcut-apply = Appliquer la sélection
+gui-shortcut-back = Revenir en arrière dans les détails
 gui-files-title = Installer des fichiers de paquets
 gui-files-accept = Installer
 gui-files-filter = Fichiers de paquets
 
 # L'écran de transaction.
-gui-transaction-idle = Aucune transaction
-gui-transaction-idle-detail = Installez, supprimez ou mettez à jour un paquet pour démarrer une transaction.
+gui-transaction-title = Transaction
 gui-transaction-authorizing = Le service demande votre autorisation.
 gui-transaction-planning = Le service prépare la transaction.
 gui-transaction-cancel = Annuler
+gui-transaction-background = Continuer en arrière-plan
 gui-transaction-cancelling = Annulation de la transaction…
 gui-commit-not-authorized = L'autorisation a été refusée. Rien n'a changé.
 gui-transaction-unreadable = Le service a envoyé un message que cette version ne sait pas lire.
@@ -504,13 +558,30 @@ gui-end-scriptlets = Scriptlets en échec
 gui-end-optional = Dépendances optionnelles de { $name }
 gui-end-done = Terminé
 gui-end-history = Voir l'historique
+gui-end-restart = Redémarrage conseillé
+gui-end-restart-detail = Le système utilise l'ancienne version de { $packages } jusqu'au redémarrage.
+gui-end-pending = { $count ->
+    [one] Un fichier de configuration à examiner
+   *[other] { $count } fichiers de configuration à examiner
+}
+gui-end-pending-pacnew = Nouvelle version livrée par le paquet, à côté de votre fichier modifié
+gui-end-pending-pacsave = Votre version modifiée, gardée quand le paquet a été supprimé
+gui-end-pending-show = Examiner
 gui-end-close = Fermer
 gui-end-copy = Copier le rapport
 gui-duration-seconds = { $seconds }{" "}s
 gui-duration-minutes = { $minutes }{" "}min { $seconds }{" "}s
 
+# Fermer la fenêtre pendant qu'une transaction se déroule seule, et la notification de sa fin.
+gui-background-title = Une transaction est en cours
+gui-background-body = Si vous fermez la fenêtre, la transaction continue en arrière-plan. Une notification vous prévient quand elle se termine.
+gui-background-keep = Garder la fenêtre
+gui-background-close = Fermer la fenêtre
+gui-notification-see-history = L'historique de piko montre ce que la transaction a changé.
+
 # Le service n'a pas pu être sollicité.
 gui-failed-not-authorized = L'autorisation a été refusée
+gui-failed-dismissed = L'authentification a été annulée
 gui-failed-nothing-changed = Rien n'a changé sur le système.
 gui-failed-unavailable = Le service piko n'est pas disponible
 gui-failed-file = Le fichier de paquet { $path } ne peut pas être ouvert
@@ -599,17 +670,13 @@ gui-merge-identical = { $count ->
 gui-merge-remove-identical = Supprimer les identiques
 gui-merge-failed = Le fichier n'a pas été modifié
 gui-merge-unreadable = Cette paire ne peut pas être lue. La note sous la liste dit pourquoi.
-gui-merge-tag-identical = Identique
 gui-merge-tag-missing = Fichier installé absent
 gui-merge-tag-unreadable = Illisible
-gui-merge-tag-differs = Différent
 gui-merge-detail-missing = Le fichier installé n'existe plus. Seul le fichier en attente reste.
 gui-merge-detail-binary = Ces fichiers ne sont pas du texte. Gardez l'un ou l'autre en entier.
 gui-merge-detail-identical = Les deux fichiers ont le même contenu. Supprimer le fichier en attente ne perd rien.
-gui-merge-detail-pacnew = Nouvelle version livrée par { $package } { $version }.
-gui-merge-detail-pacsave = Votre ancienne version, sauvegardée par { $package } { $version }.
-gui-merge-detail-base = Version d'origine trouvée dans le cache : seuls les conflits restent à trancher.
-gui-merge-detail-no-base = Aucune version d'origine dans le cache : chaque différence est à trancher.
+gui-merge-detail-pacnew = { $file } est la version de { $package } { $version }.
+gui-merge-detail-pacsave = { $file } est votre ancienne version, sauvegardée par { $package } { $version }.
 gui-merge-too-many = { $count } différences sont trop nombreuses pour être affichées ici. Gardez un fichier en entier, ou fusionnez-les avec piko merge.
 gui-merge-tally-conflicts = { $count ->
     [one] conflit à trancher
@@ -639,10 +706,50 @@ gui-merge-from-both = Des deux
 gui-merge-merged = Changements fusionnés automatiquement
 gui-merge-no-line = (aucune ligne)
 gui-merge-keep = Garder ma version
-gui-merge-take = Prendre la nouvelle
+gui-merge-take = Prendre la nouvelle version
 gui-merge-remove-pacsave = Supprimer la copie
 gui-merge-restore-pacsave = Restaurer la copie
-gui-merge-save = Enregistrer la fusion
+gui-merge-remove-pending = Supprimer le fichier en attente
+gui-merge-tag-removable = Peut être supprimé
+gui-merge-tag-review = À examiner
+gui-merge-options = Que garder ?
+gui-merge-recommended = Recommandé
+gui-merge-option-merge = Fusionner
+gui-merge-option-merge-changes = Garde { $ours ->
+    [0] votre fichier
+    [one] votre changement
+   *[other] vos { $ours } changements
+} et ajoute { $theirs ->
+    [0] les lignes communes
+    [one] le changement
+   *[other] les { $theirs } changements
+} du paquet.
+gui-merge-option-conflicts = { $count ->
+    [0] Aucun conflit à trancher.
+    [one] Un conflit à trancher plus bas.
+   *[other] { $count } conflits à trancher plus bas.
+}
+gui-merge-option-merge-differences = Aucune version d'origine dans le cache : pour chaque différence plus bas, choisissez la version à garder.
+gui-merge-option-remove = Supprime { $file }.
+gui-merge-option-take = Remplace votre fichier. Vos changements sont perdus.
+gui-merge-option-restore = Remplace le fichier installé par cette copie. Les changements du fichier installé sont perdus.
+gui-merge-conflicts-heading = Pour chaque conflit, choisissez la version à garder
+gui-merge-preview = Voir le fichier obtenu
+gui-merge-preview-pending = { $count ->
+    [one] Tranchez le dernier conflit pour voir le fichier obtenu.
+   *[other] Tranchez les { $count } conflits restants pour voir le fichier obtenu.
+}
+gui-merge-apply = Appliquer
+gui-merge-bar-choose = Choisissez quoi garder
+gui-merge-bar-no-conflict = Aucun conflit à trancher
+gui-merge-bar-conflicts = { $decided ->
+    [one] { $decided } conflit tranché sur { $total }
+   *[other] { $decided } conflits tranchés sur { $total }
+}
+gui-merge-bar-differences = { $decided ->
+    [one] { $decided } différence tranchée sur { $total }
+   *[other] { $decided } différences tranchées sur { $total }
+}
 
 # The paths that refused a transaction.
 gui-conflicts-title = Fichiers en conflit
@@ -674,4 +781,4 @@ gui-cascade = Supprimer les paquets qui en dépendent
 gui-cascade-detail = Le plan les liste avant toute suppression.
 gui-cascade-button = Planifier avec eux
 gui-merge-choose = Choisissez un fichier
-gui-merge-choose-detail = Sa comparaison avec le fichier installé s'affiche ici. Lire les deux fichiers demande une authentification administrateur.
+gui-merge-choose-detail = Un paquet a livré une nouvelle version d'un fichier de configuration que vous avez modifié. Choisissez un fichier pour comparer les deux versions et décider quoi garder. Lire les deux fichiers demande une authentification administrateur.

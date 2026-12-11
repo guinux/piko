@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use piko_db::printable;
-use piko_db::search::{MatchKind, hide_installed};
+use piko_db::search::{Placement, Relevance, compare, hide_installed};
 use relm4::gtk::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, gtk};
 
@@ -111,10 +111,8 @@ impl Component for Search {
         entry.connect_activate(move |_| {
             results.grab_focus();
         });
-        let filters = gtk::ToggleButton::builder()
-            .icon_name("view-sort-descending-symbolic")
-            .active(true)
-            .build();
+        let filters =
+            gtk::ToggleButton::builder().icon_name("funnel-symbolic").active(true).build();
         accessible::name(&filters, &tr!("gui-search-filters"));
 
         let chips = gtk::Box::builder().spacing(8).build();
@@ -275,14 +273,25 @@ fn fill_chips(chips: &gtk::Box, system: &System, sender: &ComponentSender<Search
     }
 }
 
+/// What [`compare`] orders a hit by. An installed package with no repository counts as the
+/// first one: no repository hit has its name.
+fn placement((relevance, row): &(Relevance, PackageRow)) -> Placement<'_> {
+    Placement {
+        relevance: *relevance,
+        installed: row.installed,
+        name: &row.name,
+        repository: row.repository.unwrap_or(0),
+    }
+}
+
 /// The packages that match every word of `query`, most relevant first: the installed packages,
-/// and the repository packages that are not installed. A tie keeps the installed package
-/// first, then the repositories in priority order. An installed package is filed under the
-/// first repository that has its name.
+/// and the repository packages that are not installed, in the order of
+/// `piko_db::search::compare`. An installed package is filed under the first repository that
+/// has its name.
 fn search(system: &System, query: &str) -> Vec<PackageRow> {
     let terms: Vec<&str> = query.split_whitespace().collect();
     let installable = system.installable();
-    let mut hits: Vec<(MatchKind, PackageRow)> = Vec::new();
+    let mut hits: Vec<(Relevance, PackageRow)> = Vec::new();
     for (package, kind) in system.local.search(terms.iter().copied()) {
         let repository = system.repositories.iter().position(|repository| {
             repository
@@ -342,8 +351,7 @@ fn search(system: &System, query: &str) -> Vec<PackageRow> {
             ));
         }
     }
-    // A stable sort keeps each database's own order among hits of the same kind.
-    hits.sort_by_key(|(kind, _)| std::cmp::Reverse(*kind));
+    hits.sort_by(|left, right| compare(&placement(left), &placement(right)));
     hits.into_iter().enumerate().map(|(order, (_, row))| PackageRow { order, ..row }).collect()
 }
 

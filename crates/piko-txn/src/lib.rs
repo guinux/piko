@@ -65,7 +65,9 @@
 //!
 //! Each public item has one path. A domain module holds its items, and its submodules are
 //! private. [`history::store`] and [`history::pacman_log`] stay public, because their items
-//! share names with the items of [`history`].
+//! share names with the items of [`history`]. [`history::sync`] stays public because it is one
+//! file, `<dbpath>/piko-sync`, and its `read` and `path` share names with those of
+//! [`history::store`].
 //!
 //! An item hidden from this documentation is there for this workspace's tests. It is one step
 //! of a pipeline that a public function already runs, and it is not part of the stable
@@ -152,6 +154,7 @@ mod plan;
 pub mod progress;
 pub mod record;
 mod remove;
+mod restart;
 pub mod rootfs;
 pub mod scriptlet;
 pub mod session;
