@@ -17,6 +17,7 @@ use crate::i18n::tr;
 use crate::screen::Screen;
 use crate::screens::groups::{Groups, GroupsInput};
 use crate::screens::history::{History, HistoryInput};
+use crate::screens::home::{Home, HomeInput, HomeOutput};
 use crate::screens::installed::{Installed, InstalledInput};
 use crate::screens::keys::{Keys, KeysInput};
 use crate::screens::merge::{Merge, MergeInput};
@@ -31,7 +32,7 @@ use crate::transaction::client::Request;
 use crate::transaction::{self, TransactionDialog, TransactionInput, TransactionOutput};
 
 /// The screen the window opens on.
-const FIRST: Screen = Screen::Updates;
+const FIRST: Screen = Screen::Home;
 
 /// The width under which the sidebar and the page no longer fit side by side. The window then
 /// shows one of them at a time, with a back button on the page.
@@ -58,6 +59,8 @@ pub(crate) struct Window {
 struct Parts {
     /// The sidebar.
     sidebar: Controller<Sidebar>,
+    /// The home screen.
+    home: Controller<Home>,
     /// The updates screen.
     updates: Controller<Updates>,
     /// The search screen.
@@ -82,6 +85,7 @@ impl Parts {
     /// Gives `loaded` to `screen`, when it reads the system.
     fn load(&self, screen: Screen, loaded: &Loaded) {
         match screen {
+            Screen::Home => self.home.emit(HomeInput::Loaded(loaded.clone())),
             Screen::Updates => self.updates.emit(UpdatesInput::Loaded(loaded.clone())),
             Screen::Search => self.search.emit(SearchInput::Loaded(loaded.clone())),
             Screen::Installed => self.installed.emit(InstalledInput::Loaded(loaded.clone())),
@@ -116,8 +120,15 @@ pub(crate) enum WindowInput {
     Show(Screen),
     /// Show this screen, and select its row in the sidebar: a shortcut asks for it.
     Select(Screen),
+    /// Show the window and the available updates, as the disk has them now: the icon of the
+    /// panel asks for it, after a check that the window has not read.
+    ShowUpdates,
     /// Show the members of the group of this name: a link of the details asks for it.
     ShowGroup(String),
+    /// What the home screen asks for, or found.
+    Home(HomeOutput),
+    /// The service listed this many pending files.
+    Pending(usize),
     /// What the transaction dialog reports.
     Transaction(TransactionOutput),
     /// The selection changed, or refused a mark.
@@ -195,25 +206,33 @@ impl Component for Window {
     ) -> ComponentParts<Self> {
         let sidebar =
             Sidebar::builder().launch(FIRST).forward(sender.input_sender(), WindowInput::Show);
-        let stack =
-            gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
+        // Each screen asks for its own width: the history, the widest one, would otherwise make
+        // every screen wider than a collapsed window.
+        let stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .hhomogeneous(false)
+            .build();
         let updates = Updates::builder()
             .launch(())
             .forward(sidebar.sender(), |count| SidebarInput::Count(Screen::Updates, count));
         let search = Search::builder().launch(()).detach();
+        let (search_entry, search_filters) = search.model().header();
+        let home = Home::builder()
+            .launch(search_entry.clone())
+            .forward(sender.input_sender(), WindowInput::Home);
         let installed = Installed::builder().launch(()).detach();
         let groups = Groups::builder().launch(()).detach();
         let repositories = Repositories::builder().launch(()).detach();
         let history = History::builder().launch(()).detach();
-        let merge = Merge::builder()
-            .launch(())
-            .forward(sidebar.sender(), |count| SidebarInput::Count(Screen::Merge, count));
+        let merge =
+            Merge::builder().launch(()).forward(sender.input_sender(), WindowInput::Pending);
         let keys = Keys::builder().launch(()).detach();
         let transaction = TransactionDialog::builder()
             .launch_with_broker((), &transaction::REQUESTS)
             .forward(sender.input_sender(), WindowInput::Transaction);
         for screen in Screen::ALL {
             let widget: gtk::Widget = match screen {
+                Screen::Home => home.widget().clone().upcast(),
                 Screen::Updates => updates.widget().clone().upcast(),
                 Screen::Search => search.widget().clone().upcast(),
                 Screen::Installed => installed.widget().clone().upcast(),
@@ -239,7 +258,6 @@ impl Component for Window {
         let (bar, selection_bar) = selection_bar();
         content_view.add_bottom_bar(&bar);
         content_view.set_reveal_bottom_bars(false);
-        let (search_entry, search_filters) = search.model().header();
         search_filters.set_visible(FIRST == Screen::Search);
         header.pack_start(&search_filters);
         let content =
@@ -252,6 +270,8 @@ impl Component for Window {
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&split));
         root.set_content(Some(&toasts));
+        // The user can type a search as soon as the window opens.
+        home.model().field().grab_focus();
         if let Ok(condition) = adw::BreakpointCondition::parse(COLLAPSE_BELOW) {
             let breakpoint = adw::Breakpoint::new(condition);
             breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
@@ -269,6 +289,7 @@ impl Component for Window {
 
         let parts = Parts {
             sidebar,
+            home,
             updates,
             search,
             installed,
@@ -306,9 +327,22 @@ impl Component for Window {
         match input {
             WindowInput::Show(screen) => self.show(widgets, screen),
             WindowInput::Select(screen) => self.select(widgets, screen),
+            WindowInput::ShowUpdates => {
+                self.select(widgets, Screen::Updates);
+                // The first read runs already.
+                if self.latest.is_some() {
+                    sender.spawn_oneshot_command(|| System::load().map(Arc::new));
+                }
+            }
             WindowInput::ShowGroup(name) => {
                 self.select(widgets, Screen::Groups);
                 self.parts.groups.emit(GroupsInput::Show(name));
+            }
+            WindowInput::Home(output) => self.follow(widgets, output),
+            // The sidebar and the home screen both show the count.
+            WindowInput::Pending(count) => {
+                self.parts.sidebar.emit(SidebarInput::Count(Screen::Merge, count));
+                self.parts.home.emit(HomeInput::Pending(count));
             }
             WindowInput::Transaction(TransactionOutput::Started) => {
                 let dialog = self.parts.transaction.widget();
@@ -416,6 +450,7 @@ impl Window {
             widgets.search_entry.grab_focus();
         }
         match screen {
+            Screen::Home => self.parts.home.emit(HomeInput::Shown),
             Screen::Updates => self.parts.updates.emit(UpdatesInput::Shown),
             Screen::Keys => self.parts.keys.emit(KeysInput::Shown),
             Screen::Merge => self.parts.merge.emit(MergeInput::Shown),
@@ -423,6 +458,33 @@ impl Window {
         }
         // When the window is collapsed, a selection in the sidebar opens the page.
         widgets.split.set_show_content(true);
+    }
+
+    /// Does what the home screen asks for.
+    fn follow(&mut self, widgets: &WindowWidgets, output: HomeOutput) {
+        match output {
+            HomeOutput::Show(screen) => self.select(widgets, screen),
+            HomeOutput::ShowKind(reason) => {
+                self.select(widgets, Screen::Installed);
+                self.parts.installed.emit(InstalledInput::ShowKind(reason));
+            }
+            HomeOutput::ShowTransaction(key) => {
+                self.select(widgets, Screen::History);
+                self.parts.history.emit(HistoryInput::Reveal(key));
+            }
+            HomeOutput::Search => {
+                // A letter typed before the focus moved asks again.
+                if self.screen != Screen::Search {
+                    self.select(widgets, Screen::Search);
+                }
+                // The focus selects the text, and the next letter would replace it.
+                widgets.search_entry.set_position(-1);
+                self.parts.home.emit(HomeInput::Searched);
+            }
+            HomeOutput::Updates(count) => {
+                self.parts.sidebar.emit(SidebarInput::Count(Screen::Updates, count));
+            }
+        }
     }
 
     /// Gives `screen` the last read of the system, when it has not had it.
@@ -604,6 +666,19 @@ fn add_actions(window: &adw::ApplicationWindow, sender: &ComponentSender<Window>
         None => app.quit(),
     });
     application.add_action(&quit);
+
+    let updates = gtk::gio::SimpleAction::new(shortcuts::SHOW_UPDATES, None);
+    let app = application.clone();
+    let parent = window.clone();
+    let input = sender.input_sender().clone();
+    updates.connect_activate(move |_, _| {
+        // An application that the bus starts for an action gets no activation of its own, and
+        // Relm4 shows the window when it is activated.
+        app.activate();
+        parent.present();
+        input.emit(WindowInput::ShowUpdates);
+    });
+    application.add_action(&updates);
 }
 
 /// The menu of the sidebar. Each item shows its shortcut. The actions on the system come

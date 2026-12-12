@@ -15,8 +15,7 @@ use std::{
 use alpm_types::PackageInstallReason;
 use piko_db::local::LocalDatabase;
 use piko_db::solve::{
-    Ambiguity, GroupChoice, GroupTarget, InstallQuestions, NamedRemovalFailure, ResolutionNotes,
-    SolvableId, Universe,
+    Ambiguity, GroupChoice, GroupTarget, InstallQuestions, ResolutionNotes, SolvableId, Universe,
 };
 use piko_txn::{
     CacheDirSource, PackageSource, Step, TargetKind, Transaction, TransactionPlan,
@@ -205,8 +204,14 @@ pub fn install(
 
     // Blank line separating the settled "Resolving dependencies" row from the step list below.
     emit!(out, "");
-    let code =
-        crate::cmd::plan::print_steps(universe, built, crate::cmd::plan::Format::Full, None, out);
+    let code = crate::cmd::plan::print_steps(
+        universe,
+        built,
+        crate::cmd::plan::Format::Full,
+        &cache,
+        None,
+        out,
+    );
     if code != ExitCode::SUCCESS {
         return code;
     }
@@ -275,7 +280,7 @@ pub fn install(
     report_download_dir(&steplist, source.download_dir());
 
     let run_settings = RunSettings {
-        overwrite: Overwrite::from_patterns(options.overwrite),
+        overwrite: Overwrite::from_patterns(options.overwrite, root),
         scriptlets: options.side_effects.scriptlets,
         hook_dirs: settings.hook_dirs,
         patterns: settings.patterns,
@@ -814,6 +819,8 @@ fn confirmed_removal(
                 &solved.universe,
                 &solved.plan,
                 crate::cmd::plan::Format::Full,
+                // A removal downloads nothing.
+                &piko_db::solve::NoCache,
                 None,
                 out,
             );
@@ -853,8 +860,8 @@ pub(crate) fn report_prepare_failure(failure: &PrepareFailure) {
 pub(crate) fn report_removal_refusal(refusal: &RemovalRefusal) {
     match refusal {
         RemovalRefusal::Planned(failure) => crate::cmd::removal::report(failure),
-        RemovalRefusal::Named(NamedRemovalFailure::NotInstalled(name)) => {
-            crate::i18n::print_error!("cli-not-installed", name = name.to_string());
+        RemovalRefusal::Named(failure) => {
+            eprintln!("{}", crate::i18n::error(&crate::i18n::localized(failure)));
         }
         RemovalRefusal::Transaction(error) => {
             report_error(error);
@@ -864,6 +871,10 @@ pub(crate) fn report_removal_refusal(refusal: &RemovalRefusal) {
         }
         // A failure this frontend does not know yet.
         other => crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}")),
+    }
+    // Whether the cascade can help is the library's answer, the one the service sends too.
+    if refusal.refusal().cascade {
+        crate::i18n::print_note!("removal-cascade-hint");
     }
 }
 
@@ -980,7 +991,7 @@ fn run(
             (ExitCode::SUCCESS, Some(report))
         }
         Err(stopped) if stopped.left == Left::Refused => {
-            report_refusal(&stopped.error);
+            report_refusal(&stopped.error, root);
             (ExitCode::FAILURE, None)
         }
         Err(stopped) => {
@@ -1130,7 +1141,7 @@ fn stop_note(error: &piko_txn::Error, left: Left) -> Option<String> {
 ///
 /// A journal left by a previous run is refused by `Transaction::verify`, and again by `stage`.
 /// Either way the user is sent to `piko report`, which prints what that run did.
-fn report_refusal(error: &piko_txn::Error) {
+fn report_refusal(error: &piko_txn::Error, root: &Path) {
     report_error(error);
     if matches!(
         error,
@@ -1138,6 +1149,42 @@ fn report_refusal(error: &piko_txn::Error) {
     ) {
         eprintln!("{}", crate::i18n::tr!("txn-previous-unfinished"));
     }
+    if let piko_txn::Error::FileConflicts { conflicts } = error
+        && let Some(options) = overwrite_options(conflicts, root)
+    {
+        crate::i18n::print_note!("txn-overwrite-hint", options = options);
+    }
+}
+
+/// How many files [`overwrite_options`] names. A package that collides on more of them is worth
+/// a look before a flag, and the error itself lists no more than this.
+const OVERWRITE_OFFERED: usize = 10;
+
+/// The `--overwrite` options that release exactly the files `conflicts` names, for the user to
+/// copy: `--overwrite /usr/bin/foo`, the full path under `root`. Each option names one file, so a run with them overwrites
+/// nothing the user did not see listed.
+///
+/// `None` when the same command with them would be refused again, because one path is not
+/// releasable. Also `None` when there are more than [`OVERWRITE_OFFERED`] files, and when a path
+/// holds a character that a terminal must not receive: the escaped path names another file.
+fn overwrite_options(
+    conflicts: &[piko_txn::conflict::FileConflict],
+    root: &Path,
+) -> Option<String> {
+    let paths = conflicts
+        .iter()
+        .map(|conflict| {
+            let path = root.join(&conflict.path).into_os_string().into_string().ok()?;
+            (conflict.blocker.is_releasable() && piko_db::printable(&path) == path).then_some(path)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let patterns = Overwrite::exact_patterns(paths.iter().map(String::as_str));
+    if patterns.is_empty() || patterns.len() > OVERWRITE_OFFERED {
+        return None;
+    }
+    let options: Vec<String> =
+        patterns.iter().map(|pattern| format!("--overwrite {}", shell_word(pattern))).collect();
+    Some(options.join(" "))
 }
 
 /// Prints what the scriptlets and hooks did that could not have been known until the whole
@@ -1505,6 +1552,44 @@ mod tests {
     use piko_txn::journal::{Recovery, Reinstall};
 
     use super::*;
+
+    /// Nothing is offered that a second run would refuse, or that the user cannot copy.
+    #[test]
+    fn overwrite_options_are_offered_only_when_they_release_every_file() {
+        use piko_txn::conflict::{self, Target, WalkLimits};
+
+        // Two packages of one transaction that ship the same files.
+        let offered = |paths: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("local");
+            std::fs::create_dir(&local).unwrap();
+            let target = |name: &str| Target {
+                name: name.to_owned(),
+                version: "1-1".to_owned(),
+                files: paths.iter().map(|path| (*path).to_owned()).collect(),
+                backups: std::collections::BTreeSet::new(),
+                install_script: None,
+            };
+            let check = conflict::check(
+                &piko_txn::rootfs::RootDir::open(dir.path()).unwrap(),
+                &piko_db::local::LocalDatabase::open(&local).unwrap(),
+                &[target("a"), target("b")],
+                &[],
+                &Overwrite::default(),
+                &WalkLimits::default(),
+            );
+            assert!(!check.is_clear());
+            overwrite_options(&check.conflicts, Path::new("/mnt"))
+        };
+
+        assert_eq!(
+            offered(&["opt/a b", "opt/c"]).as_deref(),
+            Some("--overwrite '/mnt/opt/a b' --overwrite /mnt/opt/c")
+        );
+        assert_eq!(offered(&["opt/a", "opt/\u{1b}[2J"]), None);
+        let many: Vec<String> = (0..=OVERWRITE_OFFERED).map(|n| format!("opt/{n}")).collect();
+        assert_eq!(offered(&many.iter().map(String::as_str).collect::<Vec<_>>()), None);
+    }
 
     fn reinstall(name: &str, reason: Option<PackageInstallReason>) -> Reinstall {
         Reinstall { name: name.parse().unwrap(), reason }

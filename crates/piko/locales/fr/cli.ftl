@@ -268,7 +268,6 @@ provider-default = { $package } dépend de { $relation }{"\u00A0"}: { $taken } a
 removal-held = { $name } est désigné comme HoldPkg
 removal-held-unattended = un HoldPkg figure parmi les cibles, et cette exécution ne peut pas demander de confirmation
 removal-held-prompt = Un HoldPkg figure parmi les cibles. Voulez-vous continuer{"\u00A0"}? [o/N]
-removal-not-installed = aucun paquet installé ni groupe nommé { $name }
 removal-cascade-hint = ajoutez -c pour supprimer aussi les paquets qui en dépendent
 
 ## Listes de candidats et verrou de la base.
@@ -354,6 +353,13 @@ fresh-future-baseline = Le { $file } installé est daté de { $ahead } dans le f
 fresh-kept = Aucun serveur n'a de { $file } aussi récent que celui qui est installé ({ $installed }). Piko garde la base installée.
 fresh-stale-local = { $file } date de { $age } ({ $publication }). La limite est de { $limit } (--max-age). Lancez 'piko refresh' pour chercher une version plus récente sur les miroirs.
 fresh-future = { $file } est daté de { $ahead } dans le futur ({ $publication }). Vérifiez l'horloge du système.
+fresh-last-refresh = Dernier rafraîchissement{"\u00A0"}: { $date } (il y a { $age }), par { $tool }.
+fresh-last-refresh-undated = Dernier rafraîchissement{"\u00A0"}: { $date }, par { $tool }.
+fresh-unchecked =
+    { $count ->
+        [one] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Ses mises à jour peuvent manquer. Lancez 'piko refresh' pour le vérifier à nouveau.
+       *[other] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Leurs mises à jour peuvent manquer. Lancez 'piko refresh' pour les vérifier à nouveau.
+    }
 fresh-signed = signé le { $date }
 fresh-published = publié le { $date }
 fresh-undated = non daté
@@ -424,9 +430,19 @@ key-no-match = Aucune clé correspondante
 key-mark-disabled = [désactivée]
 key-mark-revoked = [révoquée]
 key-mark-expired = [expirée]
+key-mark-locally-signed = [signée localement]
+key-group-added = Clés que vous avez ajoutées{"\u00A0"}:
+key-group-vendor = Clés maîtresses de { $keyring }{"\u00A0"}:
+key-group-local = Clé propre au trousseau{"\u00A0"}:
+key-group-other = Clés des paqueteurs et autres clés{"\u00A0"}:
+key-trust = Validité{"\u00A0"}: { $validity }, confiance du propriétaire{"\u00A0"}: { $trust }
+key-created = créée le { $date }
+key-expires = expire le { $date }
+key-expired-on = expirée le { $date }
+key-never-expires = n'expire jamais
 key-deleted = { $key } supprimée
-key-verify-outcome = { $status } (confiance{"\u00A0"}: { $trust })
-key-verify-outcome-key = { $status } (confiance{"\u00A0"}: { $trust }), clé { $key }
+key-verify-outcome = Signature{"\u00A0"}: { $status } (confiance{"\u00A0"}: { $trust })
+key-verify-outcome-key = Signature de { $key }{"\u00A0"}: { $status } (confiance{"\u00A0"}: { $trust })
 key-trustdb-updated = Base de confiance recalculée
 
 ## piko merge, et les fichiers à fusionner après une transaction.
@@ -447,7 +463,7 @@ merge-identical-removed = { $pacfile }{"\u00A0"}: supprimé, il contient les mê
 merge-changed-since = { $pacfile }{"\u00A0"}: gardé, il a changé depuis l'analyse
 merge-target-missing = { $target } n'existe pas. Supprimer { $pacfile }{"\u00A0"}? [o/N]
 merge-differ = { $target } et { $pacfile } diffèrent ({ $package }).
-merge-menu = (V) voir, (M) fusionner, (S) passer, (R) supprimer le { $label }, (O) écraser avec le { $label }, (Q) quitter{"\u00A0"}:
+merge-menu = (V) voir, (M) fusionner, (C) choisir chaque modification, (S) passer, (R) supprimer le { $label }, (O) écraser avec le { $label }, (Q) quitter{"\u00A0"}:
 merge-write-failed = impossible d'écrire { $path }{"\u00A0"}: { $error }
 merge-clean = Fusion sans conflit.
 merge-conflicts = Fusion avec conflits. Relisez-les avant de garder le résultat.
@@ -469,6 +485,18 @@ merge-outcome-removed = { $path } supprimé.
 merge-outcome-overwritten = { $path } écrasé.
 merge-outcome-merged = Fichier fusionné écrit dans { $path }.
 merge-outcome-done = Terminé.
+merge-pair-gone = { $target } ou { $pacfile } n'existe plus.
+merge-not-text = Les deux fichiers ne sont pas tous deux du texte, ils ne peuvent donc pas être fusionnés ligne par ligne.
+merge-base-not-text = La base n'est pas du texte, les deux fichiers sont donc comparés sans elle.
+merge-too-many = Les deux fichiers ont { $count } différences, plus que { $max }. Fusionnez-les avec (M), ou gardez l'un des deux.
+merge-lines-three-way = Modifications reprises{"\u00A0"}: { $theirs } du paquet, { $ours } des vôtres, { $both } des deux côtés. Conflits{"\u00A0"}: { $conflicts }.
+merge-lines-two-way = Il n'y a pas de base, chaque différence est donc un conflit. Conflits{"\u00A0"}: { $conflicts }.
+merge-conflict-heading = Conflit { $number } sur { $count }, à la ligne { $line } de { $target }{"\u00A0"}:
+merge-side-installed = Fichier installé{"\u00A0"}:
+merge-side-base = Base{"\u00A0"}:
+merge-side-pending = { $label }{"\u00A0"}:
+merge-side-empty = (aucune ligne)
+merge-side-prompt = (K) garder les lignes installées, (T) prendre les lignes du { $label }, (Q) quitter cette fusion{"\u00A0"}:
 
 ## Transactions : install, update, remove.
 
@@ -485,6 +513,10 @@ txn-removing-packages =
 txn-prompt-remove = Voulez-vous supprimer ces paquets{"\u00A0"}? [O/n]
 txn-not-a-removal = ceci est un bogue{"\u00A0"}; lancez `piko plan -R` pour voir le plan
 txn-previous-unfinished = Une transaction précédente ne s'est pas terminée{"\u00A0"}; lancez `piko report` pour la voir
+# $options est une ou plusieurs options `--overwrite <chemin>`, à copier telles quelles.
+txn-overwrite-hint =
+    pour écraser ces fichiers et aucun autre, assurez-vous que rien n'en a besoin, puis relancez la même commande avec{"\u00A0"}:
+    {"  "}{ $options }
 txn-scriptlet-truncated = la sortie du scriptlet de { $package } a été tronquée
 txn-scriptlet-failed = scriptlet { $kind } de { $package }{"\u00A0"}: { $outcome }
 txn-hook-truncated = la sortie du hook { $hook } a été tronquée

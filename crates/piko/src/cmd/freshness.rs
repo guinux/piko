@@ -15,6 +15,7 @@ use piko_db::repo::{
     freshness::{self, Comparison, DEFAULT_MAX_AGE, Publication, Staleness, Tier},
 };
 use piko_net::FreshnessNote;
+use piko_txn::history::LastRefresh;
 
 /// Seconds in a day, the unit `--max-age` is given in.
 use crate::i18n::{tr, warning};
@@ -140,6 +141,37 @@ pub fn report_stale<'a>(
     }
 }
 
+/// Says when the repositories were last refreshed and by which tool, for a command that reads
+/// the databases on disk: `Last refresh: Sat 12 Dec 2026 09:16:49 +0100 (3 hours ago), by pamac.`
+pub fn render_last_refresh(
+    refresh: &LastRefresh,
+    now: SystemTime,
+    zone: piko_txn::history::LocalZone,
+) -> String {
+    let date = crate::output::human_date(refresh.at, zone);
+    let tool = piko_db::printable(&refresh.tool);
+    let age = u64::try_from(refresh.at)
+        .ok()
+        .and_then(|at| std::time::UNIX_EPOCH.checked_add(Duration::from_secs(at)))
+        .and_then(|at| now.duration_since(at).ok());
+    match age {
+        Some(age) => tr!("fresh-last-refresh", date = date, age = human_age(age), tool = tool),
+        // The clock went back since, so an age would be false. The date is still what was
+        // recorded.
+        None => tr!("fresh-last-refresh-undated", date = date, tool = tool),
+    }
+}
+
+/// Warns about the repositories the last refresh could not check. Their databases are the ones
+/// of an earlier refresh, so an answer read from them can miss an update.
+pub fn report_unchecked(refresh: &LastRefresh) {
+    if refresh.failed.is_empty() {
+        return;
+    }
+    let names: Vec<String> = refresh.failed.iter().map(|name| piko_db::printable(name)).collect();
+    crate::i18n::print_warning!("fresh-unchecked", count = names.len(), names = names.join(", "));
+}
+
 fn future(
     file: &str,
     publication: Publication,
@@ -184,7 +216,10 @@ fn human_age(age: Duration) -> String {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn utc() -> piko_txn::history::LocalZone {
@@ -195,6 +230,29 @@ mod tests {
     fn zero_days_turns_the_limit_off() {
         assert_eq!(max_age(0), None);
         assert_eq!(max_age(DEFAULT_MAX_AGE_DAYS), Some(DEFAULT_MAX_AGE));
+    }
+
+    /// A refresh dated after the current clock has no age, and its date is still given.
+    #[test]
+    fn the_last_refresh_has_no_age_when_the_clock_went_back() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            log.path(),
+            "[2026-12-12T08:16:49+0000] [PA\u{1b}MAC] synchronizing package lists\n",
+        )
+        .unwrap();
+        let none = Path::new("/nonexistent");
+        let refresh = piko_txn::history::last_refresh(log.path(), none).unwrap();
+        let at = |seconds: u64| std::time::UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
+        let started = u64::try_from(refresh.at).unwrap();
+        assert_eq!(
+            render_last_refresh(&refresh, at(started.saturating_add(7_200)).unwrap(), utc()),
+            "Last refresh: Sat 12 Dec 2026 08:16:49 +0000 (2 hours ago), by pa\\u{1b}mac."
+        );
+        assert_eq!(
+            render_last_refresh(&refresh, at(started.saturating_sub(60)).unwrap(), utc()),
+            "Last refresh: Sat 12 Dec 2026 08:16:49 +0000, by pa\\u{1b}mac."
+        );
     }
 
     #[test]

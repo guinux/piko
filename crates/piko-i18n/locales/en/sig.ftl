@@ -26,6 +26,25 @@ sig-rejection-weak-digest = the signature from { $key } uses the weak digest { $
 sig-rejection-weak-key = the signing key { $key } is a { $bits }-bit { $algorithm } key, which is too weak
 sig-rejection-invalid = the signature is invalid
 
+# What GnuPG found about one signature. Each follows "Signature: " or "Signature from <key>: ".
+sig-status-valid = valid
+sig-status-key-expired = valid, but the signing key has expired
+sig-status-signature-expired = expired
+sig-status-key-unknown = the signing key is not in the keyring
+sig-status-key-disabled = the signing key is disabled
+sig-status-key-revoked = the signing key is revoked
+sig-status-weak-digest = weak digest { $algorithm }
+sig-status-weak-key = weak signing key, { $bits }-bit { $algorithm }
+sig-status-invalid = invalid
+
+# A trust level: the validity of a key, or its owner trust. Each follows a label and a colon.
+sig-trust-unknown = unknown
+sig-trust-undefined = undefined
+sig-trust-never = never
+sig-trust-marginal = marginal
+sig-trust-full = full
+sig-trust-ultimate = ultimate
+
 # A GnuPG operation that failed, as a verb phrase: "failed to { $action } { $path }".
 sig-op-read-signature = read the signature
 sig-op-read-signature-of = read the signature of

@@ -1,4 +1,5 @@
 # The screens of the main window, in the order of the sidebar.
+gui-screen-home = Home
 gui-screen-updates = Updates
 gui-screen-search = Search
 gui-screen-installed = Installed
@@ -42,6 +43,41 @@ gui-selection-full = The selection holds { $count } packages. One transaction ca
 
 # The button that refreshes the repositories.
 gui-refresh = Refresh the repositories
+
+# The home screen: the state of the system, what waits for the user, the last transactions, and
+# how many packages are installed.
+gui-home-see-updates = See the updates
+gui-home-attention = Needs attention
+gui-home-transaction = The last transaction did not complete
+gui-home-databases = Repository databases to check
+gui-home-unreadable = { $count ->
+    [one] One repository cannot be opened
+   *[other] { $count } repositories cannot be opened
+}
+gui-home-pending = { $count ->
+    [one] One configuration file to review
+   *[other] { $count } configuration files to review
+}
+gui-home-pending-detail = Packages left .pacnew or .pacsave files.
+gui-home-orphans = { $count ->
+    [one] One orphan package
+   *[other] { $count } orphan packages
+}
+gui-home-orphans-detail = { $size } on the disk
+gui-home-orphans-unknown = The orphan packages cannot be found
+gui-home-recent = Recent activity
+gui-home-history = Show the history
+gui-home-installed = Installed packages
+gui-home-all = { $count ->
+    [one] package
+   *[other] packages
+}
+gui-home-explicit = { $count ->
+   *[other] explicit
+}
+gui-home-foreign = { $count ->
+   *[other] foreign
+}
 
 # The updates screen.
 gui-updates-count = { $count ->
@@ -237,6 +273,8 @@ gui-details-update = Update
 gui-details-in-repository = { $version } in { $repository }
 gui-details-reason = Install reason
 gui-details-back = Back
+gui-details-back-to-list = Back to the list
+gui-details-close = Close the details
 gui-details-why = Why is it installed?
 gui-why-required-by = Required by
 gui-why-optional-for = Optional for

@@ -1,0 +1,12 @@
+# Installed as /usr/lib/systemd/user/piko-updates.service.
+#
+# D-Bus activation starts the program; nothing enables it. It exits a minute after it has no
+# update to show.
+[Unit]
+Description=piko available updates
+
+[Service]
+Type=dbus
+BusName=org.manjaro.Piko.Updates1
+ExecStart=/usr/lib/piko/piko-updates
+NoNewPrivileges=yes

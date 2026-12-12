@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <rect x="2" y="1" width="3" height="3" rx="0.6" fill="#222222"/>
+  <rect x="6" y="1" width="3" height="3" rx="0.6" fill="#222222"/>
+  <rect x="2" y="5" width="3" height="3" rx="0.6" fill="#222222"/>
+  <rect x="10" y="5" width="3" height="3" rx="0.6" fill="#222222"/>
+  <rect x="2" y="9" width="3" height="3" rx="0.6" fill="#222222"/>
+  <rect x="6" y="9" width="3" height="3" rx="0.6" fill="#222222"/>
+  <rect x="10" y="9" width="3" height="3" rx="0.6" fill="#222222"/>
+  <rect x="2" y="13" width="3" height="3" rx="0.6" fill="#222222"/>
+  <!-- Updates are available. GTK gives the class `warning` its own color -->
+  <circle class="warning" cx="12.5" cy="2" r="2" fill="#ff9a2e"/>
+</svg>

@@ -17,6 +17,9 @@ use crate::system::{Loaded, System};
 /// How many transactions the screen shows, newest first.
 const SHOWN: usize = 200;
 
+/// The toggle that keeps every transaction.
+const ALL: &str = "all";
+
 /// How many rows the screen adds each time the main loop is idle.
 const ROWS_PER_IDLE: usize = 20;
 
@@ -26,7 +29,7 @@ const LIST_WIDTH: i32 = 420;
 
 /// The filters above the list: the name of each toggle, and its filter.
 const FILTERS: [(&str, Filter); 5] = [
-    ("all", Filter::All),
+    (ALL, Filter::All),
     ("install", Filter::Kind(Kind::Install)),
     ("update", Filter::Kind(Kind::Update)),
     ("removal", Filter::Kind(Kind::Removal)),
@@ -121,6 +124,10 @@ pub(crate) struct History {
     text: String,
     /// The index in `entries` of the transaction whose details show.
     selected: Option<usize>,
+    /// Whether a worker thread reads the history.
+    reading: bool,
+    /// The transaction to select once the history is read.
+    reveal: Option<Key>,
     /// The number of the last build of the list. A build of an older one stops.
     generation: Rc<Cell<u64>>,
 }
@@ -136,6 +143,18 @@ pub(crate) enum HistoryInput {
     Search(String),
     /// Show the details of the transaction at this index.
     Select(usize),
+    /// Select this transaction: another screen asks for it. The filters are cleared.
+    Reveal(Key),
+}
+
+/// What tells a transaction from the others, when the history is read again: an index moves as
+/// soon as another tool runs a transaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Key {
+    /// When it started, in seconds since the epoch.
+    started: Option<i64>,
+    /// What it did, in a few words.
+    title: String,
 }
 
 /// The transactions, as a worker thread reads them.
@@ -151,24 +170,26 @@ pub(crate) enum Read {
 /// widgets.
 #[derive(Debug)]
 pub(crate) struct Entry {
+    /// When it started, in seconds since the epoch.
+    started: Option<i64>,
     /// The day it ran, as the heading of its group.
     day: String,
     /// The hour and the minute it started.
     time: String,
     /// What it did, in a few words.
-    title: String,
+    pub(crate) title: String,
     /// How many packages it installed, upgraded and removed.
     meta: String,
     /// What it mostly did.
-    kind: Kind,
+    pub(crate) kind: Kind,
     /// Whether it did not complete.
     incident: bool,
     /// How it ended, when it did not complete: the text and the style class of its badge.
-    state: Option<(String, &'static str)>,
+    pub(crate) state: Option<(String, &'static str)>,
     /// The names of the packages it changed, in lowercase, for the search.
     names: Vec<String>,
     /// When it ran in full, and with which tool.
-    when: String,
+    pub(crate) when: String,
     /// Why it did not complete: a heading, a sentence and a style class.
     problem: Option<(String, String, &'static str)>,
     /// Each change: the name, the versions, the change and its style class.
@@ -179,6 +200,22 @@ pub(crate) struct Entry {
     hooks: Vec<String>,
     /// The `.pacnew` and `.pacsave` files it left.
     left: Vec<String>,
+}
+
+impl Entry {
+    /// What tells this transaction from the others.
+    pub(crate) fn key(&self) -> Key {
+        Key { started: self.started, title: self.title.clone() }
+    }
+
+    /// Why the transaction stopped before its end, as a heading, when it failed or was
+    /// interrupted. A transaction the user cancelled stopped as asked.
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.problem
+            .as_ref()
+            .filter(|(_, _, style)| *style == "error")
+            .map(|(title, _, _)| title.as_str())
+    }
 }
 
 /// The index in the entries of each row of a list.
@@ -200,6 +237,10 @@ struct DayList {
 pub(crate) struct HistoryWidgets {
     /// The states of the screen.
     states: States,
+    /// The field that filters by package name.
+    entry: gtk::SearchEntry,
+    /// The filter by kind.
+    toggles: adw::ToggleGroup,
     /// The groups of transactions, one per day.
     days: gtk::Box,
     /// The details of the selected transaction.
@@ -227,7 +268,7 @@ impl Component for History {
         for (name, filter) in FILTERS {
             toggles.add(adw::Toggle::builder().name(name).label(filter_label(filter)).build());
         }
-        toggles.set_active_name(Some("all"));
+        toggles.set_active_name(Some(ALL));
         let input = sender.input_sender().clone();
         toggles.connect_active_name_notify(move |toggles| {
             let active = toggles.active_name();
@@ -302,9 +343,11 @@ impl Component for History {
             filter: Filter::All,
             text: String::new(),
             selected: None,
+            reading: false,
+            reveal: None,
             generation: Rc::new(Cell::new(0)),
         };
-        ComponentParts { model, widgets: HistoryWidgets { states, days, details } }
+        ComponentParts { model, widgets: HistoryWidgets { states, entry, toggles, days, details } }
     }
 
     fn update_with_view(
@@ -317,6 +360,7 @@ impl Component for History {
         match input {
             HistoryInput::Loaded(Ok(system)) => {
                 widgets.states.loading();
+                self.reading = true;
                 sender.spawn_oneshot_command(move || read(&system));
             }
             HistoryInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
@@ -334,6 +378,20 @@ impl Component for History {
                     self.show_details(widgets);
                 }
             }
+            HistoryInput::Reveal(key) => {
+                self.filter = Filter::All;
+                self.text.clear();
+                // Each widget reports its change later, and the list is the same by then.
+                widgets.toggles.set_active_name(Some(ALL));
+                widgets.entry.set_text("");
+                if let Some(index) = self.entries.iter().position(|entry| entry.key() == key) {
+                    self.selected = Some(index);
+                    self.show_details(widgets);
+                    self.fill(widgets, &sender);
+                }
+                // The read under way replaces the list, and selects the transaction again.
+                self.reveal = self.reading.then_some(key);
+            }
         }
     }
 
@@ -344,6 +402,8 @@ impl Component for History {
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
+        self.reading = false;
+        let reveal = self.reveal.take();
         let entries = match read {
             Read::Entries(entries) => entries,
             Read::Failed(reason) => {
@@ -356,7 +416,9 @@ impl Component for History {
             return;
         }
         self.entries = Rc::new(entries);
-        self.selected = self.entries.iter().position(|entry| self.shows(entry));
+        self.selected = reveal
+            .and_then(|key| self.entries.iter().position(|entry| entry.key() == key))
+            .or_else(|| self.entries.iter().position(|entry| self.shows(entry)));
         self.show_details(widgets);
         self.fill(widgets, &sender);
         widgets.states.content();
@@ -625,19 +687,22 @@ fn filter_label(filter: Filter) -> String {
 
 /// The last [`SHOWN`] transactions of `system`, newest first, as the screen shows them.
 fn read(system: &System) -> Read {
-    let today = gtk::glib::DateTime::now_local().ok();
-    match records(system) {
-        Ok(records) => {
-            Read::Entries(records.iter().map(|record| entry(record, today.as_ref())).collect())
-        }
+    match recent(system, SHOWN) {
+        Ok(entries) => Read::Entries(entries),
         Err(reason) => Read::Failed(reason),
     }
 }
 
-/// The last [`SHOWN`] transactions of `system`, newest first.
-fn records(system: &System) -> Result<Vec<Record>, String> {
+/// The last `count` transactions of `system`, newest first, or why they cannot be read.
+pub(crate) fn recent(system: &System, count: usize) -> Result<Vec<Entry>, String> {
+    let today = gtk::glib::DateTime::now_local().ok();
+    Ok(records(system, count)?.iter().map(|record| entry(record, today.as_ref())).collect())
+}
+
+/// The last `count` transactions of `system`, newest first.
+fn records(system: &System, count: usize) -> Result<Vec<Record>, String> {
     let store = piko_txn::history::store::path(&system.dbpath);
-    let query = Query { last: Some(SHOWN), ..Query::default() };
+    let query = Query { last: Some(count), ..Query::default() };
     let mut records = piko_txn::history::read(Some(&system.log_file), Some(&store), &query)
         .map_err(|problem| problem.to_string())?;
     records.reverse();
@@ -645,7 +710,7 @@ fn records(system: &System) -> Result<Vec<Record>, String> {
 }
 
 /// The text of one transaction. `today` names the days of today and yesterday.
-fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Entry {
+pub(crate) fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Entry {
     let started = record.started.and_then(|epoch| gtk::glib::DateTime::from_unix_local(epoch).ok());
     let format = |format: &str| {
         started.as_ref().and_then(|time| time.format(format).ok()).map(|text| text.to_string())
@@ -662,6 +727,7 @@ fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Entry {
     let counts = Counts::of(&record.actions);
     let (state, problem) = outcome(&record.outcome);
     Entry {
+        started: record.started,
         day,
         time,
         title: title(&record.actions, counts),
@@ -902,6 +968,8 @@ mod tests {
             filter,
             text: text.to_owned(),
             selected: None,
+            reading: false,
+            reveal: None,
             generation: Rc::default(),
         };
         assert!(history(Filter::All, "").shows(&entry));
@@ -949,6 +1017,7 @@ mod tests {
 
     fn entry_like(entry: &Entry) -> Entry {
         Entry {
+            started: entry.started,
             day: entry.day.clone(),
             time: entry.time.clone(),
             title: entry.title.clone(),
@@ -970,7 +1039,7 @@ mod tests {
     #[ignore = "reads the system of this machine"]
     fn the_history_is_read_newest_first() {
         let system = System::load().unwrap();
-        let Ok(records) = records(&system) else { panic!("the history cannot be read") };
+        let Ok(records) = records(&system, SHOWN) else { panic!("the history cannot be read") };
         assert!(!records.is_empty());
         assert!(records.len() <= SHOWN);
         let starts: Vec<i64> = records.iter().filter_map(|record| record.started).collect();

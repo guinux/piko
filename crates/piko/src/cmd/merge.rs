@@ -4,6 +4,10 @@
 //! pair, picks the three-way ancestor and carries out an answer. This module asks the question,
 //! writes the temporary files a merge program needs, and starts the programs.
 //!
+//! `(C)hoose` merges a pair in this process, with `piko_txn::merge::merge_lines`, the rule the
+//! graphical frontend uses: it asks for a side for each conflict. `(M)erge` falls back on it
+//! when no cached build can serve as a base, because `$MERGEPROG` has nothing to merge against.
+//!
 //! Every pending path it prints is escaped by `piko_db::printable_path`. A package chose the
 //! name of the file its `%BACKUP%` entry names.
 //!
@@ -24,7 +28,7 @@ use piko_db::local::LocalDatabase;
 use piko_txn::{
     merge::{
         self, Action, BaseContents, BaseLimits, DEFAULT_DIFFPROG, DEFAULT_MERGEPROG, Invocation,
-        Outcome, Pending, ScanLimits, Verdict,
+        Merged, Outcome, Pending, ScanLimits, Side, Verdict,
     },
     rootfs::RootDir,
 };
@@ -306,14 +310,14 @@ fn ask(
     );
     let _ = writeln!(out, "\n{line}");
 
-    let letters = ['v', 'm', 's', 'r', 'o', 'q'];
+    let letters = ['v', 'm', 'c', 's', 'r', 'o', 'q'];
     let prompt = format!("{} ", crate::i18n::tr!("merge-menu", label = label.to_string()));
     loop {
         // No `SIGINT` handler is installed here. `piko merge` downloads nothing, so there is
         // nothing to cancel gracefully, and Ctrl+C keeps the default disposition: it kills
         // this process at the prompt, and reaches a merge program through the foreground
         // process group once one is running.
-        match choose(out, &prompt, &letters, 5) {
+        match choose(out, &prompt, &letters, 6) {
             // (V)iew. The pair is compared again afterwards. The user may have edited the two
             // into agreement inside the difference program, which leaves nothing to ask about.
             0 => {
@@ -329,9 +333,17 @@ fn ask(
                 Some(decided) => return decided,
                 None => continue,
             },
-            2 => return Decided::Done,
-            3 => return self::carry_out(root_dir, root, entry, Action::Remove, out),
-            4 => return self::carry_out(root_dir, root, entry, Action::Overwrite, out),
+            // (C)hoose a side for each conflict.
+            2 => {
+                let base = self::find_base(cache_dirs, entry, programs.bases.as_ref(), out);
+                match self::merge_by_lines(root_dir, root, entry, base.as_deref(), programs, out) {
+                    Some(decided) => return decided,
+                    None => continue,
+                }
+            }
+            3 => return Decided::Done,
+            4 => return self::carry_out(root_dir, root, entry, Action::Remove, out),
+            5 => return self::carry_out(root_dir, root, entry, Action::Overwrite, out),
             _ => return Decided::Quit,
         }
     }
@@ -353,8 +365,9 @@ fn view(
 
     let scratch = programs
         .threeway
-        .then(|| self::write_base(cache_dirs, entry, programs.bases.as_ref(), out))
-        .flatten();
+        .then(|| self::find_base(cache_dirs, entry, programs.bases.as_ref(), out))
+        .flatten()
+        .and_then(|contents| self::write_base(&contents));
     let invocation = match scratch.as_ref() {
         Some((_dir, base)) => merge::three_way_diff(&programs.diffprog, &pacfile, base, &target),
         None => merge::two_way_diff(&programs.diffprog, &pacfile, &target),
@@ -367,6 +380,9 @@ fn view(
 
 /// Merges a pair three ways, shows the result, and keeps it if the user agrees.
 ///
+/// With no base, the pair is merged line by line instead ([`merge_by_lines`]): `$MERGEPROG`
+/// has nothing to merge against, and every difference becomes a conflict to choose a side for.
+///
 /// `None` means the merge did not happen and the prompt should be asked again.
 fn merge_one(
     root_dir: &RootDir,
@@ -376,7 +392,10 @@ fn merge_one(
     programs: &Programs,
     out: &mut impl Write,
 ) -> Option<Decided> {
-    let (scratch, base) = self::write_base(cache_dirs, entry, programs.bases.as_ref(), out)?;
+    let Some(contents) = self::find_base(cache_dirs, entry, programs.bases.as_ref(), out) else {
+        return self::merge_by_lines(root_dir, root, entry, None, programs, out);
+    };
+    let (scratch, base) = self::write_base(&contents)?;
     let target = root.join(&entry.target);
     let pacfile = root.join(&entry.pacfile);
     let merged = scratch.path().join("merged");
@@ -404,14 +423,192 @@ fn merge_one(
     } else {
         let _ = writeln!(out, "{}", crate::i18n::tr!("merge-conflicts"));
     }
+    self::review_and_keep(root_dir, root, entry, programs, &merged, out)
+}
 
-    let review = merge::review_diff(&programs.diffprog, &target, &merged)?;
+/// Merges a pair line by line, asks for a side for each conflict, shows the result, and keeps it
+/// if the user agrees.
+///
+/// `base` is the three-way ancestor, when one was found. With it, a change of one side is taken
+/// and only a change of both sides is a conflict; without it, every difference is one. A pair
+/// that is not text, or that has more differences than `merge::MAX_DIFFERENCES`, is not merged
+/// here: the user can still skip it, remove it, overwrite with it, or run `$MERGEPROG`.
+///
+/// `None` means the merge did not happen and the prompt should be asked again.
+fn merge_by_lines(
+    root_dir: &RootDir,
+    root: &Path,
+    entry: &Pending,
+    base: Option<&[u8]>,
+    programs: &Programs,
+    out: &mut impl Write,
+) -> Option<Decided> {
+    // Read again rather than trusted from the scan: the user may have changed either file in a
+    // difference program since.
+    let pair = match merge::read_pair(root_dir, entry, piko_txn::hash::MAX_BACKUP_BYTES) {
+        Ok(pair) => pair,
+        Err(error) => {
+            report(&error);
+            return None;
+        }
+    };
+    let (Some(ours), Some(theirs)) = (pair.target.as_deref(), pair.pacfile.as_deref()) else {
+        let line = crate::i18n::tr!(
+            "merge-pair-gone",
+            target = piko_db::printable_path(&root.join(&entry.target)),
+            pacfile = piko_db::printable_path(&root.join(&entry.pacfile))
+        );
+        let _ = writeln!(out, "{line}");
+        return None;
+    };
+    let (Some(ours), Some(theirs)) = (merge::as_text(ours), merge::as_text(theirs)) else {
+        let _ = writeln!(out, "{}", crate::i18n::tr!("merge-not-text"));
+        return None;
+    };
+    let base = base.and_then(|base| {
+        let text = merge::as_text(base);
+        if text.is_none() {
+            let _ = writeln!(out, "{}", crate::i18n::tr!("merge-base-not-text"));
+        }
+        text
+    });
+
+    let merged = merge::merge_lines(base, ours, theirs);
+    if !merged.reviewable() {
+        let line = crate::i18n::tr!(
+            "merge-too-many",
+            count = merged.differences(),
+            max = merge::MAX_DIFFERENCES
+        );
+        let _ = writeln!(out, "{line}");
+        return None;
+    }
+    self::summarize(&merged, out);
+    let sides = self::ask_sides(root, entry, &merged, out)?;
+    let contents = merged.resolve(&sides)?;
+
+    let scratch = match self::scratch_dir() {
+        Ok(scratch) => scratch,
+        Err(error) => {
+            crate::i18n::print_error!("merge-scratch-failed", error = error.to_string());
+            return Some(Decided::Failed);
+        }
+    };
+    let path = scratch.path().join("merged");
+    if let Err(error) =
+        self::create_private(&path).and_then(|mut file| file.write_all(contents.as_bytes()))
+    {
+        crate::i18n::print_error!(
+            "merge-write-failed",
+            path = path.display().to_string(),
+            error = error.to_string()
+        );
+        return Some(Decided::Failed);
+    }
+    self::review_and_keep(root_dir, root, entry, programs, &path, out)
+}
+
+/// Prints what a line-by-line merge took on its own, and how many conflicts are left.
+fn summarize(merged: &Merged, out: &mut impl Write) {
+    let tally = merged.tally();
+    let line = if merged.three_way {
+        crate::i18n::tr!(
+            "merge-lines-three-way",
+            theirs = tally.theirs,
+            ours = tally.ours,
+            both = tally.both,
+            conflicts = tally.conflicts
+        )
+    } else {
+        crate::i18n::tr!("merge-lines-two-way", conflicts = tally.conflicts)
+    };
+    let _ = writeln!(out, "\n{line}");
+}
+
+/// Shows each conflict of `merged` and asks which side it takes, in order.
+///
+/// `None` when the user quits, or when stdin is closed: the merge is dropped and the menu asks
+/// again. Every answer is typed, as at the menu. A conflict has no side that is safe to assume.
+fn ask_sides(
+    root: &Path,
+    entry: &Pending,
+    merged: &Merged,
+    out: &mut impl Write,
+) -> Option<Vec<Side>> {
+    let count = merged.conflicts();
+    let label = entry.kind.label();
+    let target = piko_db::printable_path(&root.join(&entry.target));
+    let prompt = format!("{} ", crate::i18n::tr!("merge-side-prompt", label = label.as_str()));
+    let mut sides = Vec::with_capacity(count);
+    for (block, line) in merged.blocks.iter().zip(merged.first_lines()) {
+        let merge::Block::Conflict { base, ours, theirs } = block else {
+            continue;
+        };
+        let heading = crate::i18n::tr!(
+            "merge-conflict-heading",
+            number = sides.len().saturating_add(1),
+            count = count,
+            line = line,
+            target = target.as_str()
+        );
+        let _ = writeln!(out, "\n{heading}");
+        self::show_side(&crate::i18n::tr!("merge-side-installed"), ours, out);
+        if merged.three_way {
+            self::show_side(&crate::i18n::tr!("merge-side-base"), base, out);
+        }
+        let pending = crate::i18n::tr!("merge-side-pending", label = label.as_str());
+        self::show_side(&pending, theirs, out);
+        match choose(out, &prompt, &['k', 't', 'q'], 2) {
+            0 => sides.push(Side::Ours),
+            1 => sides.push(Side::Theirs),
+            _ => return None,
+        }
+    }
+    Some(sides)
+}
+
+/// Prints the lines one side holds for a conflict, under `heading`.
+fn show_side(heading: &str, lines: &str, out: &mut impl Write) {
+    let _ = writeln!(out, "  {heading}");
+    if lines.is_empty() {
+        let _ = writeln!(out, "    {}", crate::i18n::tr!("merge-side-empty"));
+        return;
+    }
+    for line in lines.lines() {
+        let _ = writeln!(out, "    {}", self::printable_line(line));
+    }
+}
+
+/// One line of a configuration file, escaped as `piko_db::printable` does, with its tabs kept.
+///
+/// A package chose the line. A tab cannot drive a terminal, and a configuration file indents
+/// with it, so it is the one control character shown as it is.
+fn printable_line(line: &str) -> String {
+    line.split('\t').map(piko_db::printable).collect::<Vec<_>>().join("\t")
+}
+
+/// Shows the difference between the installed file and the merged one at `merged`, and keeps
+/// the merged one if the user agrees.
+///
+/// The merged file is read back by name after the review, because the review may edit it.
+///
+/// `None` means nothing was kept and the prompt should be asked again.
+fn review_and_keep(
+    root_dir: &RootDir,
+    root: &Path,
+    entry: &Pending,
+    programs: &Programs,
+    merged: &Path,
+    out: &mut impl Write,
+) -> Option<Decided> {
+    let target = root.join(&entry.target);
+    let review = merge::review_diff(&programs.diffprog, &target, merged)?;
     self::run(&review, None, out)?;
 
     if !confirm(out, &format!("{} ", crate::i18n::tr!("merge-keep-prompt")), false) {
         return None;
     }
-    let contents = match self::read_private(&merged, piko_txn::hash::MAX_BACKUP_BYTES) {
+    let contents = match self::read_private(merged, piko_txn::hash::MAX_BACKUP_BYTES) {
         Ok(contents) => contents,
         Err(error) => {
             crate::i18n::print_error!(
@@ -425,16 +622,17 @@ fn merge_one(
     Some(self::carry_out(root_dir, root, entry, Action::UseMerged { contents: &contents }, out))
 }
 
-/// Extracts the three-way ancestor into a private scratch directory.
+/// Reads the three-way ancestor out of the newest older build in the cache, and says why when
+/// there is none.
 ///
 /// `None` when no older build is cached, or when the file cannot be read out of it. Both are
 /// ordinary: a cache gets cleaned, and a package can stop shipping a file.
-fn write_base(
+fn find_base(
     cache_dirs: &[PathBuf],
     entry: &Pending,
     bases: Option<&merge::BaseCheck>,
     out: &mut impl Write,
-) -> Option<(tempfile::TempDir, PathBuf)> {
+) -> Option<Vec<u8>> {
     let Some(check) = bases else {
         let _ = writeln!(out, "{}", crate::i18n::tr!("merge-no-policy"));
         return None;
@@ -454,8 +652,8 @@ fn write_base(
         );
         let _ = writeln!(out, "{line}");
     }
-    let contents = match lookup.contents {
-        BaseContents::Found { contents, .. } => contents,
+    match lookup.contents {
+        BaseContents::Found { contents, .. } => Some(contents),
         BaseContents::NoBase => {
             let line = crate::i18n::tr!(
                 "merge-no-base",
@@ -463,7 +661,7 @@ fn write_base(
                 version = entry.installed_version.to_string()
             );
             let _ = writeln!(out, "{line}");
-            return None;
+            None
         }
         BaseContents::NotShipped { base } => {
             let line = crate::i18n::tr!(
@@ -472,19 +670,23 @@ fn write_base(
                 path = piko_db::printable_path(&entry.target)
             );
             let _ = writeln!(out, "{line}");
-            return None;
+            None
         }
         BaseContents::Unreadable { error, .. } => {
             report(&error);
-            return None;
+            None
         }
         // An answer this frontend does not know yet: no base it can use.
         _ => {
             let _ = writeln!(out, "{}", crate::i18n::tr!("merge-no-base-unknown"));
-            return None;
+            None
         }
-    };
+    }
+}
 
+/// Writes the three-way ancestor `contents` into a private scratch directory, for a program to
+/// read.
+fn write_base(contents: &[u8]) -> Option<(tempfile::TempDir, PathBuf)> {
     let scratch = match self::scratch_dir() {
         Ok(scratch) => scratch,
         Err(error) => {
@@ -493,7 +695,7 @@ fn write_base(
         }
     };
     let base = scratch.path().join("base");
-    if let Err(error) = self::create_private(&base).and_then(|mut file| file.write_all(&contents)) {
+    if let Err(error) = self::create_private(&base).and_then(|mut file| file.write_all(contents)) {
         crate::i18n::print_error!(
             "merge-write-failed",
             path = base.display().to_string(),

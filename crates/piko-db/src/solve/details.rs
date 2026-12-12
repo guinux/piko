@@ -31,6 +31,9 @@ pub enum StepKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct StepDetail {
+    /// The package the step is about, as [`Step::subject`] names it. Only a frontend that holds
+    /// the universe can read it, for what [`PlanExplanation`] says beside the cause.
+    pub package: SolvableId,
     /// What the step does.
     pub kind: StepKind,
     /// The package name.
@@ -87,6 +90,7 @@ pub fn describe_steps(
                 if kind == StepKind::Remove { 0 } else { pending_download(&subject, cache) };
             let cause = explanation.and_then(|explanation| explanation.cause(step.subject()));
             Some(StepDetail {
+                package: step.subject(),
                 kind,
                 name: subject.name().to_string(),
                 version: subject.version().to_string(),
@@ -168,6 +172,8 @@ mod tests {
         let app = steps.iter().find(|step| step.name == "app").unwrap();
         assert_eq!((app.kind, app.from.as_deref()), (StepKind::Install, None));
         assert_eq!((app.cause, app.cause_package.as_deref()), (Some(Cause::Requested), None));
+        let subjects: Vec<_> = steps.iter().map(|step| step.package).collect();
+        assert_eq!(subjects, plan.steps().iter().map(Step::subject).collect::<Vec<_>>());
         let downloads: u64 = steps.iter().map(|step| step.download).sum();
         assert_eq!(downloads, plan.download_size());
 

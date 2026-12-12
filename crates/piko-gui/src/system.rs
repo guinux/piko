@@ -15,9 +15,8 @@ use piko_db::local::LocalDatabase;
 use piko_db::printable;
 use piko_db::repo::RepoDatabase;
 use piko_db::resolve::{IgnoreList, IgnoreReason, SyncRepo, SyncRepos};
-use piko_txn::history::LocalZone;
-use piko_txn::history::pacman_log::{self, Line};
-use piko_txn::history::sync::{self, Check};
+use piko_txn::history::{self, LastRefresh, LocalZone};
+use piko_txn::session::UpdateCheck;
 
 use crate::i18n::{self, tr};
 use crate::package_list::PackageKey;
@@ -87,12 +86,9 @@ pub(crate) struct System {
     pub(crate) dbpath: PathBuf,
     /// The time zone a timestamp is shown in.
     pub(crate) zone: LocalZone,
-    /// The last line of the `LogFile` that starts a refresh, whichever tool wrote it. `None`
-    /// when the log holds none, or cannot be read.
-    pub(crate) last_refresh: Option<Line>,
-    /// What piko's refreshes found for each database (`<dbpath>/piko-sync`). Empty when piko
-    /// never refreshed, or the record cannot be read.
-    pub(crate) checks: Vec<Check>,
+    /// The last refresh of the repository databases, whichever tool ran it, or the last check
+    /// for updates when it is later. `None` when no record dates one.
+    pub(crate) last_refresh: Option<LastRefresh>,
 }
 
 /// A repository `pacman.conf` registers.
@@ -106,6 +102,18 @@ pub(crate) struct Repository {
     pub(crate) usage: DbUsage,
     /// Its database, opened and checked against its `SigLevel`, or why it could not be.
     pub(crate) database: Result<RepoDatabase, String>,
+    /// The database the last check for updates downloaded for the user
+    /// (`piko_txn::session::UpdateCheck`), when it is newer than [`Repository::database`]. It
+    /// says which updates are available, and nothing else: a transaction installs from the
+    /// system's database, so every other screen shows that one.
+    pub(crate) checked: Option<RepoDatabase>,
+}
+
+impl Repository {
+    /// The newest database of the repository, to find the available updates in.
+    pub(crate) fn newest(&self) -> Option<&RepoDatabase> {
+        self.checked.as_ref().or(self.database.as_ref().ok())
+    }
 }
 
 impl System {
@@ -123,9 +131,11 @@ impl System {
         let dbpath = config.options.db_path.clone();
         let local =
             LocalDatabase::open(dbpath.join(LOCAL_DIR)).map_err(|error| i18n::localized(&error))?;
+        let check = UpdateCheck::of_user();
         let repositories = piko_txn::session::open_repositories(&config, &dbpath)
             .into_iter()
             .map(|opening| Repository {
+                checked: check.as_ref().and_then(|check| check.newer(&config, &dbpath, &opening)),
                 servers: config
                     .repositories
                     .iter()
@@ -137,10 +147,13 @@ impl System {
             })
             .collect();
         let ignores = IgnoreList::new(&config.options.ignore_pkg, &config.options.ignore_group);
-        // Both only date the last refresh. One that cannot be read leaves the screen to date it
-        // another way, so its error is not shown.
-        let last_refresh = pacman_log::last_refresh(&config.options.log_file).ok().flatten();
-        let checks = sync::read(&dbpath).unwrap_or_default();
+        let last_refresh = [
+            history::last_refresh(&config.options.log_file, &dbpath),
+            check.as_ref().and_then(UpdateCheck::last),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|refresh| refresh.at);
         Ok(Self {
             local,
             repositories,
@@ -149,13 +162,24 @@ impl System {
             dbpath,
             zone: LocalZone::capture(),
             last_refresh,
-            checks,
         })
     }
 
     /// The repository databases that opened, in priority order.
     pub(crate) fn databases(&self) -> impl Iterator<Item = &RepoDatabase> {
         self.repositories.iter().filter_map(|repository| repository.database.as_ref().ok())
+    }
+
+    /// The newest database of each repository, in priority order, to find the available updates
+    /// in.
+    pub(crate) fn newest(&self) -> impl Iterator<Item = &RepoDatabase> {
+        self.repositories.iter().filter_map(Repository::newest)
+    }
+
+    /// Whether a check found a newer database than the system has. An upgrade must then refresh
+    /// the system's databases first, or it would not find the updates the window shows.
+    pub(crate) fn needs_refresh(&self) -> bool {
+        self.repositories.iter().any(|repository| repository.checked.is_some())
     }
 
     /// The repository at `index` in [`System::repositories`], when its database opened.

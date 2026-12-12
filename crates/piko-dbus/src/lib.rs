@@ -71,6 +71,11 @@
 //! ([`origin`]). It reads public keys only, and asks polkit for [`action::LIST_KEYS`], which an
 //! active session gets with no password: the listing runs GnuPG as root.
 //!
+//! # The available updates
+//!
+//! [`updates`] is an interface of its own, on the session bus: the program that checks for
+//! updates runs as the user, and publishes what it finds there.
+//!
 //! # Messages
 //!
 //! Every sentence the service sends is a [`piko_i18n::Message`]: an identifier of the piko
@@ -85,6 +90,7 @@
 //! a string value it does not know as the generic case of its signal.
 
 mod message;
+pub mod updates;
 
 use std::collections::HashMap;
 
@@ -225,8 +231,8 @@ pub mod option {
     pub const FILES: &str = "files";
     /// `Install`, `InstallFiles`, `Upgrade`: write a file that is already on the disk, or
     /// that another package of the transaction ships, when its path matches one of these glob
-    /// patterns, as `--overwrite`. A pattern is matched against the path without its leading
-    /// `/`, as `FileConflicts` spells it. polkit is asked for the overwrite action too. A
+    /// patterns, as `--overwrite`. A pattern names the path without its leading `/`, as
+    /// `FileConflicts` spells it, or the full path. polkit is asked for the overwrite action too. A
     /// directory on the disk, and a path the extraction cannot reach, are never released.
     pub const OVERWRITE: &str = "overwrite";
 

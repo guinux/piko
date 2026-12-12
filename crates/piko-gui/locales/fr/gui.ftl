@@ -1,4 +1,5 @@
 # Les écrans de la fenêtre principale, dans l'ordre de la barre latérale.
+gui-screen-home = Accueil
 gui-screen-updates = Mises à jour
 gui-screen-search = Rechercher
 gui-screen-installed = Installés
@@ -42,6 +43,43 @@ gui-selection-full = La sélection contient { $count } paquets. Une transaction 
 
 # Le bouton qui rafraîchit les dépôts.
 gui-refresh = Rafraîchir les dépôts
+
+# L'écran d'accueil : l'état du système, ce qui attend l'utilisateur, les dernières transactions
+# et le nombre de paquets installés.
+gui-home-see-updates = Voir les mises à jour
+gui-home-attention = À traiter
+gui-home-transaction = La dernière transaction ne s'est pas terminée
+gui-home-databases = Bases de dépôts à vérifier
+gui-home-unreadable = { $count ->
+    [one] Un dépôt ne peut pas être ouvert
+   *[other] { $count } dépôts ne peuvent pas être ouverts
+}
+gui-home-pending = { $count ->
+    [one] Un fichier de configuration à examiner
+   *[other] { $count } fichiers de configuration à examiner
+}
+gui-home-pending-detail = Des paquets ont laissé des fichiers .pacnew ou .pacsave.
+gui-home-orphans = { $count ->
+    [one] Un paquet orphelin
+   *[other] { $count } paquets orphelins
+}
+gui-home-orphans-detail = { $size } sur le disque
+gui-home-orphans-unknown = Les paquets orphelins ne peuvent pas être trouvés
+gui-home-recent = Activité récente
+gui-home-history = Afficher l'historique
+gui-home-installed = Paquets installés
+gui-home-all = { $count ->
+    [one] paquet
+   *[other] paquets
+}
+gui-home-explicit = { $count ->
+    [one] explicite
+   *[other] explicites
+}
+gui-home-foreign = { $count ->
+    [one] étranger
+   *[other] étrangers
+}
 
 # L'écran des mises à jour.
 gui-updates-count = { $count ->
@@ -258,6 +296,8 @@ gui-details-update = Mise à jour
 gui-details-in-repository = { $version } dans { $repository }
 gui-details-reason = Raison de l'installation
 gui-details-back = Retour
+gui-details-back-to-list = Revenir à la liste
+gui-details-close = Fermer les détails
 gui-details-why = Pourquoi est-il installé{"\u00A0"}?
 gui-why-required-by = Requis par
 gui-why-optional-for = Optionnel pour

@@ -1,5 +1,5 @@
-//! The [`Message`] of each error this crate returns, for a frontend that renders it in the
-//! language of its user.
+//! The [`Message`] of each error this crate returns, and of each [`OwnerTrust`], for a frontend
+//! that renders it in the language of its user.
 //!
 //! Each message renders in English exactly as the type's `Display` writes it. The tests below
 //! build one value of every variant and compare the two.
@@ -8,6 +8,7 @@
 
 use piko_i18n::{Localize, Message};
 
+use crate::admin::OwnerTrust;
 use crate::error::{Error, Operation};
 
 impl Localize for Error {
@@ -67,6 +68,19 @@ impl Localize for Operation {
             Self::SetTrustDbMode => "sig-admin-op-set-trust-db-mode",
             Self::UseKeyringFile => "sig-admin-op-use-keyring-file",
             Self::WriteConfFile => "sig-admin-op-write-conf-file",
+        })
+    }
+}
+
+impl Localize for OwnerTrust {
+    fn message(&self) -> Message {
+        Message::new(match self {
+            Self::Unknown => "sig-trust-unknown",
+            Self::Undefined => "sig-trust-undefined",
+            Self::Never => "sig-trust-never",
+            Self::Marginal => "sig-trust-marginal",
+            Self::Full => "sig-trust-full",
+            Self::Ultimate => "sig-trust-ultimate",
         })
     }
 }
@@ -146,6 +160,28 @@ mod tests {
             }
         }
         errors
+    }
+
+    /// Each trust level renders as `Display` writes it, and every language has it.
+    #[test]
+    fn the_english_catalog_renders_each_trust_level_as_display_does() {
+        let levels = [
+            OwnerTrust::Unknown,
+            OwnerTrust::Undefined,
+            OwnerTrust::Never,
+            OwnerTrust::Marginal,
+            OwnerTrust::Full,
+            OwnerTrust::Ultimate,
+        ];
+        let english = Catalog::new(Language::English, Placeables::Plain);
+        for level in levels {
+            assert_eq!(english.try_format(&level.message()), Ok(level.to_string()));
+            for language in Language::ALL {
+                let rendered =
+                    Catalog::new(*language, Placeables::Plain).try_format(&level.message());
+                assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
+            }
+        }
     }
 
     #[test]

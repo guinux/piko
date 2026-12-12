@@ -45,11 +45,15 @@ use crate::output::{emit, report};
 /// the same package. Only [`IgnoredChange::Upgrade`] is reachable from here, since
 /// [`LocalDatabase::check_updates`] reports a strictly newer repository version and nothing
 /// else.
+///
+/// `refreshed` says when the repositories were last refreshed. It follows the summary, because
+/// "no updates" means little without it, and `--quiet` leaves both out.
 pub fn check_updates(
     local: &LocalDatabase,
     repos: &[RepoDatabase],
     ignores: &IgnoreList,
     quiet: bool,
+    refreshed: Option<&str>,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
     let piko_db::updates::Updates { available: updates, ignored, .. } =
@@ -90,6 +94,9 @@ pub fn check_updates(
 
     emit!(out, "");
     emit!(out, "{}", crate::i18n::tr!("sync-updates-available", count = updates.len()));
+    if let Some(refreshed) = refreshed {
+        emit!(out, "{refreshed}");
+    }
 
     for (update, reason) in &ignored {
         crate::cmd::plan::print_ignored_change(
@@ -174,6 +181,7 @@ mod tests {
             scenario.repos(),
             &IgnoreList::new(ignore_pkg, ignore_group),
             quiet,
+            None,
             &mut out,
         );
         assert_eq!(code, ExitCode::SUCCESS);

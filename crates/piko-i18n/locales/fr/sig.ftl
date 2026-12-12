@@ -24,6 +24,23 @@ sig-rejection-weak-digest = la signature de { $key } utilise l'empreinte faible 
 sig-rejection-weak-key = la clé de signature { $key } est une clé { $algorithm } de { $bits } bits, trop faible
 sig-rejection-invalid = la signature est invalide
 
+sig-status-valid = valide
+sig-status-key-expired = valide, mais la clé de signature a expiré
+sig-status-signature-expired = expirée
+sig-status-key-unknown = la clé de signature n'est pas dans le trousseau
+sig-status-key-disabled = la clé de signature est désactivée
+sig-status-key-revoked = la clé de signature est révoquée
+sig-status-weak-digest = empreinte faible { $algorithm }
+sig-status-weak-key = clé de signature faible, { $algorithm } de { $bits } bits
+sig-status-invalid = invalide
+
+sig-trust-unknown = inconnue
+sig-trust-undefined = non définie
+sig-trust-never = jamais
+sig-trust-marginal = marginale
+sig-trust-full = totale
+sig-trust-ultimate = ultime
+
 sig-op-read-signature = lire la signature
 sig-op-read-signature-of = lire la signature de
 sig-op-read-signed-file = lire le fichier signé

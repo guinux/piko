@@ -44,7 +44,7 @@ pub struct ListedKey {
     pub origin: Origin,
 }
 
-/// Every key of the keyring, and the problems met while reading the distribution keyrings.
+/// The keys an overview lists, and the problems met while reading the distribution keyrings.
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Overview {
@@ -56,7 +56,10 @@ pub struct Overview {
 }
 
 impl KeyringAdmin {
-    /// Every key of the keyring, each with its [`Origin`].
+    /// Every key of the keyring that matches one of `patterns`, each with its [`Origin`].
+    ///
+    /// An empty `patterns` matches every key. GnuPG does the matching, as for
+    /// [`Self::find_keys`]. The origin of a key does not depend on the patterns.
     ///
     /// The distribution keyrings are the `<name>.gpg` files in `keyrings_dir`, and their
     /// `<name>-trusted` lists, read as [`Self::populate`] reads them: the directory and each
@@ -66,11 +69,11 @@ impl KeyringAdmin {
     /// # Errors
     ///
     /// [`Error::Gpgme`] if GnuPG cannot list the keys.
-    pub fn overview(&self, keyrings_dir: &Path) -> Result<Overview> {
+    pub fn overview(&self, keyrings_dir: &Path, patterns: &[String]) -> Result<Overview> {
         let mut problems = Vec::new();
         let vendors = vendor_fingerprints(keyrings_dir, &mut problems);
         let keys = self
-            .list_keys()?
+            .find_keys(patterns)?
             .into_iter()
             .map(|key| {
                 let origin = origin(&key, &vendors);

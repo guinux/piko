@@ -55,6 +55,11 @@ impl SimpleComponent for Sidebar {
                     .valign(gtk::Align::Center)
                     .css_classes(["count-badge", "numeric"])
                     .build();
+                // A pending file waits for a decision of the user, so its count does not look like
+                // the count of the updates.
+                if screen == Screen::Merge {
+                    badge.add_css_class("warning");
+                }
                 (screen, badge)
             })
             .collect();

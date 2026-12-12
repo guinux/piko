@@ -59,6 +59,19 @@ pub enum OwnerTrust {
     Ultimate,
 }
 
+impl std::fmt::Display for OwnerTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "unknown",
+            Self::Undefined => "undefined",
+            Self::Never => "never",
+            Self::Marginal => "marginal",
+            Self::Full => "full",
+            Self::Ultimate => "ultimate",
+        })
+    }
+}
+
 impl OwnerTrust {
     /// Parses `gpg --export-ownertrust`'s numeric code, which is also the `-trusted` file's
     /// `LEVEL` field. The range is `1..=6`, confirmed empirically against GnuPG 2.4.9. The
@@ -1001,6 +1014,7 @@ fn create_keyring_dir(home: &Path) -> Result<bool> {
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use super::*;
+    use crate::throwaway::{ThrowawayAdmin, private_dir};
 
     /// `pacman-key`'s `check_keyring` (`pacman-key.sh.in:262`) refuses a keyring whose
     /// `pubring.gpg` or `trustdb.gpg` it cannot read. Without both, `archlinux-keyring`'s
@@ -1008,7 +1022,7 @@ mod tests {
     /// root then ends up with an empty keyring, and cannot verify any later package.
     #[test]
     fn init_lays_down_the_layout_pacman_key_insists_on() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let home = admin.home().to_path_buf();
         for name in ["pubring.gpg", "secring.gpg", "gpg.conf", "gpg-agent.conf"] {
             std::fs::remove_file(home.join(name)).ok();
@@ -1095,38 +1109,12 @@ mod tests {
         assert!(!error.to_string().contains("would be"), "{error}");
     }
 
-    /// A `KeyringAdmin` whose master key is ed25519, not `init`'s real RSA-4096. This exercises
-    /// every real GPGME operation `init`/`lsign`/`set_owner_trust`/`disable`/`delete`/
-    /// `list_keys` drive, without RSA-4096's wall-clock cost. `init`'s own key generation is
-    /// covered separately, `#[ignore]`d, in `tests/key_real_system.rs`.
-    ///
-    /// `None` if GnuPG cannot be reached at all here, the same graceful skip
-    /// `piko-sig/tests/signed_database.rs` uses.
-    fn fast_admin() -> Option<KeyringAdmin> {
-        let home = tempfile::tempdir().ok()?;
-        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
-        let admin = KeyringAdmin { home: home.path().to_path_buf() };
-        let mut context = admin.context().ok()?;
-        context
-            .create_key_with_flags(
-                MASTER_KEY_USERID,
-                "ed25519",
-                Duration::ZERO,
-                gpgme::CreateKeyFlags::CERT | gpgme::CreateKeyFlags::NOPASSWD,
-            )
-            .ok()?;
-        // Leaked, not dropped: `KeyringAdmin` only holds a path, so the directory must outlive
-        // it. Each test's home is unique and the OS reclaims `/tmp` regardless.
-        std::mem::forget(home);
-        Some(admin)
-    }
-
     /// A second, unrelated keyring holding one ed25519 key, with no secret material in
-    /// `fast_admin`'s keyring. It is a "foreign" key to import, sign, and trust. It stands in for
-    /// a vendor's packager key the way `archlinux.gpg`'s keys stand in for real ones.
-    fn foreign_public_key() -> Option<(PathBuf, String)> {
-        let home = tempfile::tempdir().ok()?;
-        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
+    /// the [`ThrowawayAdmin`]'s keyring. It is a "foreign" key to import, sign, and trust. It
+    /// stands in for a vendor's packager key the way `archlinux.gpg`'s keys stand in for real
+    /// ones.
+    fn foreign_public_key() -> Option<(tempfile::TempPath, String)> {
+        let home = private_dir()?;
         let mut context = piko_sig::open_context(home.path()).ok()?;
         let generated = context
             .create_key_with_flags(
@@ -1140,9 +1128,9 @@ mod tests {
         let key = context.get_key(&fingerprint).ok()?;
         let mut exported = gpgme::Data::new().ok()?;
         context.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).ok()?;
-        let path = home.path().join("foreign.pub");
+        // Outside the keyring, which is removed here: its agent exits with it.
+        let path = tempfile::NamedTempFile::new().ok()?.into_temp_path();
         std::fs::write(&path, exported.try_into_bytes()?).ok()?;
-        std::mem::forget(home);
         Some((path, fingerprint))
     }
 
@@ -1157,9 +1145,8 @@ mod tests {
     /// idempotency shows up only across separate processes, each with a fresh `gpg-agent`
     /// interaction — not within one already-warmed-up test process. Run `piko key lsign-key`
     /// twice from a shell to see that half.
-    fn foreign_public_key_with_two_uids() -> Option<(PathBuf, String)> {
-        let home = tempfile::tempdir().ok()?;
-        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
+    fn foreign_public_key_with_two_uids() -> Option<(tempfile::TempPath, String)> {
+        let home = private_dir()?;
         let mut context = piko_sig::open_context(home.path()).ok()?;
         let generated = context
             .create_key_with_flags(
@@ -1176,15 +1163,15 @@ mod tests {
         assert_eq!(key.user_ids().count(), 2, "fixture must actually carry two user IDs");
         let mut exported = gpgme::Data::new().ok()?;
         context.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).ok()?;
-        let path = home.path().join("foreign.pub");
+        // Outside the keyring, which is removed here: its agent exits with it.
+        let path = tempfile::NamedTempFile::new().ok()?.into_temp_path();
         std::fs::write(&path, exported.try_into_bytes()?).ok()?;
-        std::mem::forget(home);
         Some((path, fingerprint))
     }
 
     #[test]
     fn lsign_converges_on_a_key_with_more_than_one_user_id() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let Some((foreign_path, fingerprint)) = foreign_public_key_with_two_uids() else { return };
         admin.import(&foreign_path).unwrap();
 
@@ -1195,7 +1182,7 @@ mod tests {
 
     #[test]
     fn a_key_can_be_imported_signed_trusted_disabled_and_deleted() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
 
         let imported = admin.import(&foreign_path).unwrap();
@@ -1231,7 +1218,7 @@ mod tests {
     /// that prompt, so this is what checks `edit_ownertrust.set_ultimate.okay`'s own name.
     #[test]
     fn ultimate_answers_gnupgs_extra_confirmation() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
         admin.import(&foreign_path).unwrap();
 
@@ -1246,7 +1233,7 @@ mod tests {
     /// A second call must drive no `gpgme_op_interact` session at all.
     #[test]
     fn set_owner_trust_is_idempotent() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
         admin.import(&foreign_path).unwrap();
 
@@ -1264,7 +1251,7 @@ mod tests {
 
     #[test]
     fn lsign_and_set_owner_trust_refuse_a_key_that_is_not_in_the_keyring() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let absent = "0".repeat(40);
         let err = admin.lsign(&absent).unwrap_err();
         assert!(matches!(err, Error::KeyNotFound { .. }), "{err:?}");
@@ -1303,7 +1290,7 @@ mod tests {
     /// reaches every key.
     #[test]
     fn update_trustdb_walks_the_keyring() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let Some((foreign_path, _)) = foreign_public_key() else { return };
         admin.import(&foreign_path).unwrap();
 
@@ -1321,7 +1308,7 @@ mod tests {
 
     #[test]
     fn init_is_idempotent() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         // `init` against an already-initialized keyring must find it, rather than generate a
         // second master key. `fast_admin`'s own ed25519 key stands in for a real one here.
         let (_, outcome) = KeyringAdmin::init(admin.home()).unwrap();
@@ -1333,7 +1320,7 @@ mod tests {
     /// file. `init` runs as root; followed, either link writes wherever its owner points it.
     #[test]
     fn init_refuses_a_symlinked_configuration_file_and_touches_nothing_outside() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let home = admin.home().to_path_buf();
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim");
@@ -1453,7 +1440,7 @@ mod tests {
     /// link planted there must not carry the `0644` to the file it names.
     #[test]
     fn init_does_not_remode_the_target_of_a_symlinked_trust_database() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let home = admin.home().to_path_buf();
         KeyringAdmin::init(&home).unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -1496,7 +1483,7 @@ mod tests {
     /// carries GnuPG's default expiry. `init` must remove it once, and report that it did.
     #[test]
     fn init_removes_an_expiry_date_from_an_existing_master_key() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         assert!(!master_never_expires(&admin), "the fixture must start with an expiring key");
 
         let (_, first) = KeyringAdmin::init(admin.home()).unwrap();
@@ -1511,7 +1498,7 @@ mod tests {
     /// opened for a read that blocks until a writer appears.
     #[test]
     fn import_refuses_a_fifo_without_blocking() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("keys.gpg");
         let made = std::process::Command::new("mkfifo")
@@ -1529,7 +1516,7 @@ mod tests {
     /// alone. The default keyring is pacman's own, at mode `0755`. See [`create_keyring_dir`].
     #[test]
     fn init_does_not_remode_an_existing_keyring() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         std::fs::set_permissions(admin.home(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
         KeyringAdmin::init(admin.home()).unwrap();
@@ -1555,7 +1542,7 @@ mod tests {
     /// prompt must name the same key `lsign` and `delete` will change.
     #[test]
     fn describe_key_resolves_the_same_identifiers_the_operations_do() {
-        let Some(admin) = fast_admin() else { return };
+        let Some(admin) = ThrowawayAdmin::new() else { return };
         let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
         admin.import(&foreign_path).unwrap();
 

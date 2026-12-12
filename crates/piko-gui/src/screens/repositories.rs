@@ -7,9 +7,9 @@ use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::accessible;
-use crate::details;
 use crate::i18n::{self, tr};
-use crate::package_list::{Badge, OpenOn, PackageKey, PackageList, PackageRow};
+use crate::package_list::{Badge, PackageKey, PackageList, PackageRow};
+use crate::side_pane::SidePane;
 use crate::states::States;
 use crate::system::{Loaded, System};
 
@@ -29,6 +29,8 @@ pub(crate) struct Repositories {
     generation: u64,
     /// The packages of the repository that is open.
     list: PackageList,
+    /// Those packages, beside the details of the selected one.
+    pane: SidePane,
 }
 
 /// The packages of one repository, with the number of the request that asked for them.
@@ -94,8 +96,7 @@ impl Component for Repositories {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let input = sender.input_sender().clone();
-        let list =
-            PackageList::new(OpenOn::Activate, move |key| input.emit(RepositoriesInput::Open(key)));
+        let list = PackageList::new(move |key| input.emit(RepositoriesInput::Open(key)));
 
         let group = adw::PreferencesGroup::builder().title(tr!("gui-repositories-title")).build();
         let page = adw::PreferencesPage::new();
@@ -139,11 +140,12 @@ impl Component for Repositories {
         let browse = gtk::Box::new(gtk::Orientation::Vertical, 0);
         browse.append(&bar);
         browse.append(packages.widget());
+        let pane = SidePane::of_packages(&list, &browse);
 
         let pages =
             gtk::Stack::builder().transition_type(gtk::StackTransitionType::SlideLeftRight).build();
         pages.add_named(&page, Some(LIST));
-        pages.add_named(&browse, Some(PACKAGES));
+        pages.add_named(pane.widget(), Some(PACKAGES));
         let states = States::new(&pages, "network-server-symbolic");
         root.append(states.widget());
         let widgets = RepositoriesWidgets {
@@ -156,7 +158,10 @@ impl Component for Repositories {
             entry,
             packages,
         };
-        ComponentParts { model: Self { system: None, open: None, generation: 0, list }, widgets }
+        ComponentParts {
+            model: Self { system: None, open: None, generation: 0, list, pane },
+            widgets,
+        }
     }
 
     fn update_with_view(
@@ -164,7 +169,7 @@ impl Component for Repositories {
         widgets: &mut Self::Widgets,
         input: Self::Input,
         sender: ComponentSender<Self>,
-        root: &Self::Root,
+        _root: &Self::Root,
     ) {
         match input {
             RepositoriesInput::Loaded(Ok(system)) => {
@@ -177,6 +182,7 @@ impl Component for Repositories {
                 } else {
                     widgets.states.content();
                 }
+                self.pane.reload(&system);
                 self.system = Some(Arc::clone(&system));
                 // The repository that is open shows its packages as the system is now, with the
                 // same filter. A repository that no longer opens is gone, and the list shows
@@ -200,6 +206,7 @@ impl Component for Repositories {
                 let Some(system) = self.system.clone() else { return };
                 let Some(repository) = system.repositories.get(index) else { return };
                 self.open = Some(repository.name.clone());
+                self.pane.hide();
                 widgets.title.set_label(&repository.name);
                 widgets.subtitle.set_label("");
                 widgets.entry.set_text("");
@@ -214,7 +221,7 @@ impl Component for Repositories {
             RepositoriesInput::Filter(text) => self.list.set_text(&text),
             RepositoriesInput::Open(key) => {
                 if let Some(system) = &self.system {
-                    details::present(system, &key, root);
+                    self.pane.show(system, key);
                 }
             }
         }

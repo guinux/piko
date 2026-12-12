@@ -21,8 +21,8 @@ pub(crate) fn list(pacman_conf: &Path, keyrings_dir: &Path) -> KeyList {
         Err(error) => return failed(&error.message(), String::new()),
     };
     let home = config.options.gpg_dir.to_string_lossy().into_owned();
-    let overview =
-        KeyringAdmin::open(&config.options.gpg_dir).and_then(|admin| admin.overview(keyrings_dir));
+    let overview = KeyringAdmin::open(&config.options.gpg_dir)
+        .and_then(|admin| admin.overview(keyrings_dir, &[]));
     match overview {
         Ok(overview) => (
             WireMessage::new(),

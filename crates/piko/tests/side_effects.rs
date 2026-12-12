@@ -3094,6 +3094,78 @@ fn merge_quits_on_a_closed_stdin_rather_than_skipping_everything() {
     assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"edited by the user");
 }
 
+/// `(C)hoose` merges against the cached build in piko itself: a change of each side is taken,
+/// and a pair with no conflict asks only whether to keep the result.
+#[test]
+fn merge_choose_takes_the_change_of_each_side_against_the_cached_base() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "a\nb\nc\n");
+    std::fs::write(sandbox.path("root/etc/foo.conf"), b"A\nb\nc\n").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "a\nb\nC\n");
+
+    let output = sandbox.run_merge(&[], Some("c\ny\n"));
+
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("Conflicts: 0."), "{}", text(&output));
+    assert!(!sandbox.path("root/etc/foo.conf.pacnew").exists());
+    assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"A\nb\nC\n");
+}
+
+/// A line both sides changed is a conflict, shown with the three versions of its lines, and
+/// the side typed for it is the one kept.
+#[test]
+fn merge_choose_asks_a_side_for_a_conflict() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "key = one\n");
+    std::fs::write(sandbox.path("root/etc/foo.conf"), b"key = mine\n").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "key = two\n");
+
+    let output = sandbox.run_merge(&[], Some("c\nt\ny\n"));
+
+    let seen = text(&output);
+    assert!(output.status.success(), "{seen}");
+    assert!(seen.contains("Conflict 1 of 1, at line 1 of"), "{seen}");
+    for side in ["key = mine", "key = one", "key = two"] {
+        assert!(seen.contains(side), "{side}: {seen}");
+    }
+    assert!(!sandbox.path("root/etc/foo.conf.pacnew").exists());
+    assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"key = two\n");
+}
+
+/// With no cached build, `(M)erge` has no base for `$MERGEPROG`, so the pair is merged in piko
+/// and each difference is a conflict.
+#[test]
+fn merge_without_a_base_asks_a_side_for_each_difference() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "a\nb\nc\n");
+    std::fs::write(sandbox.path("root/etc/foo.conf"), b"A\nb\nc\n").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "a\nb\nC\n");
+    std::fs::remove_file(sandbox.path("cache/conf-1.0.0-1-x86_64.pkg.tar")).unwrap();
+
+    let output = sandbox.run_merge(&[], Some("m\nk\nt\ny\n"));
+
+    let seen = text(&output);
+    assert!(output.status.success(), "{seen}");
+    assert!(seen.contains("each difference is a conflict. Conflicts: 2."), "{seen}");
+    assert!(!sandbox.path("root/etc/foo.conf.pacnew").exists());
+    assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"A\nb\nC\n");
+}
+
+/// Quitting at a conflict drops the merge and asks the menu again; nothing is written.
+#[test]
+fn merge_choose_quit_at_a_conflict_changes_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "key = one\n");
+    std::fs::write(sandbox.path("root/etc/foo.conf"), b"key = mine\n").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "key = two\n");
+
+    let output = sandbox.run_merge(&[], Some("c\nq\nq\n"));
+
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(sandbox.path("root/etc/foo.conf.pacnew").exists());
+    assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"key = mine\n");
+}
+
 #[test]
 fn merge_overwrite_moves_the_pacnew_into_place() {
     let sandbox = Sandbox::new();
@@ -3271,4 +3343,122 @@ fn an_interactive_transaction_reports_pending_files_without_asking() {
         std::fs::read(sandbox.path("root/etc/foo.conf.pacnew")).unwrap(),
         b"shipped by version two"
     );
+}
+
+/// `check-updates` ends with the last refresh, and warns about each repository that refresh
+/// could not check. `--quiet` keeps stdout to the names, and still warns on stderr.
+#[test]
+fn check_updates_says_when_the_repositories_were_last_refreshed() {
+    let sandbox = Sandbox::new();
+    sandbox.write_repo(&[("app", "1.0.0-1", &[])]);
+    let check = |extra: &[&str]| {
+        piko_command()
+            .arg("check-updates")
+            .arg("--config")
+            .arg(sandbox.path("pacman.conf"))
+            .arg("--dbpath")
+            .arg(sandbox.path("db"))
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let streams = |output: &Output| {
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    // Nothing dates a refresh yet, so nothing is said.
+    let (stdout, stderr) = streams(&check(&[]));
+    assert!(stdout.contains("0 updates available"), "{stdout}{stderr}");
+    assert!(!stdout.contains("Last refresh"), "{stdout}");
+
+    std::fs::write(sandbox.path("db/piko-sync"), "test.db = 2026-01-02T03:04:05+0000 failed\n")
+        .unwrap();
+    let (stdout, stderr) = streams(&check(&[]));
+    assert!(stdout.contains("Last refresh: "), "{stdout}");
+    assert!(stdout.contains("by piko."), "{stdout}");
+    assert!(stderr.contains("The last refresh could not check test."), "{stderr}");
+
+    let (stdout, stderr) = streams(&check(&["--quiet"]));
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("The last refresh could not check test."), "{stderr}");
+
+    // pamac refreshed since, and may have checked it.
+    std::fs::write(
+        sandbox.path("pacman.log"),
+        "[2026-01-03T00:00:00+0000] [PAMAC] synchronizing package lists\n",
+    )
+    .unwrap();
+    let (stdout, stderr) = streams(&check(&[]));
+    assert!(stdout.contains("by pamac."), "{stdout}");
+    assert!(!stderr.contains("could not check"), "{stderr}");
+}
+
+/// A file conflict ends with the options that release the files it lists and no other, and a
+/// run with them goes through.
+#[test]
+fn a_file_conflict_names_the_options_that_overwrite_it() {
+    let sandbox = Sandbox::new();
+    write_package_with(
+        &sandbox.path("cache"),
+        "foo",
+        "1.0.0-1",
+        None,
+        &[("usr/bin/tool", "new"), ("usr/bin/to*l", "new")],
+    );
+    sandbox.write_repo(&[("foo", "1.0.0-1", &[])]);
+    let bin = sandbox.path("root/usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("to*l"), "mine").unwrap();
+
+    let seen = text(&sandbox.run_install(&["foo"], &[]));
+    // The full path, escaped for the pattern, then quoted for the shell.
+    let full = bin.canonicalize().unwrap().display().to_string();
+    let option = format!(r"--overwrite '{full}/to\*l'");
+    assert!(seen.lines().any(|line| line.trim() == option), "{seen}");
+
+    let tool = format!("{full}/tool");
+    // `usr/bin/tool` matches the pattern `usr/bin/to*l`, and was not listed. Its own conflict
+    // is not released.
+    std::fs::write(bin.join("tool"), "mine").unwrap();
+    let pattern = r"usr/bin/to\*l";
+    let output = sandbox.run_install(&["foo"], &["--overwrite", pattern]);
+    let seen = text(&output);
+    assert!(!output.status.success(), "{seen}");
+    assert!(seen.lines().any(|line| line.trim() == format!("--overwrite {tool}")), "{seen}");
+
+    // One pattern from the root, and one in full.
+    let both = ["--overwrite", pattern, "--overwrite", &tool];
+    let output = sandbox.run_install(&["foo"], &both);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(std::fs::read_to_string(bin.join("to*l")).unwrap(), "new");
+}
+
+/// A removal an installed package refuses says that `-c` takes that package too, and a removal
+/// `-c` cannot help says nothing of it.
+#[test]
+fn a_refused_removal_offers_the_cascade_only_when_it_can_help() {
+    const HINT: &str = "pass -c to remove the dependents too";
+    let sandbox = Sandbox::new();
+    write_package_with(&sandbox.path("cache"), "lib", "1.0.0-1", None, &[]);
+    write_package_with(&sandbox.path("cache"), "app", "1.0.0-1", None, &[]);
+    sandbox.write_repo(&[("lib", "1.0.0-1", &[]), ("app", "1.0.0-1", &[])]);
+    let installed = sandbox.run_install(&["lib", "app"], &[]);
+    assert!(installed.status.success(), "{}", text(&installed));
+    let desc = sandbox.path("db/local/app-1.0.0-1/desc");
+    let mut body = std::fs::read_to_string(&desc).unwrap();
+    body.push_str("\n%DEPENDS%\nlib\n\n");
+    std::fs::write(&desc, body).unwrap();
+
+    let refused = sandbox.run_remove(&["lib"], &["--noconfirm"], None);
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains(HINT), "{}", text(&refused));
+
+    let unknown = sandbox.run_remove(&["nothing"], &["--noconfirm"], None);
+    let seen = text(&unknown);
+    assert!(seen.contains("no installed package or group named nothing"), "{seen}");
+    assert!(!seen.contains(HINT), "{seen}");
 }

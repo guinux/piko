@@ -1,0 +1,7 @@
+# Installed as /usr/share/dbus-1/services/org.manjaro.Piko.service.
+#
+# The session bus starts the frontend for a click on the icon of piko-updates, and for a launch
+# from the applications of the desktop (DBusActivatable in the desktop file).
+[D-BUS Service]
+Name=org.manjaro.Piko
+Exec=/usr/bin/piko-gui --gapplication-service

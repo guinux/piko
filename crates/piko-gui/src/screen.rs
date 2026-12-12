@@ -5,6 +5,8 @@ use crate::i18n::tr;
 /// A screen of the main window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Screen {
+    /// The state of the system, and what waits for the user.
+    Home,
     /// The available updates, and the upgrade of the system.
     Updates,
     /// The search in the repositories, and the details of a package.
@@ -26,7 +28,7 @@ pub(crate) enum Screen {
 /// A group of screens in the sidebar.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Section {
-    /// The screens of package management. This section has no heading.
+    /// The home screen, and the screens of package management. This section has no heading.
     Packages,
     /// The screens that show the configuration and the state of the system.
     System,
@@ -34,7 +36,8 @@ pub(crate) enum Section {
 
 impl Screen {
     /// Every screen, in the order of the sidebar.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Home,
         Self::Updates,
         Self::Search,
         Self::Installed,
@@ -53,6 +56,7 @@ impl Screen {
     /// The name of the screen's page in the window's stack.
     pub(crate) const fn name(self) -> &'static str {
         match self {
+            Self::Home => "home",
             Self::Updates => "updates",
             Self::Search => "search",
             Self::Installed => "installed",
@@ -72,6 +76,7 @@ impl Screen {
     /// The title of the screen, in the language of the session.
     pub(crate) fn title(self) -> String {
         match self {
+            Self::Home => tr!("gui-screen-home"),
             Self::Updates => tr!("gui-screen-updates"),
             Self::Search => tr!("gui-screen-search"),
             Self::Installed => tr!("gui-screen-installed"),
@@ -86,6 +91,7 @@ impl Screen {
     /// The name of the screen's symbolic icon, in the Adwaita icon theme.
     pub(crate) const fn icon(self) -> &'static str {
         match self {
+            Self::Home => "go-home-symbolic",
             Self::Updates => "software-update-available-symbolic",
             Self::Search => "system-search-symbolic",
             Self::Installed => "package-x-generic-symbolic",
@@ -100,7 +106,9 @@ impl Screen {
     /// The section of the sidebar that holds the screen.
     pub(crate) const fn section(self) -> Section {
         match self {
-            Self::Updates | Self::Search | Self::Installed | Self::Groups => Section::Packages,
+            Self::Home | Self::Updates | Self::Search | Self::Installed | Self::Groups => {
+                Section::Packages
+            }
             Self::Repositories | Self::History | Self::Merge | Self::Keys => Section::System,
         }
     }
@@ -112,10 +120,11 @@ mod tests {
 
     #[test]
     fn a_row_index_names_the_screen_at_that_position() {
-        assert_eq!(Screen::at(0), Some(Screen::Updates));
-        assert_eq!(Screen::at(3), Some(Screen::Groups));
-        assert_eq!(Screen::at(7), Some(Screen::Keys));
-        assert_eq!(Screen::at(8), None);
+        assert_eq!(Screen::at(0), Some(Screen::Home));
+        assert_eq!(Screen::at(1), Some(Screen::Updates));
+        assert_eq!(Screen::at(4), Some(Screen::Groups));
+        assert_eq!(Screen::at(8), Some(Screen::Keys));
+        assert_eq!(Screen::at(9), None);
         assert_eq!(Screen::at(-1), None);
     }
 

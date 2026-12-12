@@ -1,5 +1,5 @@
-//! The [`Message`] of each error this crate returns, and of each [`Rejection`], for a frontend
-//! that renders it in the language of its user.
+//! The [`Message`] of each error this crate returns, and of each [`Rejection`], [`Status`] and
+//! [`Trust`], for a frontend that renders it in the language of its user.
 //!
 //! Each message renders in English exactly as the type's `Display` writes it. The tests below
 //! build one value of every variant and compare the two.
@@ -9,7 +9,7 @@
 use piko_i18n::{Arg, Localize, Message};
 
 use crate::database::DatabaseRefusal;
-use crate::decision::Rejection;
+use crate::decision::{Rejection, Status, Trust};
 use crate::error::{Error, Operation};
 
 impl Localize for DatabaseRefusal {
@@ -94,6 +94,37 @@ impl Localize for Rejection {
     }
 }
 
+impl Localize for Status {
+    fn message(&self) -> Message {
+        match self {
+            Self::Valid => Message::new("sig-status-valid"),
+            Self::KeyExpired => Message::new("sig-status-key-expired"),
+            Self::SigExpired => Message::new("sig-status-signature-expired"),
+            Self::KeyUnknown => Message::new("sig-status-key-unknown"),
+            Self::KeyDisabled => Message::new("sig-status-key-disabled"),
+            Self::KeyRevoked => Message::new("sig-status-key-revoked"),
+            Self::WeakDigest { algorithm } => {
+                Message::new("sig-status-weak-digest").arg("algorithm", *algorithm)
+            }
+            Self::WeakKey { algorithm, bits } => {
+                Message::new("sig-status-weak-key").arg("algorithm", *algorithm).arg("bits", *bits)
+            }
+            Self::Invalid => Message::new("sig-status-invalid"),
+        }
+    }
+}
+
+impl Localize for Trust {
+    fn message(&self) -> Message {
+        Message::new(match self {
+            Self::Full => "sig-trust-full",
+            Self::Marginal => "sig-trust-marginal",
+            Self::Unknown => "sig-trust-unknown",
+            Self::Never => "sig-trust-never",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -102,9 +133,9 @@ mod tests {
 
     use super::*;
 
-    /// One value of every variant of [`Error`] and of [`Rejection`], with arguments distinct
-    /// from each other, so a message that swaps two variables renders differently from
-    /// `Display`.
+    /// One value of every variant of [`Error`], [`Rejection`], [`Status`] and [`Trust`], with
+    /// arguments distinct from each other, so a message that swaps two variables renders
+    /// differently from `Display`.
     fn every_message() -> Vec<(String, Message)> {
         let mut errors = vec![Error::KeyringUnusable {
             home: PathBuf::from("/etc/pacman.d/gnupg"),
@@ -182,10 +213,42 @@ mod tests {
                 DatabaseRefusal::Rejected { .. } | DatabaseRefusal::Uncheckable { .. } => {}
             }
         }
+        let statuses = [
+            Status::Valid,
+            Status::KeyExpired,
+            Status::SigExpired,
+            Status::KeyUnknown,
+            Status::KeyDisabled,
+            Status::KeyRevoked,
+            Status::WeakDigest { algorithm: "SHA1" },
+            Status::WeakKey { algorithm: "RSA", bits: 1024 },
+            Status::Invalid,
+        ];
+        for status in &statuses {
+            match status {
+                Status::Valid
+                | Status::KeyExpired
+                | Status::SigExpired
+                | Status::KeyUnknown
+                | Status::KeyDisabled
+                | Status::KeyRevoked
+                | Status::WeakDigest { .. }
+                | Status::WeakKey { .. }
+                | Status::Invalid => {}
+            }
+        }
+        let trusts = [Trust::Full, Trust::Marginal, Trust::Unknown, Trust::Never];
+        for trust in &trusts {
+            match trust {
+                Trust::Full | Trust::Marginal | Trust::Unknown | Trust::Never => {}
+            }
+        }
         let mut all: Vec<(String, Message)> =
             errors.iter().map(|each| (each.to_string(), each.message())).collect();
         all.extend(rejections.iter().map(|each| (each.to_string(), each.message())));
         all.extend(refusals.iter().map(|each| (each.to_string(), each.message())));
+        all.extend(statuses.iter().map(|each| (each.to_string(), each.message())));
+        all.extend(trusts.iter().map(|each| (each.to_string(), each.message())));
         all
     }
 

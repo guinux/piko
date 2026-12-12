@@ -17,10 +17,11 @@
 use std::{
     io::Write as _,
     os::unix::fs::PermissionsExt as _,
-    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::Duration,
 };
+
+use tempfile::TempDir;
 
 /// A `piko` command in English, whatever the locale of the machine. The tests compare its
 /// output with English text.
@@ -38,11 +39,11 @@ const MASTER_KEY_USERID: &str = "piko Local Keyring Master Key <piko@localhost>"
 /// Builds a keyring with piko's master key, and one imported public key per entry in
 /// `foreign`.
 ///
-/// Returns the keyring path and the foreign fingerprints, in the order given. Returns `None`
+/// Returns the keyring directory and the foreign fingerprints, in the order given. Returns `None`
 /// if GnuPG cannot be reached.
-fn keyring(foreign: &[&str]) -> Option<(PathBuf, Vec<String>)> {
+fn keyring(foreign: &[&str]) -> Option<(TempDir, Vec<String>)> {
     let home = new_home()?;
-    let mut context = piko_sig::open_context(&home).ok()?;
+    let mut context = piko_sig::open_context(home.path()).ok()?;
     context
         .create_key_with_flags(
             MASTER_KEY_USERID,
@@ -58,7 +59,7 @@ fn keyring(foreign: &[&str]) -> Option<(PathBuf, Vec<String>)> {
         // key. The admin keyring therefore holds no secret key for it. Otherwise `delete`
         // would refuse it, and the `--secret` test below would test nothing.
         let vendor_home = new_home()?;
-        let mut vendor = piko_sig::open_context(&vendor_home).ok()?;
+        let mut vendor = piko_sig::open_context(vendor_home.path()).ok()?;
         let generated = vendor
             .create_key_with_flags(
                 *user_id,
@@ -79,22 +80,20 @@ fn keyring(foreign: &[&str]) -> Option<(PathBuf, Vec<String>)> {
 
 /// Creates a new GnuPG home directory at mode `0700`.
 ///
-/// This leaks the directory rather than dropping it, as `piko-sig-write`'s unit tests do. Each
-/// home is unique, GnuPG keeps an agent running against it, and the OS reclaims `/tmp`.
-fn new_home() -> Option<PathBuf> {
+/// The caller holds it for as long as it uses the keyring. GnuPG keeps an agent running against
+/// it, and the agent exits only when the directory is removed.
+fn new_home() -> Option<TempDir> {
     let dir = tempfile::tempdir().ok()?;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
-    let path = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    Some(path)
+    Some(dir)
 }
 
 /// Runs `piko key --gpgdir <home> <args…>` and writes `stdin` to the confirmation prompt.
-fn run(home: &Path, args: &[&str], stdin: &str) -> Output {
+fn run(home: &TempDir, args: &[&str], stdin: &str) -> Output {
     let mut child = piko_command()
         .arg("key")
         .arg("--gpgdir")
-        .arg(home)
+        .arg(home.path())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -173,14 +172,17 @@ fn delete_still_removes_a_public_key_without_the_secret_flag() {
     assert!(!listed.contains(&keys[0]), "{listed}");
 }
 
+/// The name of the detached signature [`signed_file`] writes.
+const SIGNATURE: &str = "payload.txt.sig";
+
 /// Builds a keyring, and a file signed by a vendor key that keyring knows but does not trust.
 ///
-/// Returns the keyring path, the detached signature, and the vendor fingerprint. The signed
-/// file sits next to the signature, so `piko key verify <sig>` finds it on its own. `None` if
-/// GnuPG cannot be reached.
-fn signed_file() -> Option<(PathBuf, PathBuf, String)> {
+/// Returns the keyring directory, a directory that holds the detached signature as
+/// [`SIGNATURE`], and the vendor fingerprint. The signed file sits next to the signature, so
+/// `piko key verify <sig>` finds it on its own. `None` if GnuPG cannot be reached.
+fn signed_file() -> Option<(TempDir, TempDir, String)> {
     let home = new_home()?;
-    let mut context = piko_sig::open_context(&home).ok()?;
+    let mut context = piko_sig::open_context(home.path()).ok()?;
     context
         .create_key_with_flags(
             MASTER_KEY_USERID,
@@ -191,7 +193,7 @@ fn signed_file() -> Option<(PathBuf, PathBuf, String)> {
         .ok()?;
 
     let vendor_home = new_home()?;
-    let mut vendor = piko_sig::open_context(&vendor_home).ok()?;
+    let mut vendor = piko_sig::open_context(vendor_home.path()).ok()?;
     let generated = vendor
         .create_key_with_flags(
             "vendor <vendor@example.invalid>",
@@ -207,30 +209,30 @@ fn signed_file() -> Option<(PathBuf, PathBuf, String)> {
     vendor.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).ok()?;
     context.import(exported.try_into_bytes()?).ok()?;
 
-    let document = vendor_home.join("payload.txt");
-    std::fs::write(&document, b"signed content").ok()?;
+    let signed = tempfile::tempdir().ok()?;
+    std::fs::write(signed.path().join("payload.txt"), b"signed content").ok()?;
     vendor.add_signer(&key).ok()?;
     let mut detached = gpgme::Data::new().ok()?;
     vendor.sign_detached(&b"signed content"[..], &mut detached).ok()?;
-    let signature = vendor_home.join("payload.txt.sig");
-    std::fs::write(&signature, detached.try_into_bytes()?).ok()?;
+    std::fs::write(signed.path().join(SIGNATURE), detached.try_into_bytes()?).ok()?;
 
-    Some((home, signature, fingerprint))
+    Some((home, signed, fingerprint))
 }
 
 /// `verify` reports piko's verdict, not GnuPG's. A valid signature from a key nobody trusts
 /// must fail, because `piko install` would refuse the same signature.
 #[test]
 fn verify_refuses_a_valid_signature_from_an_untrusted_key() {
-    let Some((home, signature, fingerprint)) = signed_file() else { return };
+    let Some((home, signed, fingerprint)) = signed_file() else { return };
+    let signature = signed.path().join(SIGNATURE);
 
     let output = run(&home, &["verify", signature.to_str().unwrap()], "");
     let printed = stdout(&output);
     let message = String::from_utf8_lossy(&output.stderr);
 
     // The status line still reports what GnuPG found, before the verdict.
-    assert!(printed.contains("Valid"), "{printed}");
-    assert!(printed.contains(&fingerprint), "{printed}");
+    let line = format!("Signature from {fingerprint}: valid (trust: unknown)");
+    assert!(printed.contains(&line), "{printed}");
     assert!(!output.status.success(), "{output:?}");
     assert!(message.contains("unknown trust"), "{message}");
 }
@@ -238,12 +240,13 @@ fn verify_refuses_a_valid_signature_from_an_untrusted_key() {
 /// The counterpart. `lsign-key` establishes the trust path, and `verify` then accepts.
 #[test]
 fn verify_accepts_a_signature_once_the_key_is_locally_signed() {
-    let Some((home, signature, fingerprint)) = signed_file() else { return };
+    let Some((home, signed, fingerprint)) = signed_file() else { return };
+    let signature = signed.path().join(SIGNATURE);
     assert!(run(&home, &["lsign-key", &fingerprint, "--noconfirm"], "").status.success());
 
     let output = run(&home, &["verify", signature.to_str().unwrap()], "");
     assert!(output.status.success(), "{output:?} {}", stdout(&output));
-    assert!(stdout(&output).contains("Full"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("valid (trust: full)"), "{}", stdout(&output));
 }
 
 /// GnuPG resolves the patterns, so an email address and a lowercase fingerprint both work.
@@ -274,8 +277,61 @@ fn list_keys_fails_only_when_a_named_pattern_matches_nothing() {
     assert!(run(&home, &["list-keys"], "").status.success());
 }
 
-fn master_fingerprint(home: &Path) -> String {
-    let mut context = piko_sig::open_context(home).unwrap();
+/// The listing groups the keys by where their trust comes from, the keys the user added first,
+/// and gives the validity of each in words.
+#[test]
+fn list_keys_groups_the_keys_by_where_their_trust_comes_from() {
+    let Some((home, keys)) = keyring(&[
+        "other <other@example.invalid>",
+        "vendor <vendor@example.invalid>",
+        "added <added@example.invalid>",
+    ]) else {
+        return;
+    };
+    let (other, vendor, added) = (&keys[0], &keys[1], &keys[2]);
+    let master = master_fingerprint(&home);
+    let keyrings = tempfile::tempdir().unwrap();
+    std::fs::write(keyrings.path().join("distro.gpg"), b"").unwrap();
+    std::fs::write(keyrings.path().join("distro-trusted"), format!("{vendor}:4:\n")).unwrap();
+    assert!(run(&home, &["lsign-key", added, "--noconfirm"], "").status.success());
+
+    let listing = ["--keyring-dir", keyrings.path().to_str().unwrap(), "list-keys"];
+    let output = run(&home, &listing, "");
+    let printed = stdout(&output);
+    assert!(output.status.success(), "{output:?}");
+
+    // The headings and the fingerprints are the lines with no indentation.
+    let lines: Vec<&str> =
+        printed.lines().filter(|line| !line.is_empty() && !line.starts_with(' ')).collect();
+    let added_line = format!("{added} [locally signed]");
+    assert_eq!(
+        lines,
+        [
+            "Keys you added:",
+            added_line.as_str(),
+            "Master keys of distro:",
+            vendor.as_str(),
+            "The keyring's own key:",
+            master.as_str(),
+            "Packager keys and other keys:",
+            other.as_str(),
+        ],
+        "{printed}"
+    );
+    for trust in ["full, owner trust: unknown", "ultimate, owner trust: ultimate"] {
+        assert!(printed.contains(&format!("  Validity: {trust}")), "{printed}");
+    }
+    assert!(printed.contains("  ed25519, created "), "{printed}");
+    assert!(printed.contains(", expires "), "{printed}");
+
+    // A pattern lists fewer keys, and changes the group of none.
+    let one = stdout(&run(&home, &[&listing[..], &["added@example.invalid"]].concat(), ""));
+    assert!(one.starts_with(&format!("Keys you added:\n{added_line}\n")), "{one}");
+    assert!(!one.contains(&master), "{one}");
+}
+
+fn master_fingerprint(home: &TempDir) -> String {
+    let mut context = piko_sig::open_context(home.path()).unwrap();
     let key = context.find_secret_keys(["piko@localhost"]).unwrap().next().unwrap().unwrap();
     key.fingerprint().unwrap().to_owned()
 }

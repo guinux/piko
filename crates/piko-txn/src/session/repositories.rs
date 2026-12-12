@@ -6,7 +6,7 @@ use piko_db::config::{DbUsage, PacmanConfig};
 use piko_db::repo::{RepoDatabase, RepoName, RepoOpenOptions};
 
 /// The directory below `DBPath` that holds the repository databases.
-const SYNC_DIR: &str = "sync";
+pub(super) const SYNC_DIR: &str = "sync";
 
 /// One repository `pacman.conf` registers, and the result of opening it.
 #[derive(Debug)]

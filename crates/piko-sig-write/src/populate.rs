@@ -366,7 +366,7 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt as _, time::Duration};
 
     use super::*;
-    use crate::admin::MASTER_KEY_USERID;
+    use crate::throwaway::{ThrowawayAdmin, private_dir};
 
     /// Builds a keyring holding everything one `populate(keyrings_dir, name)` call reads. That
     /// is an ed25519 master key, fast unlike `init`'s real RSA-4096. Beside it sit a second
@@ -374,24 +374,10 @@ mod tests {
     /// `-trusted`/`-revoked` files.
     /// `None` if GnuPG cannot be reached here, the same graceful skip used throughout this
     /// crate's tests.
-    fn populate_fixture(name: &str) -> Option<(KeyringAdmin, tempfile::TempDir, String)> {
-        let admin_home = tempfile::tempdir().ok()?;
-        std::fs::set_permissions(admin_home.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
-        let mut admin_context = piko_sig::open_context(admin_home.path()).ok()?;
-        admin_context
-            .create_key_with_flags(
-                MASTER_KEY_USERID,
-                "ed25519",
-                Duration::ZERO,
-                gpgme::CreateKeyFlags::CERT | gpgme::CreateKeyFlags::NOPASSWD,
-            )
-            .ok()?;
-        let admin = KeyringAdmin::open(admin_home.path()).ok()?;
-        std::mem::forget(admin_home);
+    fn populate_fixture(name: &str) -> Option<(ThrowawayAdmin, tempfile::TempDir, String)> {
+        let admin = ThrowawayAdmin::new()?;
 
-        let vendor_home = tempfile::tempdir().ok()?;
-        std::fs::set_permissions(vendor_home.path(), std::fs::Permissions::from_mode(0o700))
-            .ok()?;
+        let vendor_home = private_dir()?;
         let mut vendor_context = piko_sig::open_context(vendor_home.path()).ok()?;
         let generated = vendor_context
             .create_key_with_flags(

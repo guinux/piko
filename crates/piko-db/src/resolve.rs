@@ -401,6 +401,21 @@ impl PatternList {
         self.matching_pattern(text).is_some()
     }
 
+    /// Whether this list selects a thing that has several `spellings`, as a path has with and
+    /// without its root.
+    ///
+    /// One scan decides: the last pattern that covers any spelling wins. With one scan for each
+    /// spelling, a `!` pattern would exclude the spelling it is written in, and an earlier `*`
+    /// would still select the other.
+    #[must_use]
+    pub fn matches_any(&self, spellings: &[&str]) -> bool {
+        self.compiled
+            .iter()
+            .rev()
+            .find(|(_, glob)| spellings.iter().any(|text| glob.matches(text)))
+            .is_some_and(|(inverted, _)| !inverted)
+    }
+
     /// The pattern this list selected `text` with, or `None` when nothing selects it.
     ///
     /// The whole backwards-with-inversion scan lives here, and [`Self::matches`] is a

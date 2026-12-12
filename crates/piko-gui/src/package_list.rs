@@ -18,6 +18,10 @@ use relm4::typed_view::list::{RelmListItem, TypedListView};
 use crate::i18n::tr;
 use crate::selection::{self, Kind};
 
+/// The most characters a row keeps for its name. A larger value makes the row of a long name
+/// wider than a collapsed window.
+const NAME_CHARS: i32 = 12;
+
 /// Which package a row shows, so the details can be read again.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PackageKey {
@@ -159,7 +163,11 @@ impl RelmListItem for PackageRow {
             .hexpand(true)
             .build();
         let heading = gtk::Box::builder().spacing(10).build();
-        let name = gtk::Label::builder().xalign(0.0).css_classes(["heading"]).build();
+        let name = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["heading"])
+            .build();
         let version = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -203,6 +211,7 @@ impl RelmListItem for PackageRow {
         *widgets.bound.borrow_mut() = Some(Shown { name, kind, held: held.is_some() });
         show_mark(&widgets.mark, root, widgets.bound.borrow().as_ref());
         widgets.name.set_label(&self.name);
+        widgets.name.set_width_chars(name_chars(&self.name));
         widgets.version.set_label(&self.version);
         match &self.badge {
             Some(badge) => {
@@ -215,6 +224,13 @@ impl RelmListItem for PackageRow {
         widgets.description.set_label(&self.description);
         widgets.detail.set_label(&self.detail);
     }
+}
+
+/// The narrowest the name of a row gets, in characters, before the version beside it has its
+/// whole width. A short name asks for less than its length, so its version stays next to it.
+fn name_chars(name: &str) -> i32 {
+    let chars = name.chars().count().saturating_mul(4) / 5;
+    i32::try_from(chars).map_or(NAME_CHARS, |chars| chars.min(NAME_CHARS))
 }
 
 /// Which install reason the list keeps.
@@ -295,18 +311,10 @@ pub(crate) struct PackageList {
     scrolled: gtk::ScrolledWindow,
 }
 
-/// When a list gives a row's package to its screen.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OpenOn {
-    /// A click on a row, or Enter on it: the screen opens a dialog.
-    Activate,
-    /// The selection of a row: the screen shows the package beside the list.
-    Select,
-}
-
 impl PackageList {
-    /// An empty list. `open` receives the package of a row, at the moment `on` names.
-    pub(crate) fn new(on: OpenOn, open: impl Fn(PackageKey) + 'static) -> Self {
+    /// An empty list. `open` receives the package of each row the user selects, or of each row
+    /// the user clicks once [`PackageList::open_on_activate`] says so.
+    pub(crate) fn new(open: impl Fn(PackageKey) + 'static) -> Self {
         let mut list = TypedListView::<PackageRow, gtk::SingleSelection>::new();
         list.selection_model.set_autoselect(false);
         list.selection_model.set_can_unselect(true);
@@ -315,27 +323,28 @@ impl PackageList {
         list.add_filter(move |row| shared.borrow().keeps(row));
         list.view.add_css_class("package-list");
         round_the_ends(&list);
-        match on {
-            OpenOn::Activate => {
-                list.view.set_single_click_activate(true);
-                let model = list.view.model();
-                list.view.connect_activate(move |_, position| {
-                    if let Some(key) = model.as_ref().and_then(|model| key_at(model, position)) {
-                        open(key);
-                    }
-                });
+        let open = Rc::new(open);
+        let activated = Rc::clone(&open);
+        let model = list.selection_model.clone();
+        list.view.connect_activate(move |view, position| {
+            if !view.is_single_click_activate() {
+                // Enter on a row that has the focus and not the selection, as the row of
+                // details just closed.
+                model.set_selected(position);
+            } else if let Some(key) = key_at(&model, position) {
+                activated(key);
             }
-            OpenOn::Select => {
-                list.selection_model.connect_selected_notify(move |selection| {
-                    let position = selection.selected();
-                    if position != gtk::INVALID_LIST_POSITION
-                        && let Some(key) = key_at(selection, position)
-                    {
-                        open(key);
-                    }
-                });
+        });
+        let view = list.view.clone();
+        list.selection_model.connect_selected_notify(move |selection| {
+            let position = selection.selected();
+            if !view.is_single_click_activate()
+                && position != gtk::INVALID_LIST_POSITION
+                && let Some(key) = key_at(selection, position)
+            {
+                open(key);
             }
-        }
+        });
         mark_with_space(&list);
         // The rows draw the card themselves, so its border scrolls with them.
         let scrolled = gtk::ScrolledWindow::builder()
@@ -354,6 +363,24 @@ impl PackageList {
     /// The list view, which takes the focus to move between the rows with the keyboard.
     pub(crate) fn view(&self) -> gtk::ListView {
         self.list.view.clone()
+    }
+
+    /// Sets what opens a row: a click on it or Enter with `true`, its selection with `false`,
+    /// as at first. With `true`, GTK also selects the row under the pointer, which opens
+    /// nothing.
+    pub(crate) fn open_on_activate(&self) -> impl Fn(bool) + 'static {
+        let view = self.view();
+        move |activate| view.set_single_click_activate(activate)
+    }
+
+    /// Unselects the row whose details close, and gives the focus back to the list.
+    pub(crate) fn release(&self) -> impl Fn() + 'static {
+        let view = self.view();
+        let model = self.list.selection_model.clone();
+        move || {
+            view.grab_focus();
+            model.set_selected(gtk::INVALID_LIST_POSITION);
+        }
     }
 
     /// Replaces the rows.

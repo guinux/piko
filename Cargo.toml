@@ -10,6 +10,7 @@ members = [
     "crates/piko-txn",
     "crates/piko-dbus",
     "crates/piko-daemon",
+    "crates/piko-updates",
     "crates/piko",
     "crates/piko-gui",
 ]
@@ -19,7 +20,7 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/nuxgui/piko"
+repository = "https://github.com/guinux/piko"
 authors = ["piko contributors"]
 
 [workspace.lints.rust]

@@ -239,6 +239,35 @@ pub enum Rejection {
     Invalid,
 }
 
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Valid => f.write_str("valid"),
+            Self::KeyExpired => f.write_str("valid, but the signing key has expired"),
+            Self::SigExpired => f.write_str("expired"),
+            Self::KeyUnknown => f.write_str("the signing key is not in the keyring"),
+            Self::KeyDisabled => f.write_str("the signing key is disabled"),
+            Self::KeyRevoked => f.write_str("the signing key is revoked"),
+            Self::WeakDigest { algorithm } => write!(f, "weak digest {algorithm}"),
+            Self::WeakKey { algorithm, bits } => {
+                write!(f, "weak signing key, {bits}-bit {algorithm}")
+            }
+            Self::Invalid => f.write_str("invalid"),
+        }
+    }
+}
+
+impl std::fmt::Display for Trust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Full => "full",
+            Self::Marginal => "marginal",
+            Self::Unknown => "unknown",
+            Self::Never => "never",
+        })
+    }
+}
+
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         /// Renders a key for a message, or a stand-in when GnuPG named none.

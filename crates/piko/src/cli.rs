@@ -333,6 +333,10 @@ pub enum Command {
     /// Ends with a one-line summary ("N update(s) available"), unless `--quiet` is given.
     /// `--quiet` prints just each package's name, one per line, matching `list`/`search`'s
     /// `--quiet` convention.
+    ///
+    /// After the summary, a line says when the repositories were last refreshed, and by which
+    /// tool. This command refreshes nothing itself. A warning names each repository that the last
+    /// refresh could not check, when piko ran that refresh.
     #[command(visible_alias = "cu")]
     CheckUpdates {
         /// Repository archive paths, in priority order. When omitted, resolved from the
@@ -389,6 +393,8 @@ pub enum Command {
     /// Resolves every dependency transitively across the configured repositories, applies
     /// `%CONFLICTS%` and `%REPLACES%`, and prints the resulting package set. Nothing is
     /// downloaded, extracted, or written. This command only plans.
+    ///
+    /// Each package that has to be downloaded shows its download size after its version.
     ///
     /// The plan reproduces pacman's own resolution whenever pacman succeeds. pacman fails on one
     /// case piko does not: a first-choice provider that turns out to conflict. There the solver
@@ -547,7 +553,7 @@ pub enum Command {
         ///
         /// piko refuses by default. Writing a file another package owns leaves the database
         /// claiming two owners for one path. Removing either package then deletes a file the
-        /// other still needs. Repeatable, matched against the path without a leading `/`.
+        /// other still needs. Repeatable. A path can be written with or without its leading `/`.
         #[arg(long, value_name = "GLOB")]
         overwrite: Vec<String>,
         /// Do not run a package's `.INSTALL` scriptlet.
@@ -818,8 +824,14 @@ pub enum Command {
     /// A transaction that meets a configuration file you edited keeps both copies. The package's
     /// version lands beside yours as `<path>.pacnew`, or yours is kept as `<path>.pacsave` when
     /// the package goes away. This finds every such file and offers one decision per file: view
-    /// the difference, merge three ways against an older build in a cache directory, skip it,
-    /// remove it, or overwrite the installed file with it. It is pacdiff's counterpart.
+    /// the difference, merge three ways against an older build in a cache directory, choose a
+    /// side for each change, skip it, remove it, or overwrite the installed file with it. It is
+    /// pacdiff's counterpart.
+    ///
+    /// To choose each change, piko merges the two files itself, line by line, with no program.
+    /// It takes a change that only one side made, and asks which side to keep for each
+    /// conflict. With no older build in a cache directory, each difference is a conflict, and
+    /// a merge is done this way too.
     ///
     /// The pending files are found through the %BACKUP% entries of the installed packages, so
     /// each one arrives with the package that declared it.
@@ -860,7 +872,8 @@ pub enum Command {
         /// The program that merges three files. Defaults to $MERGEPROG, then `diff3 -m`.
         ///
         /// It is given the installed file, the base, and the pending file, in that order, and
-        /// its standard output is the merged result. Split the same way --diffprog is.
+        /// its standard output is the merged result. Split the same way --diffprog is. With no
+        /// base, it does not run: piko merges the two files itself, one conflict at a time.
         #[arg(long, value_name = "COMMAND")]
         mergeprog: Option<String>,
 
@@ -910,7 +923,8 @@ pub enum Command {
         #[arg(long, global = true, value_name = "DIR")]
         gpgdir: Option<PathBuf>,
 
-        /// Where `populate` reads `<name>.gpg`/`<name>-trusted`/`<name>-revoked` from.
+        /// Where `populate` reads `<name>.gpg`/`<name>-trusted`/`<name>-revoked` from, and
+        /// `list-keys` reads `<name>-trusted`.
         #[arg(long, global = true, default_value = DEFAULT_KEYRINGS_DIR, value_name = "DIR")]
         keyring_dir: PathBuf,
 
@@ -949,7 +963,12 @@ pub enum KeyCommand {
         noconfirm: bool,
     },
 
-    /// List keys in the keyring.
+    /// List keys in the keyring, grouped by where their trust comes from.
+    ///
+    /// The keys you added come first, then the master keys of each distribution keyring, then
+    /// the keyring's own key, then the packager keys and the others. Each key shows its
+    /// validity, its owner trust, its algorithm and its dates. A signature is accepted only
+    /// from a key of full or ultimate validity, unless `SigLevel` sets `TrustAll`.
     ListKeys {
         /// Only list keys matching these identifiers. With none given, every key is listed.
         keyids: Vec<String>,

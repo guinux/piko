@@ -22,10 +22,10 @@ use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::accessible;
-use crate::details;
 use crate::i18n::tr;
-use crate::package_list::{Badge, OpenOn, PackageKey, PackageList, PackageRow};
+use crate::package_list::{Badge, PackageKey, PackageList, PackageRow};
 use crate::selection::{self, Kind};
+use crate::side_pane::SidePane;
 use crate::states::States;
 use crate::system::{Installable, Loaded, System};
 
@@ -68,6 +68,8 @@ pub(crate) struct Groups {
     open: Option<String>,
     /// The members of the group that is open.
     list: PackageList,
+    /// Those members, beside the details of the selected one.
+    pane: SidePane,
 }
 
 /// What the groups screen is asked to do.
@@ -137,15 +139,15 @@ impl Component for Groups {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let input = sender.input_sender().clone();
-        let list =
-            PackageList::new(OpenOn::Activate, move |key| input.emit(GroupsInput::Open(key)));
+        let list = PackageList::new(move |key| input.emit(GroupsInput::Open(key)));
 
         let (page, rows, filter, groups_entry) = group_page(&sender);
         let browse = members_page(&list, &sender);
+        let pane = SidePane::of_packages(&list, &browse.widget);
         let pages =
             gtk::Stack::builder().transition_type(gtk::StackTransitionType::SlideLeftRight).build();
         pages.add_named(&page, Some(LIST));
-        pages.add_named(&browse.widget, Some(MEMBERS));
+        pages.add_named(pane.widget(), Some(MEMBERS));
         let states = States::new(&pages, "view-grid-symbolic");
         root.append(states.widget());
         let widgets = GroupsWidgets {
@@ -161,7 +163,7 @@ impl Component for Groups {
             remove: browse.remove,
         };
         ComponentParts {
-            model: Self { system: None, groups: Vec::new(), open: None, list },
+            model: Self { system: None, groups: Vec::new(), open: None, list, pane },
             widgets,
         }
     }
@@ -171,10 +173,11 @@ impl Component for Groups {
         widgets: &mut Self::Widgets,
         input: Self::Input,
         sender: ComponentSender<Self>,
-        root: &Self::Root,
+        _root: &Self::Root,
     ) {
         match input {
             GroupsInput::Loaded(Ok(system)) => {
+                self.pane.reload(&system);
                 self.system = Some(Arc::clone(&system));
                 sender.spawn_oneshot_command(move || {
                     let repositories: Vec<Option<&RepoDatabase>> = system
@@ -189,12 +192,14 @@ impl Component for Groups {
             GroupsInput::Browse(index) => {
                 let Some(group) = self.groups.get(index) else { return };
                 self.open = Some(group.key.clone());
+                self.pane.hide();
                 widgets.entry.set_text("");
                 show_members(&mut self.list, widgets, group);
                 widgets.pages.set_visible_child_name(MEMBERS);
             }
             GroupsInput::Show(name) => {
                 self.open = Some(name.clone());
+                self.pane.hide();
                 widgets.entry.set_text("");
                 match self.groups.iter().find(|group| group.key == name) {
                     Some(group) => {
@@ -223,7 +228,7 @@ impl Component for Groups {
             GroupsInput::Filter(text) => self.list.set_text(&text),
             GroupsInput::Open(key) => {
                 if let Some(system) = &self.system {
-                    details::present(system, &key, root);
+                    self.pane.show(system, key);
                 }
             }
             GroupsInput::InstallGroup => {

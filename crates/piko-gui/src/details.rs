@@ -1,15 +1,16 @@
 //! The details of one package: a header, then an overview, its dependencies and its files.
 //!
-//! The search screen shows it beside its results. Every other screen opens it in a dialog
-//! with [`present`]. What it shows is read on a worker thread, and every value a package chose
-//! is escaped before it is shown.
+//! Each screen that lists packages shows it beside its list, or over it when the window is too
+//! narrow for both (`crate::side_pane`). What it shows is read on a worker thread, and every
+//! value a package chose is escaped before it is shown.
 //!
 //! Its install and remove buttons mark the package in the selection of the window
 //! (`crate::selection`), as the check box of a row does. They start no transaction: the bar of
 //! the selection does.
 //!
 //! A dependency, an installed package that requires the one shown, and the package that keeps
-//! it installed each open their own details in place. The back button shows the package before.
+//! it installed each open their own details in place. The back button shows the package before,
+//! then the list when the details cover it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,7 +24,7 @@ use piko_db::resolve::installed_satisfier;
 use piko_db::solve::{Universe, UniverseOptions, WhyResult, explain_why_installed};
 use relm4::adw::prelude::*;
 use relm4::typed_view::list::{RelmListItem, TypedListView};
-use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Sender, adw, gtk};
+use relm4::{Component, ComponentParts, ComponentSender, Sender, adw, gtk};
 
 use crate::accessible;
 use crate::i18n::{self, tr};
@@ -163,6 +164,8 @@ pub(crate) struct Details {
     key: Option<PackageKey>,
     /// The packages shown before, the last one first to go back to.
     back: Vec<PackageKey>,
+    /// Whether the details cover the list, so the back button returns to it.
+    alone: bool,
     /// The system the details read, which a link reads again.
     system: Option<Arc<System>>,
     /// The files of the package shown.
@@ -178,11 +181,15 @@ pub(crate) enum DetailsInput {
     Show(Arc<System>, PackageKey),
     /// Show the package of the link at this index in `DetailsWidgets::links`.
     Follow(u32),
-    /// Show the package shown before.
+    /// Show the package shown before, or the list when there is none and the details cover it.
     Back,
+    /// Close the details.
+    Close,
+    /// The details cover the list, or show beside it again.
+    Alone(bool),
     /// Show the package shown, if any, as this system, read again, has it.
     Reload(Arc<System>),
-    /// Show no package.
+    /// Forget the package shown: the details are hidden.
     Clear,
     /// Show the tab with this name.
     Tab(&'static str),
@@ -198,6 +205,13 @@ pub(crate) enum DetailsInput {
     Marks,
     /// Show only the files whose path holds this text, in any case.
     FilterFiles(String),
+}
+
+/// What the details ask of the pane that holds them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DetailsOutput {
+    /// Hide them.
+    Close,
 }
 
 /// What a worker thread reads.
@@ -216,8 +230,10 @@ pub(crate) enum Read {
 pub(crate) struct DetailsWidgets {
     /// The states of the whole view.
     states: States,
-    /// The button that shows the package shown before.
+    /// The button that shows the package shown before, or the list.
     back: gtk::Button,
+    /// The button that closes the details beside the list.
+    close: gtk::Button,
     /// The package of each link of the package shown, by the index its action carries.
     links: Vec<PackageKey>,
     /// The package name.
@@ -261,7 +277,7 @@ pub(crate) struct DetailsWidgets {
 
 impl Component for Details {
     type Input = DetailsInput;
-    type Output = ();
+    type Output = DetailsOutput;
     type Init = ();
     type Root = gtk::Box;
     type Widgets = DetailsWidgets;
@@ -314,12 +330,25 @@ impl Component for Details {
         text.append(&meta);
         let back = gtk::Button::builder()
             .icon_name("go-previous-symbolic")
-            .valign(gtk::Align::Center)
             .visible(false)
+            .css_classes(["flat"])
             .build();
-        accessible::name(&back, &tr!("gui-details-back"));
         let input = sender.input_sender().clone();
         back.connect_clicked(move |_| input.emit(DetailsInput::Back));
+        let close = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .halign(gtk::Align::End)
+            .hexpand(true)
+            .css_classes(["flat"])
+            .build();
+        accessible::name(&close, &tr!("gui-details-close"));
+        let input = sender.input_sender().clone();
+        close.connect_clicked(move |_| input.emit(DetailsInput::Close));
+        // The bar is outside the states: a package that is gone can be closed too.
+        let bar = gtk::Box::builder().margin_top(6).margin_start(12).margin_end(12).build();
+        bar.append(&back);
+        bar.append(&close);
+        root.append(&bar);
         let follow = gtk::gio::SimpleAction::new(FOLLOW, Some(gtk::glib::VariantTy::UINT32));
         let input = sender.input_sender().clone();
         follow.connect_activate(move |_, index| {
@@ -367,12 +396,16 @@ impl Component for Details {
         reinstall.connect_toggled(move |_| input.emit(DetailsInput::MarkReinstall));
         let input = sender.input_sender().clone();
         selection::listen(move |_| input.send(DetailsInput::Marks).is_ok());
-        // The buttons go under the name when the pane is too narrow for both.
+        // The buttons go under the name when the pane is too narrow for both, and under each
+        // other when it is too narrow for them.
         let identity = gtk::Box::builder().spacing(18).build();
-        identity.append(&back);
         identity.append(&tile);
         identity.append(&text);
-        let buttons = gtk::Box::builder().spacing(8).valign(gtk::Align::Center).build();
+        let buttons = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(8)
+            .valign(gtk::Align::Center)
+            .build();
         buttons.append(&website);
         buttons.append(&reinstall);
         buttons.append(&action);
@@ -456,7 +489,7 @@ impl Component for Details {
         let top = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(24)
-            .margin_top(24)
+            .margin_top(6)
             .margin_start(28)
             .margin_end(28)
             .margin_bottom(12)
@@ -473,6 +506,7 @@ impl Component for Details {
         let widgets = DetailsWidgets {
             states,
             back,
+            close,
             links: Vec::new(),
             name,
             description,
@@ -500,6 +534,7 @@ impl Component for Details {
                 package: None,
                 key: None,
                 back: Vec::new(),
+                alone: false,
                 system: None,
                 files,
                 files_filter,
@@ -541,15 +576,25 @@ impl Component for Details {
                 {
                     let key = current_key(&system, key);
                     self.load(widgets, system, key, &sender);
+                } else if self.alone {
+                    sender.input(DetailsInput::Close);
                 }
             }
+            DetailsInput::Close => {
+                // The pane has gone when nothing receives the output, and nothing remains to
+                // hide.
+                let _ = sender.output(DetailsOutput::Close);
+            }
+            DetailsInput::Alone(alone) => {
+                self.alone = alone;
+                self.show_navigation(widgets);
+            }
+            // The widgets keep the package they show: the details can still be sliding away.
             DetailsInput::Clear => {
                 self.back.clear();
-                widgets.back.set_visible(false);
                 self.key = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.package = None;
-                widgets.states.empty(&tr!("gui-details-none"), None);
             }
             DetailsInput::Tab(tab) => {
                 widgets.pages.set_visible_child_name(tab);
@@ -653,6 +698,16 @@ impl Details {
         }
     }
 
+    /// Shows the back button while it has somewhere to go, and names where, and the close
+    /// button while the details are beside the list.
+    fn show_navigation(&self, widgets: &DetailsWidgets) {
+        let to_list = self.back.is_empty();
+        widgets.back.set_visible(!to_list || self.alone);
+        let name = if to_list { tr!("gui-details-back-to-list") } else { tr!("gui-details-back") };
+        accessible::name(&widgets.back, &name);
+        widgets.close.set_visible(!self.alone);
+    }
+
     /// Reads `key` in `system` on worker threads, and shows it once read.
     fn load(
         &mut self,
@@ -666,7 +721,7 @@ impl Details {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.package = None;
-        widgets.back.set_visible(!self.back.is_empty());
+        self.show_navigation(widgets);
         widgets.states.loading();
         widgets.files_states.loading();
         widgets.files_entry.set_visible(false);
@@ -941,6 +996,11 @@ fn name_row(link: &Link, links: &mut Vec<PackageKey>) -> gtk::ListBoxRow {
     row
 }
 
+/// A button that looks like a link. A name longer than the row is cut short.
+fn link_button(text: &str) -> gtk::Button {
+    gtk::Button::builder().label(text).can_shrink(true).css_classes(["flat", "link"]).build()
+}
+
 /// The row that says why the package is installed, with a link to each package it names.
 fn why_row(why: &Why, links: &mut Vec<PackageKey>) -> gtk::ListBoxRow {
     let content = gtk::Box::builder()
@@ -954,6 +1014,7 @@ fn why_row(why: &Why, links: &mut Vec<PackageKey>) -> gtk::ListBoxRow {
         &gtk::Label::builder()
             .label(tr!("gui-details-why"))
             .xalign(0.0)
+            .wrap(true)
             .valign(gtk::Align::Center)
             .css_classes(["dim-label"])
             .build(),
@@ -966,9 +1027,9 @@ fn why_row(why: &Why, links: &mut Vec<PackageKey>) -> gtk::ListBoxRow {
     };
     let value =
         adw::WrapBox::builder().halign(gtk::Align::End).hexpand(true).child_spacing(4).build();
-    value.append(&gtk::Label::builder().label(text).valign(gtk::Align::Center).build());
+    value.append(&gtk::Label::builder().label(text).wrap(true).valign(gtk::Align::Center).build());
     for link in names {
-        let button = gtk::Button::builder().label(&link.text).css_classes(["flat", "link"]).build();
+        let button = link_button(&link.text);
         if !follows(&button, link, links) {
             button.set_sensitive(false);
         }
@@ -979,7 +1040,7 @@ fn why_row(why: &Why, links: &mut Vec<PackageKey>) -> gtk::ListBoxRow {
 }
 
 /// The row of the groups of the package: a link to each one, which shows it on the groups
-/// screen. In a dialog, the link closes the dialog too.
+/// screen.
 fn groups_row(groups: &[String]) -> gtk::ListBoxRow {
     let content = gtk::Box::builder()
         .spacing(16)
@@ -996,31 +1057,18 @@ fn groups_row(groups: &[String]) -> gtk::ListBoxRow {
             .css_classes(["dim-label"])
             .build(),
     );
-    let links = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .halign(gtk::Align::End)
-        .hexpand(true)
-        .column_spacing(4)
-        .max_children_per_line(8)
-        .build();
+    let links =
+        adw::WrapBox::builder().halign(gtk::Align::End).hexpand(true).child_spacing(4).build();
     for group in groups {
-        let link =
-            gtk::Button::builder().label(printable(group)).css_classes(["flat", "link"]).build();
+        let link = link_button(&printable(group));
         link.set_tooltip_text(Some(&tr!("gui-details-show-group", group = printable(group))));
         let name = group.clone();
         link.connect_clicked(move |link| {
-            // The window answers the action. A dialog of the details is inside the window, so
-            // the action reaches it from there too.
-            let shown = link.activate_action(
+            // The window answers the action, and it always holds the details.
+            let _ = link.activate_action(
                 &format!("win.{}", shortcuts::SHOW_GROUP),
                 Some(&name.to_variant()),
             );
-            if shown.is_ok()
-                && let Some(dialog) =
-                    link.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>()
-            {
-                dialog.close();
-            }
         });
         links.append(&link);
     }
@@ -1107,21 +1155,6 @@ impl RelmListItem for FileRow {
 /// any case.
 fn keeps_file(path: &str, text: &str) -> bool {
     text.is_empty() || path.to_lowercase().contains(text)
-}
-
-/// Opens the details of `key` in a dialog over `parent`.
-pub(crate) fn present(system: &Arc<System>, key: &PackageKey, parent: &impl IsA<gtk::Widget>) {
-    let details = Details::builder().launch(()).detach();
-    details.emit(DetailsInput::Show(Arc::clone(system), key.clone()));
-    let view = adw::ToolbarView::builder().content(details.widget()).build();
-    view.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
-    let dialog = adw::Dialog::builder().content_width(820).content_height(720).child(&view).build();
-    // The component stops when the dialog closes.
-    let keep = RefCell::new(Some(details));
-    dialog.connect_closed(move |_| {
-        keep.borrow_mut().take();
-    });
-    dialog.present(Some(parent));
 }
 
 /// The dependencies of a package, as it writes them, escaped, each with the package that

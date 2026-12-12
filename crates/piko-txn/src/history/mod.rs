@@ -38,6 +38,7 @@
 //! block is appended *after* every step succeeded, so failing there would report a completed
 //! transaction as a failed one.
 
+mod last_refresh;
 pub mod pacman_log;
 pub mod store;
 pub mod sync;
@@ -47,6 +48,7 @@ use std::path::{Path, PathBuf};
 
 use piko_db::EntryName;
 
+pub use self::last_refresh::{LastRefresh, last_recorded_refresh, last_refresh};
 use self::pacman_log::{CALLER, PacmanLog, SCRIPTLET_CALLER};
 pub use self::time_fmt::{LocalZone, now, parse as parse_timestamp, render as render_timestamp};
 use crate::progress::{Event, StepOutcome};

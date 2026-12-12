@@ -275,6 +275,16 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
         }
         Command::CheckUpdates { repo_paths, quiet, max_age } => {
             let local = open_local_db(cli, &config)?;
+            // Archives the user names are not the ones a refresh keeps, so no refresh dates
+            // them.
+            let refreshed = if repo_paths.is_empty() {
+                piko_txn::history::last_refresh(
+                    &resolve_log_file(cli, &config),
+                    &resolve_dbpath(cli, &config),
+                )
+            } else {
+                None
+            };
             let repos: Vec<piko_db::repo::RepoDatabase> = if repo_paths.is_empty() {
                 open_all_repos(cli, &config)?.into_iter().map(|(_, db)| db).collect()
             } else {
@@ -287,9 +297,22 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             // A frozen database makes this command answer "no updates" and nothing else. That
             // is exactly the harm an old database does, so it is said on stderr.
             report_stale_repos(repos.iter(), *max_age, zone);
+            if let Some(refreshed) = &refreshed {
+                cmd::freshness::report_unchecked(refreshed);
+            }
             let (ignore_pkg, ignore_group) = ignore_lists(cli, &config);
             let ignores = IgnoreList::new(&ignore_pkg, &ignore_group);
-            cmd::sync::check_updates(&local, &repos, &ignores, *quiet, &mut out)
+            let refreshed = refreshed.map(|refreshed| {
+                cmd::freshness::render_last_refresh(&refreshed, std::time::SystemTime::now(), zone)
+            });
+            cmd::sync::check_updates(
+                &local,
+                &repos,
+                &ignores,
+                *quiet,
+                refreshed.as_deref(),
+                &mut out,
+            )
         }
         Command::Resolve { target } => {
             let parsed = require_pacman_config(cli, &config)?;
@@ -553,7 +576,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             if privilege::changes_keyring(command) {
                 require_root("key", &Target::Keyring { gpgdir: &gpgdir, named: named.is_some() })?;
             }
-            cmd::key::key(&gpgdir, keyring_dir, command, &mut out)
+            cmd::key::key(&gpgdir, keyring_dir, command, zone, &mut out)
         }
     };
 

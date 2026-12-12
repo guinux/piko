@@ -155,6 +155,8 @@ help-check-updates-long-about =
     With no repository archive paths given, this resolves repositories from the parsed pacman.conf instead. It takes `<dbpath>/sync/<name>.db` for every configured repository, in the order they appear in the file. That order is repository priority. A configured repository with no synced database on disk is skipped with a warning, rather than fail the whole check. Not every configured repository needs to have been synced.
 
     Ends with a one-line summary ("N update(s) available"), unless `--quiet` is given. `--quiet` prints just each package's name, one per line, matching `list`/`search`'s `--quiet` convention.
+
+    After the summary, a line says when the repositories were last refreshed, and by which tool. This command refreshes nothing itself. A warning names each repository that the last refresh could not check, when piko ran that refresh.
 help-check-updates-arg-repo_paths =
     Repository archive paths, in priority order. When omitted, resolved from the parsed pacman.conf instead
 help-check-updates-arg-quiet =
@@ -185,6 +187,8 @@ help-plan-long-about =
     Show what installing one or more packages would do, without doing it.
 
     Resolves every dependency transitively across the configured repositories, applies `%CONFLICTS%` and `%REPLACES%`, and prints the resulting package set. Nothing is downloaded, extracted, or written. This command only plans.
+
+    Each package that has to be downloaded shows its download size after its version.
 
     The plan reproduces pacman's own resolution whenever pacman succeeds. pacman fails on one case piko does not: a first-choice provider that turns out to conflict. There the solver backs out and reports that it did, rather than give up.
 help-plan-arg-targets =
@@ -282,7 +286,7 @@ help-install-arg-overwrite =
 help-install-arg-overwrite-long =
     Overwrite files another package owns, for paths matching these glob patterns.
 
-    piko refuses by default. Writing a file another package owns leaves the database claiming two owners for one path. Removing either package then deletes a file the other still needs. Repeatable, matched against the path without a leading `/`.
+    piko refuses by default. Writing a file another package owns leaves the database claiming two owners for one path. Removing either package then deletes a file the other still needs. Repeatable. A path can be written with or without its leading `/`.
 help-install-arg-noscriptlet =
     Do not run a package's `.INSTALL` scriptlet
 help-install-arg-noscriptlet-long =
@@ -476,7 +480,9 @@ help-merge-about =
 help-merge-long-about =
     Resolve the .pacnew and .pacsave files transactions left behind.
 
-    A transaction that meets a configuration file you edited keeps both copies. The package's version lands beside yours as `<path>.pacnew`, or yours is kept as `<path>.pacsave` when the package goes away. This finds every such file and offers one decision per file: view the difference, merge three ways against an older build in a cache directory, skip it, remove it, or overwrite the installed file with it. It is pacdiff's counterpart.
+    A transaction that meets a configuration file you edited keeps both copies. The package's version lands beside yours as `<path>.pacnew`, or yours is kept as `<path>.pacsave` when the package goes away. This finds every such file and offers one decision per file: view the difference, merge three ways against an older build in a cache directory, choose a side for each change, skip it, remove it, or overwrite the installed file with it. It is pacdiff's counterpart.
+
+    To choose each change, piko merges the two files itself, line by line, with no program. It takes a change that only one side made, and asks which side to keep for each conflict. With no older build in a cache directory, each difference is a conflict, and a merge is done this way too.
 
     The pending files are found through the %BACKUP% entries of the installed packages, so each one arrives with the package that declared it.
 
@@ -502,7 +508,7 @@ help-merge-arg-mergeprog =
 help-merge-arg-mergeprog-long =
     The program that merges three files. Defaults to $MERGEPROG, then `diff3 -m`.
 
-    It is given the installed file, the base, and the pending file, in that order, and its standard output is the merged result. Split the same way --diffprog is.
+    It is given the installed file, the base, and the pending file, in that order, and its standard output is the merged result. Split the same way --diffprog is. With no base, it does not run: piko merges the two files itself, one conflict at a time.
 help-merge-arg-threeway =
     Show a three-way difference rather than a two-way one, when a base is available
 help-merge-arg-threeway-long =
@@ -534,7 +540,7 @@ help-key-long-about =
 help-key-arg-gpgdir =
     The GnuPG home directory to administer. Defaults to `GPGDir` from the parsed pacman.conf (see `--config`); falls back to `/etc/pacman.d/gnupg` with a warning if that cannot be read
 help-key-arg-keyring_dir =
-    Where `populate` reads `<name>.gpg`/`<name>-trusted`/`<name>-revoked` from
+    Where `populate` reads `<name>.gpg`/`<name>-trusted`/`<name>-revoked` from, and `list-keys` reads `<name>-trusted`
 help-key-init-about =
     Create the keyring if it does not exist, and generate piko's local master signing key if none exists yet. Safe to run again; a second run changes nothing
 help-key-populate-about =
@@ -552,7 +558,11 @@ help-key-lsign-key-arg-keyids =
 help-key-lsign-key-arg-noconfirm =
     Skip the confirmation prompt and proceed as if the user answered yes
 help-key-list-keys-about =
-    List keys in the keyring
+    List keys in the keyring, grouped by where their trust comes from
+help-key-list-keys-long-about =
+    List keys in the keyring, grouped by where their trust comes from.
+
+    The keys you added come first, then the master keys of each distribution keyring, then the keyring's own key, then the packager keys and the others. Each key shows its validity, its owner trust, its algorithm and its dates. A signature is accepted only from a key of full or ultimate validity, unless `SigLevel` sets `TrustAll`.
 help-key-list-keys-arg-keyids =
     Only list keys matching these identifiers. With none given, every key is listed
 help-key-delete-about =

@@ -25,7 +25,11 @@ pub(crate) enum Request {
     /// Remove these installed packages, by name.
     Remove(Vec<String>),
     /// Upgrade every package the repositories have moved on from.
-    Upgrade,
+    Upgrade {
+        /// Whether the service downloads the repository databases first: the updates the window
+        /// shows come from a check for updates, which changes nothing in the system's.
+        refresh: bool,
+    },
     /// Download the repository databases again: those the mirror changed, or every one when
     /// `force` is set, as `pacman -Syy` does.
     Refresh {
@@ -263,7 +267,7 @@ async fn converse(
 
 /// Whether `request` takes `overwrite` patterns: the requests that install files.
 pub(crate) const fn overwrites(request: &Request) -> bool {
-    matches!(request, Request::Install(_) | Request::InstallFiles(_) | Request::Upgrade)
+    matches!(request, Request::Install(_) | Request::InstallFiles(_) | Request::Upgrade { .. })
 }
 
 /// Calls the method of the manager `request` names, and returns the path of the transaction.
@@ -290,7 +294,12 @@ async fn call(
     let called = match request {
         Request::Install(targets) => manager.install(&names(targets), options).await,
         Request::Remove(targets) => manager.remove(&names(targets), options).await,
-        Request::Upgrade => manager.upgrade(options).await,
+        Request::Upgrade { refresh } => {
+            if *refresh {
+                options.insert(piko_dbus::option::REFRESH, Variant::from(true));
+            }
+            manager.upgrade(options).await
+        }
         Request::Refresh { force } => {
             if *force {
                 options.insert(piko_dbus::option::FORCE, Variant::from(true));

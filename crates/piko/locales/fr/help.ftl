@@ -155,6 +155,8 @@ help-check-updates-long-about =
     Sans chemin d'archive de dépôt, la commande résout les dépôts depuis le pacman.conf lu. Elle prend `<dbpath>/sync/<name>.db` pour chaque dépôt configuré, dans l'ordre où ils apparaissent dans le fichier. Cet ordre est la priorité des dépôts. Un dépôt configuré sans base synchronisée sur le disque est sauté avec un avertissement, plutôt que de faire échouer toute la vérification. Tous les dépôts configurés n'ont pas besoin d'avoir été synchronisés.
 
     Se termine par un résumé d'une ligne (le nombre de mises à jour disponibles), sauf avec `--quiet`. `--quiet` n'affiche que le nom de chaque paquet, un par ligne, comme le `--quiet` de `list` et de `search`.
+
+    Après le résumé, une ligne dit quand les dépôts ont été rafraîchis pour la dernière fois, et par quel outil. Cette commande ne rafraîchit rien elle-même. Un avertissement nomme chaque dépôt que le dernier rafraîchissement n'a pas pu vérifier, quand piko l'a lancé.
 help-check-updates-arg-repo_paths =
     Chemins des archives de dépôt, par ordre de priorité. S'ils manquent, résolus depuis le pacman.conf lu
 help-check-updates-arg-quiet =
@@ -185,6 +187,8 @@ help-plan-long-about =
     Montre ce que ferait l'installation d'un ou plusieurs paquets, sans la faire.
 
     Résout chaque dépendance, de proche en proche, dans les dépôts configurés, applique `%CONFLICTS%` et `%REPLACES%`, et affiche l'ensemble de paquets obtenu. Rien n'est téléchargé, extrait ni écrit. Cette commande ne fait que planifier.
+
+    Chaque paquet à télécharger montre sa taille de téléchargement après sa version.
 
     Le plan reproduit la résolution de pacman chaque fois que pacman réussit. pacman échoue dans un cas où piko n'échoue pas{" "}: un fournisseur choisi en premier qui se révèle en conflit. Le solveur revient alors en arrière et le signale, plutôt que d'abandonner.
 help-plan-arg-targets =
@@ -282,7 +286,7 @@ help-install-arg-overwrite =
 help-install-arg-overwrite-long =
     Écrase les fichiers qu'un autre paquet possède, pour les chemins qui correspondent à ces motifs glob.
 
-    piko refuse par défaut. Écrire un fichier qu'un autre paquet possède laisse la base déclarer deux propriétaires pour un chemin. Supprimer l'un ou l'autre paquet supprime alors un fichier dont l'autre a encore besoin. Répétable, comparé au chemin sans `/` au début.
+    piko refuse par défaut. Écrire un fichier qu'un autre paquet possède laisse la base déclarer deux propriétaires pour un chemin. Supprimer l'un ou l'autre paquet supprime alors un fichier dont l'autre a encore besoin. Répétable. Un chemin peut être écrit avec ou sans son `/` au début.
 help-install-arg-noscriptlet =
     N'exécute pas le scriptlet `.INSTALL` d'un paquet
 help-install-arg-noscriptlet-long =
@@ -476,7 +480,9 @@ help-merge-about =
 help-merge-long-about =
     Règle les fichiers .pacnew et .pacsave laissés par les transactions.
 
-    Une transaction qui rencontre un fichier de configuration que vous avez modifié garde les deux copies. La version du paquet est posée à côté de la vôtre sous le nom `<path>.pacnew`, ou la vôtre est gardée sous le nom `<path>.pacsave` quand le paquet disparaît. La commande trouve chacun de ces fichiers et propose une décision par fichier{" "}: voir la différence, fusionner à trois voies avec une construction plus ancienne d'un répertoire de cache, le sauter, le supprimer, ou écraser le fichier installé avec lui. C'est l'équivalent de pacdiff.
+    Une transaction qui rencontre un fichier de configuration que vous avez modifié garde les deux copies. La version du paquet est posée à côté de la vôtre sous le nom `<path>.pacnew`, ou la vôtre est gardée sous le nom `<path>.pacsave` quand le paquet disparaît. La commande trouve chacun de ces fichiers et propose une décision par fichier{" "}: voir la différence, fusionner à trois voies avec une construction plus ancienne d'un répertoire de cache, choisir un côté pour chaque modification, le sauter, le supprimer, ou écraser le fichier installé avec lui. C'est l'équivalent de pacdiff.
+
+    Pour choisir chaque modification, piko fusionne lui-même les deux fichiers, ligne par ligne, sans programme. Il reprend une modification qu'un seul côté a faite, et demande quel côté garder pour chaque conflit. Sans construction plus ancienne dans un répertoire de cache, chaque différence est un conflit, et une fusion se fait aussi de cette façon.
 
     Les fichiers en attente sont trouvés par les entrées %BACKUP% des paquets installés, donc chacun arrive avec le paquet qui l'a déclaré.
 
@@ -502,7 +508,7 @@ help-merge-arg-mergeprog =
 help-merge-arg-mergeprog-long =
     Le programme qui fusionne trois fichiers. Par défaut, $MERGEPROG, puis `diff3 -m`.
 
-    Il reçoit le fichier installé, la base et le fichier en attente, dans cet ordre, et sa sortie standard est le résultat de la fusion. Découpé comme --diffprog.
+    Il reçoit le fichier installé, la base et le fichier en attente, dans cet ordre, et sa sortie standard est le résultat de la fusion. Découpé comme --diffprog. Sans base, il ne s'exécute pas{" "}: piko fusionne lui-même les deux fichiers, un conflit à la fois.
 help-merge-arg-threeway =
     Montre une différence à trois voies plutôt qu'à deux, quand une base est disponible
 help-merge-arg-threeway-long =
@@ -534,7 +540,7 @@ help-key-long-about =
 help-key-arg-gpgdir =
     Le répertoire personnel GnuPG à administrer. Par défaut, le `GPGDir` du pacman.conf lu (voir `--config`){" "}; à défaut, `/etc/pacman.d/gnupg`, avec un avertissement, s'il ne peut pas être lu
 help-key-arg-keyring_dir =
-    Où `populate` lit `<name>.gpg`, `<name>-trusted` et `<name>-revoked`
+    Où `populate` lit `<name>.gpg`, `<name>-trusted` et `<name>-revoked`, et où `list-keys` lit `<name>-trusted`
 help-key-init-about =
     Crée le trousseau s'il n'existe pas, et génère la clé maîtresse de signature locale de piko s'il n'y en a pas encore. Peut être relancé{" "}; une deuxième exécution ne change rien
 help-key-populate-about =
@@ -552,7 +558,11 @@ help-key-lsign-key-arg-keyids =
 help-key-lsign-key-arg-noconfirm =
     Saute la demande de confirmation et continue comme si l'utilisateur avait répondu oui
 help-key-list-keys-about =
-    Liste les clés du trousseau
+    Liste les clés du trousseau, groupées selon l'origine de leur confiance
+help-key-list-keys-long-about =
+    Liste les clés du trousseau, groupées selon l'origine de leur confiance.
+
+    Les clés que vous avez ajoutées viennent en premier, puis les clés maîtresses de chaque trousseau de distribution, puis la clé propre au trousseau, puis les clés des paqueteurs et les autres. Chaque clé montre sa validité, la confiance du propriétaire, son algorithme et ses dates. Une signature n'est acceptée que d'une clé de validité totale ou ultime, sauf si `SigLevel` contient `TrustAll`.
 help-key-list-keys-arg-keyids =
     Ne liste que les clés qui correspondent à ces identifiants. Sans identifiant, chaque clé est listée
 help-key-delete-about =

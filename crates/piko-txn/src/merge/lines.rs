@@ -29,6 +29,12 @@ use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 /// product of their sizes. Past this, the comparison takes the first difference it has.
 pub const DIFF_DEADLINE: Duration = Duration::from_secs(2);
 
+/// The most differences a frontend asks the user about one at a time.
+///
+/// A pair with more is not merged block by block: it is kept or replaced as a whole, or merged
+/// by a program. Past this, a side per conflict is no longer a review a user can follow.
+pub const MAX_DIFFERENCES: usize = 200;
+
 /// One run of lines of a merged file. Each text holds whole lines, with their line ends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -89,11 +95,77 @@ pub struct Merged {
     pub three_way: bool,
 }
 
+/// How many blocks of each kind a merge holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Tally {
+    /// The conflicts: [`Block::Conflict`].
+    pub conflicts: usize,
+    /// The changes of the package alone: [`Block::Theirs`].
+    pub theirs: usize,
+    /// The changes of the installed file alone: [`Block::Ours`].
+    pub ours: usize,
+    /// The changes both sides made alike: [`Block::Both`].
+    pub both: usize,
+}
+
 impl Merged {
     /// How many conflicts the user must choose a side for.
     #[must_use]
     pub fn conflicts(&self) -> usize {
         self.blocks.iter().filter(|block| matches!(block, Block::Conflict { .. })).count()
+    }
+
+    /// How many blocks differ between the two files: every block but [`Block::Same`].
+    #[must_use]
+    pub fn differences(&self) -> usize {
+        self.blocks.iter().filter(|block| !matches!(block, Block::Same { .. })).count()
+    }
+
+    /// Whether a frontend asks about this pair block by block: it has at most
+    /// [`MAX_DIFFERENCES`] differences.
+    #[must_use]
+    pub fn reviewable(&self) -> bool {
+        self.differences() <= MAX_DIFFERENCES
+    }
+
+    /// How many blocks of each kind the merge holds.
+    #[must_use]
+    pub fn tally(&self) -> Tally {
+        let mut tally = Tally::default();
+        for block in &self.blocks {
+            let count = match block {
+                Block::Conflict { .. } => &mut tally.conflicts,
+                Block::Theirs { .. } => &mut tally.theirs,
+                Block::Ours { .. } => &mut tally.ours,
+                Block::Both { .. } => &mut tally.both,
+                Block::Same { .. } => continue,
+            };
+            *count = count.saturating_add(1);
+        }
+        tally
+    }
+
+    /// The line each block starts at in the installed file, counting from 1, in block order.
+    ///
+    /// A block the package alone changed starts where its base lines stand in the installed
+    /// file, which still holds them.
+    #[must_use]
+    pub fn first_lines(&self) -> Vec<usize> {
+        let mut line = 1_usize;
+        self.blocks
+            .iter()
+            .map(|block| {
+                let first = line;
+                let ours = match block {
+                    Block::Same { lines } | Block::Both { lines, .. } => lines,
+                    Block::Ours { ours, .. } | Block::Conflict { ours, .. } => ours,
+                    Block::Theirs { base, .. } => base,
+                };
+                line = line.saturating_add(ours.matches('\n').count());
+                first
+            })
+            .collect()
     }
 
     /// The merged contents: each block as the merge takes it, and each conflict as `choices`
@@ -362,6 +434,34 @@ mod tests {
         assert_eq!(merged.conflicts(), 0);
         assert_eq!(merged.resolve(&[]).unwrap(), "a\nb\n");
         assert_eq!(merge_lines(None, "x\ny\n", "x\ny\n").blocks, [same("x\ny\n")]);
+    }
+
+    /// A block's line is where it starts in the installed file, and the tally counts each kind
+    /// of block.
+    #[test]
+    fn each_block_names_its_first_line_in_the_installed_file() {
+        let merged = merge_lines(Some("a\nb\nc\nd\n"), "a\nB\nc\nd\n", "a\nb\nc\nD\n");
+        assert_eq!(merged.blocks.len(), 4);
+        assert_eq!(merged.first_lines(), [1, 2, 3, 4]);
+        assert_eq!(merged.tally(), Tally { conflicts: 0, theirs: 1, ours: 1, both: 0 });
+        assert_eq!(merged.differences(), 2);
+    }
+
+    /// A pair with more than `MAX_DIFFERENCES` differences is not reviewed block by block.
+    #[test]
+    fn a_pair_past_the_bound_of_differences_is_not_reviewable() {
+        let lines = |every: usize| -> String {
+            (0..MAX_DIFFERENCES.saturating_mul(2).saturating_add(4))
+                .map(|index| if index % 2 == 0 && index / 2 < every { "x\n" } else { "-\n" })
+                .collect()
+        };
+        let plain = lines(0);
+        let at_bound = merge_lines(None, &plain, &lines(MAX_DIFFERENCES));
+        assert_eq!(at_bound.differences(), MAX_DIFFERENCES);
+        assert!(at_bound.reviewable());
+        let past = merge_lines(None, &plain, &lines(MAX_DIFFERENCES.saturating_add(1)));
+        assert_eq!(past.differences(), MAX_DIFFERENCES.saturating_add(1));
+        assert!(!past.reviewable());
     }
 
     #[test]

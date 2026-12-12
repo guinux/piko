@@ -1,0 +1,16 @@
+# Installed as /usr/lib/systemd/user/piko-updates-check.timer.
+#
+# Enable it with: systemctl --user enable --now piko-updates-check.timer
+[Unit]
+Description=Check for updates after login, then every day
+
+[Timer]
+# The check after login shows the icon again, with what the last check found when the server has
+# nothing new.
+OnStartupSec=3min
+OnCalendar=daily
+# The machines of one time zone do not ask the mirrors at the same time.
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

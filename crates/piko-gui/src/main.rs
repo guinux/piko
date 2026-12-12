@@ -6,9 +6,10 @@
 //!
 //! # What this version does
 //!
-//! It opens the main window: a sidebar with the core screens (updates, search, installed
-//! packages, transaction) and the system screens (repositories, history, `.pacnew` files,
-//! keys). It shows the available updates, a search of the installed and repository packages,
+//! It opens the main window: a sidebar with the home screen, the core screens (updates, search,
+//! installed packages, groups) and the system screens (repositories, history, `.pacnew` files,
+//! keys). The home screen says whether the system is up to date and what waits for the user.
+//! The others show the available updates, a search of the installed and repository packages,
 //! the installed packages, the packages of each repository, the transaction history, and the
 //! details of a package. It runs each transaction through the service, compares and resolves
 //! the `.pacnew` files, and lists the keys of the keyring. The user marks packages in the lists
@@ -59,6 +60,7 @@ const STYLE: &str = "
 .badge.error { color: var(--error-color); background-color: alpha(var(--error-bg-color), 0.15); }
 .badge.purple { color: var(--purple-3); background-color: alpha(var(--purple-3), 0.15); }
 .count-badge { min-width: 22px; min-height: 22px; padding: 0 7px; border-radius: 11px; color: var(--accent-fg-color); background-color: var(--accent-bg-color); font-size: 0.85em; font-weight: 600; }
+.count-badge.warning { color: var(--warning-fg-color); background-color: var(--warning-bg-color); }
 statuspage.success-icon .icon { color: var(--success-color); opacity: 1; }
 .tile { padding: 14px 16px; }
 .status-card { padding: 14px 16px; border-radius: 12px; }
@@ -94,14 +96,22 @@ mod tests {
     use super::*;
 
     /// The desktop file starts this program, and names the icon and the window by the
-    /// application ID.
+    /// application ID. Each variant of the icon has that name too.
     #[test]
     fn the_desktop_file_names_the_application() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
         let entry = include_str!("../data/org.manjaro.Piko.desktop");
         assert!(data.join(format!("{APPLICATION_ID}.desktop")).is_file());
-        assert!(data.join(format!("icons/{APPLICATION_ID}.svg")).is_file());
+        for variant in ["", "-symbolic", "-updates-symbolic"] {
+            assert!(data.join(format!("icons/{APPLICATION_ID}{variant}.svg")).is_file());
+        }
         assert!(entry.contains(&format!("\nIcon={APPLICATION_ID}\n")));
         assert!(entry.contains(&format!("\nExec={}\n", env!("CARGO_BIN_NAME"))));
+        assert!(entry.contains("\nDBusActivatable=true\n"));
+        let service = include_str!("../data/org.manjaro.Piko.service");
+        assert!(service.contains(&format!("\nName={APPLICATION_ID}\n")));
+        let program =
+            format!("\nExec=/usr/bin/{} --gapplication-service\n", env!("CARGO_BIN_NAME"));
+        assert!(service.contains(&program));
     }
 }

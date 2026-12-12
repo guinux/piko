@@ -5,9 +5,15 @@
 //! `piko-sig-write`'s crate doc for why that split runs one way. It also says why every real
 //! operation here happens through GPGME rather than a `gpg` subprocess.
 
-use std::{path::Path, process::ExitCode};
+use std::{
+    path::Path,
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use piko_sig_write::{KeyInfo, KeyringAdmin};
+use piko_i18n::Localize as _;
+use piko_sig_write::{KeyInfo, KeyringAdmin, Origin};
+use piko_txn::history::{LocalZone, render_timestamp};
 
 use crate::cli::KeyCommand;
 use crate::output::{confirm, emit, escaped, report};
@@ -17,6 +23,7 @@ pub fn key(
     gpgdir: &Path,
     keyring_dir: &Path,
     command: &KeyCommand,
+    zone: LocalZone,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
     match command {
@@ -24,7 +31,7 @@ pub fn key(
         KeyCommand::Populate { keyrings } => populate(gpgdir, keyring_dir, keyrings, out),
         KeyCommand::Add { files } => add(gpgdir, files, out),
         KeyCommand::LsignKey { keyids, noconfirm } => lsign_key(gpgdir, keyids, *noconfirm, out),
-        KeyCommand::ListKeys { keyids } => list_keys(gpgdir, keyids, out),
+        KeyCommand::ListKeys { keyids } => list_keys(gpgdir, keyring_dir, keyids, zone, out),
         KeyCommand::Delete { keyids, secret, noconfirm } => {
             delete(gpgdir, keyids, *secret, *noconfirm, out)
         }
@@ -218,12 +225,22 @@ fn lsign_key(
 
 /// `piko key list-keys`.
 ///
-/// [`KeyringAdmin::find_keys`] does the matching, so `keyids` accepts every pattern
-/// `gpg --list-keys` accepts. An empty `keyids` lists the whole keyring.
+/// [`KeyringAdmin::overview`] does the matching, so `keyids` accepts every pattern
+/// `gpg --list-keys` accepts. An empty `keyids` lists the whole keyring. It also decides where
+/// the trust of each key comes from, with the trust lists in `keyring_dir`. This function only
+/// orders the groups.
+///
+/// A fingerprint always starts its line, and no other line starts with one.
 ///
 /// An empty result is an error only when the user named a pattern. A keyring with no key at all
 /// is not a failure, and `gpg --list-keys` draws the same line.
-fn list_keys(gpgdir: &Path, keyids: &[String], out: &mut impl std::io::Write) -> ExitCode {
+fn list_keys(
+    gpgdir: &Path,
+    keyring_dir: &Path,
+    keyids: &[String],
+    zone: LocalZone,
+    out: &mut impl std::io::Write,
+) -> ExitCode {
     let admin = match KeyringAdmin::open(gpgdir) {
         Ok(admin) => admin,
         Err(error) => {
@@ -232,27 +249,42 @@ fn list_keys(gpgdir: &Path, keyids: &[String], out: &mut impl std::io::Write) ->
         }
     };
 
-    let keys = match admin.find_keys(keyids) {
-        Ok(keys) => keys,
+    let overview = match admin.overview(keyring_dir, keyids) {
+        Ok(overview) => overview,
         Err(error) => {
             report(&error);
             return ExitCode::FAILURE;
         }
     };
+    // A trust list that cannot be read changes the group of a key, not the keys listed.
+    for problem in &overview.problems {
+        crate::output::warn(crate::i18n::localized(problem));
+    }
 
-    for key in &keys {
-        emit!(
-            out,
-            "{}  {:?}{}{}{}",
-            key.fingerprint,
-            key.owner_trust,
-            disabled_suffix(key),
-            revoked_suffix(key),
-            expired_suffix(key)
-        );
-        for user_id in &key.user_ids {
-            emit!(out, "  Uid  {}", escaped(user_id));
+    let mut keys = overview.keys;
+    // The sort is stable: each group keeps the order GnuPG lists its keys in.
+    keys.sort_by(|a, b| group_rank(&a.origin).cmp(&group_rank(&b.origin)));
+    let mut group = None;
+    for listed in &keys {
+        if group != Some(&listed.origin) {
+            if group.is_some() {
+                emit!(out, "");
+            }
+            emit!(out, "{}", group_heading(&listed.origin));
+            group = Some(&listed.origin);
         }
+        let key = &listed.key;
+        emit!(out, "{}{}", key.fingerprint, marks(key));
+        for user_id in &key.user_ids {
+            emit!(out, "  {}", escaped(user_id));
+        }
+        let trust = crate::i18n::tr!(
+            "key-trust",
+            validity = key.validity.message(),
+            trust = key.owner_trust.message()
+        );
+        emit!(out, "  {trust}");
+        emit!(out, "  {}", facts(key, zone));
     }
     if keys.is_empty() {
         emit!(out, "{}", crate::i18n::tr!("key-no-match"));
@@ -263,28 +295,76 @@ fn list_keys(gpgdir: &Path, keyids: &[String], out: &mut impl std::io::Write) ->
     ExitCode::SUCCESS
 }
 
-fn disabled_suffix(key: &KeyInfo) -> String {
-    if key.is_disabled {
-        format!(" {}", crate::i18n::tr!("key-mark-disabled"))
-    } else {
-        String::new()
+/// Where the keys of `origin` go in the listing: the keys the user added first, then the master
+/// keys of each distribution keyring, then the keyring's own key, then the others.
+///
+/// The others come last because they are the most: a distribution keyring holds hundreds of
+/// packager keys.
+fn group_rank(origin: &Origin) -> (u8, &str) {
+    match origin {
+        Origin::Added => (0, ""),
+        Origin::Vendor { keyring } => (1, keyring),
+        Origin::Local => (2, ""),
+        // `Other`, and an origin this frontend does not know yet.
+        _ => (3, ""),
     }
 }
 
-fn revoked_suffix(key: &KeyInfo) -> String {
-    if key.is_revoked {
-        format!(" {}", crate::i18n::tr!("key-mark-revoked"))
-    } else {
-        String::new()
+/// The line above the keys of `origin`.
+fn group_heading(origin: &Origin) -> String {
+    match origin {
+        Origin::Added => crate::i18n::tr!("key-group-added"),
+        Origin::Vendor { keyring } => {
+            crate::i18n::tr!("key-group-vendor", keyring = escaped(keyring))
+        }
+        Origin::Local => crate::i18n::tr!("key-group-local"),
+        _ => crate::i18n::tr!("key-group-other"),
     }
 }
 
-fn expired_suffix(key: &KeyInfo) -> String {
-    if key.is_expired {
-        format!(" {}", crate::i18n::tr!("key-mark-expired"))
-    } else {
-        String::new()
+/// The marks after a fingerprint, each with a space before it.
+fn marks(key: &KeyInfo) -> String {
+    let mut marks = String::new();
+    for (applies, mark) in [
+        (key.is_disabled, crate::i18n::tr!("key-mark-disabled")),
+        (key.is_revoked, crate::i18n::tr!("key-mark-revoked")),
+        (key.is_expired, crate::i18n::tr!("key-mark-expired")),
+        (key.locally_signed, crate::i18n::tr!("key-mark-locally-signed")),
+    ] {
+        if applies {
+            marks.push(' ');
+            marks.push_str(&mark);
+        }
     }
+    marks
+}
+
+/// The algorithm of a key, and its dates: `ed25519, created 2024-12-09, never expires`.
+fn facts(key: &KeyInfo, zone: LocalZone) -> String {
+    let mut facts = Vec::new();
+    if !key.algorithm.is_empty() {
+        facts.push(escaped(&key.algorithm));
+    }
+    if let Some(created) = key.created {
+        facts.push(crate::i18n::tr!("key-created", date = day(created, zone)));
+    }
+    facts.push(match key.expires {
+        Some(expired) if key.is_expired => {
+            crate::i18n::tr!("key-expired-on", date = day(expired, zone))
+        }
+        Some(expires) => crate::i18n::tr!("key-expires", date = day(expires, zone)),
+        None => crate::i18n::tr!("key-never-expires"),
+    });
+    facts.join(", ")
+}
+
+/// The day of `time` in `zone`, as `gpg --list-keys` writes it: `2024-12-09`.
+fn day(time: SystemTime, zone: LocalZone) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+    let rendered = render_timestamp(seconds, zone);
+    rendered.split_once('T').map_or(rendered.clone(), |(day, _)| day.to_owned())
 }
 
 /// `piko key delete`.
@@ -358,14 +438,14 @@ fn verify(
         let line = match outcome.fingerprint.as_deref() {
             Some(key) => crate::i18n::tr!(
                 "key-verify-outcome-key",
-                status = format!("{:?}", outcome.status),
-                trust = format!("{:?}", outcome.trust),
+                status = outcome.status.message(),
+                trust = outcome.trust.message(),
                 key = key
             ),
             None => crate::i18n::tr!(
                 "key-verify-outcome",
-                status = format!("{:?}", outcome.status),
-                trust = format!("{:?}", outcome.trust)
+                status = outcome.status.message(),
+                trust = outcome.trust.message()
             ),
         };
         emit!(out, "{line}");
@@ -376,7 +456,7 @@ fn verify(
             crate::i18n::print_error!(
                 "error-signature-rejected",
                 archive = checked.file.display().to_string(),
-                reason = piko_i18n::Localize::message(&rejection)
+                reason = rejection.message()
             );
             ExitCode::FAILURE
         }

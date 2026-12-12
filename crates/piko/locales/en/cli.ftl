@@ -270,7 +270,6 @@ provider-default = { $package } requires { $relation }: took { $taken }, among {
 removal-held = { $name } is designated as a HoldPkg
 removal-held-unattended = HoldPkg was found in the target list, and this run cannot ask confirmation
 removal-held-prompt = HoldPkg was found in target list. Do you want to continue? [y/N]
-removal-not-installed = no installed package or group named { $name }
 removal-cascade-hint = pass -c to remove the dependents too
 
 ## Candidate lists and the database lock.
@@ -324,6 +323,13 @@ fresh-future-baseline = The installed { $file } is dated { $ahead } in the futur
 fresh-kept = No server has a { $file } as new as the installed one ({ $installed }). Piko keeps the installed database.
 fresh-stale-local = { $file } is { $age } old ({ $publication }). The limit is { $limit } (--max-age). Run 'piko refresh' to check the mirrors for a newer one.
 fresh-future = { $file } is dated { $ahead } in the future ({ $publication }). Check the system clock.
+fresh-last-refresh = Last refresh: { $date } ({ $age } ago), by { $tool }.
+fresh-last-refresh-undated = Last refresh: { $date }, by { $tool }.
+fresh-unchecked =
+    { $count ->
+        [one] The last refresh could not check { $names }. Its updates can be missing. Run 'piko refresh' to check it again.
+       *[other] The last refresh could not check { $names }. Their updates can be missing. Run 'piko refresh' to check them again.
+    }
 fresh-signed = signed { $date }
 fresh-published = published { $date }
 fresh-undated = undated
@@ -394,9 +400,21 @@ key-no-match = No matching keys
 key-mark-disabled = [disabled]
 key-mark-revoked = [revoked]
 key-mark-expired = [expired]
+key-mark-locally-signed = [locally signed]
+key-group-added = Keys you added:
+key-group-vendor = Master keys of { $keyring }:
+key-group-local = The keyring's own key:
+key-group-other = Packager keys and other keys:
+# $validity and $trust are sig-trust messages.
+key-trust = Validity: { $validity }, owner trust: { $trust }
+key-created = created { $date }
+key-expires = expires { $date }
+key-expired-on = expired { $date }
+key-never-expires = never expires
 key-deleted = Deleted { $key }
-key-verify-outcome = { $status } (trust: { $trust })
-key-verify-outcome-key = { $status } (trust: { $trust }), key { $key }
+# $status is a sig-status message, and $trust a sig-trust message.
+key-verify-outcome = Signature: { $status } (trust: { $trust })
+key-verify-outcome-key = Signature from { $key }: { $status } (trust: { $trust })
 key-trustdb-updated = Trust database recomputed
 
 ## piko merge, and the files a transaction left to merge.
@@ -417,7 +435,7 @@ merge-identical-removed = { $pacfile }: removed, it holds the same bytes as { $t
 merge-changed-since = { $pacfile }: kept, it changed since the scan
 merge-target-missing = { $target } does not exist. Remove { $pacfile }? [y/N]
 merge-differ = { $target } and { $pacfile } differ ({ $package }).
-merge-menu = (V)iew, (M)erge, (S)kip, (R)emove { $label }, (O)verwrite with { $label }, (Q)uit:
+merge-menu = (V)iew, (M)erge, (C)hoose each change, (S)kip, (R)emove { $label }, (O)verwrite with { $label }, (Q)uit:
 merge-write-failed = { $path } cannot be written: { $error }
 merge-clean = Merged without conflicts.
 merge-conflicts = Merged with conflicts. Review them before keeping the result.
@@ -439,6 +457,18 @@ merge-outcome-removed = Removed { $path }.
 merge-outcome-overwritten = Overwrote { $path }.
 merge-outcome-merged = Wrote the merged file to { $path }.
 merge-outcome-done = Done.
+merge-pair-gone = { $target } or { $pacfile } is not there any more.
+merge-not-text = The two files are not both text, so they cannot be merged line by line.
+merge-base-not-text = The base is not text, so the two files are compared without it.
+merge-too-many = The two files have { $count } differences, more than { $max }. Merge them with (M)erge, or keep one of the two.
+merge-lines-three-way = Changes taken: { $theirs } from the package, { $ours } of yours, { $both } on both sides. Conflicts: { $conflicts }.
+merge-lines-two-way = There is no base, so each difference is a conflict. Conflicts: { $conflicts }.
+merge-conflict-heading = Conflict { $number } of { $count }, at line { $line } of { $target }:
+merge-side-installed = Installed file:
+merge-side-base = Base:
+merge-side-pending = { $label }:
+merge-side-empty = (no lines)
+merge-side-prompt = (K)eep the installed lines, (T)ake the { $label } lines, (Q)uit this merge:
 
 ## Transactions: install, update, remove.
 
@@ -455,6 +485,10 @@ txn-removing-packages =
 txn-prompt-remove = Do you want to remove these packages? [Y/n]
 txn-not-a-removal = this is a bug; run `piko plan -R` to see the plan
 txn-previous-unfinished = A previous transaction did not finish; run `piko report` to see it
+# $options is one or more `--overwrite <path>` options, to copy as they are.
+txn-overwrite-hint =
+    to overwrite these files and no other, make sure that nothing needs them, then run the same command again with:
+    {"  "}{ $options }
 txn-scriptlet-truncated = { $package }'s scriptlet output was truncated
 txn-scriptlet-failed = { $package }'s { $kind } scriptlet { $outcome }
 txn-hook-truncated = hook { $hook }'s output was truncated

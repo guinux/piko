@@ -3,12 +3,12 @@
 use std::process::ExitCode;
 
 use piko_db::{
-    solve::Ambiguity, solve::Change, solve::Diagnosis, solve::Expansion, solve::ExpansionFailure,
-    solve::Fidelity, solve::GroupChoice, solve::GroupTarget, solve::IgnoredChange,
-    solve::IgnoredTarget, solve::IgnoredUpgrade, solve::InstallFailure, solve::InstallQuestions,
-    solve::PackageCache, solve::Plan, solve::PlanDiagnostic, solve::PlanExplanation,
-    solve::ResolutionNotes, solve::Side, solve::SolvableId, solve::Step,
-    solve::TargetResolutionFailure, solve::Universe, solve::describe_cause,
+    solve::Ambiguity, solve::Diagnosis, solve::Expansion, solve::ExpansionFailure, solve::Fidelity,
+    solve::GroupChoice, solve::GroupTarget, solve::IgnoredChange, solve::IgnoredTarget,
+    solve::IgnoredUpgrade, solve::InstallFailure, solve::InstallQuestions, solve::PackageCache,
+    solve::Plan, solve::PlanDiagnostic, solve::PlanExplanation, solve::ResolutionNotes,
+    solve::Side, solve::SolvableId, solve::TargetResolutionFailure, solve::Universe,
+    solve::describe_cause, solve::describe_steps,
 };
 
 use piko_txn::session::{
@@ -571,6 +571,7 @@ pub fn plan(
             &solved.universe,
             &solved.plan,
             format,
+            cache,
             Reach::NamedTargets,
             solved.explanation.as_ref(),
             out,
@@ -622,6 +623,7 @@ pub fn plan(
         &prepared.universe,
         &prepared.plan.plan,
         format,
+        cache,
         reach,
         prepared.plan.explanation.as_ref(),
         out,
@@ -637,12 +639,13 @@ fn render(
     universe: &Universe<'_>,
     built: &Plan,
     format: Format,
+    cache: &dyn PackageCache,
     reach: Reach,
     explanation: Option<&PlanExplanation>,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
     print_diagnostics(universe, built, reach);
-    print_steps(universe, built, format, explanation, out)
+    print_steps(universe, built, format, cache, explanation, out)
 }
 
 /// One step's cause line, then a line per candidate that was passed over.
@@ -674,16 +677,6 @@ fn cause_lines(
 /// compare. It is 13 in English.
 fn cause_indent() -> usize {
     verb_width().saturating_add(4)
-}
-
-/// The kind a [`Change`] renders as. The icon and color live in [`crate::style::ChangeKind`],
-/// which `piko history` reads the same way.
-const fn kind_of(change: Change) -> ChangeKind {
-    match change {
-        Change::Upgrade => ChangeKind::Upgrade,
-        Change::Downgrade => ChangeKind::Downgrade,
-        Change::Reinstall => ChangeKind::Reinstall,
-    }
 }
 
 /// The word, present tense, of a kind of change.
@@ -796,23 +789,10 @@ impl Tally {
     }
 }
 
-/// A step's package name and the version(s) that matter for it. That is its own version for
-/// [`Step::Install`]/[`Step::Remove`], or the installed version it replaces for
-/// [`Step::Change`]. Returns `<unknown>`/empty if `id` is not in `universe`. That case is
-/// unreachable in practice — the plan was built from it — but `Universe::get` is fallible, so
-/// this is too.
-fn render_id(universe: &Universe<'_>, id: SolvableId) -> (String, String) {
-    universe.get(id).map_or_else(
-        || (crate::i18n::tr!("cli-unknown"), String::new()),
-        |solvable| (solvable.name().to_string(), solvable.version().to_string()),
-    )
-}
-
 /// One line of the [`Format::Full`] listing, rendered before anything is ordered or printed.
 ///
-/// `version` is the package's own version for a [`Step::Install`]/[`Step::Remove`]. For a
-/// [`Step::Change`] it is the installed version being replaced, whose new version is
-/// `new_version`.
+/// `version` is the package's own version for an install and a removal. For a change it is the
+/// installed version being replaced, whose new version is `new_version`.
 ///
 /// Materializing the whole listing is what lets it be grouped by [`group_rank`] and sorted by
 /// name, without disturbing [`Plan::steps`]. That slice is the commit engine's execution
@@ -824,6 +804,9 @@ struct Row {
     name: String,
     version: String,
     new_version: Option<String>,
+    /// What the step downloads, already rendered. Empty when it downloads nothing: a removal,
+    /// a package file, or a package already in the cache.
+    download: String,
     /// The cause lines that follow this one, already rendered. Empty unless `--explain` asked
     /// for them. They are resolved here, where the step's [`SolvableId`] is in hand, rather
     /// than carried through [`order_rows`] as an id to look up again.
@@ -831,30 +814,30 @@ struct Row {
 }
 
 /// Every step of `built`, rendered into a [`Row`], in [`Plan::steps`] order.
-fn rows(universe: &Universe<'_>, built: &Plan, explanation: Option<&PlanExplanation>) -> Vec<Row> {
-    built
-        .steps()
-        .iter()
+///
+/// What each step does, its versions and its download are
+/// [`piko_db::solve::describe_steps`]'s answer, the one every frontend shows.
+fn rows(
+    universe: &Universe<'_>,
+    built: &Plan,
+    cache: &dyn PackageCache,
+    explanation: Option<&PlanExplanation>,
+) -> Vec<Row> {
+    describe_steps(universe, built, explanation, cache)
+        .into_iter()
         .map(|step| {
-            let (id, kind, name, version, new_version) = match step {
-                Step::Install { candidate, .. } => {
-                    let (name, version) = render_id(universe, *candidate);
-                    (*candidate, ChangeKind::Install, name, version, None)
-                }
-                Step::Remove { package } => {
-                    let (name, version) = render_id(universe, *package);
-                    (*package, ChangeKind::Remove, name, version, None)
-                }
-                Step::Change { from, to, kind } => {
-                    let (name, new) = render_id(universe, *to);
-                    let (_, old) = render_id(universe, *from);
-                    (*to, kind_of(*kind), name, old, Some(new))
-                }
-            };
             let cause = explanation
-                .map(|explanation| cause_lines(universe, explanation, id))
+                .map(|explanation| cause_lines(universe, explanation, step.package))
                 .unwrap_or_default();
-            Row { kind, name, version, new_version, cause }
+            let (version, new_version) = match step.from {
+                Some(from) => (from, Some(step.version)),
+                None => (step.version, None),
+            };
+            let download = match step.download {
+                0 => String::new(),
+                bytes => crate::output::human_size(bytes),
+            };
+            Row { kind: step.kind.into(), name: step.name, version, new_version, download, cause }
         })
         .collect()
 }
@@ -871,19 +854,49 @@ fn order_rows(rows: &mut [Row]) {
     });
 }
 
-/// How wide the name and (first) version columns need to be for every line to line up. See
-/// [`print_steps`]. `version_width` covers [`Step::Install`]/[`Step::Remove`]'s own version and
-/// [`Step::Change`]'s old version alike, since those all print in the same column. A change's
-/// new version always follows right after, so padding that column consistently keeps every
-/// arrow, and what follows it, aligned too.
-fn column_widths(rows: &[Row]) -> (usize, usize) {
-    let mut name_width = 0;
-    let mut version_width = 0;
-    for row in rows {
-        name_width = name_width.max(row.name.len());
-        version_width = version_width.max(row.version.len());
+/// How wide each column needs to be for every line to line up. See [`print_steps`].
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Widths {
+    name: usize,
+    /// An install's and a removal's own version, and a change's old version alike: they all
+    /// print in the same column. A change's new version always follows right after, so padding
+    /// that column consistently keeps every arrow, and what follows it, aligned too.
+    version: usize,
+    /// The longest new version. 0 when the plan changes no installed package.
+    new_version: usize,
+    /// The longest download size. The column is right-aligned, so the units line up.
+    download: usize,
+}
+
+impl Widths {
+    fn of(rows: &[Row]) -> Self {
+        let mut widths = Self::default();
+        for row in rows {
+            widths.name = widths.name.max(row.name.len());
+            widths.version = widths.version.max(row.version.len());
+            widths.new_version =
+                widths.new_version.max(row.new_version.as_ref().map_or(0, String::len));
+            widths.download = widths.download.max(console::measure_text_width(&row.download));
+        }
+        widths
     }
-    (name_width, version_width)
+
+    /// The download column of `row`, with the padding that brings it past the longest pair of
+    /// versions. Empty when the step downloads nothing, so the line ends at its version.
+    fn download_cell(&self, row: &Row) -> String {
+        const ARROW: usize = " -> ".len();
+        if row.download.is_empty() {
+            return String::new();
+        }
+        let widest = if self.new_version == 0 { 0 } else { ARROW.saturating_add(self.new_version) };
+        let taken = row.new_version.as_ref().map_or(0, |new| ARROW.saturating_add(new.len()));
+        let padding = widest
+            .saturating_sub(taken)
+            .saturating_add(self.download)
+            .saturating_sub(console::measure_text_width(&row.download))
+            .saturating_add(2);
+        format!("{}{}", " ".repeat(padding), console::style(&row.download).dim())
+    }
 }
 
 /// Prints a plan's steps and summary, without its diagnostics.
@@ -895,10 +908,14 @@ fn column_widths(rows: &[Row]) -> (usize, usize) {
 /// [`Format::Full`] groups the listing by kind (see [`order_rows`]). [`Format::Names`] prints
 /// [`Plan::steps`] order untouched. It is the oracle for `pacman -Sp --print-format '%n'` and
 /// `pacman -R --print`, both of which print the transaction in the order it runs.
+///
+/// `cache` is the one the plan was assembled with, so the sizes of the lines add up to the size
+/// of the summary.
 pub(crate) fn print_steps(
     universe: &Universe<'_>,
     built: &Plan,
     format: Format,
+    cache: &dyn PackageCache,
     explanation: Option<&PlanExplanation>,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
@@ -906,19 +923,24 @@ pub(crate) fn print_steps(
         for step in built.steps() {
             // For an install this is what `pacman -Sp` prints. For a removal it is what
             // `pacman -R --print` prints. Each is that subcommand's own oracle.
-            let id = step.subject();
-            emit!(out, "{}", render_id(universe, id).0);
+            let name = universe
+                .get(step.subject())
+                .map_or_else(|| tr!("cli-unknown"), |package| package.name().to_string());
+            emit!(out, "{name}");
         }
         return ExitCode::SUCCESS;
     }
 
-    let mut listing = rows(universe, built, explanation);
+    let mut listing = rows(universe, built, cache, explanation);
     order_rows(&mut listing);
-    let (name_width, version_width) = column_widths(&listing);
+    let widths = Widths::of(&listing);
+    let (name_width, version_width) = (widths.name, widths.version);
 
     let mut tally = Tally::default();
-    for Row { kind, name, version, new_version, cause } in &listing {
+    for row in &listing {
+        let Row { kind, name, version, new_version, cause, .. } = row;
         tally.bump(*kind);
+        let download = widths.download_cell(row);
         // Padded before styling, not after. A `StyledObject` writes its ANSI codes straight
         // through `write!`, not `Formatter::pad`. So an outer `{:width$}` around a styled value
         // pads the wrong thing, or silently does not pad at all. Padding the plain string first
@@ -926,13 +948,13 @@ pub(crate) fn print_steps(
         match new_version {
             None => emit!(
                 out,
-                "{} {name:name_width$} {}",
+                "{} {name:name_width$} {}{download}",
                 prefix(*kind),
                 kind.style().apply_to(format!("{version:<version_width$}"))
             ),
             Some(new) => emit!(
                 out,
-                "{} {name:name_width$} {} -> {}",
+                "{} {name:name_width$} {} -> {}{download}",
                 prefix(*kind),
                 console::style(format!("{version:<version_width$}")).dim(),
                 kind.style().apply_to(new)
@@ -991,6 +1013,7 @@ mod tests {
             name: name.to_owned(),
             version: "1-1".to_owned(),
             new_version: None,
+            download: String::new(),
             cause: Vec::new(),
         }
     }
@@ -1026,6 +1049,37 @@ mod tests {
                 (ChangeKind::Remove, "acl"),
                 (ChangeKind::Remove, "zsh"),
             ]
+        );
+    }
+
+    /// The sizes end in one column, past the longest pair of versions, and a step that
+    /// downloads nothing adds no trailing space.
+    #[test]
+    fn the_download_sizes_line_up_after_the_versions() {
+        let sized = |new: Option<&str>, download: &str| Row {
+            new_version: new.map(str::to_owned),
+            download: download.to_owned(),
+            ..row(ChangeKind::Upgrade, "app")
+        };
+        let rows =
+            [sized(Some("10-1"), "9 B"), sized(Some("2-1"), "1.00 MiB"), sized(None, "20.00 KiB")];
+        let widths = Widths::of(&rows);
+
+        let ends: Vec<usize> = rows
+            .iter()
+            .map(|row| {
+                let versions = row.new_version.as_ref().map_or(0, |new| " -> ".len() + new.len());
+                versions + console::measure_text_width(&widths.download_cell(row))
+            })
+            .collect();
+        assert_eq!(ends, [19, 19, 19]);
+        assert_eq!(widths.download_cell(&sized(Some("2-1"), "")), "");
+
+        // With no change in the plan, the column follows the one version.
+        let install = [sized(None, "9 B")];
+        assert_eq!(
+            console::strip_ansi_codes(&Widths::of(&install).download_cell(&install[0])),
+            "  9 B"
         );
     }
 

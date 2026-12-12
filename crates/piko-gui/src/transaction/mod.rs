@@ -629,7 +629,8 @@ impl TransactionDialog {
                         &run.notices,
                         &planned.held,
                     );
-                run.beyond_updates = run.request == Request::Upgrade && !at_once;
+                run.beyond_updates = matches!(run.request, Request::Upgrade { .. })
+                    && !plan::only_updates(run.details.as_ref(), &run.notices, &planned.held);
                 run.summary = match run.details.take() {
                     Some(details) => plan::summarize(&details),
                     None => plan::summarize_steps(&planned.steps),
@@ -652,7 +653,9 @@ impl TransactionDialog {
             Event::Progress(progress) => {
                 if matches!(run.request, Request::Refresh { .. }) {
                     pages.refresh_progress(&progress);
-                } else {
+                } else if run.planned.is_some() {
+                    // Before the plan, an upgrade that refreshes first downloads databases. The
+                    // stages count the packages alone.
                     if progress.phase == piko_dbus::phase::HOOKS && !progress.subject.is_empty() {
                         pages.log_hook(&progress);
                         run.output_of = None;
@@ -707,7 +710,7 @@ impl TransactionDialog {
                 | piko_dbus::outcome::CANCELLED
                 | piko_dbus::outcome::PART_WAY
                 | piko_dbus::outcome::INCOMPLETE
-        );
+        ) || !run.refreshed.is_empty();
         if let Some((request, options)) = self.replan.take()
             && (outcome == piko_dbus::outcome::DECLINED || run.dismissed)
         {

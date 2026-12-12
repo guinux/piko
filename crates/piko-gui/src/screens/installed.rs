@@ -16,7 +16,7 @@ use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::accessible;
 use crate::i18n::{self, tr};
-use crate::package_list::{Badge, OpenOn, PackageKey, PackageList, PackageRow, Reason};
+use crate::package_list::{Badge, PackageKey, PackageList, PackageRow, Reason};
 use crate::selection::{self, Kind};
 use crate::side_pane::SidePane;
 use crate::states::States;
@@ -76,6 +76,9 @@ pub(crate) enum InstalledInput {
     Filter(String),
     /// Keep the rows of this kind.
     Reason(Reason),
+    /// Show every package of this kind: another screen asks for it. The text filter is
+    /// cleared.
+    ShowKind(Reason),
     /// Sort the rows this way.
     Sort(Sort),
     /// Mark each orphan to remove it.
@@ -98,6 +101,8 @@ pub(crate) struct Found {
 pub(crate) struct InstalledWidgets {
     /// The states of the screen.
     states: States,
+    /// The text filter.
+    entry: gtk::SearchEntry,
     /// The kind filter, whose toggles show their counts.
     toggles: adw::ToggleGroup,
     /// Why the orphans cannot be found.
@@ -132,8 +137,7 @@ impl Component for Installed {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let input = sender.input_sender().clone();
-        let list =
-            PackageList::new(OpenOn::Select, move |key| input.emit(InstalledInput::Open(key)));
+        let list = PackageList::new(move |key| input.emit(InstalledInput::Open(key)));
 
         let entry = gtk::SearchEntry::builder()
             .placeholder_text(tr!("gui-installed-filter"))
@@ -148,7 +152,9 @@ impl Component for Installed {
         entry.connect_activate(move |_| {
             packages.grab_focus();
         });
-        let toggles = adw::ToggleGroup::new();
+        // The names of the kinds are cut short when the window is narrower than their four
+        // toggles.
+        let toggles = adw::ToggleGroup::builder().can_shrink(true).build();
         for (name, reason) in REASONS {
             toggles.add(adw::Toggle::builder().name(name).label(label(reason, None)).build());
         }
@@ -201,13 +207,12 @@ impl Component for Installed {
             .css_classes(["warning", "caption"])
             .build();
 
-        let pane = SidePane::new(list.widget());
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&bar);
-        content.append(&orphans_unknown);
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        content.append(pane.widget());
-        let states = States::new(&content, "package-x-generic-symbolic");
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        top.append(&bar);
+        top.append(&orphans_unknown);
+        top.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let pane = SidePane::of_packages(&list, list.widget()).with_top(&top);
+        let states = States::new(pane.widget(), "package-x-generic-symbolic");
         root.append(states.widget());
         ComponentParts {
             model: Self {
@@ -218,7 +223,7 @@ impl Component for Installed {
                 sort: Sort::Name,
                 reason: Reason::All,
             },
-            widgets: InstalledWidgets { states, toggles, orphans_unknown, mark_orphans },
+            widgets: InstalledWidgets { states, entry, toggles, orphans_unknown, mark_orphans },
         }
     }
 
@@ -242,6 +247,12 @@ impl Component for Installed {
                 self.reason = reason;
                 self.list.set_reason(reason);
                 self.show_mark_orphans(widgets);
+            }
+            // Each widget reports its change, which filters the list.
+            InstalledInput::ShowKind(reason) => {
+                widgets.entry.set_text("");
+                let toggle = REASONS.iter().find(|(_, each)| *each == reason);
+                widgets.toggles.set_active_name(toggle.map(|(name, _)| *name));
             }
             InstalledInput::Sort(sort) => {
                 self.sort = sort;
@@ -302,6 +313,47 @@ impl Installed {
         let count = self.entries.iter().filter(|entry| entry.row.orphan).count();
         widgets.mark_orphans.set_visible(self.reason == Reason::Orphan && count > 0);
         widgets.mark_orphans.set_label(&tr!("gui-installed-mark-orphans", count = count));
+    }
+}
+
+/// How many packages of each kind are installed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Kinds {
+    /// Every installed package.
+    pub(crate) all: usize,
+    /// The packages installed explicitly.
+    pub(crate) explicit: usize,
+    /// The packages in no configured repository.
+    pub(crate) foreign: usize,
+    /// The orphans.
+    pub(crate) orphans: usize,
+    /// The installed size of the orphans together, in bytes.
+    pub(crate) orphans_size: u64,
+    /// Why the orphans cannot be found, when they cannot.
+    pub(crate) orphans_unknown: Option<String>,
+}
+
+/// The installed packages of `system`, counted by the rule the filter of the screen uses.
+pub(crate) fn kinds(system: &System) -> Kinds {
+    count(&find(system))
+}
+
+/// The packages of `found`, counted by kind.
+fn count(found: &Found) -> Kinds {
+    let count =
+        |reason: Reason| found.entries.iter().filter(|entry| reason.keeps(&entry.row)).count();
+    Kinds {
+        all: count(Reason::All),
+        explicit: count(Reason::Explicit),
+        foreign: count(Reason::Foreign),
+        orphans: count(Reason::Orphan),
+        orphans_size: found
+            .entries
+            .iter()
+            .filter(|entry| Reason::Orphan.keeps(&entry.row))
+            .map(|entry| entry.size)
+            .fold(0_u64, u64::saturating_add),
+        orphans_unknown: found.orphans_unknown.clone(),
     }
 }
 

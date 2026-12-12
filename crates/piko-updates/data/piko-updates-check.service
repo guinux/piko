@@ -1,0 +1,10 @@
+# Installed as /usr/lib/systemd/user/piko-updates-check.service.
+#
+# The timer of the same name starts it. It asks piko-updates.service for a check and ends at
+# once, so a program that still shows its icon is asked again the next day.
+[Unit]
+Description=Ask piko to check for updates
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/piko/piko-updates check

@@ -9,6 +9,9 @@
 //!
 //! [`refresh`] downloads the repository databases again, as `pacman -Sy` does.
 //!
+//! [`UpdateCheck`] downloads them beside the system's, to find the available updates and change
+//! nothing a transaction reads.
+//!
 //! [`open_repositories`] opens the configured repositories, each checked against its own
 //! `SigLevel` before it is read.
 //!
@@ -49,6 +52,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod check;
 mod prepare;
 mod refresh;
 mod repositories;
@@ -58,6 +62,7 @@ use std::path::Path;
 
 use piko_db_write::DbLock;
 
+pub use check::{CheckFailure, UpdateCheck};
 pub use prepare::{
     Catalog, InstallRequest, PrepareFailure, PreparedInstall, PreparedRemoval, Refusal, Removable,
     RemovalRefusal, RemovalRequest, Solved, held, prepare_install, prepare_removal,

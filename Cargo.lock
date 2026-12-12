@@ -2205,6 +2205,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "piko-updates"
+version = "1.0.0"
+dependencies = [
+ "piko-db",
+ "piko-dbus",
+ "piko-i18n",
+ "piko-net",
+ "piko-txn",
+ "tempfile",
+ "zbus",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

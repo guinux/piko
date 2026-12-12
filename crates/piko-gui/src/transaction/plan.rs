@@ -124,26 +124,36 @@ pub(crate) fn summarize_steps(steps: &[Step]) -> Summary {
     summary
 }
 
+/// Whether a plan only updates installed packages: each step the service described is an
+/// upgrade, and the service sent no notice and no removal `HoldPkg` covers.
+pub(crate) fn only_updates(
+    details: Option<&Details>,
+    notices: &[(String, String)],
+    held: &[String],
+) -> bool {
+    notices.is_empty()
+        && held.is_empty()
+        && details.is_some_and(|details| {
+            !details.steps.is_empty()
+                && details.steps.iter().all(|step| step.change == piko_dbus::change::UPGRADE)
+        })
+}
+
 /// Whether the plan of `request` runs as soon as it comes, with no page to review it.
 ///
 /// Only an update of the system does, and only when its plan holds nothing the updates screen
-/// did not show before the user asked for it: each step the service described is an upgrade of
-/// an installed package, and the service sent no notice and no removal `HoldPkg` covers. A plan
-/// the service did not describe, an install, a reinstall, a removal or a downgrade shows for
-/// review. Applying the plan still asks polkit for the change.
+/// did not show before the user asked for it: it only updates ([`only_updates`]), over the
+/// databases the screen read. An update that refreshes the databases first can find newer
+/// versions than the screen showed. A plan the service did not describe, an install, a
+/// reinstall, a removal or a downgrade shows for review. Applying the plan still asks polkit for
+/// the change.
 pub(crate) fn applies_at_once(
     request: &Request,
     details: Option<&Details>,
     notices: &[(String, String)],
     held: &[String],
 ) -> bool {
-    *request == Request::Upgrade
-        && notices.is_empty()
-        && held.is_empty()
-        && details.is_some_and(|details| {
-            !details.steps.is_empty()
-                && details.steps.iter().all(|step| step.change == piko_dbus::change::UPGRADE)
-        })
+    *request == Request::Upgrade { refresh: false } && only_updates(details, notices, held)
 }
 
 /// The `overwrite` patterns that release exactly the paths `conflicts` names, when trying
@@ -160,11 +170,7 @@ pub(crate) fn released(request: &Request, conflicts: &[Conflict], total: u64) ->
     if !client::overwrites(request) || conflicts.is_empty() || !complete || !reachable {
         return Vec::new();
     }
-    let mut patterns: Vec<String> =
-        conflicts.iter().map(|conflict| Overwrite::exact_pattern(&conflict.path)).collect();
-    patterns.sort();
-    patterns.dedup();
-    patterns
+    Overwrite::exact_patterns(conflicts.iter().map(|conflict| conflict.path.as_str()))
 }
 
 /// Whether trying `request` again with `cascade` can succeed: the service named the option
@@ -256,6 +262,8 @@ mod tests {
         assert_eq!(summary.disk, Some(Change::Shrinks(4)));
     }
 
+    const UPGRADE: Request = Request::Upgrade { refresh: false };
+
     #[test]
     fn an_update_applies_at_once_only_when_it_only_updates() {
         let upgrade = |name: &str| {
@@ -263,16 +271,18 @@ mod tests {
         };
         let plan = |steps: Vec<Detail>| Details { steps, disk_change: 0 };
         let updates = plan(vec![upgrade("bash"), upgrade("zsh")]);
-        assert!(applies_at_once(&Request::Upgrade, Some(&updates), &[], &[]));
+        assert!(applies_at_once(&UPGRADE, Some(&updates), &[], &[]));
+        let refreshed = Request::Upgrade { refresh: true };
+        assert!(!applies_at_once(&refreshed, Some(&updates), &[], &[]), "not what was shown");
 
         let install = Request::Install(vec!["bash".to_owned()]);
         assert!(!applies_at_once(&install, Some(&updates), &[], &[]), "only an update");
-        assert!(!applies_at_once(&Request::Upgrade, None, &[], &[]), "a plan not described");
-        assert!(!applies_at_once(&Request::Upgrade, Some(&plan(Vec::new())), &[], &[]));
+        assert!(!applies_at_once(&UPGRADE, None, &[], &[]), "a plan not described");
+        assert!(!applies_at_once(&UPGRADE, Some(&plan(Vec::new())), &[], &[]));
         let warning = [(piko_dbus::level::WARNING.to_owned(), "local is newer".to_owned())];
-        assert!(!applies_at_once(&Request::Upgrade, Some(&updates), &warning, &[]));
+        assert!(!applies_at_once(&UPGRADE, Some(&updates), &warning, &[]));
         let held = ["glibc".to_owned()];
-        assert!(!applies_at_once(&Request::Upgrade, Some(&updates), &[], &held));
+        assert!(!applies_at_once(&UPGRADE, Some(&updates), &[], &held));
         for change in [
             piko_dbus::change::INSTALL,
             piko_dbus::change::REINSTALL,
@@ -281,7 +291,7 @@ mod tests {
         ] {
             let other = detail(change, "nano", "", (piko_dbus::cause::REPLACES, "vim"));
             let steps = plan(vec![upgrade("bash"), other]);
-            assert!(!applies_at_once(&Request::Upgrade, Some(&steps), &[], &[]), "{change}");
+            assert!(!applies_at_once(&UPGRADE, Some(&steps), &[], &[]), "{change}");
         }
     }
 
@@ -303,7 +313,7 @@ mod tests {
             conflict("usr/bin/b*r", piko_dbus::blocker::FILESYSTEM),
             conflict("usr/bin/foo", piko_dbus::blocker::TARGET),
         ];
-        assert_eq!(released(&install, &conflicts, 2), ["\\usr/bin/b\\*r", "\\usr/bin/foo"]);
+        assert_eq!(released(&install, &conflicts, 2), ["usr/bin/b\\*r", "usr/bin/foo"]);
         assert!(released(&install, &conflicts, 3).is_empty(), "the list is incomplete");
         assert!(released(&Request::Remove(vec!["bar".to_owned()]), &conflicts, 2).is_empty());
         let unreachable = [conflict("usr/sbin/x", piko_dbus::blocker::UNREACHABLE)];
@@ -328,7 +338,7 @@ mod tests {
         assert_eq!(recursive_switch(&remove, &Options::default()), Some(false));
         let recursive = Options { recursive: true, ..Options::default() };
         assert_eq!(recursive_switch(&remove, &recursive), Some(true));
-        assert_eq!(recursive_switch(&Request::Upgrade, &recursive), None);
+        assert_eq!(recursive_switch(&UPGRADE, &recursive), None);
     }
 
     #[test]

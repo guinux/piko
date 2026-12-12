@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Report a security issue privately through
-[GitHub Security Advisories](https://github.com/nuxgui/piko/security/advisories/new)
+[GitHub Security Advisories](https://github.com/guinux/piko/security/advisories/new)
 (the repository's Security tab, "Report a vulnerability"). Do not open a public issue for a
 suspected vulnerability.
 

@@ -1,0 +1,7 @@
+# Installed as /usr/share/dbus-1/services/org.manjaro.Piko.Updates1.service.
+#
+# The session bus starts the program on the first call, through the systemd unit of the user.
+[D-BUS Service]
+Name=org.manjaro.Piko.Updates1
+Exec=/usr/lib/piko/piko-updates
+SystemdService=piko-updates.service

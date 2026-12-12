@@ -82,6 +82,8 @@ mod error;
 mod error_message;
 mod overview;
 mod populate;
+#[cfg(test)]
+mod throwaway;
 mod verify;
 
 pub use admin::{ImportSummary, InitOutcome, KeyInfo, KeyringAdmin, OwnerTrust};

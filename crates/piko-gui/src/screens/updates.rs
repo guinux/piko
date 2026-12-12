@@ -1,21 +1,20 @@
 //! The updates screen: what a system upgrade would change, grouped by repository, and what
 //! `IgnorePkg` and `IgnoreGroup` hold back.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use piko_db::printable;
 use piko_db::repo::freshness::{self, DEFAULT_MAX_AGE, Publication, Staleness};
 use piko_db::resolve::IgnoreReason;
-use piko_txn::history::pacman_log::Line;
-use piko_txn::history::sync::{Check, Checked};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
-use crate::details;
 use crate::i18n::{self, tr};
 use crate::package_list::PackageKey;
 use crate::shortcuts;
+use crate::side_pane::SidePane;
 use crate::states::States;
 use crate::system::{Loaded, System};
 use crate::transaction::{self, client::Request};
@@ -26,6 +25,10 @@ const VISIBLE_ROWS: usize = 5;
 /// The widest the content grows, in pixels. A wider window centers it.
 const CONTENT_WIDTH: i32 = 880;
 
+/// The width of the updates when the details first show beside them, in pixels: a row has two
+/// versions after the name.
+const LIST_WIDTH: i32 = 440;
+
 /// The updates screen.
 #[derive(Debug)]
 pub(crate) struct Updates {
@@ -35,6 +38,10 @@ pub(crate) struct Updates {
     held: Vec<Held>,
     /// How many updates are available, once they are found.
     count: Option<usize>,
+    /// The updates beside the details of the selected one.
+    pane: SidePane,
+    /// The list of each repository, so a row selected in one unselects the others.
+    lists: Vec<gtk::ListBox>,
 }
 
 /// What the updates screen is asked to do.
@@ -42,8 +49,14 @@ pub(crate) struct Updates {
 pub(crate) enum UpdatesInput {
     /// The system is read, or could not be.
     Loaded(Loaded),
-    /// Show the details of a package.
-    Open(PackageKey),
+    /// The row of this package is selected, in the list at this index.
+    Select(usize, PackageKey),
+    /// The row of this package is clicked, or Enter pressed on it.
+    Activate(PackageKey),
+    /// The user closed the details.
+    Closed,
+    /// The user asks for the upgrade.
+    Upgrade,
     /// List the updates held back, with the rule that holds each one.
     ShowHeld,
     /// The screen is shown: say again how old the repository databases are, as the clock reads
@@ -102,6 +115,34 @@ pub(crate) enum Found {
     },
     /// The updates could not be found.
     Failed(String),
+}
+
+/// What the available updates add up to.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Totals {
+    /// How many updates are available.
+    pub(crate) count: usize,
+    /// The size of the packages to download.
+    download: u64,
+    /// The installed size of the installed versions, then of the new versions.
+    installed: (u64, u64),
+}
+
+impl Totals {
+    /// The totals of `groups`, whose installed sizes are `installed`.
+    fn of(groups: &[Group], installed: (u64, u64)) -> Self {
+        let updates = || groups.iter().flat_map(|group| &group.updates);
+        Self {
+            count: updates().count(),
+            download: updates().map(|update| update.download).fold(0_u64, u64::saturating_add),
+            installed,
+        }
+    }
+
+    /// What the upgrade downloads, and what it changes on the disk.
+    pub(crate) fn summary(&self) -> String {
+        summary(self.download, self.installed)
+    }
 }
 
 /// The widgets the screen changes.
@@ -178,8 +219,10 @@ impl Component for Updates {
             .css_classes(["pill", "suggested-action"])
             .valign(gtk::Align::Center)
             .build();
-        upgrade.connect_clicked(|_| transaction::ask(Request::Upgrade));
-        let hero = gtk::Box::builder().spacing(16).build();
+        let input = sender.input_sender().clone();
+        upgrade.connect_clicked(move |_| input.emit(UpdatesInput::Upgrade));
+        // The button goes under the summary when the details leave no room for both.
+        let hero = adw::WrapBox::builder().child_spacing(16).line_spacing(12).build();
         hero.append(&heading);
         hero.append(&upgrade);
 
@@ -213,11 +256,18 @@ impl Component for Updates {
             .build();
         let states =
             States::new(&scrolled, "object-select-symbolic").success_icon().empty_child(&refresh);
-        root.append(&banner);
-        root.append(&freshness);
-        root.append(states.widget());
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        top.append(&banner);
+        top.append(&freshness);
+        let input = sender.input_sender().clone();
+        let pane = SidePane::new(states.widget(), LIST_WIDTH, move || {
+            input.emit(UpdatesInput::Closed);
+        })
+        .with_top(&top);
+        root.append(pane.widget());
         let widgets = UpdatesWidgets { states, banner, freshness, dated, title, summary, groups };
-        ComponentParts { model: Self { system: None, held: Vec::new(), count: None }, widgets }
+        let model = Self { system: None, held: Vec::new(), count: None, pane, lists: Vec::new() };
+        ComponentParts { model, widgets }
     }
 
     fn update_with_view(
@@ -231,14 +281,37 @@ impl Component for Updates {
             UpdatesInput::Loaded(Ok(system)) => {
                 widgets.states.loading();
                 self.count = None;
+                self.pane.reload(&system);
                 self.system = Some(Arc::clone(&system));
                 sender.spawn_oneshot_command(move || find(&system));
             }
             UpdatesInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
-            UpdatesInput::Open(key) => {
-                if let Some(system) = &self.system {
-                    details::present(system, &key, root);
+            UpdatesInput::Select(index, key) => {
+                for (_, other) in self.lists.iter().enumerate().filter(|(each, _)| *each != index) {
+                    other.unselect_all();
                 }
+                // The details would cover the list: the arrow keys move in it, and only a click
+                // or Enter opens them.
+                if !self.pane.is_narrow() {
+                    self.open(key);
+                }
+            }
+            UpdatesInput::Activate(key) => {
+                if self.pane.is_narrow() {
+                    self.open(key);
+                }
+            }
+            UpdatesInput::Closed => {
+                for list in &self.lists {
+                    if let Some(row) = list.selected_row() {
+                        row.grab_focus();
+                    }
+                    list.unselect_all();
+                }
+            }
+            UpdatesInput::Upgrade => {
+                let refresh = self.system.as_ref().is_some_and(|system| system.needs_refresh());
+                transaction::ask(Request::Upgrade { refresh });
             }
             UpdatesInput::ShowHeld => present_held(&self.held, root),
             UpdatesInput::Shown => self.show_freshness(widgets),
@@ -263,67 +336,47 @@ impl Component for Updates {
         widgets.banner.set_revealed(!held.is_empty());
         self.held = held;
 
-        let count =
-            groups.iter().map(|group| group.updates.len()).fold(0_usize, usize::saturating_add);
+        let totals = Totals::of(&groups, installed);
+        let count = totals.count;
         // The window has gone when nothing receives the output, and nothing remains to show.
         let _ = sender.output(count);
         self.count = Some(count);
         self.show_freshness(widgets);
+        self.lists.clear();
         if count == 0 {
+            self.pane.hide();
             return;
         }
-        let download = groups
-            .iter()
-            .flat_map(|group| &group.updates)
-            .map(|update| update.download)
-            .fold(0_u64, u64::saturating_add);
         widgets.title.set_label(&tr!("gui-updates-count", count = count));
-        widgets.summary.set_label(&summary(download, installed));
+        widgets.summary.set_label(&totals.summary());
         while let Some(child) = widgets.groups.first_child() {
             widgets.groups.remove(&child);
         }
-        for group in &groups {
-            widgets.groups.append(&group_widget(group, &sender));
+        for (index, group) in groups.iter().enumerate() {
+            let (section, list) = group_widget(index, group, &sender);
+            widgets.groups.append(&section);
+            self.lists.push(list);
         }
         widgets.states.content();
     }
 }
 
 impl Updates {
+    /// Shows the details of `key`.
+    fn open(&self, key: PackageKey) {
+        if let Some(system) = &self.system {
+            self.pane.show(system, key);
+        }
+    }
+
     /// Says how recent the repository databases are: when they were last refreshed, under the
     /// summary or under the title of the empty state, and a banner for each database the last
-    /// refresh could not check, too old, or dated in the future. `piko_db::repo::freshness`
-    /// judges each age.
+    /// refresh could not check, too old, or dated in the future.
     fn show_freshness(&self, widgets: &UpdatesWidgets) {
         let Some(system) = &self.system else { return };
-        let dates: Vec<(String, Option<Publication>)> = system
-            .repositories
-            .iter()
-            .map(|repository| {
-                let publication =
-                    repository.database.as_ref().ok().and_then(|database| database.publication());
-                (repository.name.clone(), publication)
-            })
-            .collect();
-        let judged = judge(&dates, SystemTime::now());
-        let refreshed = last_refresh(system.last_refresh.as_ref(), &system.checks);
-        let mut warnings = Vec::new();
-        if !refreshed.failed.is_empty() {
-            warnings.push(tr!(
-                "gui-updates-refresh-failed",
-                count = refreshed.failed.len(),
-                names = refreshed.failed.join(", ")
-            ));
-        }
-        warnings.push(judged.warning());
-        let warning = warnings.join(" ").trim().to_owned();
+        let Recency { dated, warning } = recency(system);
         widgets.freshness.set_title(&warning);
         widgets.freshness.set_revealed(!warning.is_empty());
-        // The date of the newest database stands in for a refresh no record dates.
-        let dated = match refreshed.last {
-            Some((at, tool)) => refreshed_text(at, &tool),
-            None => judged.newest.map(dated_text).unwrap_or_default(),
-        };
         widgets.dated.set_label(&dated);
         widgets.dated.set_visible(!dated.is_empty());
         if self.count == Some(0) {
@@ -332,6 +385,50 @@ impl Updates {
                 .empty(&tr!("gui-updates-none"), (!dated.is_empty()).then_some(dated.as_str()));
         }
     }
+}
+
+/// How recent the repository databases are, as text. Each text is empty when it has nothing
+/// to say.
+#[derive(Debug)]
+pub(crate) struct Recency {
+    /// When the repositories were last refreshed, and by which tool.
+    pub(crate) dated: String,
+    /// The databases the last refresh could not check, the ones that are too old, and the ones
+    /// dated in the future.
+    pub(crate) warning: String,
+}
+
+/// How recent the repository databases of `system` are, as the clock reads now.
+/// `piko_db::repo::freshness` judges each age.
+pub(crate) fn recency(system: &System) -> Recency {
+    let dates: Vec<(String, Option<Publication>)> = system
+        .repositories
+        .iter()
+        .map(|repository| {
+            let publication =
+                repository.newest().and_then(piko_db::repo::RepoDatabase::publication);
+            (repository.name.clone(), publication)
+        })
+        .collect();
+    let judged = judge(&dates, SystemTime::now());
+    let mut warnings = Vec::new();
+    if let Some(refreshed) = &system.last_refresh
+        && !refreshed.failed.is_empty()
+    {
+        let names: Vec<String> = refreshed.failed.iter().map(|name| printable(name)).collect();
+        warnings.push(tr!(
+            "gui-updates-refresh-failed",
+            count = names.len(),
+            names = names.join(", ")
+        ));
+    }
+    warnings.push(judged.warning());
+    // The date of the newest database stands in for a refresh no record dates.
+    let dated = match &system.last_refresh {
+        Some(refreshed) => refreshed_text(refreshed.at, &printable(&refreshed.tool)),
+        None => judged.newest.map(dated_text).unwrap_or_default(),
+    };
+    Recency { dated, warning: warnings.join(" ").trim().to_owned() }
 }
 
 /// What the ages of the repository databases say.
@@ -368,52 +465,6 @@ impl Judged {
         }
         sentences.join(" ")
     }
-}
-
-/// What the records say of the last refresh of the repository databases.
-#[derive(Debug, Default, Eq, PartialEq)]
-struct LastRefresh {
-    /// When it started, and the tool that ran it, in lowercase: `pacman`, `pamac`, `piko`.
-    last: Option<(i64, String)>,
-    /// The repositories whose databases it could not check, when piko ran it.
-    failed: Vec<String>,
-}
-
-/// Dates the last refresh from the `synchronizing package lists` line of the `LogFile`, which
-/// every tool writes, and from piko's own record of each database it checked.
-///
-/// The later of the two dates the refresh; piko writes both at one time, so a refresh piko ran
-/// is the same instant in both. The record names the databases that piko's last refresh could
-/// not check. They are named only when no other tool refreshed after it: a later refresh by
-/// pacman or pamac may have checked them.
-fn last_refresh(log: Option<&Line>, checks: &[Check]) -> LastRefresh {
-    let logged = log.and_then(|line| Some((line.timestamp?, line.caller.to_lowercase())));
-    let recorded = checks.iter().map(|check| check.at).max();
-    let last = match (logged, recorded) {
-        (Some(logged), Some(at)) if at > logged.0 => Some((at, "piko".to_owned())),
-        (Some(logged), _) => Some(logged),
-        (None, Some(at)) => Some((at, "piko".to_owned())),
-        (None, None) => None,
-    };
-    let mut failed: Vec<String> = Vec::new();
-    if let (Some(at), Some((last, _))) = (recorded, &last)
-        && at >= *last
-    {
-        let files = checks.iter().filter(|check| check.at == at && check.result == Checked::Failed);
-        for check in files {
-            // The record names a file, `core.db` or `core.files`; the user knows the repository.
-            let repository = check
-                .file
-                .strip_suffix(".db")
-                .or_else(|| check.file.strip_suffix(".files"))
-                .unwrap_or(&check.file);
-            let repository = printable(repository);
-            if !failed.contains(&repository) {
-                failed.push(repository);
-            }
-        }
-    }
-    LastRefresh { last: last.map(|(at, tool)| (at, printable(&tool))), failed }
 }
 
 /// A moment, as a sentence of the updates screen names it.
@@ -517,8 +568,12 @@ fn held_title(held: &[Held]) -> String {
     tr!("gui-updates-held", count = held.len(), updates = list.join(", "))
 }
 
-/// The heading and the card of one repository.
-fn group_widget(group: &Group, sender: &ComponentSender<Updates>) -> gtk::Box {
+/// The heading and the card of the repository at `index`, and the list in its card.
+fn group_widget(
+    index: usize,
+    group: &Group,
+    sender: &ComponentSender<Updates>,
+) -> (gtk::Box, gtk::ListBox) {
     let download =
         group.updates.iter().map(|update| update.download).fold(0_u64, u64::saturating_add);
     let heading = gtk::Box::builder().spacing(12).margin_start(4).margin_end(4).build();
@@ -542,14 +597,14 @@ fn group_widget(group: &Group, sender: &ComponentSender<Updates>) -> gtk::Box {
     );
 
     let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
+        .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["boxed-list"])
         .build();
     let mut names = Vec::with_capacity(group.updates.len());
     let mut hidden = Vec::new();
-    for (index, update) in group.updates.iter().enumerate() {
+    for (position, update) in group.updates.iter().enumerate() {
         let row = update_row(update);
-        if index >= VISIBLE_ROWS {
+        if position >= VISIBLE_ROWS {
             row.set_visible(false);
             hidden.push(row.clone());
         }
@@ -563,9 +618,20 @@ fn group_widget(group: &Group, sender: &ComponentSender<Updates>) -> gtk::Box {
             .margin_bottom(16)
             .css_classes(["accent", "heading"])
             .build();
-        let row = gtk::ListBoxRow::builder().child(&label).build();
+        let row = gtk::ListBoxRow::builder().child(&label).selectable(false).build();
         list.append(&row);
         row
+    });
+    let key = Rc::new(move |row: &gtk::ListBoxRow| {
+        let name = usize::try_from(row.index()).ok().and_then(|position| names.get(position));
+        name.map(|name| PackageKey::Installed(name.clone()))
+    });
+    let selected = Rc::clone(&key);
+    let input = sender.input_sender().clone();
+    list.connect_row_selected(move |_, row| {
+        if let Some(key) = row.and_then(|row| selected(row)) {
+            input.emit(UpdatesInput::Select(index, key));
+        }
     });
     let input = sender.input_sender().clone();
     list.connect_row_activated(move |list, row| {
@@ -574,18 +640,15 @@ fn group_widget(group: &Group, sender: &ComponentSender<Updates>) -> gtk::Box {
                 each.set_visible(true);
             }
             list.remove(row);
-            return;
-        }
-        let name = usize::try_from(row.index()).ok().and_then(|index| names.get(index));
-        if let Some(name) = name {
-            input.emit(UpdatesInput::Open(PackageKey::Installed(name.clone())));
+        } else if let Some(key) = key(row) {
+            input.emit(UpdatesInput::Activate(key));
         }
     });
 
     let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
     section.append(&heading);
     section.append(&list);
-    section
+    (section, list)
 }
 
 /// The row of one update: its name and description, then the two versions and the size.
@@ -597,7 +660,12 @@ fn update_row(update: &Update) -> gtk::ListBoxRow {
         .valign(gtk::Align::Center)
         .build();
     text.append(
-        &gtk::Label::builder().label(&update.name).xalign(0.0).css_classes(["heading"]).build(),
+        &gtk::Label::builder()
+            .label(&update.name)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["heading"])
+            .build(),
     );
     text.append(
         &gtk::Label::builder()
@@ -623,6 +691,7 @@ fn update_row(update: &Update) -> gtk::ListBoxRow {
             .label(markup)
             .use_markup(true)
             .xalign(1.0)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .css_classes(["monospace", "caption"])
             .build(),
     );
@@ -638,17 +707,10 @@ fn update_row(update: &Update) -> gtk::ListBoxRow {
         .margin_top(10)
         .margin_bottom(10)
         .margin_start(16)
-        .margin_end(12)
+        .margin_end(16)
         .build();
     content.append(&text);
     content.append(&versions);
-    content.append(
-        &gtk::Image::builder()
-            .icon_name("go-next-symbolic")
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .css_classes(["dim-label"])
-            .build(),
-    );
     gtk::ListBoxRow::builder().child(&content).build()
 }
 
@@ -697,11 +759,19 @@ fn present_held(held: &[Held], parent: &impl IsA<gtk::Widget>) {
     dialog.present(Some(parent));
 }
 
+/// What the updates of `system` add up to, or why they cannot be found.
+pub(crate) fn totals(system: &System) -> Result<Totals, String> {
+    match find(system) {
+        Found::Updates { groups, installed, .. } => Ok(Totals::of(&groups, installed)),
+        Found::Failed(reason) => Err(reason),
+    }
+}
+
 /// The updates of `system`: [`piko_db::local::LocalDatabase::check_updates_ignoring`] over the
 /// repositories in priority order, each update under the repository its new version comes
 /// from.
 fn find(system: &System) -> Found {
-    let updates = match system.local.check_updates_ignoring(system.databases(), &system.ignores) {
+    let updates = match system.local.check_updates_ignoring(system.newest(), &system.ignores) {
         Ok(updates) => updates,
         Err(error) => return Found::Failed(i18n::localized(&error)),
     };
@@ -715,7 +785,7 @@ fn find(system: &System) -> Found {
         let (old, new) = (update.installed(), update.available());
         // The repository that holds the very package the check chose.
         let index = system.repositories.iter().position(|repository| {
-            repository.database.as_ref().is_ok_and(|database| {
+            repository.newest().is_some_and(|database| {
                 database.get(new.name()).is_some_and(|each| std::ptr::eq(each, new))
             })
         });
@@ -753,37 +823,6 @@ fn find(system: &System) -> Found {
 )]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_later_record_dates_the_last_refresh_and_names_what_piko_could_not_check() {
-        let line = |text: &str| Line::parse(text).unwrap();
-        let at = |text: &str| piko_txn::history::parse_timestamp(text).unwrap();
-        let check =
-            |file: &str, when: &str, result| Check { file: file.to_owned(), at: at(when), result };
-        let piko = "2026-12-10T07:09:58+0100";
-        let checks = [
-            check("core.db", piko, Checked::UpToDate),
-            check("extra.db", piko, Checked::Failed),
-            check("extra.files", piko, Checked::Failed),
-            check("multilib.db", "2026-12-01T10:00:00+0100", Checked::Failed),
-        ];
-
-        // piko's refresh is the last one: the log line and the record name the same instant.
-        let logged = line(&format!("[{piko}] [PIKO] synchronizing package lists"));
-        let found = last_refresh(Some(&logged), &checks);
-        assert_eq!(found.last, Some((at(piko), "piko".to_owned())));
-        assert_eq!(found.failed, ["extra"]);
-
-        // pamac refreshed after it: pamac dates the refresh, and may have checked extra.db.
-        let pamac = line("[2026-12-10T09:00:00+0100] [PAMAC] synchronizing package lists");
-        let found = last_refresh(Some(&pamac), &checks);
-        assert_eq!(found.last, Some((at("2026-12-10T09:00:00+0100"), "pamac".to_owned())));
-        assert!(found.failed.is_empty());
-
-        // No line in the log: the record dates piko's refresh.
-        assert_eq!(last_refresh(None, &checks).last, Some((at(piko), "piko".to_owned())));
-        assert_eq!(last_refresh(None, &[]), LastRefresh::default());
-    }
 
     #[test]
     fn the_newest_database_dates_the_repositories_and_each_wrong_age_is_named() {

@@ -461,7 +461,7 @@ impl Pages {
 
         let (label, style) = match request {
             Request::Remove(_) => (tr!("gui-plan-remove-apply"), "destructive-action"),
-            Request::Upgrade => (tr!("gui-plan-upgrade-apply"), "suggested-action"),
+            Request::Upgrade { .. } => (tr!("gui-plan-upgrade-apply"), "suggested-action"),
             _ => (tr!("gui-plan-install-apply"), "suggested-action"),
         };
         self.apply.set_label(&label);
@@ -1092,7 +1092,7 @@ pub(crate) fn title(request: &Request) -> String {
             [path] => tr!("gui-request-install-one", name = file_name(path)),
             _ => tr!("gui-request-install-files", count = paths.len()),
         },
-        Request::Upgrade => tr!("gui-request-upgrade"),
+        Request::Upgrade { .. } => tr!("gui-request-upgrade"),
         Request::Refresh { .. } => tr!("gui-refresh-title"),
     }
 }
@@ -1109,7 +1109,7 @@ fn committed_title(request: &Request) -> String {
             [name] => tr!("gui-end-removed-one", name = printable(name)),
             _ => tr!("gui-end-removed", count = names.len()),
         },
-        Request::Upgrade => tr!("gui-end-upgraded"),
+        Request::Upgrade { .. } => tr!("gui-end-upgraded"),
         Request::Refresh { .. } => tr!("gui-end-refreshed"),
     }
 }

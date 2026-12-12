@@ -9,7 +9,7 @@
 
 use piko_db::{printable, printable_lines};
 use piko_dbus::{PendingContents, PendingEntry, WireMessage, decode_message, resolution, verdict};
-use piko_txn::merge::{Block, Merged, Side, as_text, merge_lines};
+use piko_txn::merge::{Block, MAX_DIFFERENCES, Merged, Side, Tally, as_text, merge_lines};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
@@ -18,10 +18,6 @@ use crate::service;
 use crate::states::States;
 use crate::transaction::client::Failure;
 use crate::transaction::pages::failure_text;
-
-/// The most blocks of differences the screen shows. A pair with more is resolved as a whole,
-/// or with `piko merge`.
-const MAX_BLOCKS: usize = 200;
 
 /// The width of the list of files, in pixels, beside the comparison.
 const LIST_WIDTH: i32 = 340;
@@ -90,20 +86,12 @@ fn offered(entry: &Entry, comparison: &Comparison) -> Offers {
     offered
 }
 
-/// The comparison a merge can be built from: a pair of text with at most `MAX_BLOCKS`
-/// differences.
+/// The comparison a merge can be built from: a pair of text that `Merged::reviewable` allows.
 fn mergeable(comparison: &Comparison) -> Option<&Merged> {
     match comparison {
-        Comparison::Read { merged: Some(merged), .. } if differences(merged) <= MAX_BLOCKS => {
-            Some(merged)
-        }
+        Comparison::Read { merged: Some(merged), .. } if merged.reviewable() => Some(merged),
         _ => None,
     }
-}
-
-/// How many blocks of `merged` differ between the two files.
-fn differences(merged: &Merged) -> usize {
-    merged.blocks.iter().filter(|block| !matches!(block, Block::Same { .. })).count()
 }
 
 /// The resolution the screen recommends for `entry`: removal for a file identical to the
@@ -134,39 +122,6 @@ fn can_apply(chosen: Option<&str>, choices: &[Option<Side>]) -> bool {
 /// The last component of `path`.
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
-}
-
-/// The first line of each block in the installed file, counting from 1.
-pub(crate) fn first_lines(merged: &Merged) -> Vec<usize> {
-    let mut line = 1_usize;
-    merged
-        .blocks
-        .iter()
-        .map(|block| {
-            let first = line;
-            // The installed file holds the base's lines where only the package changed them.
-            let ours = match block {
-                Block::Same { lines } | Block::Both { lines, .. } => lines.as_str(),
-                Block::Ours { ours, .. } | Block::Conflict { ours, .. } => ours.as_str(),
-                Block::Theirs { base, .. } => base.as_str(),
-                _ => "",
-            };
-            line = line.saturating_add(ours.matches('\n').count());
-            first
-        })
-        .collect()
-}
-
-/// How many blocks of each kind a merge holds: the conflicts, the package's changes, the
-/// user's changes, and the changes both made.
-pub(crate) fn tally(merged: &Merged) -> (usize, usize, usize, usize) {
-    merged.blocks.iter().fold((0, 0, 0, 0), |(conflicts, theirs, ours, both), block| match block {
-        Block::Conflict { .. } => (conflicts.saturating_add(1), theirs, ours, both),
-        Block::Theirs { .. } => (conflicts, theirs.saturating_add(1), ours, both),
-        Block::Ours { .. } => (conflicts, theirs, ours.saturating_add(1), both),
-        Block::Both { .. } => (conflicts, theirs, ours, both.saturating_add(1)),
-        _ => (conflicts, theirs, ours, both),
-    })
 }
 
 /// What the screen knows of the pair it shows.
@@ -677,8 +632,8 @@ impl Merge {
             widgets.merge_check = merge_check;
         }
         if let Comparison::Read { merged: Some(merged), .. } = comparison {
-            let blocks = differences(merged);
-            if blocks > MAX_BLOCKS {
+            let blocks = merged.differences();
+            if blocks > MAX_DIFFERENCES {
                 widgets.detail.append(&note(&tr!("gui-merge-too-many", count = blocks)));
             } else {
                 append_comparison(&widgets.detail, entry, merged, &self.choices, sender);
@@ -887,10 +842,11 @@ fn append_comparison(
     choices: &[Option<Side>],
     sender: &ComponentSender<Merge>,
 ) {
-    let (conflicts, theirs, ours, both) = tally(merged);
-    if conflicts == 0 && theirs == 0 && ours == 0 && both == 0 {
+    let tally = merged.tally();
+    if tally == Tally::default() {
         return;
     }
+    let Tally { conflicts, theirs, ours, .. } = tally;
     let tiles = gtk::Box::builder().spacing(10).homogeneous(true).build();
     if merged.three_way {
         tiles.append(&tile(
@@ -922,7 +878,7 @@ fn append_comparison(
     } else {
         (tr!("gui-merge-side-ours"), tr!("gui-merge-side-theirs"))
     };
-    let lines = first_lines(merged);
+    let lines = merged.first_lines();
     let mut conflict = 0_usize;
     if conflicts > 0 {
         let heading = gtk::Label::builder()
@@ -1153,7 +1109,7 @@ fn option_subtitle(entry: &Entry, comparison: &Comparison, chosen: &str) -> Stri
     match chosen {
         resolution::MERGE => match mergeable(comparison) {
             Some(merged) if merged.three_way => {
-                let (conflicts, theirs, ours, _) = tally(merged);
+                let Tally { conflicts, theirs, ours, .. } = merged.tally();
                 let changes = tr!("gui-merge-option-merge-changes", ours = ours, theirs = theirs);
                 let conflicts = tr!("gui-merge-option-conflicts", count = conflicts);
                 format!("{changes} {conflicts}")
@@ -1323,14 +1279,5 @@ mod tests {
         assert!(!offered(&differs, &binary).merge);
         let identical = entry("pacnew", verdict::IDENTICAL);
         assert_eq!(recommended(&identical, &read(None)), Some(resolution::REMOVE));
-    }
-
-    /// A block's line is where it starts in the installed file.
-    #[test]
-    fn each_block_names_its_first_line_in_the_installed_file() {
-        let merged = merge_lines(Some("a\nb\nc\nd\n"), "a\nB\nc\nd\n", "a\nb\nc\nD\n");
-        assert_eq!(merged.blocks.len(), 4);
-        assert_eq!(first_lines(&merged), [1, 2, 3, 4]);
-        assert_eq!(tally(&merged), (0, 1, 1, 0));
     }
 }

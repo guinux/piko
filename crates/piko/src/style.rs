@@ -3,6 +3,8 @@
 //! [`crate::progress`] and [`crate::cmd::plan`] follow the same conventions. Most conventions are
 //! domain-specific and stay local to the module that draws them.
 
+use piko_db::solve::StepKind;
+
 use crate::i18n::tr;
 
 /// Returns the green check for "this is done", "this is already the case", or "this is the
@@ -228,6 +230,18 @@ pub(crate) enum ChangeKind {
     Reinstall,
     /// The package is no longer installed.
     Remove,
+}
+
+impl From<StepKind> for ChangeKind {
+    fn from(kind: StepKind) -> Self {
+        match kind {
+            StepKind::Install => Self::Install,
+            StepKind::Upgrade => Self::Upgrade,
+            StepKind::Downgrade => Self::Downgrade,
+            StepKind::Reinstall => Self::Reinstall,
+            StepKind::Remove => Self::Remove,
+        }
+    }
 }
 
 impl ChangeKind {

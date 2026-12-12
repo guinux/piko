@@ -1,0 +1,30 @@
+[package]
+name = "piko-updates"
+version.workspace = true
+description = "Checks for updates as the user, publishes them on the session bus, and shows a panel icon"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `pacman.conf`, the local database, and the comparison with the repositories.
+piko-db.workspace = true
+# The interface this program serves, and its client side for `piko-updates check`.
+piko-dbus.workspace = true
+# `catalog`: the icon and its menu are in the language of the session.
+piko-i18n = { workspace = true, features = ["catalog"] }
+# The confined download helper, which re-executes this binary.
+piko-net.workspace = true
+# The check itself: the user's own copies of the repository databases.
+piko-txn.workspace = true
+# `service` for the published updates, the icon and its menu; `proxy` for the panel.
+zbus = { workspace = true, features = ["proxy", "service"] }
+
+[dev-dependencies]
+piko-db = { workspace = true, features = ["fixture"] }
+tempfile.workspace = true

@@ -26,6 +26,10 @@ pub(crate) const SCREEN: &str = "screen";
 /// The action that shows the members of the group its parameter names. A link of the details
 /// starts it; no accelerator does.
 pub(crate) const SHOW_GROUP: &str = "show-group";
+/// The action of the application that shows the window and the available updates. The icon of
+/// `piko-updates` starts it over the session bus, so its name is an interface. No accelerator
+/// starts it.
+pub(crate) const SHOW_UPDATES: &str = "show-updates";
 /// The action that stops the application, which GNOME applications bind to Ctrl+Q.
 pub(crate) const QUIT: &str = "quit";
 /// The action that shows the shortcuts dialog, which GNOME applications bind to Ctrl+?.
@@ -75,7 +79,8 @@ enum Keys {
     /// The accelerators that [`all`] gives this detailed action name.
     Action(String),
     /// The keys a widget reads itself, with no action, in the syntax of
-    /// `gtk::accelerator_parse`: Space in a package list, Alt+Left in the details.
+    /// `gtk::accelerator_parse`: Space in a package list, Alt+Left in the details,
+    /// Escape beside or in them.
     Widget(&'static str),
 }
 
@@ -95,6 +100,7 @@ fn described() -> Vec<(String, Vec<(String, Keys)>)> {
         (tr!("gui-shortcut-mark"), Keys::Widget("space")),
         (tr!("gui-shortcut-apply"), action(APPLY_SELECTION)),
         (tr!("gui-shortcut-back"), Keys::Widget("<Alt>Left")),
+        (tr!("gui-details-close"), Keys::Widget("Escape")),
     ];
     let screens = Screen::ALL
         .iter()

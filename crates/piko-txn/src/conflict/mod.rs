@@ -159,6 +159,15 @@ impl std::fmt::Display for Blocker {
     }
 }
 
+impl Blocker {
+    /// Whether [`Overwrite`] can release the path. It never releases one that extraction cannot
+    /// reach.
+    #[must_use]
+    pub const fn is_releasable(&self) -> bool {
+        !matches!(self, Self::Unreachable { .. })
+    }
+}
+
 /// One path this transaction cannot write.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -239,32 +248,44 @@ impl Overwrite {
 
     /// Releases the paths `patterns` match, as pacman's `--overwrite` does.
     ///
+    /// A pattern covers a path written from `root` or in full: `usr/bin/foo` and
+    /// `/usr/bin/foo`, or `/mnt/usr/bin/foo` when `root` is `/mnt`. libalpm tries both too
+    /// (`conflict.c:385`). `root` is the resolved path of the installation root, the one the
+    /// transaction is opened on.
+    ///
     /// Matched as a [`piko_db::resolve::PatternList`], libalpm's `_alpm_fnmatch_patterns`: a
     /// backward scan where the last matching pattern wins, and a leading `!` inverts it. pacman
     /// uses the same function for this flag, for `NoExtract` and for `NoUpgrade`, which
     /// [`crate::Patterns`] applies. So the three cannot read one pattern two ways. No pattern
     /// releases nothing.
     #[must_use]
-    pub fn from_patterns(patterns: Vec<String>) -> Self {
+    pub fn from_patterns(patterns: Vec<String>, root: &Path) -> Self {
         if patterns.is_empty() {
             return Self::default();
         }
         let patterns = piko_db::resolve::PatternList::new(patterns);
-        Self::new(move |path| patterns.matches(&path.to_string_lossy()))
+        let root = root.to_owned();
+        Self::new(move |path| {
+            let full = root.join(path);
+            patterns.matches_any(&[&path.to_string_lossy(), &full.to_string_lossy()])
+        })
     }
 
     /// The pattern of [`Self::from_patterns`] that releases `path`, and no other path.
     ///
-    /// `path` is a path a [`FileConflict`] names, relative to the root. Each glob
-    /// metacharacter (`*`, `?`, `[`) and each `\` is escaped with a `\`. The pattern then
-    /// starts with one more `\`, which [`piko_db::resolve::PatternList`] strips: a path that
-    /// starts with `!` is not read as an inversion. A frontend that offers to overwrite the
+    /// `path` is a path a [`FileConflict`] names, relative to the root or in full. Each glob
+    /// metacharacter (`*`, `?`, `[`) and each `\` is escaped with a `\`.
+    /// [`piko_db::resolve::PatternList`] reads a first `!` as an inversion, and strips a first
+    /// `\`, so a pattern that would start with either gets one more `\` in front. The pattern of
+    /// an ordinary path is the path itself. A frontend that offers to overwrite the
     /// paths a refusal listed builds its patterns here, so a path holding a `*` cannot release
     /// the files the user did not see.
     #[must_use]
     pub fn exact_pattern(path: &str) -> String {
         let mut pattern = String::with_capacity(path.len().saturating_add(1));
-        pattern.push('\\');
+        if path.starts_with(['!', '*', '?', '[', '\\']) {
+            pattern.push('\\');
+        }
         for character in path.chars() {
             if matches!(character, '*' | '?' | '[' | '\\') {
                 pattern.push('\\');
@@ -272,6 +293,14 @@ impl Overwrite {
             pattern.push(character);
         }
         pattern
+    }
+
+    /// The patterns of [`Self::from_patterns`] that release `paths`, and no other path: one
+    /// [`Self::exact_pattern`] for each, sorted, each once.
+    #[must_use]
+    pub fn exact_patterns<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let patterns: BTreeSet<String> = paths.into_iter().map(Self::exact_pattern).collect();
+        patterns.into_iter().collect()
     }
 
     /// Whether `path` is released.
@@ -1549,13 +1578,27 @@ mod tests {
             ("usr/lib/q?", "usr/lib/qq"),
             ("usr/lib/[ab]", "usr/lib/a"),
             ("!usr/x", "usr/x"),
+            ("*", "usr"),
+            ("?", "x"),
+            ("[ab]", "a"),
+            ("\\x", "x"),
             ("usr/back\\slash", "usr/back\\\\slash"),
             ("usr/plain", "usr/plain2"),
         ] {
-            let overwrite = Overwrite::from_patterns(vec![Overwrite::exact_pattern(path)]);
+            let overwrite =
+                Overwrite::from_patterns(vec![Overwrite::exact_pattern(path)], Path::new("/"));
             assert!(overwrite.matches(Path::new(path)), "{path:?} is released");
             assert!(!overwrite.matches(Path::new(other)), "{other:?} is not released by {path:?}");
         }
+    }
+
+    /// An ordinary path reads as itself, and a path two packages conflict on is named once.
+    #[test]
+    fn exact_patterns_name_each_path_once() {
+        assert_eq!(
+            Overwrite::exact_patterns(["usr/b*r", "usr/bin/foo", "!x", "usr/bin/foo"]),
+            ["\\!x", "usr/b\\*r", "usr/bin/foo"]
+        );
     }
 
     /// A link a removal in this transaction deletes is no obstacle.
@@ -1941,8 +1984,12 @@ backup = etc/foo.conf
     }
 
     fn released(patterns: &[&str], path: &str) -> bool {
+        released_under("/", patterns, path)
+    }
+
+    fn released_under(root: &str, patterns: &[&str], path: &str) -> bool {
         let patterns = patterns.iter().map(|pattern| (*pattern).to_owned()).collect();
-        Overwrite::from_patterns(patterns).matches(Path::new(path))
+        Overwrite::from_patterns(patterns, Path::new(root)).matches(Path::new(path))
     }
 
     #[test]
@@ -1956,6 +2003,28 @@ backup = etc/foo.conf
         let patterns = ["usr/*", "!usr/bin/tool"];
         assert!(released(&patterns, "usr/lib/libtool.so"));
         assert!(!released(&patterns, "usr/bin/tool"));
+    }
+
+    /// A path can be written in full, as a user copies it from a shell, with the root it is
+    /// under.
+    #[test]
+    fn an_overwrite_pattern_can_name_the_full_path() {
+        assert!(released(&["/usr/bin/tool"], "usr/bin/tool"));
+        assert!(released(&["/usr/*"], "usr/bin/tool"));
+        assert!(!released(&["/usr/bin/tool"], "usr/bin/tool2"));
+        assert!(released_under("/mnt", &["/mnt/usr/bin/tool"], "usr/bin/tool"));
+        assert!(released_under("/mnt", &["usr/bin/tool"], "usr/bin/tool"));
+        assert!(!released_under("/mnt", &["/usr/bin/tool"], "usr/bin/tool"));
+    }
+
+    /// An inverted pattern protects its path whichever way each pattern is written.
+    #[test]
+    fn an_inverted_overwrite_pattern_protects_both_spellings() {
+        for patterns in [["*", "!usr/bin/tool"], ["*", "!/usr/bin/tool"], ["/usr/*", "!usr/bin/*"]]
+        {
+            assert!(!released(&patterns, "usr/bin/tool"), "{patterns:?}");
+            assert!(released(&patterns, "usr/lib/tool"), "{patterns:?}");
+        }
     }
 
     /// The same two patterns in the other order release the path. A forward scan that stops at

@@ -58,15 +58,14 @@ pub fn hold_allows(held: &[String], noconfirm: bool, out: &mut impl std::io::Wri
     crate::output::confirm(out, &prompt, false)
 }
 
-/// Prints a [`RemovalFailure`] to stderr, with the hint that fits it.
+/// Prints a [`RemovalFailure`] to stderr.
 pub fn report(failure: &RemovalFailure) {
     match failure {
-        RemovalFailure::NotInstalled(name) => {
-            crate::i18n::print_error!("removal-not-installed", name = name.to_string());
+        RemovalFailure::NotInstalled(_) => {
+            eprintln!("{}", crate::i18n::error(&crate::i18n::localized(failure)));
         }
         RemovalFailure::WouldBreakSystem(diagnosis) => {
             crate::cmd::plan::print_diagnosis(diagnosis);
-            crate::i18n::print_note!("removal-cascade-hint");
         }
         RemovalFailure::Planner(error) => crate::output::report(error.as_ref()),
         // A failure this frontend does not know yet.

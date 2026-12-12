@@ -3,6 +3,7 @@
 
 pub(crate) mod groups;
 pub(crate) mod history;
+pub(crate) mod home;
 pub(crate) mod installed;
 pub(crate) mod keys;
 pub(crate) mod merge;

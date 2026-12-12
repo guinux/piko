@@ -533,7 +533,7 @@ impl Worker {
             .recording(recording)
             .check_space(check_space)
             .ownership(self.service.config.ownership)
-            .overwrite(Overwrite::from_patterns(request.overwrite().to_vec()))
+            .overwrite(Overwrite::from_patterns(request.overwrite().to_vec(), &system.root))
             .cancel(self.cancel.clone());
 
         let mut observer = Signals { emitter: &self.emitter, hook: String::new() };

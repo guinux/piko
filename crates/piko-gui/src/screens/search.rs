@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use piko_db::printable;
 use piko_db::search::{Placement, Relevance, compare, hide_installed};
-use relm4::gtk::prelude::*;
-use relm4::{Component, ComponentParts, ComponentSender, gtk};
+use relm4::adw::prelude::*;
+use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::accessible;
 use crate::i18n::tr;
-use crate::package_list::{Badge, OpenOn, PackageKey, PackageList, PackageRow};
+use crate::package_list::{Badge, PackageKey, PackageList, PackageRow};
 use crate::side_pane::SidePane;
 use crate::states::States;
 use crate::system::{Loaded, System};
@@ -72,7 +72,7 @@ pub(crate) struct SearchWidgets {
     /// The states of the results column.
     states: States,
     /// The repository filters, built once the system is read.
-    chips: gtk::Box,
+    chips: adw::WrapBox,
     /// How many results the filters keep.
     count: gtk::Label,
 }
@@ -95,12 +95,11 @@ impl Component for Search {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let input = sender.input_sender().clone();
-        let list = PackageList::new(OpenOn::Select, move |key| input.emit(SearchInput::Open(key)));
+        let list = PackageList::new(move |key| input.emit(SearchInput::Open(key)));
 
         let entry = gtk::SearchEntry::builder()
             .placeholder_text(tr!("gui-search-placeholder"))
             .hexpand(true)
-            .width_request(320)
             .build();
         let input = sender.input_sender().clone();
         entry.connect_search_changed(move |entry| {
@@ -115,7 +114,7 @@ impl Component for Search {
             gtk::ToggleButton::builder().icon_name("funnel-symbolic").active(true).build();
         accessible::name(&filters, &tr!("gui-search-filters"));
 
-        let chips = gtk::Box::builder().spacing(8).build();
+        let chips = adw::WrapBox::builder().child_spacing(8).line_spacing(8).build();
         let installed = gtk::CheckButton::builder().label(tr!("gui-search-installed-only")).build();
         let input = sender.input_sender().clone();
         installed.connect_toggled(move |check| {
@@ -126,8 +125,10 @@ impl Component for Search {
             .xalign(1.0)
             .css_classes(["dim-label", "caption"])
             .build();
-        let bar = gtk::Box::builder()
-            .spacing(8)
+        // The filters take more than one line when the window is too narrow for them.
+        let bar = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(8)
             .margin_top(4)
             .margin_bottom(12)
             .margin_start(16)
@@ -141,10 +142,11 @@ impl Component for Search {
         filters.bind_property("active", &revealer, "reveal-child").sync_create().build();
 
         let states = States::new(list.widget(), "system-search-symbolic");
-        let pane = SidePane::new(states.widget());
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        top.append(&revealer);
+        top.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let pane = SidePane::of_packages(&list, states.widget()).with_top(&top);
 
-        root.append(&revealer);
-        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(pane.widget());
         ComponentParts {
             model: Self { system: None, list, generation: 0, pane, entry, filters },
@@ -240,7 +242,7 @@ fn start(states: &States) {
 }
 
 /// A filter chip for every repository, after the one that keeps them all.
-fn fill_chips(chips: &gtk::Box, system: &System, sender: &ComponentSender<Search>) {
+fn fill_chips(chips: &adw::WrapBox, system: &System, sender: &ComponentSender<Search>) {
     while let Some(child) = chips.first_child() {
         chips.remove(&child);
     }
