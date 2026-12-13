@@ -730,17 +730,12 @@ mod tests {
     use super::*;
 
     /// Builds an uncompressed tar so the tests exercise the walk without depending on a
-    /// compressor's output.
-    fn tarball(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> PathBuf {
+    /// compressor's output. The file is removed when the returned path is dropped.
+    fn tarball(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> tempfile::TempPath {
         let mut builder = tar::Builder::new(Vec::new());
         build(&mut builder);
-        let bytes = builder.into_inner().unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.pkg.tar");
-        std::fs::write(&path, bytes).unwrap();
-        // Leak the TempDir so the file outlives this helper; tests are short-lived.
-        std::mem::forget(dir);
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&path, builder.into_inner().unwrap()).unwrap();
         path
     }
 
@@ -1006,7 +1001,7 @@ mod tests {
     /// test for a member cut short counts down from it.
     #[test]
     fn a_member_takes_its_size_from_its_pax_record() {
-        fn sized(header_size: u64, pax: &[u8], data: &[u8]) -> PathBuf {
+        fn sized(header_size: u64, pax: &[u8], data: &[u8]) -> tempfile::TempPath {
             tarball(|builder| {
                 builder.append_pax_extensions([("size", pax)]).unwrap();
                 let mut header = tar::Header::new_ustar();
