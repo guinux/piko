@@ -1,7 +1,7 @@
 [package]
 name = "piko-updates"
 version.workspace = true
-description = "Checks for updates as the user, publishes them on the session bus, and shows a panel icon or a notification"
+description = "Checks for updates as the user, publishes them on the session bus, and shows a panel icon and a notification"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

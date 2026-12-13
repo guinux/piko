@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use piko_db::fixture::{PackageSpec, Scenario};
-use piko_dbus::updates::{BUS_NAME, INTERFACE, PATH, UpdatesProxy};
+use piko_dbus::updates::{BUS_NAME, CHECK_TIMER, INTERFACE, PATH, SERVICE, UpdatesProxy};
 use piko_txn::session::UpdateCheck;
 use zbus::{OwnedVariant, interface};
 
 use crate::icon::WATCHER;
 use crate::notification::{SHELL, SHELL_PATH};
+use crate::popup::{SERVER, SERVER_PATH};
 use crate::program::{self, Settings};
 use crate::worker::Worker;
 
@@ -124,6 +125,68 @@ impl Shell {
     fn get(&self, key: &str) -> Option<String> {
         let id = ("org.manjaro.Piko".to_owned(), "updates".to_owned());
         self.0.lock().unwrap().get(&id)?.get(key).cloned()
+    }
+}
+
+/// A stand-in for the notification server of another desktop: the text of each notification it was
+/// sent, whose identifier is its place from 1, and the identifiers it was asked to remove.
+#[derive(Clone, Default)]
+struct Server(Arc<Mutex<(Vec<String>, Vec<u32>)>>);
+
+#[interface(name = "org.freedesktop.Notifications")]
+impl Server {
+    #[expect(clippy::too_many_arguments, reason = "the protocol sets the arguments")]
+    fn notify(
+        &self,
+        _app: String,
+        replaces: u32,
+        _icon: String,
+        summary: String,
+        _body: String,
+        actions: Vec<String>,
+        hints: HashMap<String, OwnedVariant>,
+        _timeout: i32,
+    ) -> u32 {
+        assert_eq!(replaces, 0);
+        assert_eq!(actions, ["default", "Show the updates"]);
+        assert!(hints.contains_key("desktop-entry"));
+        let sent = &mut self.0.lock().unwrap().0;
+        sent.push(summary);
+        u32::try_from(sent.len()).unwrap()
+    }
+
+    fn close_notification(&self, id: u32) {
+        self.0.lock().unwrap().1.push(id);
+    }
+}
+
+impl Server {
+    fn sent(&self) -> Vec<String> {
+        self.0.lock().unwrap().0.clone()
+    }
+
+    fn removed(&self) -> Vec<u32> {
+        self.0.lock().unwrap().1.clone()
+    }
+}
+
+/// A stand-in for the graphical frontend: each action it was started with, and its token.
+#[derive(Clone, Default)]
+struct Frontend(Arc<Mutex<Vec<Start>>>);
+
+/// The name of an action, and the activation token that came with it.
+type Start = (String, Option<String>);
+
+#[interface(name = "org.freedesktop.Application")]
+impl Frontend {
+    fn activate_action(
+        &self,
+        action: String,
+        _parameters: Vec<OwnedVariant>,
+        mut platform: HashMap<String, OwnedVariant>,
+    ) {
+        let token = platform.remove("activation-token").map(|it| String::try_from(it).unwrap());
+        self.0.lock().unwrap().push((action, token));
     }
 }
 
@@ -290,7 +353,100 @@ fn gnome_shell_gets_a_notification_that_goes_with_the_last_update() {
     program.join().unwrap().unwrap();
 }
 
-/// With no panel that takes icons and no GNOME Shell, the updates are published and the program exits.
+/// A desktop with another notification server gets a new notification at each check, in place of the
+/// last one. A click starts the frontend with the token of the click. The program stays while a
+/// click can come, and the upgrade removes the notification.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn another_server_gets_a_notification_whose_click_shows_the_updates() {
+    let (bus, system) = (Bus::start(), System::new());
+    let (server, frontend) = (Server::default(), Frontend::default());
+    let host = bus.connect();
+    zbus::block_on(async {
+        host.object_server().at(SERVER_PATH, server.clone()).await?;
+        host.object_server().at("/org/manjaro/Piko", frontend.clone()).await?;
+        host.request_name("org.manjaro.Piko").await?;
+        host.request_name(SERVER).await
+    })
+    .unwrap();
+    let emit = |name: &str, body: (u32, &str)| {
+        zbus::block_on(host.emit_signal(None::<&str>, SERVER_PATH, SERVER, name, &body)).unwrap();
+    };
+    let close = |id: u32| {
+        zbus::block_on(host.emit_signal(
+            None::<&str>,
+            SERVER_PATH,
+            SERVER,
+            "NotificationClosed",
+            &(id, 1_u32),
+        ))
+        .unwrap();
+    };
+    let idle = Duration::from_millis(500);
+    let settings = system.settings(&bus, idle);
+    let program = std::thread::spawn(move || program::run(settings));
+    until("the name is owned", || bus.has(BUS_NAME));
+    let client = bus.connect();
+    let updates = zbus::block_on(UpdatesProxy::new(&client)).unwrap();
+
+    zbus::block_on(updates.check(true)).unwrap();
+    until("the notification is sent", || server.sent().len() == 1);
+    assert_eq!(server.sent(), ["One update is available"]);
+    zbus::block_on(updates.check(true)).unwrap();
+    until("the next check sends a new one", || server.sent().len() == 2);
+    assert_eq!(server.removed(), [1]);
+    close(1);
+    std::thread::sleep(idle.saturating_mul(2));
+    assert!(!program.is_finished(), "the program stays for the click on the second one");
+
+    emit("ActionInvoked", (7, "default"));
+    emit("ActivationToken", (2, "token"));
+    emit("ActionInvoked", (2, "default"));
+    until("the frontend is started", || !frontend.0.lock().unwrap().is_empty());
+    let click = ("show-updates".to_owned(), Some("token".to_owned()));
+    assert_eq!(*frontend.0.lock().unwrap(), [click]);
+
+    system.install("2.0.0-1");
+    until("the notification is removed", || server.removed() == [1, 2]);
+    until("the program exits", || program.is_finished());
+    program.join().unwrap().unwrap();
+}
+
+/// With no panel, the program exits once the notification is closed, whatever updates are left.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn the_program_exits_once_its_notification_is_closed() {
+    let (bus, system) = (Bus::start(), System::new());
+    let server = Server::default();
+    let host = bus.connect();
+    zbus::block_on(async {
+        host.object_server().at(SERVER_PATH, server.clone()).await?;
+        host.request_name(SERVER).await
+    })
+    .unwrap();
+    let idle = Duration::from_millis(500);
+    let settings = system.settings(&bus, idle);
+    let program = std::thread::spawn(move || program::run(settings));
+    until("the name is owned", || bus.has(BUS_NAME));
+    let client = bus.connect();
+    let updates = zbus::block_on(UpdatesProxy::new(&client)).unwrap();
+    zbus::block_on(updates.check(true)).unwrap();
+    until("the notification is sent", || server.sent().len() == 1);
+    std::thread::sleep(idle.saturating_mul(2));
+    assert!(!program.is_finished(), "the program stays for the click");
+    zbus::block_on(host.emit_signal(
+        None::<&str>,
+        SERVER_PATH,
+        SERVER,
+        "NotificationClosed",
+        &(1_u32, 2_u32),
+    ))
+    .unwrap();
+    until("the program exits", || program.is_finished());
+    program.join().unwrap().unwrap();
+}
+
+/// With no panel that takes icons and no notification server, the updates are published and the program exits.
 #[test]
 #[ignore = "starts a dbus-daemon"]
 fn without_a_panel_the_program_publishes_and_exits() {
@@ -324,7 +480,11 @@ fn the_program_ends_with_the_bus() {
 fn the_system_files_match_the_interface() {
     let activation = include_str!("../data/org.manjaro.Piko.Updates1.service");
     assert!(activation.contains(&format!("\nName={BUS_NAME}\n")));
-    assert!(activation.contains("\nSystemdService=piko-updates.service\n"));
+    assert!(activation.contains(&format!("\nSystemdService={SERVICE}\n")));
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+    for unit in [SERVICE, CHECK_TIMER] {
+        assert!(data.join(unit).is_file(), "{unit}");
+    }
     let unit = include_str!("../data/piko-updates.service");
     assert!(unit.contains(&format!("\nBusName={BUS_NAME}\n")));
     let check = include_str!("../data/piko-updates-check.service");

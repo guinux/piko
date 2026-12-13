@@ -17,6 +17,7 @@ use zbus::object_server::InterfaceRef;
 
 use crate::found::{self, Found};
 use crate::icon::{Icon, WATCHER};
+use crate::popup::Popup;
 use crate::published::{self, Published};
 use crate::state::State;
 use crate::worker::Worker;
@@ -43,6 +44,8 @@ pub(crate) enum Event {
     Open(Option<String>),
     /// Hide the icon until the next check.
     Hide,
+    /// The notification server closed the notification with this identifier.
+    PopupClosed(u32),
     /// The bus is gone, and the session with it.
     Disconnected,
 }
@@ -82,8 +85,11 @@ struct Program {
     events: Sender<Event>,
     state: State,
     icon: Option<Icon>,
-    /// A notification was sent, and not removed. The shell does not say that the user closed it.
+    /// GNOME Shell was sent a notification, not removed since. It does not say that the user
+    /// closed it.
     notified: bool,
+    /// The last notification another server was sent, not removed since.
+    popup: Option<Popup>,
     /// When the last event came, or the last work ended.
     active: Instant,
 }
@@ -132,6 +138,7 @@ async fn start(settings: Settings, found: Found, events: Sender<Event>) -> zbus:
         state: State::new(found, watcher),
         icon: None,
         notified: false,
+        popup: None,
         active: Instant::now(),
     })
 }
@@ -164,7 +171,10 @@ impl Program {
     /// Takes in each event, until the program has been idle for [`Settings::idle`].
     fn serve(&mut self, received: &Receiver<Event>) {
         loop {
-            let busy = self.state.checking || self.icon.is_some() || self.notified;
+            let busy = self.state.checking
+                || self.icon.is_some()
+                || self.notified
+                || self.popup.as_ref().is_some_and(Popup::is_open);
             let exit_at = if busy { None } else { self.active.checked_add(self.settings.idle) };
             let event = match exit_at {
                 // The program holds a sender, so this waits for the next event.
@@ -194,7 +204,8 @@ impl Program {
             }
             Event::LocalChanged => {
                 self.compare();
-                if self.notified && self.state.found.updates.is_empty() {
+                let notified = self.notified || self.popup.is_some();
+                if notified && self.state.found.updates.is_empty() {
                     self.notify();
                 }
             }
@@ -214,6 +225,11 @@ impl Program {
             Event::Hide => {
                 self.state.hide();
                 self.show();
+            }
+            Event::PopupClosed(id) => {
+                if let Some(popup) = &mut self.popup {
+                    popup.closed(id);
+                }
             }
             // The loop ends before it takes this one in.
             Event::Disconnected => {}
@@ -249,20 +265,28 @@ impl Program {
         self.show();
     }
 
-    /// Sends the notification, or removes it when nothing is left to update.
+    /// Sends the notification in place of the last one, or only removes that one when nothing is
+    /// left to update.
     fn notify(&mut self) {
-        let connection = &self.connection;
+        let Self { connection, events, popup, .. } = self;
         let count = self.state.found.count();
+        let last = popup.take();
         let shown = zbus::block_on(async {
-            if count > 0 {
-                notification::show(connection, count).await
-            } else {
-                notification::withdraw(connection).await.map(|()| false)
+            if let Some(last) = last {
+                last.withdraw(connection).await;
             }
+            if count == 0 {
+                notification::withdraw(connection).await?;
+                return Ok((false, None));
+            }
+            if notification::show(connection, count).await? {
+                return Ok((true, None));
+            }
+            Ok((false, Popup::show(connection, count, events).await?))
         });
-        self.notified = shown.unwrap_or_else(|error| {
+        (self.notified, self.popup) = shown.unwrap_or_else(|error: zbus::Error| {
             eprintln!("piko-updates: the notification is not shown: {error}");
-            false
+            (false, None)
         });
     }
 

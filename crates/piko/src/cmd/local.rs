@@ -260,7 +260,10 @@ mod tests {
 
         let render = |repository| {
             let mut out = Vec::new();
-            info(&installed, package, repository, piko_txn::history::LocalZone::UTC, &mut out);
+            assert_eq!(
+                info(&installed, package, repository, piko_txn::history::LocalZone::UTC, &mut out),
+                ExitCode::SUCCESS
+            );
             let text = String::from_utf8(out).unwrap();
             console::strip_ansi_codes(&text).lines().take(3).map(str::to_owned).collect::<Vec<_>>()
         };

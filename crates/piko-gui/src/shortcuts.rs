@@ -34,6 +34,8 @@ pub(crate) const SHOW_UPDATES: &str = "show-updates";
 pub(crate) const QUIT: &str = "quit";
 /// The action that shows the shortcuts dialog, which GNOME applications bind to Ctrl+?.
 pub(crate) const SHORTCUTS: &str = "shortcuts";
+/// The action that shows the preferences, which GNOME applications bind to Ctrl+,.
+pub(crate) const PREFERENCES: &str = "preferences";
 /// The action that shows the about dialog. No accelerator starts it.
 pub(crate) const ABOUT: &str = "about";
 
@@ -45,6 +47,7 @@ pub(crate) fn all() -> Vec<(String, Vec<&'static str>)> {
         (format!("win.{REFRESH}"), vec!["<Control>r", "F5"]),
         (format!("win.{INSTALL_FILES}"), vec!["<Control>o"]),
         (format!("win.{APPLY_SELECTION}"), vec!["<Control>Return"]),
+        (format!("win.{PREFERENCES}"), vec!["<Control>comma"]),
         (format!("win.{SHORTCUTS}"), vec!["<Control>question"]),
         (format!("app.{QUIT}"), vec!["<Control>q"]),
         // GTK gives each window the `window.close` action.
@@ -92,6 +95,7 @@ fn described() -> Vec<(String, Vec<(String, Keys)>)> {
         (tr!("gui-shortcut-search"), action(SEARCH)),
         (tr!("gui-refresh"), action(REFRESH)),
         (tr!("gui-shortcut-install-files"), action(INSTALL_FILES)),
+        (tr!("gui-preferences"), action(PREFERENCES)),
         (tr!("gui-shortcuts"), action(SHORTCUTS)),
         (tr!("gui-shortcut-close"), Keys::Action("window.close".to_owned())),
         (tr!("gui-shortcut-quit"), Keys::Action(format!("app.{QUIT}"))),

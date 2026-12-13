@@ -24,6 +24,17 @@ pub const PATH: &str = "/org/manjaro/Piko/Updates1";
 /// The interface of the object at [`PATH`].
 pub const INTERFACE: &str = "org.manjaro.Piko.Updates1";
 
+/// The unit of the program, in the systemd manager of the user.
+pub const SERVICE: &str = "piko-updates.service";
+
+/// The unit that starts a check after login and every day. The program checks on its own only
+/// while the user has it enabled.
+pub const CHECK_TIMER: &str = "piko-updates-check.timer";
+
+/// The identifier of the notification the program sends to GNOME Shell, in the name of the
+/// graphical frontend, which can withdraw it.
+pub const NOTIFICATION: &str = "updates";
+
 /// One available update: the package name, the installed version and the available one.
 pub type UpdateEntry = (String, String, String);
 

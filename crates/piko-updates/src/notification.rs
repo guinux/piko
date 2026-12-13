@@ -3,10 +3,11 @@
 //! It goes through `org.gtk.Notifications`, not `org.freedesktop.Notifications`. GNOME Shell keeps
 //! such a notification when its sender exits, and after a restart of the session. A click starts
 //! the graphical frontend with one of its actions, with no help from the sender. Only GNOME Shell
-//! owns that name, so the desktops that show the icon get no notification.
+//! owns that name: the other desktops get theirs from [`crate::popup`].
 
 use std::collections::HashMap;
 
+use piko_dbus::updates::NOTIFICATION;
 use zbus::Variant;
 
 use crate::desktop::{FRONTEND, SHOW_UPDATES};
@@ -16,10 +17,9 @@ use crate::i18n::tr;
 pub(crate) const SHELL: &str = "org.gtk.Notifications";
 /// The path of its object.
 pub(crate) const SHELL_PATH: &str = "/org/gtk/Notifications";
-/// The notification, the same at each check: a new one replaces the last one.
-const ID: &str = "updates";
 
-/// Says that `count` updates are available, in place of the last notification. The shell shows
+/// Says that `count` updates are available, in place of the last notification, which has
+/// the same identifier. The shell shows
 /// it over the windows, then keeps it in its list.
 ///
 /// Returns `false` when no GNOME Shell runs.
@@ -42,7 +42,7 @@ pub(crate) async fn show(connection: &zbus::Connection, count: u32) -> zbus::Res
             SHELL_PATH,
             Some(SHELL),
             "AddNotification",
-            &(FRONTEND, ID, content),
+            &(FRONTEND, NOTIFICATION, content),
         )
         .await?;
     Ok(true)
@@ -61,7 +61,7 @@ pub(crate) async fn withdraw(connection: &zbus::Connection) -> zbus::Result<()> 
                 SHELL_PATH,
                 Some(SHELL),
                 "RemoveNotification",
-                &(FRONTEND, ID),
+                &(FRONTEND, NOTIFICATION),
             )
             .await?;
     }

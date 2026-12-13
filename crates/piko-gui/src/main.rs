@@ -17,6 +17,7 @@
 //! the color scheme of the desktop, and its text follows the language of the session. Keyboard
 //! shortcuts start the search, the refresh, the file dialog, the transaction of the selection
 //! and each screen.
+//! The preferences turn the automatic check of `piko-updates` on or off.
 //! Closing the window while a transaction runs asks first, and only hides it: the transaction
 //! ends in the background, and a notification says how it ended. A notification also says it
 //! when the window is not the active one.
@@ -26,6 +27,7 @@ mod background;
 mod details;
 mod i18n;
 mod package_list;
+mod preferences;
 mod screen;
 mod screens;
 mod selection;
@@ -36,6 +38,7 @@ mod sidebar;
 mod states;
 mod system;
 mod transaction;
+mod update_check;
 mod window;
 
 /// The application ID: the name the desktop knows this program by, and the name it owns on

@@ -12,8 +12,8 @@ The project contains:
 - `piko`, the command line tool;
 - `piko-gui`, a graphical interface built with GTK 4 and libadwaita;
 - `piko-daemon`, a D-Bus service;
-- `piko-updates`, which checks for updates and shows an icon in the panel, or a
-  notification on GNOME, when some are available.
+- `piko-updates`, which checks for updates, and shows a notification and an icon in the panel when
+  some are available.
 
 ## Why piko
 

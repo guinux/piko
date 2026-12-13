@@ -60,9 +60,12 @@ mod tests {
         let (_, english) = SOURCES.first().unwrap();
         let messages = piko_i18n::audit::variables(english);
         let mut used = BTreeSet::new();
-        for source in
-            [include_str!("icon.rs"), include_str!("menu.rs"), include_str!("notification.rs")]
-        {
+        for source in [
+            include_str!("icon.rs"),
+            include_str!("menu.rs"),
+            include_str!("notification.rs"),
+            include_str!("popup.rs"),
+        ] {
             let code = source.split("#[cfg(test)]").next().unwrap();
             for (id, names) in piko_i18n::audit::calls(code, &["tr"]) {
                 assert_eq!(messages.get(&id), Some(&names), "{id}");

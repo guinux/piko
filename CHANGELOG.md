@@ -45,14 +45,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   are available, it shows an icon in the panels that take a `StatusNotifierItem`: KDE Plasma, Xfce,
   Cinnamon, MATE, LXQt, Budgie and COSMIC. GNOME needs its AppIndicator extension. A click shows the
   updates in `piko-gui`. A menu checks now, or hides the icon until the next check.
-- On GNOME, each check that finds updates sends a notification, which opens the updates too. It goes
-  once the system is up to date.
+- Each check that finds updates sends a notification, on GNOME and on the other desktops. A click
+  opens the updates too. It goes once the system is up to date.
 - It downloads the databases to `~/.cache/piko/updates`, and never changes those of the system. The
   timer downloads nothing over a metered connection.
 - It publishes the updates on the session bus, as `org.manjaro.Piko.Updates1`, for a panel applet or
   a script to read.
-- `just install` installs it and enables its timer, and so does `just updates-install`. After an
-  install from a package, enable it with `systemctl --user enable --now piko-updates-check.timer`.
+- A switch in the preferences of `piko-gui` (Ctrl+,) turns the automatic check on or off, with no
+  password. Without `piko-gui`, use
+  `systemctl --user enable --now piko-updates-check.timer`. Each `just install` or
+  `just updates-install` turns it on.
 - The updates and home screens of `piko-gui` show the updates of the last check, when it is newer
   than the last refresh. "Update all" then refreshes the databases first, and shows the plan to
   review.

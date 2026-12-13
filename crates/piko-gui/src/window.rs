@@ -14,6 +14,7 @@ use relm4::{
 use crate::accessible;
 use crate::background::{self, Unattended};
 use crate::i18n::tr;
+use crate::preferences;
 use crate::screen::Screen;
 use crate::screens::groups::{Groups, GroupsInput};
 use crate::screens::history::{History, HistoryInput};
@@ -651,6 +652,11 @@ fn add_actions(window: &adw::ApplicationWindow, sender: &ComponentSender<Window>
     shortcuts_dialog.connect_activate(move |_, _| shortcuts::dialog().present(Some(&parent)));
     window.add_action(&shortcuts_dialog);
 
+    let preferences = gtk::gio::SimpleAction::new(shortcuts::PREFERENCES, None);
+    let parent = window.clone();
+    preferences.connect_activate(move |_, _| preferences::dialog().present(Some(&parent)));
+    window.add_action(&preferences);
+
     let about = gtk::gio::SimpleAction::new(shortcuts::ABOUT, None);
     let parent = window.clone();
     about.connect_activate(move |_, _| about_dialog().present(Some(&parent)));
@@ -691,6 +697,7 @@ fn main_menu() -> gtk::MenuButton {
     );
     system.append(Some(&tr!("gui-refresh")), Some(&format!("win.{}", shortcuts::FORCE_REFRESH)));
     let help = gtk::gio::Menu::new();
+    help.append(Some(&tr!("gui-preferences")), Some(&format!("win.{}", shortcuts::PREFERENCES)));
     help.append(Some(&tr!("gui-shortcuts")), Some(&format!("win.{}", shortcuts::SHORTCUTS)));
     help.append(Some(&tr!("gui-menu-about")), Some(&format!("win.{}", shortcuts::ABOUT)));
     let menu = gtk::gio::Menu::new();

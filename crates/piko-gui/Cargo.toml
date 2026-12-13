@@ -33,3 +33,5 @@ zbus_polkit.workspace = true
 [dev-dependencies]
 # `fixture`: the tests build throwaway databases in a temporary directory, never read the system.
 piko-db = { workspace = true, features = ["fixture"] }
+# `p2p`: a stand-in for systemd answers over a socket pair, with no bus.
+zbus = { workspace = true, features = ["p2p", "service"] }
