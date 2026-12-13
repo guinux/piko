@@ -13,3 +13,4 @@ Keywords=package;software;update;install;remove;pacman;repository;
 Keywords[fr]=paquet;logiciel;mise à jour;installer;supprimer;pacman;dépôt;
 StartupNotify=true
 DBusActivatable=true
+X-GNOME-UsesNotifications=true

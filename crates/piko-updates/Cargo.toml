@@ -1,7 +1,7 @@
 [package]
 name = "piko-updates"
 version.workspace = true
-description = "Checks for updates as the user, publishes them on the session bus, and shows a panel icon"
+description = "Checks for updates as the user, publishes them on the session bus, and shows a panel icon or a notification"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ workspace = true
 piko-db.workspace = true
 # The interface this program serves, and its client side for `piko-updates check`.
 piko-dbus.workspace = true
-# `catalog`: the icon and its menu are in the language of the session.
+# `catalog`: the icon, its menu and the notification are in the language of the session.
 piko-i18n = { workspace = true, features = ["catalog"] }
 # The confined download helper, which re-executes this binary.
 piko-net.workspace = true

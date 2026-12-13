@@ -1,4 +1,4 @@
-# The text of the icon, when the pointer is over it.
+# The text of the icon, when the pointer is over it, and of the notification.
 updates-count = { $count ->
     [one] One update is available
    *[other] { $count } updates are available

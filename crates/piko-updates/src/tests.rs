@@ -6,6 +6,7 @@
 
 #![expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -15,9 +16,10 @@ use std::time::{Duration, Instant};
 use piko_db::fixture::{PackageSpec, Scenario};
 use piko_dbus::updates::{BUS_NAME, INTERFACE, PATH, UpdatesProxy};
 use piko_txn::session::UpdateCheck;
-use zbus::interface;
+use zbus::{OwnedVariant, interface};
 
 use crate::icon::WATCHER;
+use crate::notification::{SHELL, SHELL_PATH};
 use crate::program::{self, Settings};
 use crate::worker::Worker;
 
@@ -92,6 +94,36 @@ struct Panel(Arc<Mutex<Vec<String>>>);
 impl Panel {
     fn register_status_notifier_item(&self, service: String) {
         self.0.lock().unwrap().push(service);
+    }
+}
+
+/// A stand-in for GNOME Shell: each notification it shows, by application and identifier.
+#[derive(Clone, Default)]
+struct Shell(Arc<Mutex<Notifications>>);
+
+/// The text of each key of a notification, under its application and its identifier.
+type Notifications = BTreeMap<(String, String), BTreeMap<String, String>>;
+
+#[interface(name = "org.gtk.Notifications")]
+impl Shell {
+    fn add_notification(&self, app: String, id: String, content: HashMap<String, OwnedVariant>) {
+        let content = content
+            .into_iter()
+            .map(|(key, value)| (key, String::try_from(value).unwrap()))
+            .collect();
+        self.0.lock().unwrap().insert((app, id), content);
+    }
+
+    fn remove_notification(&self, app: String, id: String) {
+        self.0.lock().unwrap().remove(&(app, id));
+    }
+}
+
+impl Shell {
+    /// The value of `key` in the notification of the updates.
+    fn get(&self, key: &str) -> Option<String> {
+        let id = ("org.manjaro.Piko".to_owned(), "updates".to_owned());
+        self.0.lock().unwrap().get(&id)?.get(key).cloned()
     }
 }
 
@@ -218,7 +250,47 @@ fn the_icon_shows_after_a_check_and_goes_with_the_last_update() {
     assert!(!bus.has(BUS_NAME));
 }
 
-/// With no panel that takes icons, as on GNOME, the updates are published and the program exits.
+/// GNOME Shell gets a notification at each check, with the priority that shows it over the windows.
+/// The program stays to remove it after the upgrade, then exits.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn gnome_shell_gets_a_notification_that_goes_with_the_last_update() {
+    let (bus, system) = (Bus::start(), System::new());
+    let shell = Shell::default();
+    let host = bus.connect();
+    zbus::block_on(async {
+        host.object_server().at(SHELL_PATH, shell.clone()).await?;
+        host.request_name(SHELL).await
+    })
+    .unwrap();
+    let idle = Duration::from_millis(500);
+    let settings = system.settings(&bus, idle);
+    let program = std::thread::spawn(move || program::run(settings));
+    until("the name is owned", || bus.has(BUS_NAME));
+    let client = bus.connect();
+    let updates = zbus::block_on(UpdatesProxy::new(&client)).unwrap();
+    assert_eq!(zbus::block_on(updates.count()).unwrap(), 1);
+    assert_eq!(shell.get("title"), None, "reading a property sends no notification");
+
+    zbus::block_on(updates.check(true)).unwrap();
+    until("the notification is sent", || shell.get("title").is_some());
+    assert_eq!(shell.get("priority").unwrap(), "normal");
+    assert_eq!(shell.get("title").unwrap(), "One update is available");
+    assert_eq!(shell.get("default-action").unwrap(), "app.show-updates");
+
+    shell.0.lock().unwrap().clear();
+    zbus::block_on(updates.check(true)).unwrap();
+    until("the next check sends it again", || shell.get("title").is_some());
+    std::thread::sleep(idle.saturating_mul(2));
+    assert!(!program.is_finished(), "the program stays to remove the notification");
+
+    system.install("2.0.0-1");
+    until("the notification is removed", || shell.get("title").is_none());
+    until("the program exits", || program.is_finished());
+    program.join().unwrap().unwrap();
+}
+
+/// With no panel that takes icons and no GNOME Shell, the updates are published and the program exits.
 #[test]
 #[ignore = "starts a dbus-daemon"]
 fn without_a_panel_the_program_publishes_and_exits() {

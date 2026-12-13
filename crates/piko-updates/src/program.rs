@@ -1,5 +1,5 @@
-//! The program itself: one loop that takes in each event, and keeps the published updates and
-//! the icon in step with what it knows.
+//! The program itself: one loop that takes in each event, and keeps the published updates, the
+//! icon and the notification in step with what it knows.
 //!
 //! The loop runs on the main thread. The objects on the bus, the watch on the local database
 //! and the thread of a check only send it events, so nothing else changes the state.
@@ -20,7 +20,7 @@ use crate::icon::{Icon, WATCHER};
 use crate::published::{self, Published};
 use crate::state::State;
 use crate::worker::Worker;
-use crate::{desktop, watch};
+use crate::{desktop, notification, watch};
 
 /// What happens to the program.
 #[derive(Debug)]
@@ -58,7 +58,7 @@ pub(crate) struct Settings {
     pub(crate) worker: Worker,
     /// The address of the bus, or `None` for the session bus.
     pub(crate) bus: Option<String>,
-    /// How long the program stays with no icon and no check.
+    /// How long the program stays with no icon, no notification and no check.
     pub(crate) idle: Duration,
     /// How often the local database is looked at.
     pub(crate) interval: Duration,
@@ -82,6 +82,8 @@ struct Program {
     events: Sender<Event>,
     state: State,
     icon: Option<Icon>,
+    /// A notification was sent, and not removed. The shell does not say that the user closed it.
+    notified: bool,
     /// When the last event came, or the last work ended.
     active: Instant,
 }
@@ -129,6 +131,7 @@ async fn start(settings: Settings, found: Found, events: Sender<Event>) -> zbus:
         events,
         state: State::new(found, watcher),
         icon: None,
+        notified: false,
         active: Instant::now(),
     })
 }
@@ -161,7 +164,7 @@ impl Program {
     /// Takes in each event, until the program has been idle for [`Settings::idle`].
     fn serve(&mut self, received: &Receiver<Event>) {
         loop {
-            let busy = self.state.checking || self.icon.is_some();
+            let busy = self.state.checking || self.icon.is_some() || self.notified;
             let exit_at = if busy { None } else { self.active.checked_add(self.settings.idle) };
             let event = match exit_at {
                 // The program holds a sender, so this waits for the next event.
@@ -186,9 +189,15 @@ impl Program {
             Event::Checked { complete } => {
                 self.state.check_ended();
                 self.compare();
+                self.notify();
                 log(zbus::block_on(published::announce(&self.published, complete)));
             }
-            Event::LocalChanged => self.compare(),
+            Event::LocalChanged => {
+                self.compare();
+                if self.notified && self.state.found.updates.is_empty() {
+                    self.notify();
+                }
+            }
             Event::Watcher(present) => {
                 // Another panel does not know the icon: it is shown again.
                 self.state.watcher = false;
@@ -238,6 +247,23 @@ impl Program {
             Err(error) => eprintln!("piko-updates: {error}"),
         }
         self.show();
+    }
+
+    /// Sends the notification, or removes it when nothing is left to update.
+    fn notify(&mut self) {
+        let connection = &self.connection;
+        let count = self.state.found.count();
+        let shown = zbus::block_on(async {
+            if count > 0 {
+                notification::show(connection, count).await
+            } else {
+                notification::withdraw(connection).await.map(|()| false)
+            }
+        });
+        self.notified = shown.unwrap_or_else(|error| {
+            eprintln!("piko-updates: the notification is not shown: {error}");
+            false
+        });
     }
 
     /// Publishes what the program knows, and shows, updates or removes the icon.

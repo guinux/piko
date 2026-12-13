@@ -1,4 +1,4 @@
-//! The messages of the icon and its menu, in the language of the session.
+//! The messages of the icon, its menu and the notification, in the language of the session.
 //!
 //! A panel shows these texts as they are, so the values carry no isolation marks. The log of
 //! the program is in English, as the log of every service is.
@@ -60,7 +60,9 @@ mod tests {
         let (_, english) = SOURCES.first().unwrap();
         let messages = piko_i18n::audit::variables(english);
         let mut used = BTreeSet::new();
-        for source in [include_str!("icon.rs"), include_str!("menu.rs")] {
+        for source in
+            [include_str!("icon.rs"), include_str!("menu.rs"), include_str!("notification.rs")]
+        {
             let code = source.split("#[cfg(test)]").next().unwrap();
             for (id, names) in piko_i18n::audit::calls(code, &["tr"]) {
                 assert_eq!(messages.get(&id), Some(&names), "{id}");

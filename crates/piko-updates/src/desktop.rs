@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use zbus::Variant;
 
 /// The application ID of `piko-gui`, the name it owns on the session bus.
-const FRONTEND: &str = "org.manjaro.Piko";
+pub(crate) const FRONTEND: &str = "org.manjaro.Piko";
 /// The path of the application object, which GLib derives from the application ID.
 const FRONTEND_PATH: &str = "/org/manjaro/Piko";
 /// The action of the frontend that shows the available updates.
-const SHOW_UPDATES: &str = "show-updates";
+pub(crate) const SHOW_UPDATES: &str = "show-updates";
 
 /// Shows the updates in the graphical frontend, which D-Bus activation starts when it does not
 /// run. `token` is the activation token of the click.

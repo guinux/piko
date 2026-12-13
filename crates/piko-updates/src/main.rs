@@ -1,5 +1,5 @@
 //! Checks for updates as the user, publishes them on the session bus, and shows an icon in the
-//! panel while some are available.
+//! panel, or a notification on GNOME, while some are available.
 //!
 //! # What this version does
 //!
@@ -11,7 +11,8 @@
 //!
 //! While updates are available, it shows a `StatusNotifierItem`, which the panels of KDE Plasma,
 //! Xfce, Cinnamon, MATE, LXQt, Budgie and COSMIC take. A click shows the updates in the graphical
-//! frontend. The icon goes once a transaction of any tool leaves nothing to update.
+//! frontend. GNOME Shell gets a notification, with the same click. Both go once a transaction of
+//! any tool leaves nothing to update.
 //!
 //! A systemd timer of the user runs `piko-updates check`, which asks for a check over the bus. The
 //! program exits a minute after it has nothing to show, so an up-to-date system has no process of
@@ -28,6 +29,7 @@ mod found;
 mod i18n;
 mod icon;
 mod menu;
+mod notification;
 mod program;
 mod published;
 mod state;
