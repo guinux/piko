@@ -25,16 +25,16 @@ default:
 
 # Builds the `piko` command, the service, the check for updates and the graphical frontend in one cargo run, as the
 # user who runs `just`.
-build:
-    cargo build --release -p piko -p piko-daemon -p piko-gui -p piko-updates
+build *args:
+    cargo build --release {{args}} -p piko -p piko-daemon -p piko-gui -p piko-updates
 
 # Installs the `piko` command, the service and the check for updates with their system files, and
 # the graphical frontend.
 install: build _piko-copy _daemon-copy _updates-copy _gui-copy
 
 # Builds the `piko` command, as the user who runs `just`.
-piko-build:
-    cargo build --release -p piko
+piko-build *args:
+    cargo build --release {{args}} -p piko
 
 # Installs the `piko` command to /usr/bin.
 piko-install: piko-build _piko-copy
@@ -51,8 +51,8 @@ piko-uninstall:
 uninstall: piko-uninstall updates-uninstall daemon-uninstall gui-uninstall
 
 # Builds the graphical frontend, as the user who runs `just`.
-gui-build:
-    cargo build --release -p piko-gui
+gui-build *args:
+    cargo build --release {{args}} -p piko-gui
 
 # Installs the graphical frontend, its desktop file and its icons.
 gui-install: gui-build _gui-copy
@@ -84,8 +84,8 @@ gui-uninstall:
     just gui-reload
 
 # Builds the check for updates, as the user who runs `just`.
-updates-build:
-    cargo build --release -p piko-updates
+updates-build *args:
+    cargo build --release {{args}} -p piko-updates
 
 # Installs the check for updates and its user units. `gui-install` installs its icon.
 updates-install: updates-build _updates-copy
@@ -120,8 +120,8 @@ updates-uninstall:
     systemctl --user daemon-reload
 
 # Builds the service, as the user who runs `just`.
-daemon-build:
-    cargo build --release -p piko-daemon
+daemon-build *args:
+    cargo build --release {{args}} -p piko-daemon
 
 # Installs the service and its four system files, then reloads systemd and the bus.
 daemon-install: daemon-build _daemon-copy
