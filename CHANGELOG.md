@@ -56,8 +56,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `systemctl --user enable --now piko-updates-check.timer`. Each `just install` or
   `just updates-install` turns it on.
 - The updates and home screens of `piko-gui` show the updates of the last check, when it is newer
-  than the last refresh. "Update all" then refreshes the databases first, and shows the plan to
-  review.
+  than the last refresh. "Update all" then refreshes the databases first. It shows the plan to
+  review only when the plan differs from the list of updates.
+
+#### Translations
+
+- Every text of piko is in `locales/`, with one directory for each language and a guide for
+  translators.
 
 #### Command line
 
@@ -85,6 +90,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Commit`, and `Dismissed` from every method that asks polkit. The plan then stays, to commit again
   or cancel, for one hour at most. `InstallFiles` and the `refresh` option still ask before the
   plan.
+- An `Upgrade` with the `refresh` option asks for `org.manjaro.Piko1.upgrade` alone, before the
+  refresh, and `Commit` asks for nothing more. So one password is enough for both.
+- The messages of the polkit dialog are in French too.
 - New signals:
   - `PlanDetails`, before `Planned`: the versions, the sizes and the cause of each step. A removal
     with `nodeps` has none.

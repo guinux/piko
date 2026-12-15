@@ -352,8 +352,8 @@ impl Pages {
     }
 
     /// Shows `planned`, in the groups of `summary`, with the warnings of `notices`.
-    /// `beyond_updates` says that the plan of an update shows because it does more than update
-    /// installed packages. `recursive` is the state of the switch that plans a removal again
+    /// `differs` says that the plan of an update shows because it is not the list of updates the
+    /// user saw. `recursive` is the state of the switch that plans a removal again
     /// with the dependencies nothing else needs, and `None` shows no switch.
     pub(crate) fn plan(
         &self,
@@ -361,7 +361,7 @@ impl Pages {
         planned: &Planned,
         summary: &Summary,
         notices: &[(String, String)],
-        beyond_updates: bool,
+        differs: bool,
         recursive: Option<bool>,
     ) {
         clear(&self.plan);
@@ -381,7 +381,7 @@ impl Pages {
                 remove = counts.3
             ),
         ));
-        if beyond_updates {
+        if differs {
             let list = boxed_list();
             let row = adw::ActionRow::builder()
                 .use_markup(false)

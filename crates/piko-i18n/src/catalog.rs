@@ -8,29 +8,22 @@ use crate::{Arg, Language, Message};
 /// A Fluent bundle that can be shared between threads.
 type Bundle = FluentBundle<FluentResource>;
 
-/// The messages of the library crates, in every language.
-///
-/// A frontend adds its own messages with [`Catalog::with`].
 /// The message of each binary unit, from the byte up. A `u64` reaches the exbibyte.
 const UNITS: [&str; 7] =
     ["size-bytes", "size-kib", "size-mib", "size-gib", "size-tib", "size-pib", "size-eib"];
 
-const LIBRARY: &[(Language, &str)] = &[
-    (Language::English, include_str!("../locales/en/solve.ftl")),
-    (Language::English, include_str!("../locales/en/db.ftl")),
-    (Language::English, include_str!("../locales/en/txn.ftl")),
-    (Language::English, include_str!("../locales/en/net.ftl")),
-    (Language::English, include_str!("../locales/en/dbwrite.ftl")),
-    (Language::English, include_str!("../locales/en/sig.ftl")),
-    (Language::English, include_str!("../locales/en/size.ftl")),
-    (Language::French, include_str!("../locales/fr/solve.ftl")),
-    (Language::French, include_str!("../locales/fr/db.ftl")),
-    (Language::French, include_str!("../locales/fr/txn.ftl")),
-    (Language::French, include_str!("../locales/fr/net.ftl")),
-    (Language::French, include_str!("../locales/fr/dbwrite.ftl")),
-    (Language::French, include_str!("../locales/fr/sig.ftl")),
-    (Language::French, include_str!("../locales/fr/size.ftl")),
-];
+/// The messages of the library crates, in every language.
+///
+/// A frontend adds its own messages with [`Catalog::with`].
+const LIBRARY: &[(Language, &str)] = crate::translations!(
+    "solve.ftl",
+    "db.ftl",
+    "txn.ftl",
+    "net.ftl",
+    "dbwrite.ftl",
+    "sig.ftl",
+    "size.ftl",
+);
 
 /// The library messages of `language`, as the audit reads them.
 pub(crate) fn library_sources(language: Language) -> impl Iterator<Item = &'static str> {

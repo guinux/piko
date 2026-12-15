@@ -5,7 +5,7 @@
 //! polkit, and sends a signal for each step of the transaction. This module turns those signals
 //! into [`Event`]s, and holds no decision of its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::pin::Pin;
 
@@ -29,6 +29,9 @@ pub(crate) enum Request {
         /// Whether the service downloads the repository databases first: the updates the window
         /// shows come from a check for updates, which changes nothing in the system's.
         refresh: bool,
+        /// The updates the window listed when the user asked: the new version of each package, by
+        /// name. The service never gets them: its plan is compared with them.
+        listed: BTreeMap<String, String>,
     },
     /// Download the repository databases again: those the mirror changed, or every one when
     /// `force` is set, as `pacman -Syy` does.
@@ -294,7 +297,7 @@ async fn call(
     let called = match request {
         Request::Install(targets) => manager.install(&names(targets), options).await,
         Request::Remove(targets) => manager.remove(&names(targets), options).await,
-        Request::Upgrade { refresh } => {
+        Request::Upgrade { refresh, .. } => {
             if *refresh {
                 options.insert(piko_dbus::option::REFRESH, Variant::from(true));
             }

@@ -446,7 +446,7 @@ gui-plan-tile-disk = Sur le disque
 gui-plan-disk-grows = +{ $size }
 gui-plan-disk-shrinks = −{ $size }
 gui-plan-disk-same = Inchangé
-gui-plan-upgrade-review = Cette mise à jour ne se limite pas aux paquets listés. Vérifiez-la avant de l'appliquer.
+gui-plan-upgrade-review = Cette mise à jour diffère de la liste affichée. Vérifiez-la avant de l'appliquer.
 gui-plan-warnings = Avertissements
 gui-plan-held-title = { $count ->
     [one] Le plan supprime { $count } paquet que HoldPkg protège

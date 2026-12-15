@@ -213,7 +213,8 @@ pub mod option {
     /// `--asexplicit`.
     pub const AS_EXPLICIT: &str = "as-explicit";
     /// `Install`, `InstallFiles`, `Upgrade`: download the repository databases first, as
-    /// `-Sy`. polkit is asked for the refresh action too.
+    /// `-Sy`. An install asks polkit for the refresh action too. An upgrade asks for the upgrade
+    /// action at once, which covers the refresh, and its `Commit` does not ask for it again.
     pub const REFRESH: &str = "refresh";
     /// `Upgrade`: accept a repository version older than the installed one, as `-Suu`.
     pub const DOWNGRADE: &str = "downgrade";

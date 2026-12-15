@@ -3,9 +3,9 @@
 //! Any screen asks for a transaction with [`ask`]. The window presents the dialog, which calls
 //! the service, then follows the steps of the transaction: a question for each choice the plan
 //! needs, the plan to review, the progress of the commit, and the end. An update of the system
-//! whose plan only updates installed packages skips the review: the updates screen showed each
-//! update before the user asked for it. The service plans with no password, and asks polkit for
-//! the change when the user applies the plan: a refusal shows the plan again. It holds one
+//! whose plan is exactly the updates the updates screen listed skips the review. The service plans with no password, and asks polkit for
+//! the change when the user applies the plan: a refusal shows the plan again. An update that
+//! refreshes the databases first asks before the refresh instead, once for both. It holds one
 //! transaction at a time, as the service runs one at a time.
 //!
 //! The dialog closes as the transaction allows. Before the transaction runs on its own, closing
@@ -99,9 +99,9 @@ struct Run {
     planned: Option<Planned>,
     /// The plan in groups.
     summary: Summary,
-    /// Whether the plan of an update of the system shows for review because it does more than
-    /// update installed packages.
-    beyond_updates: bool,
+    /// Whether the plan of an update of the system shows for review because it is not the list of
+    /// updates the user saw.
+    differs: bool,
     /// How far the commit is.
     tracker: Tracker,
     /// When the commit started.
@@ -142,7 +142,7 @@ impl Run {
             details: None,
             planned: None,
             summary: Summary::default(),
-            beyond_updates: false,
+            differs: false,
             tracker: Tracker::default(),
             committed: None,
             refreshed: Vec::new(),
@@ -499,7 +499,7 @@ impl TransactionDialog {
                         planned,
                         &run.summary,
                         &notices,
-                        run.beyond_updates,
+                        run.differs,
                         run.recursive,
                     );
                 }
@@ -622,15 +622,14 @@ impl TransactionDialog {
             Event::PendingLeft(paths) => run.left = paths,
             Event::RestartAdvised(packages) => run.restart = packages,
             Event::Planned(planned) => {
-                let at_once = !run.cancelled
-                    && plan::applies_at_once(
-                        &run.request,
-                        run.details.as_ref(),
-                        &run.notices,
-                        &planned.held,
-                    );
-                run.beyond_updates = matches!(run.request, Request::Upgrade { .. })
-                    && !plan::only_updates(run.details.as_ref(), &run.notices, &planned.held);
+                let as_listed = plan::applies_at_once(
+                    &run.request,
+                    run.details.as_ref(),
+                    &run.notices,
+                    &planned.held,
+                );
+                let at_once = as_listed && !run.cancelled;
+                run.differs = matches!(run.request, Request::Upgrade { .. }) && !as_listed;
                 run.summary = match run.details.take() {
                     Some(details) => plan::summarize(&details),
                     None => plan::summarize_steps(&planned.steps),
@@ -641,7 +640,7 @@ impl TransactionDialog {
                         &planned,
                         &run.summary,
                         &run.notices,
-                        run.beyond_updates,
+                        run.differs,
                         run.recursive,
                     );
                 }

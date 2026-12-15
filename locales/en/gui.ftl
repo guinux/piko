@@ -423,7 +423,7 @@ gui-plan-tile-disk = On the disk
 gui-plan-disk-grows = +{ $size }
 gui-plan-disk-shrinks = −{ $size }
 gui-plan-disk-same = No change
-gui-plan-upgrade-review = This update changes more than the listed updates. Check it before you apply it.
+gui-plan-upgrade-review = This update differs from the list of updates. Check it before you apply it.
 gui-plan-warnings = Warnings
 gui-plan-held-title = { $count ->
     [one] The plan removes { $count } package that HoldPkg protects

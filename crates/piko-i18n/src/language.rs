@@ -1,4 +1,8 @@
 //! The languages piko has a translation for, and how the environment selects one.
+//!
+//! This file is the only code that names each language. A new one needs a variant of
+//! [`Language`], its place in [`Language::ALL`], its tag, and its line in
+//! [`translations!`](crate::translations).
 
 /// A language piko has a translation for.
 ///
@@ -16,7 +20,8 @@ impl Language {
     /// Every language, the source language first.
     pub const ALL: &'static [Self] = &[Self::English, Self::French];
 
-    /// The BCP 47 tag of the language, which selects its plural rules.
+    /// The BCP 47 tag of the language, which selects its plural rules. It is also the name of
+    /// its directory in `locales/`, and the language part of its POSIX locale names.
     #[must_use]
     pub const fn tag(self) -> &'static str {
         match self {
@@ -33,9 +38,8 @@ impl Language {
     pub fn from_locale(name: &str) -> Option<Self> {
         let language = name.split(['_', '-', '.', '@']).next().unwrap_or_default();
         match language {
-            "C" | "POSIX" | "en" => Some(Self::English),
-            "fr" => Some(Self::French),
-            _ => None,
+            "C" | "POSIX" => Some(Self::English),
+            _ => Self::ALL.iter().copied().find(|each| each.tag() == language),
         }
     }
 
@@ -74,6 +78,26 @@ impl Language {
     }
 }
 
+/// The files of these names in `locales/<tag>/` of the crate that calls the macro, compiled in:
+/// a `&[(Language, &str)]` with each file in every language.
+///
+/// For the frontends of piko, whose `locales` is a link to the one directory that holds every
+/// translation. A missing file is a compile error. A frontend outside the repository would stop
+/// compiling when piko gets a new language, so it lists its own files.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! translations {
+    ($($file:literal),+ $(,)?) => {
+        &[$(
+            ($crate::Language::English, $crate::translations!(@read "en", $file)),
+            ($crate::Language::French, $crate::translations!(@read "fr", $file)),
+        )+]
+    };
+    (@read $tag:literal, $file:literal) => {
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/locales/", $tag, "/", $file))
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,7 +116,7 @@ mod tests {
         assert_eq!(Language::from_locale("en_GB.UTF-8"), Some(Language::English));
         assert_eq!(Language::from_locale("C.UTF-8"), Some(Language::English));
         assert_eq!(Language::from_locale("POSIX"), Some(Language::English));
-        assert_eq!(Language::from_locale("de_DE.UTF-8"), None);
+        assert_eq!(Language::from_locale("zz_ZZ.UTF-8"), None);
         assert_eq!(Language::from_locale("français"), None);
     }
 
@@ -120,15 +144,15 @@ mod tests {
     #[test]
     fn language_takes_its_first_entry_with_a_translation() {
         assert_eq!(
-            negotiate(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "de:fr:en")]),
+            negotiate(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "zz:fr:en")]),
             Language::French
         );
-        assert_eq!(negotiate(&[("LANG", "fr_FR.UTF-8"), ("LANGUAGE", "de:nl")]), Language::French);
+        assert_eq!(negotiate(&[("LANG", "fr_FR.UTF-8"), ("LANGUAGE", "zz:yy")]), Language::French);
     }
 
     #[test]
     fn a_language_without_a_translation_selects_english() {
-        assert_eq!(negotiate(&[("LANG", "de_DE.UTF-8")]), Language::English);
+        assert_eq!(negotiate(&[("LANG", "zz_ZZ.UTF-8")]), Language::English);
         assert_eq!(negotiate(&[]), Language::English);
     }
 

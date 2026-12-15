@@ -28,6 +28,10 @@ default:
 build:
     cargo build --release -p piko -p piko-daemon -p piko-gui -p piko-updates
 
+# Copies the texts of `locales/*/system.ftl` into the polkit policy and the desktop file.
+translations:
+    PIKO_WRITE_TRANSLATIONS=1 cargo test -q -p piko --test translations the_system_files_hold_their_translations
+
 # Installs the `piko` command, the service and the check for updates with their system files, and
 # the graphical frontend.
 install: build _piko-copy _daemon-copy _updates-copy _gui-copy

@@ -187,9 +187,9 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
-        let actions = plan_actions(&options);
-        let flags = self.admit(&header, &actions, None, &options, &option::UPGRADE).await?;
-        let commit = commit_actions(Some(action::UPGRADE), &flags);
+        let (first, change) = upgrade_actions(&options);
+        let flags = self.admit(&header, &[first], None, &options, &option::UPGRADE).await?;
+        let commit = commit_actions(change, &flags);
         let options = UpgradeOptions {
             refresh: flags.has(option::REFRESH),
             downgrade: flags.has(option::DOWNGRADE),
@@ -284,7 +284,7 @@ impl Manager {
     }
 }
 
-/// The polkit actions a request asks for before its plan: the plan action, and the refresh
+/// The polkit actions an install asks for before its plan: the plan action, and the refresh
 /// action too when it refreshes first, because the refresh writes the databases as root.
 fn plan_actions(options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
     with_refresh(action::PLAN, options)
@@ -294,6 +294,22 @@ fn plan_actions(options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
 /// action, and the refresh action too when it refreshes first.
 fn install_actions(options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
     with_refresh(action::INSTALL, options)
+}
+
+/// The polkit action an upgrade asks for before its plan, and the one it leaves to `Commit`.
+///
+/// An upgrade that refreshes first writes the databases as root before the plan, so it asks for
+/// something at once. It asks for the upgrade itself, which covers its refresh, and `Commit` then
+/// asks for nothing more: the user types one password for one request. Who may refresh the
+/// databases and not upgrade the system is refused before the refresh.
+fn upgrade_actions(
+    options: &HashMap<String, OwnedVariant>,
+) -> (&'static str, Option<&'static str>) {
+    if asks(options, option::REFRESH) {
+        (action::UPGRADE, None)
+    } else {
+        (action::PLAN, Some(action::UPGRADE))
+    }
 }
 
 /// `first`, and the refresh action when `options` asks for a refresh.
@@ -598,6 +614,35 @@ mod tests {
         assert_eq!(commit_actions(Some(action::INSTALL), &flags(Vec::new())), [action::INSTALL]);
         // The install of package files asked for the change already.
         assert_eq!(commit_actions(None, &patterns), [action::OVERWRITE]);
+    }
+
+    /// An upgrade that refreshes first asks for the upgrade action once, before the refresh, and
+    /// never for the refresh action. Without a refresh, `Commit` asks for the change.
+    #[test]
+    fn an_upgrade_that_refreshes_asks_for_the_upgrade_once() {
+        let upgrade = |allowed: Vec<&'static str>, refresh: bool| {
+            let (_server, client) = connect_with(Authority::Only(allowed), unused_service());
+            zbus::block_on(async {
+                let proxy = ManagerProxy::new(&client).await.unwrap();
+                let options = HashMap::from([(option::REFRESH, Variant::from(refresh))]);
+                proxy.upgrade(options).await.map(drop).map_err(Error::from)
+            })
+        };
+        assert_eq!(upgrade(vec![action::UPGRADE], true), Ok(()));
+        assert_eq!(
+            upgrade(vec![action::PLAN, action::REFRESH], true),
+            Err(Error::NotAuthorized(action::UPGRADE.to_owned()))
+        );
+        assert_eq!(upgrade(vec![action::PLAN], false), Ok(()));
+
+        let at_commit = |refresh: bool| {
+            let options =
+                HashMap::from([(option::REFRESH.to_owned(), OwnedVariant::from(refresh))]);
+            let flags = read_options(&options, &option::UPGRADE).unwrap();
+            commit_actions(upgrade_actions(&options).1, &flags)
+        };
+        assert!(at_commit(true).is_empty());
+        assert_eq!(at_commit(false), [action::UPGRADE]);
     }
 
     /// The list asks for the list action, and the other pending-file methods for the merge

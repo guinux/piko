@@ -24,3 +24,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
 ```
+
+## Translating
+
+Every text of piko is in `locales/`, with one directory for each language. `locales/README.md`
+explains the files, the checks, and how to add a language.

@@ -17,16 +17,10 @@ use std::sync::OnceLock;
 use piko_i18n::{Catalog, Language, Localize, Message, Placeables};
 
 /// The messages of this crate, in every language.
-const SOURCES: &[(Language, &str)] = &[
-    (Language::English, include_str!("../locales/en/cli.ftl")),
-    (Language::French, include_str!("../locales/fr/cli.ftl")),
-];
+const SOURCES: &[(Language, &str)] = piko_i18n::translations!("cli.ftl");
 
 /// The `--help` text, in every language. See `crate::help`.
-pub const HELP: &[(Language, &str)] = &[
-    (Language::English, include_str!("../locales/en/help.ftl")),
-    (Language::French, include_str!("../locales/fr/help.ftl")),
-];
+pub const HELP: &[(Language, &str)] = piko_i18n::translations!("help.ftl");
 
 /// The catalog of this process, built on first use.
 static CATALOG: OnceLock<Catalog> = OnceLock::new();

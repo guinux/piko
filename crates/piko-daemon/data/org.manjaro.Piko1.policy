@@ -7,7 +7,11 @@
      again each time, because the files it writes belong to another package or to nobody.
 
      Planning asks no password of the active session: the plan reads only what any user may
-     read, and the service asks for the action of the change when the plan is committed. -->
+     read, and the service asks for the action of the change when the plan is committed.
+
+     polkit shows the text in the language of the session of the authentication dialog. The
+     text with no `xml:lang` is English, and the one for every other language. Change a text in
+     `locales/*/system.ftl`, then run `just translations`, which writes it here. -->
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
@@ -15,7 +19,9 @@
 
   <action id="org.manjaro.Piko1.plan">
     <description>Prepare a package transaction</description>
+    <description xml:lang="fr">Préparer une transaction de paquets</description>
     <message>Authentication is required to prepare a package transaction</message>
+    <message xml:lang="fr">Une authentification est requise pour préparer une transaction de paquets</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
@@ -25,7 +31,9 @@
 
   <action id="org.manjaro.Piko1.install">
     <description>Install packages</description>
+    <description xml:lang="fr">Installer des paquets</description>
     <message>Authentication is required to install packages</message>
+    <message xml:lang="fr">Une authentification est requise pour installer des paquets</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -35,7 +43,9 @@
 
   <action id="org.manjaro.Piko1.remove">
     <description>Remove packages</description>
+    <description xml:lang="fr">Supprimer des paquets</description>
     <message>Authentication is required to remove packages</message>
+    <message xml:lang="fr">Une authentification est requise pour supprimer des paquets</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -45,7 +55,9 @@
 
   <action id="org.manjaro.Piko1.upgrade">
     <description>Upgrade the system</description>
+    <description xml:lang="fr">Mettre à jour le système</description>
     <message>Authentication is required to upgrade the system</message>
+    <message xml:lang="fr">Une authentification est requise pour mettre à jour le système</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -55,16 +67,21 @@
 
   <action id="org.manjaro.Piko1.refresh">
     <description>Download the package databases</description>
+    <description xml:lang="fr">Télécharger les bases de données des paquets</description>
     <message>Authentication is required to download the package databases</message>
+    <message xml:lang="fr">Une authentification est requise pour télécharger les bases de données des paquets</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
+
   <action id="org.manjaro.Piko1.overwrite">
     <description>Overwrite files that belong to another package</description>
+    <description xml:lang="fr">Écraser des fichiers qui appartiennent à un autre paquet</description>
     <message>Authentication is required to overwrite files that belong to another package</message>
+    <message xml:lang="fr">Une authentification est requise pour écraser des fichiers qui appartiennent à un autre paquet</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -74,7 +91,9 @@
 
   <action id="org.manjaro.Piko1.list-pending">
     <description>List the .pacnew and .pacsave files</description>
+    <description xml:lang="fr">Lister les fichiers .pacnew et .pacsave</description>
     <message>Authentication is required to list the .pacnew and .pacsave files</message>
+    <message xml:lang="fr">Une authentification est requise pour lister les fichiers .pacnew et .pacsave</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -84,7 +103,9 @@
 
   <action id="org.manjaro.Piko1.merge">
     <description>Read and resolve the .pacnew and .pacsave files</description>
+    <description xml:lang="fr">Lire et traiter les fichiers .pacnew et .pacsave</description>
     <message>Authentication is required to read and resolve the .pacnew and .pacsave files</message>
+    <message xml:lang="fr">Une authentification est requise pour lire et traiter les fichiers .pacnew et .pacsave</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -94,7 +115,9 @@
 
   <action id="org.manjaro.Piko1.list-keys">
     <description>List the keys of the package signature keyring</description>
+    <description xml:lang="fr">Lister les clés du trousseau de signature des paquets</description>
     <message>Authentication is required to list the keys of the package signature keyring</message>
+    <message xml:lang="fr">Une authentification est requise pour lister les clés du trousseau de signature des paquets</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

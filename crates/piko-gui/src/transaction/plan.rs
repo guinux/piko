@@ -124,36 +124,31 @@ pub(crate) fn summarize_steps(steps: &[Step]) -> Summary {
     summary
 }
 
-/// Whether a plan only updates installed packages: each step the service described is an
-/// upgrade, and the service sent no notice and no removal `HoldPkg` covers.
-pub(crate) fn only_updates(
-    details: Option<&Details>,
-    notices: &[(String, String)],
-    held: &[String],
-) -> bool {
-    notices.is_empty()
-        && held.is_empty()
-        && details.is_some_and(|details| {
-            !details.steps.is_empty()
-                && details.steps.iter().all(|step| step.change == piko_dbus::change::UPGRADE)
-        })
-}
-
 /// Whether the plan of `request` runs as soon as it comes, with no page to review it.
 ///
-/// Only an update of the system does, and only when its plan holds nothing the updates screen
-/// did not show before the user asked for it: it only updates ([`only_updates`]), over the
-/// databases the screen read. An update that refreshes the databases first can find newer
-/// versions than the screen showed. A plan the service did not describe, an install, a
-/// reinstall, a removal or a downgrade shows for review. Applying the plan still asks polkit for
-/// the change.
+/// Only an update of the system does, and only when its plan is the list the updates screen showed
+/// before the user asked for it: each step the service described updates a listed package to the
+/// listed version, no listed update is missing, and the service sent no notice and no removal
+/// `HoldPkg` covers. So an update that refreshes the databases first shows for review when it finds
+/// another update, or a newer version. Applying the plan still asks polkit for the change, unless
+/// the service asked for it before a refresh.
 pub(crate) fn applies_at_once(
     request: &Request,
     details: Option<&Details>,
     notices: &[(String, String)],
     held: &[String],
 ) -> bool {
-    *request == Request::Upgrade { refresh: false } && only_updates(details, notices, held)
+    let (Request::Upgrade { listed, .. }, Some(details)) = (request, details) else {
+        return false;
+    };
+    notices.is_empty()
+        && held.is_empty()
+        && !details.steps.is_empty()
+        && details.steps.len() == listed.len()
+        && details.steps.iter().all(|step| {
+            step.change == piko_dbus::change::UPGRADE
+                && listed.get(&step.name) == Some(&step.version)
+        })
 }
 
 /// The `overwrite` patterns that release exactly the paths `conflicts` names, when trying
@@ -262,36 +257,46 @@ mod tests {
         assert_eq!(summary.disk, Some(Change::Shrinks(4)));
     }
 
-    const UPGRADE: Request = Request::Upgrade { refresh: false };
+    /// An update of the system asked for from a list of `bash` and `zsh`, each to 2-1.
+    fn update(refresh: bool) -> Request {
+        let listed = ["bash", "zsh"].map(|name| (name.to_owned(), "2-1".to_owned()));
+        Request::Upgrade { refresh, listed: listed.into() }
+    }
 
     #[test]
-    fn an_update_applies_at_once_only_when_it_only_updates() {
+    fn an_update_applies_at_once_only_when_its_plan_is_the_list_shown() {
         let upgrade = |name: &str| {
             detail(piko_dbus::change::UPGRADE, name, "1-1", (piko_dbus::cause::SYSUPGRADE, ""))
         };
         let plan = |steps: Vec<Detail>| Details { steps, disk_change: 0 };
-        let updates = plan(vec![upgrade("bash"), upgrade("zsh")]);
-        assert!(applies_at_once(&UPGRADE, Some(&updates), &[], &[]));
-        let refreshed = Request::Upgrade { refresh: true };
-        assert!(!applies_at_once(&refreshed, Some(&updates), &[], &[]), "not what was shown");
-
+        let updates = plan(vec![upgrade("zsh"), upgrade("bash")]);
         let install = Request::Install(vec!["bash".to_owned()]);
         assert!(!applies_at_once(&install, Some(&updates), &[], &[]), "only an update");
-        assert!(!applies_at_once(&UPGRADE, None, &[], &[]), "a plan not described");
-        assert!(!applies_at_once(&UPGRADE, Some(&plan(Vec::new())), &[], &[]));
-        let warning = [(piko_dbus::level::WARNING.to_owned(), "local is newer".to_owned())];
-        assert!(!applies_at_once(&UPGRADE, Some(&updates), &warning, &[]));
-        let held = ["glibc".to_owned()];
-        assert!(!applies_at_once(&UPGRADE, Some(&updates), &[], &held));
-        for change in [
-            piko_dbus::change::INSTALL,
-            piko_dbus::change::REINSTALL,
-            piko_dbus::change::REMOVE,
-            piko_dbus::change::DOWNGRADE,
-        ] {
-            let other = detail(change, "nano", "", (piko_dbus::cause::REPLACES, "vim"));
-            let steps = plan(vec![upgrade("bash"), other]);
-            assert!(!applies_at_once(&UPGRADE, Some(&steps), &[], &[]), "{change}");
+        for refresh in [false, true] {
+            let update = update(refresh);
+            let at_once = |steps| applies_at_once(&update, Some(&plan(steps)), &[], &[]);
+            assert!(at_once(vec![upgrade("zsh"), upgrade("bash")]));
+            assert!(!at_once(vec![upgrade("zsh"), upgrade("bash"), upgrade("nano")]), "one more");
+            assert!(!at_once(vec![upgrade("bash"), upgrade("nano")]), "another one");
+            assert!(!at_once(vec![upgrade("bash")]), "one missing");
+            assert!(!at_once(Vec::new()));
+            let newer = Detail { version: "3-1".to_owned(), ..upgrade("zsh") };
+            assert!(!at_once(vec![upgrade("bash"), newer]), "a newer version");
+            for change in [
+                piko_dbus::change::INSTALL,
+                piko_dbus::change::REINSTALL,
+                piko_dbus::change::REMOVE,
+                piko_dbus::change::DOWNGRADE,
+            ] {
+                let other = detail(change, "zsh", "", (piko_dbus::cause::REPLACES, "vim"));
+                assert!(!at_once(vec![upgrade("bash"), other]), "{change}");
+            }
+
+            assert!(!applies_at_once(&update, None, &[], &[]), "a plan not described");
+            let warning = [(piko_dbus::level::WARNING.to_owned(), "local is newer".to_owned())];
+            assert!(!applies_at_once(&update, Some(&updates), &warning, &[]));
+            let held = ["glibc".to_owned()];
+            assert!(!applies_at_once(&update, Some(&updates), &[], &held));
         }
     }
 
@@ -338,7 +343,7 @@ mod tests {
         assert_eq!(recursive_switch(&remove, &Options::default()), Some(false));
         let recursive = Options { recursive: true, ..Options::default() };
         assert_eq!(recursive_switch(&remove, &recursive), Some(true));
-        assert_eq!(recursive_switch(&UPGRADE, &recursive), None);
+        assert_eq!(recursive_switch(&update(false), &recursive), None);
     }
 
     #[test]

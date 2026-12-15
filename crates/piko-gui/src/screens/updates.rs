@@ -1,6 +1,7 @@
 //! The updates screen: what a system upgrade would change, grouped by repository, and what
 //! `IgnorePkg` and `IgnoreGroup` hold back.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -38,6 +39,8 @@ pub(crate) struct Updates {
     held: Vec<Held>,
     /// How many updates are available, once they are found.
     count: Option<usize>,
+    /// The updates the screen lists: the new version of each package, by name.
+    listed: BTreeMap<String, String>,
     /// The updates beside the details of the selected one.
     pane: SidePane,
     /// The list of each repository, so a row selected in one unselects the others.
@@ -266,7 +269,14 @@ impl Component for Updates {
         .with_top(&top);
         root.append(pane.widget());
         let widgets = UpdatesWidgets { states, banner, freshness, dated, title, summary, groups };
-        let model = Self { system: None, held: Vec::new(), count: None, pane, lists: Vec::new() };
+        let model = Self {
+            system: None,
+            held: Vec::new(),
+            count: None,
+            listed: BTreeMap::new(),
+            pane,
+            lists: Vec::new(),
+        };
         ComponentParts { model, widgets }
     }
 
@@ -311,7 +321,7 @@ impl Component for Updates {
             }
             UpdatesInput::Upgrade => {
                 let refresh = self.system.as_ref().is_some_and(|system| system.needs_refresh());
-                transaction::ask(Request::Upgrade { refresh });
+                transaction::ask(Request::Upgrade { refresh, listed: self.listed.clone() });
             }
             UpdatesInput::ShowHeld => present_held(&self.held, root),
             UpdatesInput::Shown => self.show_freshness(widgets),
@@ -341,6 +351,11 @@ impl Component for Updates {
         // The window has gone when nothing receives the output, and nothing remains to show.
         let _ = sender.output(count);
         self.count = Some(count);
+        self.listed = groups
+            .iter()
+            .flat_map(|group| &group.updates)
+            .map(|update| (update.name.clone(), update.to.clone()))
+            .collect();
         self.show_freshness(widgets);
         self.lists.clear();
         if count == 0 {

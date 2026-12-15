@@ -140,8 +140,9 @@ impl TransactionObject {
 
     /// Runs the planned transaction, once polkit allows the change.
     ///
-    /// Planning asked polkit only for the plan action, so the user sees the plan before they
-    /// authenticate. A refusal leaves the plan: the caller may commit again, or cancel. A
+    /// Most requests ask polkit only for the plan action first, so the user sees the plan before
+    /// they authenticate. A request that writes before its plan asked for the change already. A
+    /// refusal leaves the plan: the caller may commit again, or cancel. A
     /// `Cancel` while polkit asks ends the transaction, and this call then runs nothing.
     async fn commit(&self, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
         self.check_owner(&header)?;
