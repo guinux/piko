@@ -880,15 +880,15 @@ mod tests {
             panic!("the updates cannot be found")
         };
         for group in groups {
-            let first = system
+            let newest = system
                 .repositories
                 .iter()
                 .find(|repository| repository.name == group.repository)
-                .and_then(|repository| repository.database.as_ref().ok())
+                .and_then(crate::system::Repository::newest)
                 .unwrap();
             for update in &group.updates {
                 assert!(system.local.get_str(&update.name).is_some());
-                assert_eq!(first.get_str(&update.name).unwrap().version().to_string(), update.to);
+                assert_eq!(newest.get_str(&update.name).unwrap().version().to_string(), update.to);
             }
         }
     }
