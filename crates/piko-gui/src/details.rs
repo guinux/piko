@@ -19,7 +19,7 @@ use std::sync::Arc;
 use alpm_types::{PackageInstallReason, RelationOrSoname};
 use piko_db::local::LocalPackage;
 use piko_db::printable;
-use piko_db::repo::RepoPackage;
+use piko_db::repo::{RepoDatabase, RepoPackage};
 use piko_db::resolve::installed_satisfier;
 use piko_db::solve::{Universe, UniverseOptions, WhyResult, explain_why_installed};
 use relm4::adw::prelude::*;
@@ -170,6 +170,9 @@ pub(crate) struct Details {
     system: Option<Arc<System>>,
     /// The files of the package shown.
     files: TypedListView<FileRow, gtk::NoSelection>,
+    /// Whether the files of the package shown were asked for. They are read when its files tab
+    /// first shows.
+    files_asked: bool,
     /// The text of the filter of the files, in lowercase, which the filter of the list reads.
     files_filter: Rc<RefCell<String>>,
 }
@@ -537,6 +540,7 @@ impl Component for Details {
                 alone: false,
                 system: None,
                 files,
+                files_asked: false,
                 files_filter,
             },
             widgets,
@@ -600,6 +604,9 @@ impl Component for Details {
                 widgets.pages.set_visible_child_name(tab);
                 if widgets.tabs.active_name().as_deref() != Some(tab) {
                     widgets.tabs.set_active_name(Some(tab));
+                }
+                if tab == FILES {
+                    self.read_files(&sender);
                 }
             }
             DetailsInput::OpenUrl => {
@@ -708,7 +715,24 @@ impl Details {
         widgets.close.set_visible(!self.alone);
     }
 
-    /// Reads `key` in `system` on worker threads, and shows it once read.
+    /// Reads the files of the package shown on a worker thread, the first time its files tab
+    /// shows.
+    ///
+    /// The files of a repository package come from the `.files` archive of its repository, which
+    /// is decompressed up to the package: up to 600 ms for `extra`. Most packages are shown with
+    /// no look at their files, so the read waits for the tab.
+    fn read_files(&mut self, sender: &ComponentSender<Self>) {
+        if self.files_asked {
+            return;
+        }
+        let (Some(system), Some(key)) = (self.system.clone(), self.key.clone()) else { return };
+        self.files_asked = true;
+        let generation = self.generation;
+        sender.spawn_oneshot_command(move || Read::Files(generation, files(&system, &key)));
+    }
+
+    /// Reads `key` in `system` on a worker thread, and shows it once read. Its files are read
+    /// later, by [`Details::read_files`].
     fn load(
         &mut self,
         widgets: &DetailsWidgets,
@@ -726,18 +750,14 @@ impl Details {
         widgets.files_states.loading();
         widgets.files_entry.set_visible(false);
         self.files.clear();
+        self.files_asked = false;
         // The filter of the files stays for the next package: it is cleared with its field.
         if !widgets.files_entry.text().is_empty() {
             widgets.files_entry.set_text("");
         }
-        let files_system = Arc::clone(&system);
-        let files_key = key.clone();
         sender.spawn_oneshot_command(move || match info(&system, &key) {
             Some(info) => Read::Info(generation, Box::new(info)),
             None => Read::Gone(generation),
-        });
-        sender.spawn_oneshot_command(move || {
-            Read::Files(generation, files(&files_system, &files_key))
         });
     }
 }
@@ -1445,18 +1465,63 @@ fn files(system: &System, key: &PackageKey) -> Result<Vec<String>, String> {
             let list = package.file_list().map_err(|error| i18n::localized(&*error))?;
             Ok(list.map(|path| printable(&format!("/{path}"))).collect())
         }
-        PackageKey::Repository(index, name) => {
-            let package = system.database(*index).and_then(|database| database.get_str(name));
-            let Some(package) = package else { return Ok(Vec::new()) };
-            let list = package.file_list().map_err(|error| i18n::localized(&*error))?;
-            Ok(list.map(|path| printable(&format!("/{}", path.display()))).collect())
-        }
+        PackageKey::Repository(index, name) => system
+            .database(*index)
+            .map_or_else(|| Ok(Vec::new()), |each| repository_files(each, name)),
     }
 }
 
+/// The files of the package `name` of `database`, or why they cannot be read.
+///
+/// `RepoDatabase::file_lists` reads this package alone. `RepoPackage::file_list` would load the
+/// files of every package of the repository, and keep them while the window is open: 3.7 s and
+/// 620 MB for `extra`.
+fn repository_files(database: &RepoDatabase, name: &str) -> Result<Vec<String>, String> {
+    let Some(package) = database.get_str(name) else { return Ok(Vec::new()) };
+    let Some((_, list)) = database.file_lists([package]).into_iter().next() else {
+        return Ok(Vec::new());
+    };
+    let list = list.map_err(|error| i18n::localized(&*error))?;
+    Ok(list.iter().map(|path| printable(&format!("/{}", path.display()))).collect())
+}
+
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
+    use piko_db::fixture::{MINIMAL_REPO_FILES, PackageSpec, RepoFixture};
+    use piko_db::repo::RepoName;
+
     use super::*;
+
+    /// The read of one package keeps nothing of the others: without the archive, the files of
+    /// another package cannot be read.
+    #[test]
+    fn the_files_of_a_repository_package_are_read_alone() {
+        let fixture = RepoFixture::new();
+        let packages = [PackageSpec::new("bar", "1.0.0-1"), PackageSpec::new("foo", "1.0.0-1")];
+        let members = |member: &str, text: &dyn Fn(&PackageSpec) -> String| {
+            packages
+                .iter()
+                .map(|each| (format!("{}/{member}", each.entry()), text(each)))
+                .collect::<Vec<_>>()
+        };
+        let write = |archive: &str, members: &[(String, String)]| {
+            let members: Vec<(&str, &[u8])> =
+                members.iter().map(|(path, text)| (path.as_str(), text.as_bytes())).collect();
+            fixture.write_gzip_archive(archive, &members)
+        };
+        write("core.db", &members("desc", &PackageSpec::repo_desc));
+        let archive = write("core.files", &members("files", &|_| MINIMAL_REPO_FILES.to_owned()));
+        let core = RepoName::parse("core").unwrap();
+        let database = RepoDatabase::open_repo(fixture.path(), &core).unwrap();
+
+        let files = repository_files(&database, "foo").unwrap();
+        assert_eq!(files, ["/usr/", "/usr/bin/", "/usr/bin/foo"]);
+        assert_eq!(repository_files(&database, "gone"), Ok(Vec::new()));
+
+        std::fs::remove_file(archive).unwrap();
+        assert!(repository_files(&database, "bar").is_err());
+    }
 
     #[test]
     fn the_file_filter_keeps_a_path_that_holds_the_text_in_any_case() {

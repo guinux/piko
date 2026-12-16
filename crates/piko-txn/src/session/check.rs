@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use piko_db::config::PacmanConfig;
-use piko_db::repo::RepoDatabase;
 use piko_db::repo::freshness::{Comparison, compare};
+use piko_db::repo::{RepoDatabase, RepoName};
 use piko_db_write::LOCK_FILE;
 use piko_net::{Cancel, FreshnessPolicy};
 use rustix::fs::{FlockOperation, flock};
 
 use super::refresh::{RefreshFailure, RefreshObserver, RefreshReport, RefreshRequest, refresh};
-use super::repositories::{RepositoryOpening, SYNC_DIR, open_repository};
+use super::repositories::{RepositoryOpening, SYNC_DIR, open_repositories, open_repository};
 use crate::history::{LastRefresh, last_recorded_refresh};
 
 /// The directory of the copies, below the cache directory of the user.
@@ -30,9 +30,9 @@ const RUNNING_FILE: &str = "check.lock";
 /// which no transaction reads. It needs no root: it reads `pacman.conf` and the keyring, and
 /// writes below the cache directory of the user.
 ///
-/// [`UpdateCheck::refresh`] downloads the copies. [`UpdateCheck::newer`] gives the copy of a
-/// repository when it is newer than the system's database, so a frontend compares the installed
-/// packages with the newest database it has.
+/// [`UpdateCheck::refresh`] downloads the copies. [`UpdateCheck::open_repositories`] opens each
+/// repository with its copy when the copy is newer than the system's database, so a frontend
+/// compares the installed packages with the newest database it has.
 #[derive(Clone, Debug)]
 pub struct UpdateCheck {
     dir: PathBuf,
@@ -114,25 +114,80 @@ impl UpdateCheck {
         Ok(refresh(config, &self.dir, request, cancel, &Quiet)?)
     }
 
-    /// The copy of the repository of `opening`, when it is newer than the system's database
-    /// that `opening` opened below `dbpath`, or when that one could not be opened.
+    /// Opens every repository `config` registers, in priority order, as [`open_repositories`]
+    /// opens it, each with its copy when the copy is newer than the system's database below
+    /// `dbpath`, or when that one cannot be opened.
     ///
-    /// The copy is checked against the `SigLevel` of the repository, as the system's is. `None`
-    /// when there is no copy, when it cannot be opened, and when it is not newer.
+    /// The copy is checked against the `SigLevel` of the repository, as the system's is. It is
+    /// `None` when there is no copy, when it cannot be opened, and when it is not newer.
+    ///
+    /// The copies open on a thread of their own, while the system's databases open on this one.
+    /// A copy costs as much to open as the database it copies, and only an open copy has a date
+    /// to compare.
     #[must_use]
-    pub fn newer(
+    pub fn open_repositories(
+        &self,
+        config: &PacmanConfig,
+        dbpath: &Path,
+    ) -> Vec<(RepositoryOpening, Option<RepoDatabase>)> {
+        std::thread::scope(|scope| {
+            let copies = std::thread::Builder::new()
+                .name("piko-copies".to_owned())
+                .spawn_scoped(scope, || self.open_copies(config, dbpath));
+            let openings = open_repositories(config, dbpath);
+            // With no thread, each copy opens below, after the system's databases.
+            let mut copies =
+                copies.ok().and_then(|copies| copies.join().ok()).unwrap_or_default().into_iter();
+            openings
+                .into_iter()
+                .map(|opening| {
+                    let copy = copies.next().flatten();
+                    let copy = self.newer(config, dbpath, &opening, copy);
+                    (opening, copy)
+                })
+                .collect()
+        })
+    }
+
+    /// The copy of each repository `config` registers, in priority order. `None` for a copy that
+    /// cannot be opened, and for one that is the same file as the system's database.
+    fn open_copies(&self, config: &PacmanConfig, dbpath: &Path) -> Vec<Option<RepoDatabase>> {
+        config
+            .registered_repositories()
+            .map(|repo| {
+                if self.is_the_system_s(dbpath, &repo.name) {
+                    return None;
+                }
+                open_repository(config, &self.dir, &repo.name).ok()
+            })
+            .collect()
+    }
+
+    /// Whether the copy of `repo` is the same file as the system's database below `dbpath`.
+    fn is_the_system_s(&self, dbpath: &Path, repo: &RepoName) -> bool {
+        let file = Path::new(SYNC_DIR).join(format!("{repo}.db"));
+        same_file(&self.dir.join(&file), &dbpath.join(&file))
+    }
+
+    /// `copy`, the copy of the repository of `opening`, when it is newer than the system's
+    /// database that `opening` opened below `dbpath`, or when that one could not be opened.
+    ///
+    /// A copy [`UpdateCheck::open_copies`] did not open gets one more try, unless the system's
+    /// database opened and is the same file.
+    fn newer(
         &self,
         config: &PacmanConfig,
         dbpath: &Path,
         opening: &RepositoryOpening,
+        copy: Option<RepoDatabase>,
     ) -> Option<RepoDatabase> {
-        let file = format!("{}.db", opening.name);
-        if opening.database.is_ok()
-            && same_file(&self.dir.join(SYNC_DIR).join(&file), &dbpath.join(SYNC_DIR).join(&file))
-        {
-            return None;
-        }
-        let copy = open_repository(config, &self.dir, &opening.name).ok()?;
+        let copy = match copy {
+            Some(copy) => copy,
+            None if opening.database.is_ok() && self.is_the_system_s(dbpath, &opening.name) => {
+                return None;
+            }
+            None => open_repository(config, &self.dir, &opening.name).ok()?,
+        };
         let installed = opening.database.as_ref().ok().and_then(RepoDatabase::publication);
         match compare(copy.publication(), installed) {
             Comparison::NoBaseline | Comparison::Newer | Comparison::GainedAuthentication => {
@@ -218,7 +273,6 @@ mod tests {
     use piko_db::fixture::RepoFixture;
 
     use super::*;
-    use crate::session::open_repositories;
 
     /// A system database path, the copies beside it, and a configuration with one repository.
     struct Setup {
@@ -263,8 +317,9 @@ mod tests {
 
         /// The version of `foo` in the copy, when the copy is newer.
         fn newer(&self) -> Option<String> {
-            let opened = open_repositories(&self.config, &self.dbpath);
-            let copy = self.check.newer(&self.config, &self.dbpath, opened.first().unwrap())?;
+            let mut opened = self.check.open_repositories(&self.config, &self.dbpath);
+            assert_eq!(opened.len(), 1);
+            let copy = opened.pop().unwrap().1?;
             Some(copy.get_str("foo").unwrap().version().to_string())
         }
     }
@@ -288,6 +343,41 @@ mod tests {
     fn a_copy_stands_in_for_a_system_database_that_is_missing() {
         let setup = Setup::new();
         setup.write(setup.check.dir(), "2.0.0-1", 2_000);
+        assert_eq!(setup.newer().as_deref(), Some("2.0.0-1"));
+    }
+
+    /// The copies open apart from the system's databases, and each one still goes to its own
+    /// repository, when an earlier one has no copy too.
+    #[test]
+    fn each_copy_goes_to_its_own_repository() {
+        let mut setup = Setup::new();
+        let conf = setup.dbpath.join("pacman.conf");
+        std::fs::write(&conf, "[options]\nSigLevel = Never\n[core]\n[extra]\n").unwrap();
+        setup.config = PacmanConfig::open(&conf).unwrap();
+        setup.write(setup.check.dir(), "2.0.0-1", 2_000);
+        let copies = setup.check.dir().join(SYNC_DIR);
+        std::fs::rename(copies.join("core.db"), copies.join("extra.db")).unwrap();
+        setup.write(&setup.dbpath, "1.0.0-1", 1_000);
+
+        let opened = setup.check.open_repositories(&setup.config, &setup.dbpath);
+
+        let found: Vec<(String, bool)> =
+            opened.iter().map(|(each, copy)| (each.name.to_string(), copy.is_some())).collect();
+        assert_eq!(found, [("core".to_owned(), false), ("extra".to_owned(), true)]);
+    }
+
+    /// The copy with the size and the date of the system's database is not read beside it. It
+    /// is read once the system's turns out to be unusable.
+    #[test]
+    fn a_copy_stands_in_for_a_system_database_of_its_size_and_date_that_is_unusable() {
+        let setup = Setup::new();
+        setup.write(setup.check.dir(), "2.0.0-1", 2_000);
+        let metadata = std::fs::metadata(setup.check.dir().join(SYNC_DIR).join("core.db")).unwrap();
+        let system = setup.dbpath.join(SYNC_DIR).join("core.db");
+        std::fs::write(&system, vec![b'x'; usize::try_from(metadata.len()).unwrap()]).unwrap();
+        let file = File::options().write(true).open(&system).unwrap();
+        file.set_modified(metadata.modified().unwrap()).unwrap();
+
         assert_eq!(setup.newer().as_deref(), Some("2.0.0-1"));
     }
 

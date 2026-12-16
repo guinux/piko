@@ -7,7 +7,7 @@ use piko_db::config::PacmanConfig;
 use piko_db::local::LocalDatabase;
 use piko_db::resolve::IgnoreList;
 use piko_dbus::updates::UpdateEntry;
-use piko_txn::session::{UpdateCheck, open_repositories};
+use piko_txn::session::UpdateCheck;
 
 /// The local database lives in this subdirectory of the database path.
 pub(crate) const LOCAL_DIR: &str = "local";
@@ -39,8 +39,7 @@ impl Found {
         let local =
             LocalDatabase::open(dbpath.join(LOCAL_DIR)).map_err(|error| error.to_string())?;
         let mut databases = Vec::new();
-        for opening in open_repositories(&config, dbpath) {
-            let newer = check.newer(&config, dbpath, &opening);
+        for (opening, newer) in check.open_repositories(&config, dbpath) {
             match (newer, opening.database) {
                 (Some(database), _) | (None, Ok(database)) => databases.push(database),
                 (None, Err(error)) => eprintln!("piko-updates: {}: {error}", opening.name),

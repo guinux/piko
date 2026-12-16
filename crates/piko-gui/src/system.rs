@@ -132,10 +132,17 @@ impl System {
         let local =
             LocalDatabase::open(dbpath.join(LOCAL_DIR)).map_err(|error| i18n::localized(&error))?;
         let check = UpdateCheck::of_user();
-        let repositories = piko_txn::session::open_repositories(&config, &dbpath)
+        let opened = match &check {
+            Some(check) => check.open_repositories(&config, &dbpath),
+            None => piko_txn::session::open_repositories(&config, &dbpath)
+                .into_iter()
+                .map(|opening| (opening, None))
+                .collect(),
+        };
+        let repositories = opened
             .into_iter()
-            .map(|opening| Repository {
-                checked: check.as_ref().and_then(|check| check.newer(&config, &dbpath, &opening)),
+            .map(|(opening, checked)| Repository {
+                checked,
                 servers: config
                     .repositories
                     .iter()

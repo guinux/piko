@@ -261,7 +261,11 @@ impl Component for Groups {
                 widgets.pages.set_visible_child_name(MEMBERS);
             }
             None => {
-                self.open = None;
+                // A group asked for before the first read, which no repository package carries:
+                // the list shows filtered by its name, as `GroupsInput::Show` shows it.
+                if let Some(name) = self.open.take().filter(|_| self.groups.is_empty()) {
+                    widgets.groups_entry.set_text(&name);
+                }
                 widgets.pages.set_visible_child_name(LIST);
             }
         }

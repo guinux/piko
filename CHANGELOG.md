@@ -113,8 +113,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Libraries
 
 - `piko_txn::session::UpdateCheck` downloads the repository databases beside those of the system,
-  and gives each one that is newer. `piko_txn::history::last_recorded_refresh` dates a refresh of
-  such a directory.
+  and opens each repository with its copy when the copy is newer.
+  `piko_txn::history::last_recorded_refresh` dates a refresh of such a directory.
 - `piko_dbus::updates` has the names and the client proxy of the interface of `piko-updates`.
 - `piko_db::solve::describe_steps` describes each step of a plan. `StepDetail` has a new `package`
   field.

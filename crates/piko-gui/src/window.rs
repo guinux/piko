@@ -208,10 +208,12 @@ impl Component for Window {
         let sidebar =
             Sidebar::builder().launch(FIRST).forward(sender.input_sender(), WindowInput::Show);
         // Each screen asks for its own width: the history, the widest one, would otherwise make
-        // every screen wider than a collapsed window.
+        // every screen wider than a collapsed window. Each asks for its own height too: GTK
+        // would otherwise measure the rows of every hidden screen to size the one that shows.
         let stack = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
             .hhomogeneous(false)
+            .vhomogeneous(false)
             .build();
         let updates = Updates::builder()
             .launch(())
@@ -419,18 +421,16 @@ impl Component for Window {
         if let Some(Ok(replaced)) = self.latest.replace(loaded) {
             system::release(replaced);
         }
-        // The first read fills every screen, while the window opens. A later one follows a
-        // transaction, whose end page shows: only the screen behind it reads the system now,
-        // and each other screen when it shows. Rebuilding every list at once, about 1500
-        // installed packages and the groups of every repository, stops the main loop for
-        // half a second.
+        // Only the screen that shows reads the system now, and each other screen when it shows.
+        // Building every list at once, about 1500 installed packages and the groups of every
+        // repository, stops the main loop for half a second: while the window opens, or behind
+        // the end page of a transaction.
         self.stale = Screen::ALL.to_vec();
+        self.refresh(self.screen);
         if first {
-            for screen in Screen::ALL {
-                self.refresh(screen);
-            }
-        } else {
-            self.refresh(self.screen);
+            // The home screen also counts the updates for the sidebar. The user can have left it
+            // before the first read ended.
+            self.refresh(Screen::Home);
         }
     }
 }
