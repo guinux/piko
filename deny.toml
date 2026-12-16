@@ -23,6 +23,8 @@ allow = [
     # rustls, ring — ureq's TLS provider.
     "ISC",
     "BSD-3-Clause",
+    # zstd-sys, for parts of the C library it bundles.
+    "BSD-2-Clause",
     "Unicode-3.0",
     "Zlib",
     "0BSD",
