@@ -6,6 +6,7 @@
 //! [`equals_path`](alpm_mtree::mtree::v2::Path::equals_path) rather than re-deriving that
 //! comparison. Layered on top is pacman's own `-Qkk` policy:
 //!
+//! - Every permission bit is compared, the setuid, setgid and sticky bits included.
 //! - A `%BACKUP%` file's timestamp, size or digest is allowed to differ — an edited config
 //!   file is expected to. A failure to even compute the comparison is not softened.
 //! - A directory's modification time is not checked at all.
@@ -18,6 +19,7 @@
 
 use std::{
     collections::HashSet,
+    os::unix::fs::MetadataExt as _,
     path::{Component, Path, PathBuf},
 };
 
@@ -77,6 +79,20 @@ impl FileProblem {
                 | PathValidationError::PathSizeMismatch { .. }
                 | PathValidationError::PathDigestMismatch { .. }
         )
+    }
+}
+
+impl FileProblem {
+    /// When the permissions disagree, the ones on disk and the ones the package records, both in
+    /// octal with no file type.
+    #[must_use]
+    pub fn modes(&self) -> Option<(&str, &str)> {
+        match &self.error {
+            PathValidationError::PathModeMismatch { mtree_mode, path_mode, .. } => {
+                Some((path_mode, mtree_mode))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -212,13 +228,11 @@ impl LocalPackage {
         let input = InputPath::new(self.path(), Path::new(name)).map_err(|source| {
             Error::InvalidVerifyRoot { path: self.path().to_path_buf(), source }
         })?;
-        if let Err(errors) = rewritten.equals_path(&input) {
-            problems.extend(errors.into_iter().map(|error| FileProblem {
-                path: PathBuf::from(name),
-                error,
-                backup: false,
-            }));
-        }
+        problems.extend(
+            compare(&rewritten, &input, &self.path().join(name))
+                .into_iter()
+                .map(|error| FileProblem { path: PathBuf::from(name), error, backup: false }),
+        );
         Ok(())
     }
 
@@ -239,12 +253,8 @@ impl LocalPackage {
 
         let input = InputPath::new(root, normalized)
             .map_err(|source| Error::InvalidVerifyRoot { path: root.to_path_buf(), source })?;
-        let Err(errors) = entry.equals_path(&input) else {
-            return Ok(());
-        };
-
         let is_backup = backups.contains(normalized);
-        for error in errors {
+        for error in compare(entry, &input, &root.join(normalized)) {
             match &error {
                 PathValidationError::PathMissing { .. }
                     if no_extract.matches(&normalized.to_string_lossy()) =>
@@ -266,6 +276,47 @@ impl LocalPackage {
         }
         Ok(())
     }
+}
+
+/// Every disagreement between `entry` and `on_disk`, which `input` names for `alpm-mtree`.
+///
+/// The mode is compared here, not by `alpm-mtree`, which only tests that the octal text of
+/// `st_mode` ends with the recorded mode. `104755` ends with `755`, so a setuid bit added to a
+/// program passes that test. `check_file_permissions` (`check.c`) compares every permission bit.
+fn compare(
+    entry: &v2::Path,
+    input: &InputPath<'_, '_>,
+    on_disk: &Path,
+) -> Vec<PathValidationError> {
+    let mut errors = entry.equals_path(input).err().unwrap_or_default();
+    errors.retain(|error| !matches!(error, PathValidationError::PathModeMismatch { .. }));
+    errors.extend(mode_mismatch(entry, on_disk));
+    errors
+}
+
+/// The problem to report when the permission bits of `on_disk`, the setuid, setgid and sticky
+/// bits included, are not the ones `entry` records.
+///
+/// `None` as well when `on_disk` is missing or of another type, which is a problem of its own.
+/// A recorded mode that is not octal matches nothing.
+fn mode_mismatch(entry: &v2::Path, on_disk: &Path) -> Option<PathValidationError> {
+    let metadata = std::fs::symlink_metadata(on_disk).ok()?;
+    let file_type = metadata.file_type();
+    let (same_type, recorded) = match entry {
+        v2::Path::Directory(directory) => (file_type.is_dir(), &directory.mode),
+        v2::Path::File(file) => (file_type.is_file(), &file.mode),
+        v2::Path::Link(link) => (file_type.is_symlink(), &link.mode),
+    };
+    let mode = metadata.mode() & 0o7777;
+    if !same_type || u32::from_str_radix(recorded, 8) == Ok(mode) {
+        return None;
+    }
+    Some(PathValidationError::PathModeMismatch {
+        mtree_path: entry.to_path_buf(),
+        mtree_mode: recorded.clone(),
+        path: on_disk.to_path_buf(),
+        path_mode: format!("{mode:o}"),
+    })
 }
 
 /// The problem to report when `on_disk` is a symbolic link and `entry` names a file or a
@@ -292,7 +343,11 @@ fn symlink_in_place_of(entry: &v2::Path, on_disk: &Path) -> Option<PathValidatio
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+#[expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a failing assertion in a test should abort it loudly"
+)]
 mod tests {
     use std::{
         fs::Metadata,
@@ -517,6 +572,56 @@ etc/foo.conf\td41d8cd98f00b204e9800998ecf8427e
             .unwrap()
             .unwrap();
         assert!(report.problems.is_empty(), "got {:?}", report.problems);
+    }
+
+    /// The mode problems of `path`, as the report names them: the recorded mode, then the one on
+    /// disk. A `path` that ends with `/` is a directory.
+    fn reported_modes(path: &str, recorded: u32, on_disk: u32) -> Vec<(String, String)> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = TempDir::new().unwrap();
+        let full = root.path().join(path);
+        let is_dir = path.ends_with('/');
+        if is_dir {
+            write_dir(root.path(), path);
+        } else {
+            write_file(root.path(), path, CONTENT);
+        }
+        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(on_disk)).unwrap();
+        let meta = std::fs::metadata(&full).unwrap();
+        let stanza = if is_dir {
+            dir_stanza(path.trim_end_matches('/'), &meta)
+        } else {
+            file_stanza(path, &meta, CONTENT.len() as u64, CONTENT_SHA256)
+        };
+        let stanza = stanza.replace(&format!("mode={on_disk:o} "), &format!("mode={recorded:o} "));
+        let (_db, pkg) = package_with_mtree("foo-1.0.0-1", &stanza);
+        pkg.verify_files(root.path(), &PatternList::EMPTY)
+            .unwrap()
+            .unwrap()
+            .problems
+            .into_iter()
+            .map(|problem| match problem.error {
+                PathValidationError::PathModeMismatch { mtree_mode, path_mode, .. } => {
+                    (mtree_mode, path_mode)
+                }
+                other => panic!("unexpected problem: {other}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_permission_bit_is_compared() {
+        let differs = |recorded: &str, disk: &str| vec![(recorded.to_owned(), disk.to_owned())];
+
+        assert_eq!(reported_modes("usr/bin/foo", 0o755, 0o755), []);
+        assert_eq!(reported_modes("usr/bin/foo", 0o4755, 0o4755), []);
+        // A bit added on disk, which the last three digits alone do not show.
+        assert_eq!(reported_modes("usr/bin/foo", 0o755, 0o4755), differs("755", "4755"));
+        assert_eq!(reported_modes("usr/bin/foo", 0o755, 0o2755), differs("755", "2755"));
+        assert_eq!(reported_modes("usr/bin/foo", 0o4755, 0o755), differs("4755", "755"));
+        // Named without the file type, for a directory too.
+        assert_eq!(reported_modes("etc/foo/", 0o700, 0o755), differs("700", "755"));
+        assert_eq!(reported_modes("etc/foo/", 0o755, 0o1755), differs("755", "1755"));
     }
 
     #[test]

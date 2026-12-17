@@ -4742,6 +4742,53 @@ pub(crate) mod tests {
         assert!(!text.contains("de.mo"), "the entry claims a file that is not there:\n{text}");
     }
 
+    /// The log names the directory, the mode it has and the mode the package records, in
+    /// libalpm's words.
+    #[test]
+    fn a_directory_permission_difference_is_logged() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cache = tempfile::tempdir().unwrap();
+        let name = "foo-1.0.0-1-x86_64.pkg.tar";
+        write_package(cache.path(), name, "1.0.0-1", &[], &[("etc/foo/key", b"secret")]);
+
+        let db = dbpath();
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("etc/foo");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::set_permissions(root.path().join("etc"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = DbLock::acquire(db.path()).unwrap();
+        let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+        let log = cache.path().join("pacman.log");
+
+        Transaction::new(
+            root.path(),
+            db.path(),
+            vec![Step::Install {
+                package: name.parse().unwrap(),
+                reason: PackageInstallReason::Explicit,
+            }],
+            Verification::Disabled,
+        )
+        .ownership(Ownership::Inherit)
+        .recording(Recording::new(db.path(), Some(log.clone()), crate::history::LocalZone::UTC))
+        .verify(&lock, &source)
+        .unwrap()
+        .stage()
+        .unwrap()
+        .commit()
+        .unwrap();
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let expected = format!(
+            "[PIKO] warning: directory permissions differ on {}/, filesystem: 700  package: 755",
+            directory.display()
+        );
+        assert!(text.contains(&expected), "{text}");
+        assert_eq!(text.matches("permissions differ").count(), 1, "{text}");
+    }
+
     /// A `NoUpgrade` path is never overwritten and never removed.
     ///
     /// This checks both halves, because libalpm consults the same list in two places —

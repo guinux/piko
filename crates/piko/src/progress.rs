@@ -756,6 +756,15 @@ fn print_step_result(
                 let text = piko_db::printable_lines(&problem.to_string());
                 let _ = writeln!(out, "  {}", crate::i18n::warning(&text));
             }
+            for directory in &extraction.directory_modes {
+                let text = crate::i18n::tr!(
+                    "progress-directory-mode",
+                    path = piko_db::printable_path(&directory.path),
+                    disk = format!("{:o}", directory.on_disk),
+                    package = format!("{:o}", directory.packaged)
+                );
+                let _ = writeln!(out, "  {}", crate::i18n::warning(&text));
+            }
             // A `.pacnew` the user is never told about is a configuration change that never
             // happens, silently.
             for (_, step_outcome) in &extraction.outcomes {

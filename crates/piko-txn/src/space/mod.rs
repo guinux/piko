@@ -374,7 +374,8 @@ fn shortfall(mount_point: &Path, peak: i64, stats: &Stats) -> Option<PartitionSp
 ///
 /// `skips_extraction` answers `NoExtract`. libalpm does not consult it here. It charges for
 /// bytes its own extraction will then decline to write. piko does not count what it will not
-/// write.
+/// write. It also explains why an installed package's file is absent, so such a file is not
+/// reported as a problem.
 ///
 /// Returns the problems it worked around. None of them is a failure.
 ///
@@ -406,12 +407,12 @@ pub fn check_install(
     // runs in. A replaced or conflicting package is gone before the next archive is
     // extracted.
     for files in removals {
-        credit_removal(&mut ledger, root, rootfs, files);
+        credit_removal(&mut ledger, root, rootfs, files, skips_extraction);
     }
 
     for install in installs {
         if let Some(replaced) = install.replaced {
-            credit_removal(&mut ledger, root, rootfs, replaced);
+            credit_removal(&mut ledger, root, rootfs, replaced, skips_extraction);
         }
         for member in install.footprint {
             if skips_extraction(&member.path) {
@@ -431,7 +432,17 @@ pub fn check_install(
 }
 
 /// Gives back the blocks a package's installed files currently occupy.
-fn credit_removal(ledger: &mut Ledger, root: &Path, rootfs: &RootDir, files: &[PathBuf]) {
+///
+/// `%FILES%` lists a `NoExtract` file although extraction never wrote it. Its absence is
+/// expected, so it is not a problem (`diskspace.c:252`). A `NoExtract` file that is on disk,
+/// from before the pattern was set, is credited like any other.
+fn credit_removal(
+    ledger: &mut Ledger,
+    root: &Path,
+    rootfs: &RootDir,
+    files: &[PathBuf],
+    skips_extraction: &dyn Fn(&Path) -> bool,
+) {
     for file in files {
         // `%FILES%` spells a directory with a trailing slash, and a directory counts as zero.
         // The slash saves a stat here. A path without it that turns out to be a directory is
@@ -440,7 +451,9 @@ fn credit_removal(ledger: &mut Ledger, root: &Path, rootfs: &RootDir, files: &[P
             continue;
         }
         let Some(size) = on_disk_size(rootfs, file) else {
-            ledger.problems.push(Problem::FileUnreadable { path: file.clone() });
+            if !skips_extraction(file) {
+                ledger.problems.push(Problem::FileUnreadable { path: file.clone() });
+            }
             continue;
         };
         let Some(size) = size else { continue };

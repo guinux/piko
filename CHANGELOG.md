@@ -25,8 +25,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko check-updates` fails when it could not check a repository, after it lists the updates it
   found.
 
+### Fixed
+
+- With `CheckSpace`, an update no longer warns about each file that `NoExtract` kept off the disk.
+- An install warns when a directory on disk has other permissions than the package gives it, on the
+  terminal and in `pacman.log`, as pacman does. piko does not change them.
+  `piko_txn::install::Extraction` names these directories in `directory_modes`.
+- `piko check` shows permissions as `chmod` takes them, such as `755` and not `40755`.
+- The file list of an installed package keeps a directory that `NoExtract` covers when a file in it
+  is installed. Without it, `piko check` reported that the parent directory is not listed. Reinstall
+  a package to correct its list.
+
 ### Security
 
+- `piko check` reports a setuid, setgid or sticky bit added to a file of a package.
 - As root, piko neither writes nor reads the databases of a check for updates in a directory that
   another user could change, as `sudo -E` can give it. `CheckFailure::Untrusted` says which one.
 

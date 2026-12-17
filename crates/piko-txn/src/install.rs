@@ -112,8 +112,9 @@ pub enum Outcome {
 /// The local database entry is written from this record. So `owned` is the set of paths
 /// the package *has* on this system. That set is not quite the archive's list, and not
 /// quite the set of writes that happened. A `NoExtract` path is dropped, because the file is
-/// genuinely not there. A directory that already existed is kept, because it is there. And
-/// `alpm-db` refuses to re-read a file list missing a parent directory.
+/// genuinely not there. A directory that already existed is kept, because it is there. So is a
+/// `NoExtract` directory that holds another owned path: that path needs it, and a file list
+/// must name the parent directory of each path.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Extraction {
@@ -145,6 +146,25 @@ pub struct Extraction {
     /// on. A missing `security.capability` is still worth a line: the program it belonged to
     /// now lacks a privilege it was shipped with.
     pub xattr_problems: Vec<XattrProblem>,
+    /// Directories that were already there with another mode than the package's, in archive
+    /// order.
+    ///
+    /// Their mode is left alone, as libalpm does (`add.c:258`): another package can share the
+    /// directory, or an administrator can have chosen it. It is still worth a line. A directory
+    /// shipped as `0700` to hold private keys can be readable by every user.
+    pub directory_modes: Vec<DirectoryMode>,
+}
+
+/// An existing directory whose mode differs from the one the package records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct DirectoryMode {
+    /// The directory, as the archive spells it.
+    pub path: PathBuf,
+    /// Its permission bits on disk, the setuid, setgid and sticky bits included.
+    pub on_disk: u32,
+    /// The permission bits the package records.
+    pub packaged: u32,
 }
 
 impl Extraction {
@@ -192,6 +212,9 @@ impl MetadataMember {
         std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(self.mtime))
     }
 }
+
+/// The permission bits of a mode, with the setuid, setgid and sticky bits.
+const PERMISSIONS: u32 = 0o7777;
 
 /// Largest metadata member piko holds in memory.
 ///
@@ -242,13 +265,15 @@ pub(crate) fn install_unflushed(
     let mut written = Filesystems::default();
     // The members written at their own path, which a later hard link can name.
     let mut in_place: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // The directories `NoExtract` skipped. See `claim_parents`.
+    let mut unextracted_directories: Vec<PathBuf> = Vec::new();
 
     archive::walk_decoded_ahead(package, limits, |member, contents| {
         if member.kind == MemberKind::Metadata {
             return capture_metadata(package, member, contents, &mut result);
         }
 
-        let existing = probe_existing(root, &member.path);
+        let (existing, on_disk) = probe_existing(root, &member.path);
         let old_hash = (filters.old_backup_hash)(&member.path);
         let context = EntryContext {
             entry: member.entry,
@@ -304,7 +329,8 @@ pub(crate) fn install_unflushed(
                 };
                 // A directory that was already there is still one the package ships, so it
                 // belongs in `%FILES%`. Only `NoExtract` makes a path genuinely absent from
-                // the system, and therefore not the package's.
+                // the system, and therefore not the package's. `claim_parents` makes one
+                // exception, for a directory that another owned path needs.
                 //
                 // This matters beyond neatness. `alpm-db` refuses a file list whose entries
                 // have no listed parent. Omitting a shared directory produces an entry that
@@ -312,6 +338,19 @@ pub(crate) fn install_unflushed(
                 // tree hits this. `remove` then cannot read what it owns.
                 if reason == SkipReason::DirectoryExists {
                     claim(&mut result, &mut claimed, &member.path);
+                    let packaged = member.mode & PERMISSIONS;
+                    if on_disk != packaged {
+                        result.directory_modes.push(DirectoryMode {
+                            path: member.path.clone(),
+                            on_disk,
+                            packaged,
+                        });
+                    }
+                }
+                if reason == SkipReason::NoExtract
+                    && member.entry == crate::extract::EntryKind::Directory
+                {
+                    unextracted_directories.push(member.path.clone());
                 }
                 result.outcomes.push((member.path.clone(), Outcome::Skipped(reason)));
             }
@@ -345,6 +384,8 @@ pub(crate) fn install_unflushed(
         }
         Ok(())
     })?;
+
+    claim_parents(&mut result.owned, &unextracted_directories);
 
     for (path, old_hash, is_new) in pending_backups {
         let resolution = backup::resolve(root, &path, old_hash.as_deref(), is_new)?;
@@ -455,6 +496,30 @@ fn claim(result: &mut Extraction, claimed: &mut BTreeSet<PathBuf>, path: &Path) 
     }
 }
 
+/// Adds to `owned` each of `directories` that holds a path already in it, before that path.
+///
+/// `directories` are the ones `NoExtract` skipped. With `usr/share/man/*` and
+/// `!usr/share/man/man*`, the first pattern covers `usr/share/man/` itself and the second one
+/// releases `usr/share/man/man8/`. The parent then is on the system, the package ships it, and a
+/// file list that leaves it out names a path whose parent is not listed. A directory with no
+/// owned path in it stays out.
+fn claim_parents(owned: &mut Vec<PathBuf>, directories: &[PathBuf]) {
+    if directories.is_empty() {
+        return;
+    }
+    let parents: std::collections::HashSet<PathBuf> =
+        owned.iter().flat_map(|path| path.ancestors().skip(1)).map(Path::to_path_buf).collect();
+    for directory in directories.iter().filter(|directory| parents.contains(*directory)) {
+        // `Path` equality ignores the trailing slash, so a directory listed twice is found here.
+        if owned.contains(directory) {
+            continue;
+        }
+        if let Some(index) = owned.iter().position(|path| path.starts_with(directory)) {
+            owned.insert(index, directory.clone());
+        }
+    }
+}
+
 /// Buffers a metadata member of `package` for the database entry.
 ///
 /// # Errors
@@ -482,30 +547,32 @@ fn capture_metadata(
     Ok(())
 }
 
-/// What is at `path` inside `root`, from an `lstat` that follows nothing.
-///
-/// Public because removal asks the same question of the same paths.
-pub(crate) fn probe_existing(root: &RootDir, path: &Path) -> Existing {
+/// What is at `path` inside `root`, from an `lstat` that follows nothing, with its permission
+/// bits, or 0 when nothing is there.
+fn probe_existing(root: &RootDir, path: &Path) -> (Existing, u32) {
     let Ok(resolved) = root.resolve_parent(path) else {
         // The parent does not exist yet, so nothing can be at the path.
-        return Existing::Absent;
+        return (Existing::Absent, 0);
     };
-    existing_in(&resolved)
+    stat_in(&resolved)
 }
 
 /// What is at `resolved`'s name, from an `lstat` that follows nothing.
 pub(crate) fn existing_in(resolved: &crate::rootfs::Resolved) -> Existing {
+    stat_in(resolved).0
+}
+
+/// As [`existing_in`], with the permission bits of what is there, or 0 when nothing is.
+fn stat_in(resolved: &crate::rootfs::Resolved) -> (Existing, u32) {
     match rustix::fs::statat(resolved.dir(), resolved.name(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
     {
         Ok(stat) => {
-            if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory
-            {
-                Existing::Directory
-            } else {
-                Existing::Other
-            }
+            let is_directory = rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                == rustix::fs::FileType::Directory;
+            let existing = if is_directory { Existing::Directory } else { Existing::Other };
+            (existing, stat.st_mode & PERMISSIONS)
         }
-        Err(_) => Existing::Absent,
+        Err(_) => (Existing::Absent, 0),
     }
 }
 
@@ -612,9 +679,9 @@ mod tests {
         std::fs::create_dir(dir.path().join("target")).unwrap();
         std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
 
-        assert_eq!(probe_existing(&root, Path::new("target")), Existing::Directory);
-        assert_eq!(probe_existing(&root, Path::new("link")), Existing::Other);
-        assert_eq!(probe_existing(&root, Path::new("absent")), Existing::Absent);
+        assert_eq!(probe_existing(&root, Path::new("target")).0, Existing::Directory);
+        assert_eq!(probe_existing(&root, Path::new("link")).0, Existing::Other);
+        assert_eq!(probe_existing(&root, Path::new("absent")).0, Existing::Absent);
     }
 
     #[test]
@@ -814,6 +881,71 @@ mod tests {
         let result = run(&pkg, &root, &filters);
 
         assert_eq!(result.owned, [PathBuf::from("usr/")]);
+    }
+
+    /// The patterns that keep only the English manual pages exclude `usr/share/man/` itself
+    /// and release the directories in it.
+    #[test]
+    fn a_no_extract_directory_that_holds_an_owned_path_is_owned() {
+        let (_keep, pkg) = package(|b| {
+            dir(b, "usr/");
+            dir(b, "usr/share/");
+            dir(b, "usr/share/man/");
+            dir(b, "usr/share/man/de/");
+            dir(b, "usr/share/man/de/man8/");
+            file(b, "usr/share/man/de/man8/foo.8", b"anleitung");
+            dir(b, "usr/share/man/man8/");
+            file(b, "usr/share/man/man8/foo.8", b"manual");
+        });
+        let (_dir, root) = root();
+
+        let patterns = piko_db::resolve::PatternList::new(vec![
+            "usr/share/man/*".to_owned(),
+            "!usr/share/man/man*".to_owned(),
+        ]);
+        let skip = |p: &Path| patterns.matches(&p.to_string_lossy());
+        let filters = Filters { no_extract: &skip, ..Filters::default() };
+        let result = run(&pkg, &root, &filters);
+
+        assert_eq!(
+            result.owned,
+            [
+                "usr/",
+                "usr/share/",
+                "usr/share/man/",
+                "usr/share/man/man8/",
+                "usr/share/man/man8/foo.8"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    /// An existing directory with another mode is reported, and its mode is left alone.
+    #[test]
+    fn an_existing_directory_with_another_mode_is_reported_and_left_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_keep, pkg) = package(|b| {
+            dir(b, "etc/");
+            dir(b, "etc/foo/");
+            dir(b, "etc/new/");
+        });
+        let (dir_handle, root) = root();
+        let mode = |path: &str, mode| {
+            let path = dir_handle.path().join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode("etc", 0o755);
+        mode("etc/foo", 0o1700);
+
+        let result = run(&pkg, &root, &Filters::default());
+
+        assert_eq!(
+            result.directory_modes,
+            [DirectoryMode { path: PathBuf::from("etc/foo/"), on_disk: 0o1700, packaged: 0o755 }]
+        );
+        let after = std::fs::metadata(dir_handle.path().join("etc/foo")).unwrap();
+        assert_eq!(after.permissions().mode() & PERMISSIONS, 0o1700);
     }
 
     #[test]

@@ -649,7 +649,15 @@ impl Recorder {
     /// the database entry is updated (`add.c:641`).
     fn step(&mut self, step: &crate::Step, outcome: &StepOutcome<'_>) {
         let (action, pacsaves) = match *outcome {
-            StepOutcome::Installed { entry, replaced, pacnews, pacsaves, .. } => {
+            StepOutcome::Installed { entry, replaced, extraction, pacnews, pacsaves } => {
+                for directory in &extraction.directory_modes {
+                    self.log(&format!(
+                        "warning: directory permissions differ on {}, filesystem: {:o}  package: {:o}",
+                        self.absolute(&directory.path).display(),
+                        directory.on_disk,
+                        directory.packaged
+                    ));
+                }
                 for path in pacnews {
                     self.log(&format!(
                         "warning: {} installed as {}",

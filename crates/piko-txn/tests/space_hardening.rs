@@ -13,6 +13,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::indexing_slicing,
     reason = "a failing assertion in a test should abort it loudly"
 )]
 
@@ -134,6 +135,32 @@ fn a_removal_credits_back_what_is_really_on_disk() {
     )
     .expect("a transaction that shrinks the system always fits");
     assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn an_absent_no_extract_file_is_not_reported() {
+    let root = tempfile::tempdir().unwrap();
+    let canonical = std::fs::canonicalize(root.path()).unwrap();
+    let rootfs = RootDir::open(root.path()).unwrap();
+
+    // Neither file is on disk. `NoExtract` explains the first absence and not the second, for
+    // a removed package and for a replaced one.
+    let old = vec![
+        PathBuf::from("usr/share/locale/af/LC_MESSAGES/foo.mo"),
+        PathBuf::from("usr/share/locale/fr/LC_MESSAGES/foo.mo"),
+    ];
+    let unexplained = Problem::FileUnreadable { path: old[1].clone() };
+    let members = footprint(&[("usr/bin/tiny", 4096)]);
+    let problems = check_install(
+        MountTable::load().unwrap(),
+        &canonical,
+        &rootfs,
+        &[&old],
+        &[Install { footprint: &members, replaced: Some(&old) }],
+        &|path| path.starts_with("usr/share/locale/af"),
+    )
+    .unwrap();
+    assert_eq!(problems, vec![unexplained.clone(), unexplained]);
 }
 
 #[test]

@@ -251,12 +251,20 @@ fn check(
         ),
         Ok(Some(file_report)) => {
             for problem in file_report.problems.iter().filter(|problem| problem.is_error()) {
+                let error = match problem.modes() {
+                    Some((disk, package)) => crate::i18n::tr!(
+                        "check-mode",
+                        disk = disk.to_owned(),
+                        package = package.to_owned()
+                    ),
+                    None => problem.error.to_string(),
+                };
                 emit!(
                     out,
                     "{}: {} ({})",
                     package.name(),
                     piko_db::printable_path(&problem.path),
-                    crate::output::escaped(&problem.error)
+                    crate::output::escaped(&error)
                 );
             }
             let altered = file_report.altered_files();
@@ -284,6 +292,39 @@ fn check(
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use super::*;
+
+    /// A mode is named by its permission bits, the form `chmod` takes.
+    #[test]
+    fn a_mode_difference_names_both_modes() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("etc");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = std::fs::metadata(&directory).unwrap();
+        let db = piko_db::fixture::DbFixture::new();
+        db.package("foo-1.0.0-1")
+            .desc(piko_db::fixture::MINIMAL_DESC_V1)
+            .files("%FILES%\netc/\n\n")
+            .mtree(&format!(
+                "#mtree\n./etc type=dir uid={} gid={} mode=700 time=1.0\n",
+                meta.uid(),
+                meta.gid()
+            ))
+            .build();
+        let local = piko_db::local::LocalDatabase::open(db.path()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+
+        let package = local.get_str("foo").unwrap();
+        let code = check(package, root.path(), &PatternList::EMPTY, &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+
+        assert_eq!(code, ExitCode::FAILURE, "{out}");
+        assert!(
+            out.contains("foo: etc (permissions differ: 755 on disk, 700 in the package)"),
+            "{out}"
+        );
+    }
 
     /// A `files` defect that does not refuse the file is named, and fails the check.
     #[test]

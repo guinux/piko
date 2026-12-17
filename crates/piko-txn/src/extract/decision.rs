@@ -161,8 +161,8 @@ pub fn decide(context: &EntryContext<'_>) -> Disposition {
         // Cases 1 and 2: nothing is there, so nothing needs deciding.
         (Existing::Absent, _) => Disposition::Extract,
         // Case 6: the directory is already there. Its mode may differ from the package's.
-        // libalpm warns about that and does not correct it. That is a diagnostic for the
-        // caller, not a decision, so it is not modelled here.
+        // libalpm warns about that and does not correct it. That is a diagnostic, which
+        // `crate::install` reports as `Extraction::directory_modes`, and not a decision.
         (Existing::Directory, EntryKind::Directory) => {
             Disposition::Skip(SkipReason::DirectoryExists)
         }
