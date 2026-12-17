@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use piko_db::config::PacmanConfig;
+use piko_db::fs_util::ensure_trusted_directory;
 use piko_db::repo::freshness::{Comparison, compare};
 use piko_db::repo::{RepoDatabase, RepoName};
 use piko_db_write::LOCK_FILE;
@@ -14,7 +15,7 @@ use rustix::fs::{FlockOperation, flock};
 
 use super::refresh::{RefreshFailure, RefreshObserver, RefreshReport, RefreshRequest, refresh};
 use super::repositories::{RepositoryOpening, SYNC_DIR, open_repositories, open_repository};
-use crate::history::{LastRefresh, last_recorded_refresh};
+use crate::history::{LastRefresh, last_recorded_refresh, last_refresh};
 
 /// The directory of the copies, below the cache directory of the user.
 const USER_DIR: &str = "piko/updates";
@@ -33,6 +34,13 @@ const RUNNING_FILE: &str = "check.lock";
 /// [`UpdateCheck::refresh`] downloads the copies. [`UpdateCheck::open_repositories`] opens each
 /// repository with its copy when the copy is newer than the system's database, so a frontend
 /// compares the installed packages with the newest database it has.
+///
+/// # As root
+///
+/// Root uses copies only in a directory that no other user can change: see
+/// [`UpdateCheck::usable`]. `HOME` and `XDG_CACHE_HOME` can still name the directory of the user
+/// who became root. The files root creates there would stop every later check of that user, and
+/// a link that user placed there would send the writes of root elsewhere.
 #[derive(Clone, Debug)]
 pub struct UpdateCheck {
     dir: PathBuf,
@@ -45,6 +53,10 @@ pub enum CheckFailure {
     /// Another check of the same copies runs.
     #[error("another check for updates runs")]
     Running,
+    /// This process runs as root, and another user could change the directory of the copies.
+    /// See [`UpdateCheck::usable`].
+    #[error(transparent)]
+    Untrusted(piko_db::Error),
     /// The directory of the copies cannot be prepared.
     #[error("cannot prepare {}: {source}", path.display())]
     Directory {
@@ -86,6 +98,33 @@ impl UpdateCheck {
         &self.dir
     }
 
+    /// Whether this process may use the copies: [`CheckFailure::Untrusted`] when it runs as root
+    /// and another user could change their directory, or any directory above it.
+    ///
+    /// A directory that does not exist yet is judged by the first one above it that does. Every
+    /// method of this type makes the same test: [`UpdateCheck::refresh`] fails, and the others
+    /// answer as if there were no copy. A frontend calls this to say why.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckFailure::Untrusted`], which holds the directory and the reason.
+    pub fn usable(&self) -> Result<(), CheckFailure> {
+        if rustix::process::geteuid().is_root() { self.trusted() } else { Ok(()) }
+    }
+
+    /// The test [`UpdateCheck::usable`] makes for root.
+    fn trusted(&self) -> Result<(), CheckFailure> {
+        let missing = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        // Any other failure stops here too, and the test below reports it. No ancestor exists
+        // only for a relative path, which starts at the current directory.
+        let existing =
+            self.dir.ancestors().find(|path| !missing(path)).unwrap_or_else(|| Path::new("."));
+        ensure_trusted_directory(existing).map_err(CheckFailure::Untrusted)
+    }
+
     /// Downloads each database `config` registers that a server has newer than its copy, each
     /// checked against its own `SigLevel`.
     ///
@@ -95,6 +134,7 @@ impl UpdateCheck {
     ///
     /// # Errors
     ///
+    /// [`CheckFailure::Untrusted`] when [`UpdateCheck::usable`] refuses,
     /// [`CheckFailure::Running`] when another process checks, [`CheckFailure::Directory`] when
     /// the directory cannot be made, and [`CheckFailure::Refresh`] when the refresh does not
     /// start.
@@ -103,15 +143,27 @@ impl UpdateCheck {
         config: &PacmanConfig,
         cancel: &Cancel,
     ) -> Result<RefreshReport, CheckFailure> {
+        self.refresh_with(config, FreshnessPolicy::new(SystemTime::now()), cancel, &Quiet)
+    }
+
+    /// [`UpdateCheck::refresh`], with the caller's `freshness`, and an `observer` told about the
+    /// downloads.
+    ///
+    /// # Errors
+    ///
+    /// As [`UpdateCheck::refresh`].
+    pub fn refresh_with(
+        &self,
+        config: &PacmanConfig,
+        freshness: FreshnessPolicy,
+        cancel: &Cancel,
+        observer: &dyn RefreshObserver,
+    ) -> Result<RefreshReport, CheckFailure> {
+        self.usable()?;
         let _running = self.hold()?;
-        let request = RefreshRequest {
-            only: &[],
-            files: false,
-            force: false,
-            freshness: FreshnessPolicy::new(SystemTime::now()),
-            recording: None,
-        };
-        Ok(refresh(config, &self.dir, request, cancel, &Quiet)?)
+        let request =
+            RefreshRequest { only: &[], files: false, force: false, freshness, recording: None };
+        Ok(refresh(config, &self.dir, request, cancel, observer)?)
     }
 
     /// Opens every repository `config` registers, in priority order, as [`open_repositories`]
@@ -119,7 +171,8 @@ impl UpdateCheck {
     /// `dbpath`, or when that one cannot be opened.
     ///
     /// The copy is checked against the `SigLevel` of the repository, as the system's is. It is
-    /// `None` when there is no copy, when it cannot be opened, and when it is not newer.
+    /// `None` when there is no copy, when it cannot be opened, when it is not newer, and when
+    /// [`UpdateCheck::usable`] refuses the copies.
     ///
     /// The copies open on a thread of their own, while the system's databases open on this one.
     /// A copy costs as much to open as the database it copies, and only an open copy has a date
@@ -130,6 +183,10 @@ impl UpdateCheck {
         config: &PacmanConfig,
         dbpath: &Path,
     ) -> Vec<(RepositoryOpening, Option<RepoDatabase>)> {
+        if self.usable().is_err() {
+            let openings = open_repositories(config, dbpath);
+            return openings.into_iter().map(|opening| (opening, None)).collect();
+        }
         std::thread::scope(|scope| {
             let copies = std::thread::Builder::new()
                 .name("piko-copies".to_owned())
@@ -200,10 +257,24 @@ impl UpdateCheck {
         }
     }
 
-    /// The last check, and the repositories it could not check. `None` when none ran.
+    /// The last check, and the repositories it could not check. `None` when none ran, and when
+    /// [`UpdateCheck::usable`] refuses the copies.
     #[must_use]
     pub fn last(&self) -> Option<LastRefresh> {
+        self.usable().ok()?;
         last_recorded_refresh(&self.dir)
+    }
+
+    /// The later of the last check and the last refresh of the system's databases, which
+    /// [`fn@last_refresh`] reads from `log_file` and `dbpath`.
+    ///
+    /// It dates the databases [`UpdateCheck::open_repositories`] opens.
+    #[must_use]
+    pub fn last_refresh(&self, log_file: &Path, dbpath: &Path) -> Option<LastRefresh> {
+        [last_refresh(log_file, dbpath), self.last()]
+            .into_iter()
+            .flatten()
+            .max_by_key(|refresh| refresh.at)
     }
 
     /// Makes the directory, and holds the `flock` that keeps a second check out until the file
@@ -270,6 +341,8 @@ fn same_file(one: &Path, other: &Path) -> bool {
     reason = "a failing assertion in a test should abort it loudly"
 )]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use piko_db::fixture::RepoFixture;
 
     use super::*;
@@ -405,6 +478,57 @@ mod tests {
         let Err(CheckFailure::Running) = refused else { panic!("{refused:?}") };
         drop(held);
         assert!(setup.check.refresh(&setup.config, &Cancel::new()).is_ok());
+    }
+
+    /// The test root makes, run here by a user over directories of their own: one that others can
+    /// write fails as one another user owns does. A directory that does not exist yet is judged
+    /// by the one above it.
+    #[test]
+    fn root_refuses_copies_another_user_could_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let check = UpdateCheck::new(cache.join("piko/updates"));
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let refused = |check: &UpdateCheck| match check.trusted() {
+            Err(CheckFailure::Untrusted(piko_db::Error::Untrusted { path, .. })) => Some(path),
+            Err(other) => panic!("{other:?}"),
+            Ok(()) => None,
+        };
+
+        mode(&cache, 0o700);
+        assert_eq!(refused(&check), None);
+        mode(&cache, 0o777);
+        assert_eq!(refused(&check), Some(cache.clone()), "the copies do not exist yet");
+        assert!(!check.dir().exists(), "the test creates nothing");
+
+        std::fs::create_dir_all(check.dir()).unwrap();
+        assert_eq!(refused(&check), Some(cache.clone()), "the copies exist");
+
+        // The link is followed: the directory it names is the one that counts.
+        mode(check.dir(), 0o777);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(check.dir(), &link).unwrap();
+        mode(&cache, 0o700);
+        assert_eq!(refused(&UpdateCheck::new(&link)), Some(check.dir().to_owned()));
+    }
+
+    /// The later of the two refreshes dates the databases, whichever one it is.
+    #[test]
+    fn the_later_of_the_check_and_the_system_s_refresh_is_the_last_one() {
+        let setup = Setup::new();
+        let log = setup.dbpath.join("pacman.log");
+        let last = || setup.check.last_refresh(&log, &setup.dbpath).map(|last| last.tool);
+        assert_eq!(last(), None);
+
+        std::fs::write(&log, "[2026-01-03T00:00:00+0000] [PAMAC] synchronizing package lists\n")
+            .unwrap();
+        assert_eq!(last().as_deref(), Some("pamac"));
+
+        setup.check.refresh(&setup.config, &Cancel::new()).unwrap();
+        assert_eq!(last().as_deref(), Some("piko"));
     }
 
     #[test]

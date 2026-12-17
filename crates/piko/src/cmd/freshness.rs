@@ -114,7 +114,7 @@ pub fn render_kept(
 /// Warns about each repository database that is too old, or dated in the future.
 ///
 /// For a command that reads the databases on disk without refreshing them: `piko plan -u`,
-/// `piko update --norefresh`, and `piko check-updates`. They cannot ask a mirror for anything
+/// `piko update --norefresh`, and `piko check-updates --norefresh`. They cannot ask a mirror for anything
 /// newer, so each warning ends by pointing at `piko refresh`.
 pub fn report_stale<'a>(
     databases: impl IntoIterator<Item = (&'a RepoName, Option<Publication>)>,

@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `piko check-updates --norefresh` compares with the databases already on disk and downloads
+  nothing. It reads the databases of the last check when they are newer than those of the system,
+  as `piko-gui` does, and names their repositories after the summary.
+- `piko_txn::session::UpdateCheck` has `refresh_with`, which takes a freshness policy and an
+  observer of the downloads, `last_refresh`, and `usable`.
+
+### Changed
+
+- `piko check-updates` now refreshes the databases before it compares, into `~/.cache/piko/updates`.
+  It needs no root and never changes the databases of the system. A script that must not use the
+  network needs `--norefresh`. With `--dbpath`, `--config` or archive paths, it still downloads
+  nothing.
+- Many messages of `piko` and `piko-gui` are more explicit, in English and in French. A script that
+  looks for their text must look for the new one.
+- `piko check-updates` fails when it could not check a repository, after it lists the updates it
+  found.
+
+### Security
+
+- As root, piko neither writes nor reads the databases of a check for updates in a directory that
+  another user could change, as `sudo -E` can give it. `CheckFailure::Untrusted` says which one.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

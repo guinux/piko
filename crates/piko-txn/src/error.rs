@@ -621,7 +621,7 @@ pub enum Error {
     /// not at file boundaries. So a refusal here means "this does not fit with libalpm's
     /// margin", not "this would fill the disk to the last byte".
     #[error(
-        "the transaction does not fit:\n  {}",
+        "not enough disk space for the transaction:\n  {}",
         too_full.iter().take(MAX_SHOWN).map(ToString::to_string)
             .chain(read_only.iter().take(MAX_SHOWN)
                 .map(|path| format!("{} is mounted read only", shown(path))))
@@ -738,7 +738,7 @@ pub enum Error {
     /// libalpm's `check_arch` (`trans.c:69`), which applies to every package a transaction
     /// adds: a file named on the command line, and a repository package by its `%ARCH%`.
     #[error(
-        "not built for {}: {}",
+        "these packages are not built for the {} architecture: {}",
         configured.join(" or "),
         packages.join(", ")
     )]

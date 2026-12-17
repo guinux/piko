@@ -86,9 +86,10 @@ pub enum Command {
     /// listing with a different filter: `pacman -Qe`/`-Qdt`/`-Qm` respectively. Each is
     /// rejected together with `--repos`, `--repo`, and with the others.
     ///
-    /// `-g/--groups` lists groups rather than packages. It is the one filter that reads either
-    /// side. It lists installed packages by default (`pacman -Qg`). With `--repos` it reads every
-    /// configured repository, and with `--repo <NAME>` just that one (`pacman -Sg`).
+    /// `-g/--groups` lists groups rather than packages. It is the one filter that can read either
+    /// the installed packages or the repositories. It lists installed packages by default (`pacman
+    /// -Qg`). With `--repos` it reads every configured repository, and with `--repo <NAME>` just
+    /// that one (`pacman -Sg`).
     #[command(visible_alias = "ls")]
     List {
         /// List installed packages. This is the default when neither `--repos` nor `--repo`
@@ -152,12 +153,12 @@ pub enum Command {
 
     /// List the files one or more packages own.
     ///
-    /// Prints `"{package} /{path}"` for every file each named package owns, one per line.
-    /// `--quiet` drops the package-name prefix and prints just `"/{path}"`. That differs from
-    /// `list`'s quiet convention, which prints bare names. A files listing has no name to reduce
-    /// to, since quiet mode removes the package prefix itself. A name that cannot be found, or
-    /// whose file list cannot be read, is reported to stderr. The rest are still processed. The
-    /// exit code is a failure only once something was missing or unreadable.
+    /// Prints `"{package} /{path}"` for every file each named package owns, one per line. `--quiet`
+    /// drops the package-name prefix and prints just `"/{path}"`. That differs from `list`'s quiet
+    /// convention, which prints bare names. Here the path is what matters, so `--quiet` removes the
+    /// package name. A name that cannot be found, or whose file list cannot be read, is reported to
+    /// stderr. The rest are still processed. The exit code is a failure only once something was
+    /// missing or unreadable.
     ///
     /// With neither `--installed` nor `--repo`, each name is looked up among installed packages
     /// first. It is then looked up in the configured repositories, in file (priority) order.
@@ -188,8 +189,8 @@ pub enum Command {
     ///
     /// A relative path resolves against the working directory. A target that holds no `/` and does
     /// not exist as given is looked up in `$PATH`, so `owns vim` names the package shipping the
-    /// `vim` on the path. Existence is the whole test there: an entry earlier in `$PATH` wins even
-    /// where a shell would pass it over.
+    /// `vim` found in `$PATH`. Existence is the whole test there: an entry earlier in `$PATH` wins
+    /// even where a shell would pass it over.
     ///
     /// This resolves every component but the last through its symlinks. It never resolves the last
     /// one. So `owns /usr/bin/vi` names the package shipping that symlink, not the package shipping
@@ -285,11 +286,9 @@ pub enum Command {
     /// file (priority) order.
     ///
     /// `--repo` restricts the search to a single named repository, e.g. `core`, and implies
-    /// `--repos`. A specific repository is itself a repos-only request. Otherwise a package's
-    /// `[Installed]` line would show up identically whichever repository was named. Being
-    /// installed has nothing to do with any one repository. Every configured repository whose
-    /// `Usage` includes `Search` is searched, in file (priority) order, when `--repo` is
-    /// omitted. It conflicts with `--installed`.
+    /// `--repos`. Installed packages are then not searched, because they belong to no repository in
+    /// particular. Every configured repository whose `Usage` includes `Search` is searched, in file
+    /// (priority) order, when `--repo` is omitted. It conflicts with `--installed`.
     ///
     /// The exit code is non-zero when nothing matches, as for `pacman -Ss`. A search whose every
     /// term is blank is refused.
@@ -324,24 +323,42 @@ pub enum Command {
     /// the earliest-listed one wins. A package installed but absent from every repository
     /// (e.g. built locally or installed from a foreign source) is skipped.
     ///
-    /// With no repository archive paths given, this resolves repositories from the parsed
-    /// pacman.conf instead. It takes `<dbpath>/sync/<name>.db` for every configured repository,
-    /// in the order they appear in the file. That order is repository priority. A configured
-    /// repository with no synced database on disk is skipped with a warning, rather than fail the
-    /// whole check. Not every configured repository needs to have been synced.
+    /// It first downloads each database a server has newer, into copies of your own below
+    /// `~/.cache/piko/updates`, as `checkupdates` does. The databases of the system do not change,
+    /// and no transaction reads a copy. So this command needs no root, and cannot leave the
+    /// system open to a partial upgrade. The timer of `piko-updates` downloads the same copies.
+    ///
+    /// Each repository is compared with the newer of the copy and the system's database, in the
+    /// order of pacman.conf. That order is repository priority. `--norefresh` downloads nothing,
+    /// and compares with what is already on disk. A repository with no database at all is skipped
+    /// with a warning.
+    ///
+    /// With `--dbpath` or `--config`, this reads only the databases they name. It downloads
+    /// nothing and reads no copy, because the copies belong to the running system. With repository
+    /// archive paths, it reads only those archives.
+    ///
+    /// Root has copies of its own. It refuses a cache directory that another user could change,
+    /// as `sudo -E` can give it.
+    ///
+    /// A repository that could not be checked does not stop the others. The updates are still
+    /// listed, and the exit code is a failure.
     ///
     /// Ends with a one-line summary ("N update(s) available"), unless `--quiet` is given.
     /// `--quiet` prints just each package's name, one per line, matching `list`/`search`'s
     /// `--quiet` convention.
     ///
-    /// After the summary, a line says when the repositories were last refreshed, and by which
-    /// tool. This command refreshes nothing itself. A warning names each repository that the last
-    /// refresh could not check, when piko ran that refresh.
+    /// When nothing was downloaded, a line after the summary says when the repositories were last
+    /// refreshed, and by which tool. Another one names the copies that are newer than the
+    /// system's databases. A warning names each repository that the last refresh could not check,
+    /// when piko ran that refresh.
     #[command(visible_alias = "cu")]
     CheckUpdates {
         /// Repository archive paths, in priority order. When omitted, resolved from the
         /// parsed pacman.conf instead.
         repo_paths: Vec<PathBuf>,
+        /// Download nothing. Compare with the databases already on disk.
+        #[arg(long)]
+        norefresh: bool,
         /// Print only the installed package's name, one per line — no color, no version, no
         /// arrow, no summary.
         #[arg(short, long)]
@@ -472,9 +489,9 @@ pub enum Command {
     /// Explain why an installed package is present.
     ///
     /// Walks the reverse-dependency graph breadth-first and prints the shortest chain from an
-    /// explicitly-installed package down to the target. `pacman -Qi` reports a "Required By"
-    /// list, which answers "what would break" rather than "why is this here". Following that
-    /// list by hand across several levels is the question this command answers directly.
+    /// explicitly-installed package down to the target. `pacman -Qi` reports a "Required By" list,
+    /// which answers "what would break" rather than "why is this here". This command saves
+    /// following that list by hand across several levels.
     Why {
         /// The installed package name.
         package: String,
@@ -545,8 +562,7 @@ pub enum Command {
         ///
         /// pacman's flag of the same name, and `--asdeps` reversed. It covers the whole
         /// transaction. It also overrides the reason an upgraded package already carried. A
-        /// dependency installed under it is not an orphan candidate for
-        /// `piko list --orphans`.
+        /// dependency installed with this flag never appears in `piko list --orphans`.
         #[arg(long, conflicts_with = "asdeps")]
         asexplicit: bool,
         /// Overwrite files another package owns, for paths matching these glob patterns.
@@ -864,8 +880,9 @@ pub enum Command {
         /// The default prints the difference and returns, so the question is asked again
         /// straight after. Set an editor, such as `vim -d`, to edit the files there instead.
         ///
-        /// Split on whitespace, with `'` and `"` quoting a run. No shell runs, so nothing is
-        /// expanded; a value that needs one must name it, as in `sh -c ...`.
+        /// The value is split on whitespace; `'` and `"` keep together a text that contains some.
+        /// No shell runs, so nothing is expanded; a value that needs a shell must call it, as in
+        /// `sh -c ...`.
         #[arg(long, value_name = "COMMAND")]
         diffprog: Option<String>,
 
@@ -884,8 +901,8 @@ pub enum Command {
         #[arg(short = '3', long)]
         threeway: bool,
 
-        /// Resolve only these paths, instead of everything pending. Either the installed file
-        /// or the pending one names a pair.
+        /// Resolve only these paths, instead of everything pending. Give the installed file or the
+        /// pending one: either names the pair.
         ///
         /// A path is taken as --output prints it, or as a path inside --root. A path that
         /// names no pending file is an error.

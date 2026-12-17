@@ -38,6 +38,8 @@
 //! - `Command::Refresh`'s dispatch arm (`main.rs`) installs it and passes the `Cancel` half
 //!   into `cmd::refresh::refresh`. `refresh` has no confirmation prompt, so the `PromptMode`
 //!   half goes unused there.
+//! - `Command::CheckUpdates`'s dispatch arm does the same before it downloads the user's copies
+//!   of the databases.
 //! - `main::sync`'s pre-refresh step installs it, when `update` is refreshing, and passes the
 //!   whole `Handoff` into `cmd::txn::InstallOptions::pre_cancel`. `cmd::txn::install` brackets
 //!   its confirmation prompt in `PromptMode::during_prompt`. So Ctrl+C kills the process

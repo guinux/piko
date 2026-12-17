@@ -5,7 +5,7 @@ use std::{path::Path, process::ExitCode};
 
 use piko_db::config::PacmanConfig;
 use piko_net::{Cancel, DatabaseKind, FreshnessPolicy, Outcome};
-use piko_txn::session::{self, RefreshFailure, RefreshObserver, RefreshRequest};
+use piko_txn::session::{self, RefreshFailure, RefreshObserver, RefreshReport, RefreshRequest};
 
 use crate::{cmd::freshness, output::report};
 
@@ -57,29 +57,50 @@ pub fn refresh(
     let Options { force, files, freshness } = options;
     // One list holds every repository's row, rather than one list per repository. With
     // several refreshes in flight there is no longer a single row at a time to draw.
-    let rows = Rows { steps: crate::progress::StepList::new(), rows: OnceLock::new() };
+    let rows = Rows::new();
     let request = RefreshRequest { only, files, force, freshness, recording: Some(recording) };
     let refreshed = match session::refresh(config, dbpath, request, cancel, &rows) {
         Ok(refreshed) => refreshed,
-        Err(RefreshFailure::Targets(piko_net::Error::KeyringUnusable { source })) => {
-            report(&source);
-            crate::i18n::print_note!("refresh-keyring-needed");
-            return ExitCode::FAILURE;
-        }
-        Err(RefreshFailure::Lock(error)) => {
-            report(&error);
-            return ExitCode::FAILURE;
-        }
-        Err(RefreshFailure::Targets(error)) => {
-            report(&error);
-            return ExitCode::FAILURE;
-        }
-        // A failure this frontend does not know yet.
-        Err(other) => {
-            crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}"));
+        Err(failure) => {
+            report_failure(&failure);
             return ExitCode::FAILURE;
         }
     };
+    if render(&refreshed, &rows, dbpath, !only.is_empty(), zone) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Prints why a refresh did not start.
+pub fn report_failure(failure: &RefreshFailure) {
+    match failure {
+        RefreshFailure::Targets(piko_net::Error::KeyringUnusable { source }) => {
+            report(source);
+            crate::i18n::print_note!("refresh-keyring-needed");
+        }
+        RefreshFailure::Lock(error) => report(error),
+        RefreshFailure::Targets(error) => report(error),
+        // A failure this frontend does not know yet.
+        other => {
+            crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}"));
+        }
+    }
+}
+
+/// Finishes the rows of a refresh into `dbpath`, then prints its notes and its failures. Returns
+/// whether it was complete.
+///
+/// `named` says that the command line named the repositories. Only then is a repository whose
+/// `Usage` leaves it out worth a note.
+pub fn render(
+    refreshed: &RefreshReport,
+    rows: &Rows,
+    dbpath: &Path,
+    named: bool,
+    zone: piko_txn::history::LocalZone,
+) -> bool {
     for problem in &refreshed.problems {
         crate::output::warn(problem);
     }
@@ -143,7 +164,7 @@ pub fn refresh(
     }
     // Only a repository the command line named. A full refresh skips one silently, as
     // `pacman -Sy` does.
-    if !only.is_empty() {
+    if named {
         for skipped in &refreshed.unsynced {
             steps.suspend(|| {
                 crate::i18n::print_note!("refresh-not-synced", repository = skipped.to_string());
@@ -157,23 +178,42 @@ pub fn refresh(
         ));
     }
 
-    if failed {
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
+    !failed
 }
 
 /// A download sink, as `crate::progress::database_download_sink` builds one.
 type Sink = Box<dyn Fn(piko_net::Event) + Send + Sync>;
 
 /// The rows of a refresh: one per archive, drawn once the library has selected them.
-struct Rows {
+pub struct Rows {
     steps: crate::progress::StepList,
     rows: OnceLock<Vec<(crate::progress::Row, Sink)>>,
+    hidden: bool,
+}
+
+impl Rows {
+    /// Rows drawn on stderr.
+    pub fn new() -> Self {
+        Self { steps: crate::progress::StepList::new(), rows: OnceLock::new(), hidden: false }
+    }
+
+    /// No row at all, for `--quiet`.
+    pub fn hidden() -> Self {
+        Self { hidden: true, ..Self::new() }
+    }
+}
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rows").field("hidden", &self.hidden).finish_non_exhaustive()
+    }
 }
 
 impl RefreshObserver for Rows {
     fn selected(&self, databases: &[(&str, DatabaseKind)]) {
+        if self.hidden {
+            return;
+        }
         let rows = databases
             .iter()
             .map(|(name, kind)| {

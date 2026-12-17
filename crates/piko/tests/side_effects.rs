@@ -1503,7 +1503,7 @@ fn holdpkg_refuses_an_unattended_removal() {
 
     assert!(!output.status.success(), "a held package was removed unattended:\n{seen}");
     assert!(
-        seen.contains("foo is designated as a HoldPkg"),
+        seen.contains("foo is protected by the HoldPkg directive"),
         "the refusal did not name the held package:\n{seen}"
     );
     assert!(
@@ -2862,7 +2862,7 @@ fn a_glob_remove_target_is_still_subject_to_hold_pkg() {
     let seen = text(&output);
 
     assert!(!output.status.success(), "a held package was removed by a pattern:\n{seen}");
-    assert!(seen.contains("app-a is designated as a HoldPkg"), "{seen}");
+    assert!(seen.contains("app-a is protected by the HoldPkg directive"), "{seen}");
     assert!(sandbox.path("db/local/app-a-1.0.0-1").is_dir(), "{seen}");
     assert!(sandbox.path("db/local/app-b-1.0.0-1").is_dir(), "{seen}");
 }
@@ -3346,7 +3346,8 @@ fn an_interactive_transaction_reports_pending_files_without_asking() {
 }
 
 /// `check-updates` ends with the last refresh, and warns about each repository that refresh
-/// could not check. `--quiet` keeps stdout to the names, and still warns on stderr.
+/// could not check. `--quiet` keeps stdout to the names, and still warns on stderr. With
+/// `--dbpath`, nothing is downloaded and the user's copies are not touched.
 #[test]
 fn check_updates_says_when_the_repositories_were_last_refreshed() {
     let sandbox = Sandbox::new();
@@ -3359,6 +3360,7 @@ fn check_updates_says_when_the_repositories_were_last_refreshed() {
             .arg("--dbpath")
             .arg(sandbox.path("db"))
             .args(extra)
+            .env("XDG_CACHE_HOME", sandbox.path("home"))
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -3380,11 +3382,11 @@ fn check_updates_says_when_the_repositories_were_last_refreshed() {
     let (stdout, stderr) = streams(&check(&[]));
     assert!(stdout.contains("Last refresh: "), "{stdout}");
     assert!(stdout.contains("by piko."), "{stdout}");
-    assert!(stderr.contains("The last refresh could not check test."), "{stderr}");
+    assert!(stderr.contains("The last refresh could not check the test repository."), "{stderr}");
 
     let (stdout, stderr) = streams(&check(&["--quiet"]));
     assert_eq!(stdout, "");
-    assert!(stderr.contains("The last refresh could not check test."), "{stderr}");
+    assert!(stderr.contains("The last refresh could not check the test repository."), "{stderr}");
 
     // pamac refreshed since, and may have checked it.
     std::fs::write(
@@ -3395,6 +3397,8 @@ fn check_updates_says_when_the_repositories_were_last_refreshed() {
     let (stdout, stderr) = streams(&check(&[]));
     assert!(stdout.contains("by pamac."), "{stdout}");
     assert!(!stderr.contains("could not check"), "{stderr}");
+
+    assert!(!sandbox.path("home").exists(), "a check of named databases has no copy");
 }
 
 /// A file conflict ends with the options that release the files it lists and no other, and a

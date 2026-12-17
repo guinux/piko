@@ -584,6 +584,8 @@ impl Pages {
         let state = gtk::Label::builder()
             .label(tr!("gui-refresh-waiting"))
             .css_classes(["dim-label"])
+            .wrap(true)
+            .justify(gtk::Justification::Right)
             .build();
         let spinner = adw::Spinner::builder().visible(false).build();
         let row = adw::ActionRow::builder().use_markup(false).title(printable(name)).build();
@@ -763,7 +765,13 @@ impl Pages {
                     .use_markup(false)
                     .title(printable(repository_of(file)))
                     .build();
-                row.add_suffix(&gtk::Label::builder().label(text).css_classes([style]).build());
+                let state = gtk::Label::builder()
+                    .label(text)
+                    .css_classes([style])
+                    .wrap(true)
+                    .justify(gtk::Justification::Right)
+                    .build();
+                row.add_suffix(&state);
                 list.append(&row);
             }
             let databases = section(&tr!("gui-end-databases"), None);

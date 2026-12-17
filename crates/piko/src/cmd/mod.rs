@@ -25,6 +25,7 @@ pub mod repo;
 pub mod search;
 pub mod sync;
 pub mod txn;
+pub mod updates;
 pub mod why;
 
 use piko_db::solve::{SolvableId, Universe};

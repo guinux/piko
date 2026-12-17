@@ -31,10 +31,10 @@ use piko_txn::CacheDirSource;
 
 use crate::cli::{Cli, Command};
 use crate::context::{
-    ConfigCache, cache_dirs, ignore_lists, open_all_repos, open_local_db, open_repo_by_name,
-    open_repo_db, open_repos_for_packages, parse_repo_arg, path_patterns, recording,
-    recording_into, require_pacman_config, resolve_dbpath, resolve_gpg_dir, resolve_log_file,
-    resolve_root_dir, transaction_settings,
+    ConfigCache, cache_dirs, ignore_lists, open_all_repos, open_local_db, open_newest_repos,
+    open_repo_by_name, open_repo_db, open_repos_for_packages, parse_repo_arg, path_patterns,
+    recording, recording_into, require_pacman_config, resolve_dbpath, resolve_gpg_dir,
+    resolve_log_file, resolve_root_dir, transaction_settings,
 };
 use crate::error::Error;
 use crate::output::report;
@@ -273,46 +273,90 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 }
             }
         }
-        Command::CheckUpdates { repo_paths, quiet, max_age } => {
+        Command::CheckUpdates { repo_paths, norefresh, quiet, max_age } => {
+            use cmd::updates::Source;
+
             let local = open_local_db(cli, &config)?;
+            let source = cmd::updates::source(cli, repo_paths, *norefresh);
             // Archives the user names are not the ones a refresh keeps, so no refresh dates
             // them.
-            let refreshed = if repo_paths.is_empty() {
-                piko_txn::history::last_refresh(
-                    &resolve_log_file(cli, &config),
-                    &resolve_dbpath(cli, &config),
-                )
-            } else {
-                None
-            };
-            let repos: Vec<piko_db::repo::RepoDatabase> = if repo_paths.is_empty() {
-                open_all_repos(cli, &config)?.into_iter().map(|(_, db)| db).collect()
-            } else {
-                let mut repos = Vec::with_capacity(repo_paths.len());
-                for path in repo_paths {
-                    repos.push(open_repo_db(path)?);
+            let mut refreshed = None;
+            let mut complete = true;
+            let mut copies = Vec::new();
+            let repos = match source {
+                Source::Archives => {
+                    let mut repos = Vec::with_capacity(repo_paths.len());
+                    for path in repo_paths {
+                        repos.push(open_repo_db(path)?);
+                    }
+                    repos
                 }
-                repos
+                Source::Databases => {
+                    refreshed = piko_txn::history::last_refresh(
+                        &resolve_log_file(cli, &config),
+                        &resolve_dbpath(cli, &config),
+                    );
+                    open_all_repos(cli, &config)?.into_iter().map(|(_, db)| db).collect()
+                }
+                Source::Copies { refresh } => {
+                    let parsed = require_pacman_config(cli, &config)?;
+                    let mut check = piko_txn::session::UpdateCheck::of_user();
+                    if refresh {
+                        let (cancel, _mode) = crate::signal::install_cancel_handler();
+                        let freshness = freshness_policy(false, *max_age);
+                        complete = match cmd::updates::download(
+                            parsed,
+                            check.as_ref(),
+                            freshness,
+                            *quiet,
+                            &cancel,
+                            zone,
+                        ) {
+                            Ok(complete) => complete,
+                            Err(code) => return Ok(code),
+                        };
+                    } else {
+                        check = cmd::updates::readable(check);
+                        let log_file = resolve_log_file(cli, &config);
+                        let dbpath = resolve_dbpath(cli, &config);
+                        refreshed = match &check {
+                            Some(check) => check.last_refresh(&log_file, &dbpath),
+                            None => piko_txn::history::last_refresh(&log_file, &dbpath),
+                        };
+                    }
+                    let opened = open_newest_repos(cli, &config, check.as_ref())?;
+                    copies = opened.copies;
+                    opened.databases
+                }
             };
-            // A frozen database makes this command answer "no updates" and nothing else. That
-            // is exactly the harm an old database does, so it is said on stderr.
-            report_stale_repos(repos.iter(), *max_age, zone);
+            // The refresh already judged the age of each database, and named each repository it
+            // could not check.
+            if source != (Source::Copies { refresh: true }) {
+                // A frozen database makes this command answer "no updates" and nothing else. That
+                // is exactly the harm an old database does, so it is said on stderr.
+                report_stale_repos(repos.iter(), *max_age, zone);
+                if let Some(refreshed) = &refreshed {
+                    cmd::freshness::report_unchecked(refreshed);
+                }
+            }
+            let mut provenance = Vec::new();
             if let Some(refreshed) = &refreshed {
-                cmd::freshness::report_unchecked(refreshed);
+                let now = std::time::SystemTime::now();
+                provenance.push(cmd::freshness::render_last_refresh(refreshed, now, zone));
+            }
+            // After a download, a newer copy is the expected case, and says nothing.
+            if source == (Source::Copies { refresh: false }) && !copies.is_empty() {
+                provenance.push(crate::i18n::tr!(
+                    "updates-copies-used",
+                    count = copies.len(),
+                    names = copies.join(", ")
+                ));
             }
             let (ignore_pkg, ignore_group) = ignore_lists(cli, &config);
             let ignores = IgnoreList::new(&ignore_pkg, &ignore_group);
-            let refreshed = refreshed.map(|refreshed| {
-                cmd::freshness::render_last_refresh(&refreshed, std::time::SystemTime::now(), zone)
-            });
-            cmd::sync::check_updates(
-                &local,
-                &repos,
-                &ignores,
-                *quiet,
-                refreshed.as_deref(),
-                &mut out,
-            )
+            let code =
+                cmd::sync::check_updates(&local, &repos, &ignores, *quiet, &provenance, &mut out);
+            if complete { code } else { ExitCode::FAILURE }
         }
         Command::Resolve { target } => {
             let parsed = require_pacman_config(cli, &config)?;

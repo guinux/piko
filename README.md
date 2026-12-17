@@ -49,7 +49,7 @@ Read databases. None of these write anything:
 | `piko info <packages>... [-i\|--repo <name>]` | `if` | Show one or more packages' metadata, from the installed database or a repository. |
 | `piko search <terms>... [-i\|--repos\|--repo <name>]` | `se` | Search installed packages, repositories, or both together. A term can be a glob pattern. |
 | `piko check [packages]...` | | Check that installed files still match the package's `ALPM-MTREE` data. |
-| `piko check-updates` | `cu` | List packages with a pending upgrade, like `pacman -Qu`, and say when the repositories were last refreshed. |
+| `piko check-updates` | `cu` | List packages with a pending upgrade, like `checkupdates`: it refreshes copies of the databases in your cache directory, never those of the system, and needs no root. `--norefresh` downloads nothing, like `pacman -Qu`. |
 | `piko why <package>` | | Show the shortest dependency chain that keeps a package installed. |
 | `piko resolve <dependency>` | | Print the repository package(s) that satisfy a dependency string. |
 | `piko conf [directive]` | | Parse and print the effective `pacman.conf`, or one directive's value. |

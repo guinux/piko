@@ -12,6 +12,7 @@ use piko_db::{
     local::OpenOptions, repo::ArchiveCheck, repo::RepoDatabase, repo::RepoName,
     repo::RepoOpenOptions,
 };
+use piko_txn::session::UpdateCheck;
 
 use crate::cli::Cli;
 use crate::error::Error;
@@ -459,16 +460,66 @@ pub fn open_all_repos(
                 print_repo_diagnostics(&db);
                 opened.push((opening.usage, db));
             }
-            Err(error) => {
-                crate::output::warn(crate::i18n::tr!(
-                    "context-repository-skipped",
-                    name = opening.name.to_string(),
-                    reason = crate::output::describe(&repository_error(error))
-                ));
-            }
+            Err(error) => warn_skipped(&opening.name, error),
         }
     }
     Ok(opened)
+}
+
+/// Warns that `repo` is left out, because its database could not be opened.
+fn warn_skipped(repo: &RepoName, error: piko_db::Error) {
+    crate::output::warn(crate::i18n::tr!(
+        "context-repository-skipped",
+        name = repo.to_string(),
+        reason = crate::output::describe(&repository_error(error))
+    ));
+}
+
+/// The newest database of each configured repository, for `check-updates`.
+#[derive(Debug)]
+pub struct NewestRepos {
+    /// The databases, in file (priority) order.
+    pub databases: Vec<RepoDatabase>,
+    /// The repositories whose database here is the user's copy, not the system's.
+    pub copies: Vec<String>,
+}
+
+/// Opens every repository configured in `pacman.conf`, in file (priority) order, each with its
+/// copy of `check` when that one is newer than the system's database.
+///
+/// A repository with neither is warned about and skipped, as in [`open_all_repos`]. `Usage` is
+/// left out: `pacman -Qu` does not gate on it.
+///
+/// # Errors
+///
+/// [`ConfigUnavailable`] if `pacman.conf` could not be read.
+pub fn open_newest_repos(
+    cli: &Cli,
+    config: &ConfigCache,
+    check: Option<&UpdateCheck>,
+) -> Result<NewestRepos, ConfigUnavailable> {
+    let Some(check) = check else {
+        let databases = open_all_repos(cli, config)?.into_iter().map(|(_, db)| db).collect();
+        return Ok(NewestRepos { databases, copies: Vec::new() });
+    };
+    let parsed = require_pacman_config(cli, config)?;
+    let mut newest = NewestRepos { databases: Vec::new(), copies: Vec::new() };
+    for (opening, copy) in check.open_repositories(parsed, &resolve_dbpath(cli, config)) {
+        let database = match (copy, opening.database) {
+            (Some(copy), _) => {
+                newest.copies.push(opening.name.to_string());
+                copy
+            }
+            (None, Ok(database)) => database,
+            (None, Err(error)) => {
+                warn_skipped(&opening.name, error);
+                continue;
+            }
+        };
+        print_repo_diagnostics(&database);
+        newest.databases.push(database);
+    }
+    Ok(newest)
 }
 
 /// Opens repositories configured in `pacman.conf` one at a time, in file (priority) order. It stops

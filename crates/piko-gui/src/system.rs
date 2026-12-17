@@ -154,13 +154,11 @@ impl System {
             })
             .collect();
         let ignores = IgnoreList::new(&config.options.ignore_pkg, &config.options.ignore_group);
-        let last_refresh = [
-            history::last_refresh(&config.options.log_file, &dbpath),
-            check.as_ref().and_then(UpdateCheck::last),
-        ]
-        .into_iter()
-        .flatten()
-        .max_by_key(|refresh| refresh.at);
+        let log_file = &config.options.log_file;
+        let last_refresh = match &check {
+            Some(check) => check.last_refresh(log_file, &dbpath),
+            None => history::last_refresh(log_file, &dbpath),
+        };
         Ok(Self {
             local,
             repositories,

@@ -81,7 +81,8 @@ pub enum Error {
     /// `flock`-based (see [`crate::DbLock`]), so a crash leaves a lock file that only a human
     /// can clear. Naming the file to remove turns a mystery into an actionable error.
     #[error(
-        "unable to lock the database at {}; if no package manager is running, remove it",
+        "unable to lock the database: the lock file {} already exists. If no package manager is \
+         running, remove that file",
         path.display()
     )]
     DatabaseLocked {
