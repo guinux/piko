@@ -138,7 +138,8 @@ pub(super) fn extract_step(
 /// Records one installed package in the database, the second half of an install step.
 ///
 /// The files [`extract_step`] wrote must be on disk already: the entry written here says the
-/// package is installed. Then `post_install`/`post_upgrade` runs, as in `add.c`.
+/// package is installed. Then `post_install`/`post_upgrade` runs, as in `add.c`. The steps after
+/// this one in its group are extracted by then, which is not so in libalpm.
 pub(super) fn publish_step(
     step: &InstallStep<'_>,
     extraction: &Extraction,
@@ -231,12 +232,6 @@ struct ScriptletCall<'a> {
 }
 
 impl InstallStep<'_> {
-    /// Whether this step runs a scriptlet. A transaction never flushes such a step in a group:
-    /// its `post_install` must run before the next step starts, as in libalpm.
-    pub(super) fn runs_scriptlet(&self) -> bool {
-        self.runner.is_some() && self.package.script.is_some()
-    }
-
     /// The version this install replaces, if any.
     fn replaced_version(&self) -> Option<String> {
         self.package.replaces.as_ref().map(|old| old.entry.version().to_string())

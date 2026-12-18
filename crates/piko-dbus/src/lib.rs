@@ -446,6 +446,10 @@ pub mod phase {
     pub const DISK_SPACE: &str = "disk-space";
     /// A step is applied. The subject is its package; the numbers count steps.
     pub const COMMIT: &str = "commit";
+    /// The files of the packages just installed are written to the disk, which can take seconds.
+    /// The subject is empty, the done count is 0, and the total counts these packages. Their
+    /// `post_install` and `post_upgrade` functions run next. More [`COMMIT`] signals can follow.
+    pub const SYNC: &str = "sync";
     /// The hooks of a phase run, `PreTransaction` or `PostTransaction`. The total counts the
     /// hooks of that phase.
     ///

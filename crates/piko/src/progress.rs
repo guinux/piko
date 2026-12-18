@@ -588,9 +588,9 @@ pub(crate) struct CommitDriver<'a, W> {
     /// The currently running package, flush or hook row. At most one at a time: a new one
     /// closes the one before it. Hooks run outside the steps, so no step row is open then.
     current: Option<OpenRow>,
-    /// As `current`, for the nested "Running … script" row. Opens and closes at most twice
-    /// within a package row's lifetime (once per scriptlet function), never overlapping
-    /// itself.
+    /// As `current`, for the nested "Running … script" row. Opens and closes at most twice for
+    /// a package (once per scriptlet function), never overlapping itself. A `post_*` function
+    /// runs after the flush, when its package row is closed already.
     scriptlet: Option<OpenRow>,
 }
 
@@ -620,9 +620,14 @@ impl<'a, W: std::io::Write> CommitDriver<'a, W> {
             }
             E::HookOutputLine { line, .. } => self.print_line(line),
             E::HookFinished { .. } => self.close(|driver| &mut driver.current),
-            E::ScriptletStarted { kind, .. } => {
-                let text =
-                    crate::i18n::tr!("progress-scriptlet", kind = kind.as_str().replace('_', " "));
+            E::ScriptletStarted { package, kind } => {
+                // The package is named, because a `post_*` function runs after the flush of a
+                // group, where no row above it says whose it is.
+                let text = crate::i18n::tr!(
+                    "progress-scriptlet",
+                    kind = kind.as_str().replace('_', " "),
+                    package = package
+                );
                 let row = self.steplist.spinner(&text);
                 self.scriptlet = Some(OpenRow { row, text, depth: 1, announced: false });
             }
@@ -875,7 +880,7 @@ mod tests {
         driver.handle(started());
         driver.handle(finished(&outcome));
         driver.finish();
-        assert_eq!(rendered(out), "  ✓ Running post install script\n");
+        assert_eq!(rendered(out), "  ✓ Running post install script of foo\n");
     }
 
     #[test]
@@ -888,7 +893,10 @@ mod tests {
         driver.handle(output("Updating icon cache"));
         driver.handle(finished(&outcome));
         driver.finish();
-        assert_eq!(rendered(out), "  ✓ Running post install script\n    Updating icon cache\n");
+        assert_eq!(
+            rendered(out),
+            "  ✓ Running post install script of foo\n    Updating icon cache\n"
+        );
     }
 
     /// The cascade: the package step is named before the scriptlet nested under it, although
@@ -907,7 +915,7 @@ mod tests {
         driver.finish();
         assert_eq!(
             rendered(out),
-            "✓ Installing foo\n  ✓ Running post install script\n    Updating icon cache\n"
+            "✓ Installing foo\n  ✓ Running post install script of foo\n    Updating icon cache\n"
         );
     }
 

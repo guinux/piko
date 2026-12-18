@@ -24,9 +24,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   looks for their text must look for the new one.
 - `piko check-updates` fails when it could not check a repository, after it lists the updates it
   found.
+- A transaction waits for the disk less often. `post_install` and `post_upgrade` now run after the
+  packages that follow are extracted too, in the order of the plan. Only a `pre_install`, a
+  `pre_upgrade` or a removal makes piko write the packages before it to the disk first. After a
+  power loss, `piko report` can name more packages to reinstall.
+- `piko` names the package whose `.INSTALL` function runs. A frontend receives
+  `piko_txn::progress::Event::ScriptletStarted` for a `post_*` function after the
+  `Event::FlushStarted` of its group.
+- `piko-gui` shows when the packages are written to the disk. The D-Bus service sends it as a new
+  phase of `Progress`, `sync`.
 
 ### Fixed
 
+- After a Ctrl+C or a package that fails to install, `piko report` no longer offers `--overwrite '*'`
+  for the packages that never started. The journal names the first of them, and
+  `piko_txn::journal::Record` gives it as `stopped`.
+- A Ctrl+C during a commit says that piko finishes the packages in progress first, and that a second
+  one leaves them half applied.
 - With `CheckSpace`, an update no longer warns about each file that `NoExtract` kept off the disk.
 - An install warns when a directory on disk has other permissions than the package gives it, on the
   terminal and in `pacman.log`, as pacman does. piko does not change them.

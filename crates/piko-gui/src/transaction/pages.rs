@@ -496,6 +496,9 @@ impl Pages {
     ) {
         let current = tracker.current();
         let heading = match current {
+            Some(Stage::Commit) if tracker.syncing > 0 => {
+                tr!("gui-progress-syncing", count = tracker.syncing)
+            }
             Some(Stage::Commit) => step_title(summary, &tracker.subject),
             Some(stage) => progress_title(stage),
             None => tr!("gui-progress-starting"),
@@ -1476,6 +1479,9 @@ fn stage_detail(stage: Stage, state: State, tracker: &Tracker, download: u64) ->
         ),
         Stage::Verify => {
             tr!("gui-stage-count", done = tracker.verified.0, total = tracker.verified.1)
+        }
+        Stage::Commit if state == State::Running && tracker.syncing > 0 => {
+            tr!("gui-progress-syncing", count = tracker.syncing)
         }
         Stage::Commit => tr!(
             "gui-stage-commit-detail",

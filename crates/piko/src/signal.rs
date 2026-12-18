@@ -8,8 +8,9 @@
 //! So one signal stops the run at the next of those points. Before the commit, nothing is
 //! applied. Inside it, the step already running finishes and the journal names what was done.
 //! A second Ctrl+C is still the way out of a step that will not end. It leaves both the
-//! journal and `db.lck` behind. The handler's message names no phase, because the handler
-//! covers all of them.
+//! journal and `db.lck` behind, and the packages not yet recorded half applied. A commit records
+//! the packages of a group together, after one flush, so the first signal can take seconds to
+//! act. The handler's message says both once the commit started, see [`commit_started`].
 //!
 //! A hangup and a terminate request only ever raise the flag. Neither one forces the exit,
 //! however many arrive. pacman's soft interrupt handler takes `SIGHUP` the same way: during a
@@ -55,7 +56,27 @@
 //! - `cmd::txn::remove` installs one after its prompts too. A removal downloads nothing, but
 //!   its commit stops between two steps in the same way.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+/// Whether the commit started. One handler serves the whole process, so one flag does too.
+static COMMITTING: AtomicBool = AtomicBool::new(false);
+
+/// Tells the handler that the commit starts: from here, a forced exit leaves packages half
+/// applied. It stays set, because nothing is downloaded or verified after a commit.
+pub(crate) fn commit_started() {
+    COMMITTING.store(true, Ordering::SeqCst);
+}
+
+/// What the handler says on the first signal, which requests a stop.
+fn stopping_message(signal: std::ffi::c_int, committing: bool) -> String {
+    match (signal, committing) {
+        (SIGINT, true) => crate::i18n::tr!("signal-stopping-commit"),
+        (SIGINT, false) => crate::i18n::tr!("signal-stopping"),
+        _ => crate::i18n::tr!("signal-stopping-terminate"),
+    }
+}
 
 /// Whether the installed handler ends the process on the very first signal. The alternative
 /// requests a graceful stop that only a second Ctrl+C escalates.
@@ -158,14 +179,7 @@ impl Handler {
         }
         if signal != SIGHUP {
             crate::progress::suspend_active(|| {
-                // Named for what the flag does, not for a phase. One handler covers
-                // downloading, verification and the commit, and all three stop on it. A phase
-                // named here would be the wrong one for every signal that lands in the others.
-                if signal == SIGINT {
-                    eprintln!("{}", crate::i18n::tr!("signal-stopping"));
-                } else {
-                    eprintln!("{}", crate::i18n::tr!("signal-stopping-terminate"));
-                }
+                eprintln!("{}", stopping_message(signal, COMMITTING.load(Ordering::SeqCst)));
             });
         }
         self.cancel.request();
@@ -199,4 +213,19 @@ fn detach_from_terminal() {
 fn is_regular_file(stream: impl std::os::fd::AsFd) -> bool {
     rustix::fs::fstat(stream)
         .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// During a commit, the message says what a second Ctrl+C costs. Before it, nothing is
+    /// applied, so there is nothing to warn about.
+    #[test]
+    fn a_stop_during_the_commit_says_what_a_second_press_costs() {
+        assert!(stopping_message(SIGINT, true).contains("piko report"));
+        assert!(!stopping_message(SIGINT, false).contains("piko report"));
+        // Only a second Ctrl+C forces the exit, so a terminate request does not mention it.
+        assert!(!stopping_message(SIGTERM, true).contains("Ctrl+C"));
+    }
 }

@@ -1108,6 +1108,7 @@ impl<W: std::io::Write> piko_txn::session::Observer for Display<'_, W> {
                 }
             }
         });
+        crate::signal::commit_started();
         self.phase = Phase::Committing(crate::progress::CommitDriver::new(self.steplist, out));
     }
 

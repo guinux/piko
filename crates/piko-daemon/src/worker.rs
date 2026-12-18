@@ -782,6 +782,9 @@ impl Observer for Signals<'_> {
                 };
                 self.emitter.progress(phase::COMMIT, &subject, wide(index), wide(total));
             }
+            Event::FlushStarted { steps } => {
+                self.emitter.progress(phase::SYNC, "", 0, wide(steps));
+            }
             Event::HooksStarted { total } => {
                 self.emitter.progress(phase::HOOKS, "", 0, wide(total));
             }
@@ -980,6 +983,25 @@ mod tests {
         assert_eq!(copied, bytes.get(..10).unwrap());
         drop(staging);
         assert!(!dir.exists());
+    }
+
+    /// The flush of a group of installs is a phase of its own, with the number of packages.
+    #[test]
+    fn a_flush_is_sent_as_a_phase() {
+        let _guard = Guard::new();
+        let (server, client) = connect(true, unused_service());
+        let emitter = Emitter::new(&server, "/org/manjaro/Piko1/Transaction/1", None).unwrap();
+        let mut stream = zbus::MessageStream::from(&client);
+        let mut signals = Signals { emitter: &emitter, hook: String::new() };
+
+        signals.commit(Event::FlushStarted { steps: 3 });
+
+        zbus::block_on(async {
+            let flush = next(&mut stream).await.unwrap();
+            assert_eq!(flush.header().member().unwrap().as_str(), "Progress");
+            let body: (String, String, u64, u64) = flush.body().deserialize().unwrap();
+            assert_eq!(body, (phase::SYNC.into(), String::new(), 0, 3));
+        });
     }
 
     /// Each line a scriptlet or a hook prints reaches the caller as it is printed, and each

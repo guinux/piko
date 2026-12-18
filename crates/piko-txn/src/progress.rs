@@ -39,7 +39,11 @@ pub enum Event<'a> {
     /// the flush is done, in the order the steps started. So several steps can be started and
     /// not yet finished: those of one group.
     ///
-    /// A group ends at a step that runs a scriptlet, at a removal, and at the end of the plan.
+    /// A group ends before a step that runs `pre_install` or `pre_upgrade`, before a removal, and
+    /// at the end of the plan. A `post_install` or `post_upgrade` runs after this event, just
+    /// before the [`Event::StepFinished`] of its step. [`Event::ScriptletStarted`] names its
+    /// package.
+    ///
     /// The flush waits for the disk, so it can take seconds after a large group.
     FlushStarted {
         /// How many install steps the flush covers.

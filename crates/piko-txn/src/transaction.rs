@@ -385,6 +385,16 @@ impl Prepared {
     const fn as_replacement(&self) -> Replacement<'_> {
         Replacement { files: &self.files, backups: &self.backups }
     }
+
+    /// Whether installing this package calls a function of its `.INSTALL` before extraction:
+    /// `pre_upgrade` when it replaces an installed version, `pre_install` otherwise.
+    ///
+    /// [`scriptlet::run`] asks the same question before it starts the function, so the two
+    /// always agree.
+    fn calls_scriptlet_before(&self) -> bool {
+        let kind = scriptlet::Kind::before_install(self.replaces.is_some());
+        self.script.as_deref().is_some_and(|script| scriptlet::declares(script, kind.as_str()))
+    }
 }
 
 /// The installed version an install replaces, read while its entry is still there.
@@ -1736,12 +1746,17 @@ impl Transaction<Staged<'_>> {
         // into. Consecutive installs are flushed together: one `syncfs` after the last of them,
         // then each is recorded in order. A `syncfs` after each package makes the extraction
         // wait for the disk instead of overlapping it: 31.0 s against 17.9 s of commit for a
-        // 100-package upgrade on btrfs. A group ends where a scriptlet, a removal or a stop
-        // needs every step before it recorded.
+        // 100-package upgrade on btrfs. A group ends before a `pre_*` function, a removal or a
+        // stop, which need every step before them recorded.
+        //
+        // A `post_*` function does not end it. It runs when its own step is recorded, after the
+        // whole group is extracted. So it sees the files of the steps after it, where libalpm
+        // runs it before they start. It still sees every step before it recorded, and its
+        // dependencies come before it in the plan.
         let mut group: Vec<Pending<'_>> = Vec::new();
         let mut written = Filesystems::default();
         for (index, step) in state.steps.iter().enumerate() {
-            // A scriptlet and a removal each see every step before them recorded, as in
+            // A `pre_*` function and a removal each see every step before them recorded, as in
             // libalpm. So the group is recorded before either starts, and before the flag below
             // is read: a flag raised while the group is recorded stops the step that follows.
             let boundary = match step {
@@ -1750,7 +1765,7 @@ impl Transaction<Staged<'_>> {
                         && state
                             .packages
                             .get(next_package)
-                            .is_some_and(|package| package.script.is_some())
+                            .is_some_and(Prepared::calls_scriptlet_before)
                 }
                 Step::Remove { .. } => true,
             };
@@ -1776,6 +1791,10 @@ impl Transaction<Staged<'_>> {
             // refusal. Kept, it would refuse the next transaction and ask for a reinstall of
             // every target. The flag is often raised during a slow `PreTransaction` hook.
             if self.cancel.as_ref().is_some_and(piko_net::Cancel::is_requested) {
+                // Before the flush, which can be long: a second Ctrl+C during it must not
+                // leave the steps that never started named as cut. A journal that refuses the
+                // line only makes recovery assume the worst, so the stop goes on.
+                let _ = state.journal.stopped(index);
                 publish_group(
                     &mut group,
                     &mut written,
@@ -1806,6 +1825,7 @@ impl Transaction<Staged<'_>> {
                             reason: "verification did not locate this package".to_owned(),
                         });
                     };
+                    let position = next_package;
                     next_package = next_package.saturating_add(1);
                     let install = InstallStep {
                         root,
@@ -1818,10 +1838,7 @@ impl Transaction<Staged<'_>> {
                         patterns: &self.patterns,
                         runner: scriptlet_runner,
                     };
-                    // A step with a scriptlet is recorded alone: its `post_install` runs before
-                    // the next step starts, as in libalpm.
-                    let alone = install.runs_scriptlet();
-                    if !alone && group.is_empty() {
+                    if group.is_empty() {
                         // Before the first step of a group starts, so that recovery knows
                         // which steps a crash can leave with files and no entry. The group
                         // before it is flushed already, so this fsync has little to write.
@@ -1829,7 +1846,7 @@ impl Transaction<Staged<'_>> {
                             &state.steps,
                             &state.packages,
                             index,
-                            next_package,
+                            position,
                             scriptlet_runner.is_some(),
                         );
                         if last > index {
@@ -1843,6 +1860,8 @@ impl Transaction<Staged<'_>> {
                     let (extraction, wrote) = match extracted {
                         Ok(extracted) => extracted,
                         Err(error) => {
+                            // As for a stop: only this step is cut, and none after it started.
+                            let _ = state.journal.stopped(index.saturating_add(1));
                             // The steps already extracted are complete. Recording them keeps
                             // the journal's account exact: only this step is cut.
                             publish_group(
@@ -1865,16 +1884,6 @@ impl Transaction<Staged<'_>> {
                         pacnews: pacnews..report.pacnews.len(),
                         pacsaves: pacsaves..report.pacsaves.len(),
                     });
-                    if alone {
-                        publish_group(
-                            &mut group,
-                            &mut written,
-                            &mut state.journal,
-                            &mut completed,
-                            &mut report,
-                            progress,
-                        )?;
-                    }
                 }
                 Step::Remove { entry, no_save } => {
                     progress(Event::StepStarted { index, total, step, replaces });
@@ -1953,26 +1962,26 @@ impl Transaction<Staged<'_>> {
 
 /// The last step of the group that starts at step `first`.
 ///
-/// A group is `first` and the install steps that follow it, up to a removal or a step that runs
-/// a scriptlet. `next_package` is the position in `packages` of the step after `first`. A stop
-/// or a failure can end a group earlier, never later.
+/// A group is `first` and the install steps that follow it, up to a removal or a step that calls
+/// a `pre_*` function. `package` is the position in `packages` of the package `first` installs. A stop or a failure
+/// can end a group earlier, never later.
 fn group_end(
     steps: &[Step],
     packages: &[Prepared],
     first: usize,
-    next_package: usize,
+    package: usize,
     scriptlets: bool,
 ) -> usize {
     let mut last = first;
-    let mut following = packages.iter().skip(next_package);
-    for (index, step) in steps.iter().enumerate().skip(first.saturating_add(1)) {
-        if !matches!(step, Step::Install { .. }) {
+    // A removal has no package, and ends the group. So the two lists stay aligned until then.
+    let installs = steps.iter().enumerate().skip(first).zip(packages.iter().skip(package));
+    for ((index, step), package) in installs {
+        if !matches!(step, Step::Install { .. })
+            || (index > first && scriptlets && package.calls_scriptlet_before())
+        {
             break;
         }
-        match following.next() {
-            Some(package) if !(scriptlets && package.script.is_some()) => last = index,
-            _ => break,
-        }
+        last = index;
     }
     last
 }
@@ -1992,8 +2001,9 @@ struct Pending<'a> {
 /// Flushes the files of every step in `group`, then records each step in order.
 ///
 /// One `syncfs` for each filesystem in `written` covers the whole group. Each step's database
-/// entry, `post_install` and journal line then follow, as one step alone has them. Nothing
-/// says a step is installed before its files are on disk.
+/// entry, `post_install` and journal line then follow, as one step alone has them. So a `post_*`
+/// function sees the steps before it recorded, and runs before the one after it is. Nothing says
+/// a step is installed before its files are on disk.
 fn publish_group(
     group: &mut Vec<Pending<'_>>,
     written: &mut Filesystems,
@@ -2684,15 +2694,43 @@ pub(crate) mod tests {
         (cache, file)
     }
 
+    fn names(targets: &[crate::journal::Reinstall]) -> Vec<String> {
+        targets.iter().map(|target| target.name.to_string()).collect()
+    }
+
+    /// What stops a commit of [`commit_steps`], when the step at that position starts.
+    #[derive(Clone, Copy)]
+    enum Cut {
+        /// The cancel flag is raised.
+        Cancel(usize),
+        /// The package file of the step is gone, so its extraction fails.
+        Lose(usize),
+    }
+
     /// Installs `packages` in one transaction, each a name and its `.INSTALL` if it has one,
     /// and returns the commit's result with the step events it reported, in order.
     ///
-    /// `cancel_at_start` raises the cancel flag when that step starts. Scriptlets are on, and
-    /// the root's `tmp` is a file, so each scriptlet is reported as not started.
+    /// Scriptlets are on, and the root's `tmp` is a file, so each scriptlet is reported as not
+    /// started.
     fn commit_steps(
         packages: &[(&str, Option<&[u8]>)],
-        cancel_at_start: Option<usize>,
+        cut: Option<Cut>,
     ) -> (tempfile::TempDir, tempfile::TempDir, Result<Report>, Vec<String>) {
+        let db = dbpath();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("tmp"), b"").unwrap();
+        let (result, events) = commit_steps_in(db.path(), root.path(), packages, cut);
+        (db, root, result, events)
+    }
+
+    /// [`commit_steps`], into a database and a root that exist already. A second call with the
+    /// same package replaces the version the first one installed.
+    fn commit_steps_in(
+        db: &Path,
+        root: &Path,
+        packages: &[(&str, Option<&[u8]>)],
+        cut: Option<Cut>,
+    ) -> (Result<Report>, Vec<String>) {
         let caches: Vec<_> =
             packages.iter().map(|(name, script)| cache_with_named(name, *script)).collect();
         let source =
@@ -2705,14 +2743,11 @@ pub(crate) mod tests {
                 reason: PackageInstallReason::Explicit,
             })
             .collect();
-        let db = dbpath();
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("tmp"), b"").unwrap();
-        let lock = DbLock::acquire(db.path()).unwrap();
+        let lock = DbLock::acquire(db).unwrap();
         let cancel = piko_net::Cancel::new();
         let raise = cancel.clone();
         let mut events = Vec::new();
-        let result = Transaction::new(root.path(), db.path(), steps, Verification::Disabled)
+        let result = Transaction::new(root, db, steps, Verification::Disabled)
             .ownership(Ownership::Inherit)
             .scriptlets(true)
             .cancel(cancel)
@@ -2723,17 +2758,25 @@ pub(crate) mod tests {
             .commit_with_progress(&mut |event| match event {
                 Event::StepStarted { index, .. } => {
                     events.push(format!("started {index}"));
-                    if cancel_at_start == Some(index) {
-                        raise.request();
+                    match cut {
+                        Some(Cut::Cancel(at)) if at == index => raise.request(),
+                        Some(Cut::Lose(at)) if at == index => {
+                            let (cache, file) = caches.get(index).unwrap();
+                            std::fs::remove_file(cache.path().join(file)).unwrap();
+                        }
+                        _ => {}
                     }
                 }
                 Event::FlushStarted { steps } => events.push(format!("flush {steps}")),
+                Event::ScriptletStarted { package, kind } => {
+                    events.push(format!("{} {package}", kind.as_str()));
+                }
                 Event::StepFinished { step: Step::Install { package, .. }, .. } => {
                     events.push(format!("finished {}", package.name()));
                 }
                 _ => {}
             });
-        (db, root, result, events)
+        (result, events)
     }
 
     /// Consecutive installs are extracted first, flushed once, then recorded in order.
@@ -2763,10 +2806,10 @@ pub(crate) mod tests {
         assert!(crate::journal::read(db.path()).unwrap().is_none());
     }
 
-    /// A step with a scriptlet is flushed and recorded alone. The steps before it are recorded
-    /// before its `pre_install` runs, and its `post_install` runs before the next step starts.
+    /// The steps before a `pre_*` function are recorded before it runs. The step after it joins
+    /// its group, so its `post_*` function runs once both are extracted and flushed.
     #[test]
-    fn a_step_with_a_scriptlet_is_flushed_and_recorded_alone() {
+    fn a_group_is_recorded_before_a_pre_function_runs() {
         let script: &[u8] = b"pre_install() { :; }\npost_install() { :; }\n";
         let (_db, _root, result, events) = commit_steps(
             &[("aaa", None), ("bbb", None), ("sss", Some(script)), ("ccc", None)],
@@ -2782,10 +2825,11 @@ pub(crate) mod tests {
                 "finished aaa",
                 "finished bbb",
                 "started 2",
-                "flush 1",
-                "finished sss",
+                "pre_install sss",
                 "started 3",
-                "flush 1",
+                "flush 2",
+                "post_install sss",
+                "finished sss",
                 "finished ccc"
             ]
         );
@@ -2793,11 +2837,141 @@ pub(crate) mod tests {
         assert_eq!(kinds, [scriptlet::Kind::PreInstall, scriptlet::Kind::PostInstall]);
     }
 
+    /// Commits `aaa`, `sss` with `script`, and `ccc`, twice into the same database: an install,
+    /// then an upgrade. Returns the step events of each.
+    fn install_then_upgrade(script: &[u8]) -> [Vec<String>; 2] {
+        let packages = [("aaa", None), ("sss", Some(script)), ("ccc", None)];
+        let (db, root, result, installed) = commit_steps(&packages, None);
+        result.unwrap();
+        let (result, upgraded) = commit_steps_in(db.path(), root.path(), &packages, None);
+        result.unwrap();
+        [installed, upgraded]
+    }
+
+    /// The events of `aaa`, `sss` and `ccc` in one group, when no scriptlet function is called.
+    const ONE_GROUP: [&str; 7] = [
+        "started 0",
+        "started 1",
+        "started 2",
+        "flush 3",
+        "finished aaa",
+        "finished sss",
+        "finished ccc",
+    ];
+
+    /// A `pre_*` function ends a group only when the step calls it: `pre_install` for an install,
+    /// `pre_upgrade` for an upgrade.
+    #[test]
+    fn a_scriptlet_the_step_does_not_call_does_not_end_the_group() {
+        let [installed, upgraded] =
+            install_then_upgrade(b"pre_remove() { :; }\npost_remove() { :; }\n");
+        assert_eq!(installed, ONE_GROUP);
+        assert_eq!(upgraded, ONE_GROUP);
+
+        let [_, upgraded] = install_then_upgrade(b"pre_install() { :; }\npost_install() { :; }\n");
+        assert_eq!(upgraded, ONE_GROUP);
+
+        let [installed, _] = install_then_upgrade(b"pre_upgrade() { :; }\npost_upgrade() { :; }\n");
+        assert_eq!(installed, ONE_GROUP);
+    }
+
+    /// A `post_*` function does not end the group of its step. It runs after the whole group is
+    /// extracted and flushed, once the steps before its own are recorded and before the next is.
+    #[test]
+    fn a_post_function_runs_in_turn_once_its_group_is_flushed() {
+        let expected = |function: &str| {
+            [
+                "started 0".to_owned(),
+                "started 1".to_owned(),
+                "started 2".to_owned(),
+                "flush 3".to_owned(),
+                "finished aaa".to_owned(),
+                format!("{function} sss"),
+                "finished sss".to_owned(),
+                "finished ccc".to_owned(),
+            ]
+        };
+        let [installed, _] = install_then_upgrade(b"post_install() { :; }\n");
+        assert_eq!(installed, expected("post_install"));
+        let [_, upgraded] = install_then_upgrade(b"post_upgrade() { :; }\n");
+        assert_eq!(upgraded, expected("post_upgrade"));
+    }
+
+    /// A step that fails to extract does not lose the `post_*` functions that wait for the flush:
+    /// the steps before it are recorded, and their functions run, before the error is returned.
+    #[test]
+    fn a_failed_extraction_runs_the_post_functions_that_wait() {
+        let script: &[u8] = b"post_install() { :; }\n";
+        let packages = [("aaa", Some(script)), ("bbb", Some(script)), ("ccc", None), ("ddd", None)];
+        let (db, _root, result, events) = commit_steps(&packages, Some(Cut::Lose(2)));
+        assert!(matches!(result.unwrap_err(), Error::Io { .. }));
+        assert_eq!(
+            events,
+            [
+                "started 0",
+                "started 1",
+                "started 2",
+                "flush 2",
+                "post_install aaa",
+                "finished aaa",
+                "post_install bbb",
+                "finished bbb"
+            ]
+        );
+        let record = crate::journal::read(db.path()).unwrap().expect("the journal was removed");
+        assert_eq!(record.completed, [0, 1]);
+        assert_eq!(record.groups, [0..=3]);
+        // `ccc` can have left files, and `ddd` never started.
+        let recovery = record.recovery(&LocalDatabase::open(db.path().join("local")).unwrap());
+        assert_eq!(names(&recovery.interrupted), ["ccc"]);
+        assert_eq!(names(&recovery.install), ["ddd"]);
+    }
+
+    /// A step that calls only a `pre_*` function is the first of a group. The function runs once
+    /// every step before it is recorded.
+    #[test]
+    fn a_step_with_only_a_pre_function_starts_a_group() {
+        let expected = |function: &str| {
+            [
+                "started 0".to_owned(),
+                "flush 1".to_owned(),
+                "finished aaa".to_owned(),
+                "started 1".to_owned(),
+                format!("{function} sss"),
+                "started 2".to_owned(),
+                "flush 2".to_owned(),
+                "finished sss".to_owned(),
+                "finished ccc".to_owned(),
+            ]
+        };
+        let [installed, _] = install_then_upgrade(b"pre_install() { :; }\n");
+        assert_eq!(installed, expected("pre_install"));
+        let [_, upgraded] = install_then_upgrade(b"pre_upgrade() { :; }\n");
+        assert_eq!(upgraded, expected("pre_upgrade"));
+    }
+
+    /// The journal names the group a `pre_*` function starts, as the commit forms it. A stop
+    /// leaves the journal to read.
+    #[test]
+    fn the_journal_names_the_group_a_pre_function_starts() {
+        let groups = |script: &[u8]| {
+            let packages =
+                [("aaa", None), ("sss", Some(script)), ("ccc", None), ("ddd", None), ("eee", None)];
+            let (db, _root, result, _) = commit_steps(&packages, Some(Cut::Cancel(3)));
+            assert!(matches!(result.unwrap_err(), Error::Cancelled { completed: 4, total: 5 }));
+            crate::journal::read(db.path()).unwrap().expect("the journal was removed").groups
+        };
+        assert_eq!(groups(b"post_install() { :; }\n"), [0..=4]);
+        assert_eq!(groups(b"pre_install() { :; }\n"), [1..=4]);
+        assert_eq!(groups(b"pre_install() { :; }\npost_install() { :; }\n"), [1..=4]);
+        assert_eq!(groups(b"post_remove() { :; }\n"), [0..=4]);
+    }
+
     /// A stop records the steps already extracted, and leaves the rest unattempted.
     #[test]
     fn a_cancelled_commit_records_the_steps_it_extracted() {
         let (db, root, result, events) =
-            commit_steps(&[("aaa", None), ("bbb", None), ("ccc", None)], Some(1));
+            commit_steps(&[("aaa", None), ("bbb", None), ("ccc", None)], Some(Cut::Cancel(1)));
         let error = result.unwrap_err();
         assert!(matches!(error, Error::Cancelled { completed: 2, total: 3 }), "{error:?}");
         assert_eq!(events, ["started 0", "started 1", "flush 2", "finished aaa", "finished bbb"]);
@@ -2808,6 +2982,10 @@ pub(crate) mod tests {
         let record = crate::journal::read(db.path()).unwrap().expect("the journal was removed");
         assert_eq!(record.completed, [0, 1]);
         assert_eq!(record.groups, [0..=2]);
+        // `ccc` is in the group the journal names, but it never started.
+        let recovery = record.recovery(&local);
+        assert!(recovery.interrupted.is_empty(), "{recovery:?}");
+        assert_eq!(names(&recovery.install), ["ccc"]);
     }
 
     /// Verification reads the flag too, so a press there does not wait for the whole phase.

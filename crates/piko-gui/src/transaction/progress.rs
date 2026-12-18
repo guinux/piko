@@ -14,7 +14,7 @@ pub(crate) enum Stage {
     Conflicts,
     /// The disk space is checked.
     DiskSpace,
-    /// The steps are applied.
+    /// The steps are applied, and their files written to the disk.
     Commit,
     /// The hooks run.
     Hooks,
@@ -32,7 +32,7 @@ impl Stage {
             piko_dbus::phase::VERIFY => Some(Self::Verify),
             piko_dbus::phase::CONFLICTS => Some(Self::Conflicts),
             piko_dbus::phase::DISK_SPACE => Some(Self::DiskSpace),
-            piko_dbus::phase::COMMIT => Some(Self::Commit),
+            piko_dbus::phase::COMMIT | piko_dbus::phase::SYNC => Some(Self::Commit),
             piko_dbus::phase::HOOKS => Some(Self::Hooks),
             _ => None,
         }
@@ -71,6 +71,8 @@ pub(crate) struct Tracker {
     pub(crate) step: (u64, u64),
     /// The package of the step that runs.
     pub(crate) subject: String,
+    /// The packages whose files are written to the disk, or 0 while a step runs.
+    pub(crate) syncing: u64,
     /// The number of hooks, in every phase that started.
     pub(crate) hooks: u64,
 }
@@ -103,7 +105,11 @@ impl Tracker {
             Stage::Download if progress.done == 0 => self.files.0 = self.files.0.saturating_add(1),
             Stage::Download => self.files.1 = self.files.1.saturating_add(1),
             Stage::Verify => self.verified = (progress.done, progress.total),
+            Stage::Commit if progress.phase == piko_dbus::phase::SYNC => {
+                self.syncing = progress.total;
+            }
             Stage::Commit => {
+                self.syncing = 0;
                 self.step = (progress.done.saturating_add(1), progress.total);
                 self.subject.clone_from(&progress.subject);
             }
@@ -170,6 +176,18 @@ mod tests {
         tracker.finish();
         assert_eq!(tracker.state(Stage::Commit), State::Done);
         assert_eq!(tracker.state(Stage::Hooks), State::Skipped);
+    }
+
+    /// The flush belongs to the commit: it keeps the step, and the next step ends it.
+    #[test]
+    fn a_flush_shows_in_the_commit_until_the_next_step() {
+        let mut tracker = Tracker::new(0);
+        tracker.apply(&progress(piko_dbus::phase::COMMIT, "gimp", 1, 3));
+        tracker.apply(&progress(piko_dbus::phase::SYNC, "", 0, 2));
+        assert_eq!(tracker.state(Stage::Commit), State::Running);
+        assert_eq!((tracker.syncing, tracker.step, tracker.subject.as_str()), (2, (2, 3), "gimp"));
+        tracker.apply(&progress(piko_dbus::phase::COMMIT, "git", 2, 3));
+        assert_eq!((tracker.syncing, tracker.step), (0, (3, 3)));
     }
 
     #[test]
