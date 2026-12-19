@@ -29,6 +29,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use crate::pkginfo::PkgInfo;
@@ -38,6 +39,7 @@ use piko_db_write::DbLock;
 use piko_sig::{Keyring, Policy, Verdict};
 
 use crate::{
+    ahead::{self, Candidate},
     conflict::{self, Overwrite, WalkLimits, filelist::FileList},
     error::{Error, Result},
     exec::Runner,
@@ -317,6 +319,48 @@ pub fn validate_package(
             refusal: crate::SignatureRefusal::Policy(rejection),
             discarded: crate::Discarded::No,
         }),
+    }
+}
+
+/// What [`validate_package`] needs to know besides the file: the same for a whole plan.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rules<'a> {
+    /// What the configured `SigLevel` demands.
+    pub(crate) verification: &'a Verification,
+    /// The policy of each package that has its own, keyed by cache file name.
+    pub(crate) policies: &'a HashMap<String, Policy>,
+    /// What the repository databases publish, keyed by cache file name.
+    pub(crate) published: &'a HashMap<String, Published>,
+}
+
+impl Rules<'_> {
+    /// Validates `file` as the package `package`, with [`validate_package`].
+    pub(crate) fn validate(&self, package: &PackageFileName, file: &Path) -> Result<Validation> {
+        validate_package(
+            self.verification,
+            self.policies,
+            self.published.get(&package.to_string()),
+            package,
+            file,
+        )
+    }
+}
+
+/// What [`prepare`] answers: the package and its target, or its refusal, with `true` when the
+/// file must be removed from the cache.
+type Preparation = std::result::Result<(Prepared, conflict::Target), (Error, bool)>;
+
+/// Why the packages of a plan were refused, before its error is built.
+enum Refused {
+    /// Something other than the check of one package.
+    Plan(Error),
+    /// The package at this index. The refusal is in the slot of the check that made it.
+    Package(usize),
+}
+
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        Self::Plan(error)
     }
 }
 
@@ -881,10 +925,6 @@ impl Transaction<Planned> {
         let local = LocalDatabase::open(self.dbpath.join("local"))
             .map_err(|error| Error::local_db(self.dbpath.join("local"), error))?;
 
-        // Fetched up front, `ParallelDownloads` at a time, so the loop below finds every
-        // package already in the cache. The verification order does not change. A download
-        // that failed here is simply still missing, and `locate` reports it in its usual place.
-        // See `PackageSource::prefetch`.
         let incoming: Vec<PackageFileName> = self
             .state
             .steps
@@ -894,9 +934,9 @@ impl Transaction<Planned> {
                 Step::Remove { .. } => None,
             })
             .collect();
-        source.prefetch(&incoming)?;
-
-        let mut located: Vec<(&PackageFileName, crate::source::Location)> = Vec::new();
+        let candidates: Vec<Candidate<'_>> = incoming.iter().map(Candidate::new).collect();
+        let preparations: Vec<OnceLock<Preparation>> =
+            incoming.iter().map(|_| OnceLock::new()).collect();
         let mut removals = Vec::new();
         let mut doomed_entries: Vec<Doomed> = Vec::new();
         // The same list extraction obeys, handed to the hooks as data. A hook told a path
@@ -911,143 +951,177 @@ impl Transaction<Planned> {
             self.state.steps.iter().filter(|step| matches!(step, Step::Install { .. })).count();
         let total_steps = self.state.steps.len();
 
-        // The steps in order, for what reads the local database or asks the package source.
-        // The first step that fails stops this pass. Its error waits until the packages located
-        // before it are validated, so that the failure of an earlier step still comes first.
-        let mut stopped = None;
-        for step in &self.state.steps {
-            let taken = self.stop_if_cancelled(total_steps).and_then(|()| match step {
-                Step::Install { package, .. } => {
-                    // Before the download: a stale plan is refused without fetching anything.
-                    if let Some(expected) = self.expectations.get(&package.to_string()) {
-                        self::check_installed(&local, package.name(), expected.replaced())?;
-                    }
-                    located.push((package, source.locate(package)?));
-                    Ok(())
-                }
-                Step::Remove { entry, .. } => {
-                    let Some(package) = self::check_installed(&local, entry.name(), Some(entry))?
-                    else {
-                        return Err(Error::PlanStale {
-                            name: entry.name().to_string(),
-                            planned: Some(entry.as_str().to_owned()),
-                            installed: None,
-                        });
-                    };
-                    // Read here rather than left to the removal step, so the step needs no
-                    // database of its own. Forcing the file list here also forces the backup
-                    // list — see [`Doomed`].
-                    let doomed = self::doomed(entry, package, self.scriptlets)?;
-                    summary.removed.push(hook::trigger::Removed {
-                        name: entry.name().to_string(),
-                        files: spell(&doomed.installed.files),
-                    });
-                    removals.push(entry.name().to_string());
-                    doomed_entries.push(doomed);
-                    Ok(())
-                }
-            });
-            if let Err(error) = taken {
-                stopped = Some(error);
-                break;
-            }
-        }
-
-        // Every package is validated before any archive is opened for another purpose. A
-        // package that fails this is not read further, so a hostile archive gets no chance to
-        // exercise the extractor. The packages are independent, so they are checked on a few
-        // threads, and the failure returned is the first one in step order.
-        let threads = self::verify_threads();
-        let cancel = self.cancel.as_ref();
-        let cancelled = || cancel.is_some_and(piko_net::Cancel::is_requested);
-        let mut signature_checked = 0_usize;
-        let validated = parallel::map_ordered(
-            &located,
-            threads,
-            |(package, location)| {
-                if cancelled() {
-                    return Err(Error::Cancelled { completed: 0, total: total_steps });
-                }
-                validate_package(
-                    &self.verification,
-                    &self.policy_overrides,
-                    self.published.get(&package.to_string()),
-                    package,
-                    location.path(),
-                )
-            },
-            || {
-                signature_checked = signature_checked.saturating_add(1);
-                progress(VerifyEvent::SignatureChecked {
-                    index: signature_checked,
-                    total: total_installs,
-                });
-            },
-        );
-        let validations = match validated {
-            Ok(validations) => validations,
-            Err((
-                index,
-                refusal @ (Error::ChecksumMismatch { .. }
-                | Error::SignatureRejected { unsigned: false, .. }),
-            )) => {
-                return Err(match located.get(index) {
-                    Some((_, location)) => self::discard(source, location, refusal),
-                    None => refusal,
-                });
-            }
-            Err((_, error)) => return Err(error),
+        // The two checks of one package, each run once, by the first thread that asks for it. The
+        // packages are independent. An archive is opened only after its own validation passed, so
+        // a package that fails it is not read further, and a hostile archive gets no chance to
+        // exercise the extractor.
+        let rules = Rules {
+            verification: &self.verification,
+            policies: &self.policy_overrides,
+            published: &self.published,
         };
-        if let Some(error) = stopped {
-            return Err(error);
-        }
-
-        // Reading each archive answers two questions, and nothing else can answer either. What
-        // will a package not yet installed write? And is its `.PKGINFO` one piko can record?
-        // pacman loads the same files for the same reason before its own check, so this is not
-        // a cost piko added. One walk answers both questions. Everything else that concerns one
-        // package alone runs on the same thread, so the first failure in step order is still
-        // the one returned.
-        let validated: Vec<_> = located
-            .iter()
-            .zip(validations)
-            .map(|((package, location), validation)| (*package, location, validation))
-            .collect();
-        let mut verified_installs = 0_usize;
-        let prepared = parallel::map_ordered(
-            &validated,
-            threads,
-            |&(package, location, validation)| {
-                if cancelled() {
-                    return Err((Error::Cancelled { completed: 0, total: total_steps }, false));
-                }
+        let validated = |index: usize| {
+            candidates
+                .get(index)
+                .and_then(|candidate| candidate.validate(&rules))
+                .is_some_and(Result::is_ok)
+        };
+        let prepared = |index: usize| {
+            let candidate = candidates.get(index)?;
+            let Some(Ok(validation)) = candidate.validate(&rules) else { return None };
+            let (location, slot) = (candidate.location()?, preparations.get(index)?);
+            Some(slot.get_or_init(|| {
                 self::prepare(
                     &local,
                     &self.expectations,
                     self.limits,
-                    package,
+                    candidate.package,
                     location,
-                    validation,
+                    *validation,
                 )
-            },
-            || {
-                verified_installs = verified_installs.saturating_add(1);
-                progress(VerifyEvent::PackageVerified {
-                    index: verified_installs,
-                    total: total_installs,
+            }))
+        };
+        let threads = self::verify_threads();
+        let cancel = self.cancel.as_ref();
+        let cancelled = || cancel.is_some_and(piko_net::Cancel::is_requested);
+        // A package that is already here, or that has just arrived, is checked while the others
+        // are downloaded. Its refusal waits in its slot, so the order of the checks below does
+        // not change. A file that cannot be located is left to the pass that reports it.
+        let early = |index: usize| {
+            if let Some(candidate) = candidates.get(index)
+                && !cancelled()
+                && source.contains(candidate.package)
+                && candidate.locate(source).is_ok()
+                && validated(index)
+                && !cancelled()
+            {
+                let _ = prepared(index);
+            }
+        };
+
+        let checked = ahead::during_prefetch(source, &incoming, threads, early, |fetched| {
+            // The packages are fetched up front, `ParallelDownloads` at a time, so the loop below
+            // finds every one already in the cache. A download that failed is simply still
+            // missing, and `locate` reports it in its usual place. See `PackageSource::prefetch`.
+            fetched?;
+            // The steps in order, for what reads the local database or asks the package source.
+            // The first step that fails stops this pass. Its error waits until the packages located
+            // before it are validated, so that the failure of an earlier step still comes first.
+            let mut stopped = None;
+            let mut located = 0_usize;
+            for step in &self.state.steps {
+                let taken = self.stop_if_cancelled(total_steps).and_then(|()| match step {
+                    Step::Install { package, .. } => {
+                        // Before the download: a stale plan is refused without fetching anything.
+                        if let Some(expected) = self.expectations.get(&package.to_string()) {
+                            self::check_installed(&local, package.name(), expected.replaced())?;
+                        }
+                        if let Some(candidate) = candidates.get(located) {
+                            candidate.locate(source)?;
+                        }
+                        located = located.saturating_add(1);
+                        Ok(())
+                    }
+                    Step::Remove { entry, .. } => {
+                        let Some(package) =
+                            self::check_installed(&local, entry.name(), Some(entry))?
+                        else {
+                            return Err(Error::PlanStale {
+                                name: entry.name().to_string(),
+                                planned: Some(entry.as_str().to_owned()),
+                                installed: None,
+                            });
+                        };
+                        // Read here rather than left to the removal step, so the step needs no
+                        // database of its own. Forcing the file list here also forces the backup
+                        // list — see [`Doomed`].
+                        let doomed = self::doomed(entry, package, self.scriptlets)?;
+                        summary.removed.push(hook::trigger::Removed {
+                            name: entry.name().to_string(),
+                            files: spell(&doomed.installed.files),
+                        });
+                        removals.push(entry.name().to_string());
+                        doomed_entries.push(doomed);
+                        Ok(())
+                    }
                 });
-            },
-        );
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err((index, (refusal, true))) => {
-                return Err(match validated.get(index) {
-                    Some((_, location, _)) => self::discard(source, location, refusal),
-                    None => refusal,
+                if let Err(error) = taken {
+                    stopped = Some(error);
+                    break;
+                }
+            }
+
+            // Every package is validated, then every archive is read, each on a few threads. What
+            // ran during the downloads answers at once. The failure returned is the first one in
+            // step order, and a refused package comes before an archive that cannot be used.
+            let stop = || Error::Cancelled { completed: 0, total: total_steps };
+            let indexes: Vec<usize> = (0..located).collect();
+            let mut signature_checked = 0_usize;
+            parallel::map_ordered(
+                &indexes,
+                threads,
+                |&index| match index {
+                    _ if cancelled() => Err(Refused::Plan(stop())),
+                    index if validated(index) => Ok(()),
+                    index => Err(Refused::Package(index)),
+                },
+                || {
+                    signature_checked = signature_checked.saturating_add(1);
+                    progress(VerifyEvent::SignatureChecked {
+                        index: signature_checked,
+                        total: total_installs,
+                    });
+                },
+            )
+            .map_err(|(_, refused)| refused)?;
+            if let Some(error) = stopped {
+                return Err(Refused::Plan(error));
+            }
+
+            // Reading each archive answers two questions, and nothing else can answer either. What
+            // will a package not yet installed write? And is its `.PKGINFO` one piko can record?
+            // pacman loads the same files for the same reason before its own check, so this is not
+            // a cost piko added. One walk answers both questions. Everything else that concerns one
+            // package alone runs on the same thread, so the first failure in step order is still
+            // the one returned.
+            let mut verified_installs = 0_usize;
+            parallel::map_ordered(
+                &indexes,
+                threads,
+                |&index| match index {
+                    _ if cancelled() => Err(Refused::Plan(stop())),
+                    index if prepared(index).is_some_and(Result::is_ok) => Ok(()),
+                    index => Err(Refused::Package(index)),
+                },
+                || {
+                    verified_installs = verified_installs.saturating_add(1);
+                    progress(VerifyEvent::PackageVerified {
+                        index: verified_installs,
+                        total: total_installs,
+                    });
+                },
+            )
+            .map_err(|(_, refused)| refused)?;
+            Ok(())
+        });
+
+        // The checks are over, so each slot gives up what it holds.
+        let mut checks =
+            candidates.into_iter().zip(preparations.into_iter().map(OnceLock::into_inner));
+        match checked {
+            Ok(()) => {}
+            Err(Refused::Plan(error)) => return Err(error),
+            Err(Refused::Package(index)) => {
+                return Err(match checks.nth(index) {
+                    Some((candidate, preparation)) => {
+                        self::refusal(source, candidate, preparation.and_then(Result::err))
+                    }
+                    None => self::not_located(),
                 });
             }
-            Err((_, (error, false))) => return Err(error),
-        };
+        }
+        let prepared: Vec<(Prepared, conflict::Target)> =
+            checks.filter_map(|(_, preparation)| preparation?.ok()).collect();
 
         let mut targets = Vec::with_capacity(prepared.len());
         let mut packages = Vec::with_capacity(prepared.len());
@@ -1262,6 +1336,40 @@ pub(crate) fn discard(
     refusal
 }
 
+/// The error for a package that a check refused. Removes the file from the cache when the refusal
+/// is about its contents.
+///
+/// `candidate` holds the refusal of its validation. `unusable` is the refusal of a package that
+/// passed it, from [`prepare`].
+pub(crate) fn refusal(
+    source: &dyn crate::source::PackageSource,
+    candidate: Candidate<'_>,
+    unusable: Option<(Error, bool)>,
+) -> Error {
+    let Some((location, validation)) = candidate.into_parts() else { return self::not_located() };
+    let (refusal, remove) = match (validation, unusable) {
+        (Err(refusal), _) => {
+            let remove = matches!(
+                refusal,
+                Error::ChecksumMismatch { .. } | Error::SignatureRejected { unsigned: false, .. }
+            );
+            (refusal, remove)
+        }
+        (Ok(_), Some(unusable)) => unusable,
+        (Ok(_), None) => return self::not_located(),
+    };
+    if remove { self::discard(source, &location, refusal) } else { refusal }
+}
+
+/// The error for a package that no check could reach. A check that refuses a package leaves its
+/// refusal behind, so this is never met unless the checks and their reader disagree.
+fn not_located() -> Error {
+    Error::UnusableSource {
+        path: PathBuf::new(),
+        reason: "verification did not locate this package".to_owned(),
+    }
+}
+
 /// The database entry a package will become, from its `.PKGINFO`.
 ///
 /// Asked during [`Transaction::verify`], for the same reason the `.PKGINFO` is parsed there. A
@@ -1284,7 +1392,7 @@ fn entry_name(package: &Path, info: &PkgInfo) -> Result<EntryName> {
 const VERIFY_THREADS: usize = 4;
 
 /// [`VERIFY_THREADS`], or fewer on a machine with fewer threads.
-fn verify_threads() -> usize {
+pub(crate) fn verify_threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(VERIFY_THREADS)
 }
 
@@ -1306,7 +1414,7 @@ fn prepare(
     package: &PackageFileName,
     location: &crate::source::Location,
     validation: Validation,
-) -> std::result::Result<(Prepared, conflict::Target), (Error, bool)> {
+) -> Preparation {
     let plain = |error| (error, false);
     let path = location.path().to_path_buf();
     let expected = expectations.get(&package.to_string());
@@ -1746,8 +1854,9 @@ impl Transaction<Staged<'_>> {
         // into. Consecutive installs are flushed together: one `syncfs` after the last of them,
         // then each is recorded in order. A `syncfs` after each package makes the extraction
         // wait for the disk instead of overlapping it: 31.0 s against 17.9 s of commit for a
-        // 100-package upgrade on btrfs. A group ends before a `pre_*` function, a removal or a
-        // stop, which need every step before them recorded.
+        // 100-package upgrade on btrfs. `group_end` says where a group ends. It is recorded there,
+        // before the next step starts and before the flag below is read again: a flag raised while
+        // the group is recorded stops the step that follows. A stop ends a group too.
         //
         // A `post_*` function does not end it. It runs when its own step is recorded, after the
         // whole group is extracted. So it sees the files of the steps after it, where libalpm
@@ -1755,30 +1864,8 @@ impl Transaction<Staged<'_>> {
         // dependencies come before it in the plan.
         let mut group: Vec<Pending<'_>> = Vec::new();
         let mut written = Filesystems::default();
+        let mut last = 0_usize;
         for (index, step) in state.steps.iter().enumerate() {
-            // A `pre_*` function and a removal each see every step before them recorded, as in
-            // libalpm. So the group is recorded before either starts, and before the flag below
-            // is read: a flag raised while the group is recorded stops the step that follows.
-            let boundary = match step {
-                Step::Install { .. } => {
-                    scriptlet_runner.is_some()
-                        && state
-                            .packages
-                            .get(next_package)
-                            .is_some_and(Prepared::calls_scriptlet_before)
-                }
-                Step::Remove { .. } => true,
-            };
-            if boundary {
-                publish_group(
-                    &mut group,
-                    &mut written,
-                    &mut state.journal,
-                    &mut completed,
-                    &mut report,
-                    progress,
-                )?;
-            }
             // Read before the step starts, so a raised flag never splits one. The steps before
             // it are recorded first, each with its journal line fsynced. The journal left
             // behind therefore names exactly what was applied. The remaining steps stay
@@ -1820,10 +1907,7 @@ impl Transaction<Staged<'_>> {
             match step {
                 Step::Install { reason, .. } => {
                     let Some(package) = state.packages.get(next_package) else {
-                        return Err(Error::UnusableSource {
-                            path: PathBuf::new(),
-                            reason: "verification did not locate this package".to_owned(),
-                        });
+                        return Err(self::not_located());
                     };
                     let position = next_package;
                     next_package = next_package.saturating_add(1);
@@ -1842,9 +1926,10 @@ impl Transaction<Staged<'_>> {
                         // Before the first step of a group starts, so that recovery knows
                         // which steps a crash can leave with files and no entry. The group
                         // before it is flushed already, so this fsync has little to write.
-                        let last = group_end(
+                        last = group_end(
                             &state.steps,
                             &state.packages,
+                            &state.summary.added,
                             index,
                             position,
                             scriptlet_runner.is_some(),
@@ -1863,16 +1948,23 @@ impl Transaction<Staged<'_>> {
                             // As for a stop: only this step is cut, and none after it started.
                             let _ = state.journal.stopped(index.saturating_add(1));
                             // The steps already extracted are complete. Recording them keeps
-                            // the journal's account exact: only this step is cut.
-                            publish_group(
+                            // the journal's account exact: only this step is cut. A failure
+                            // here comes second, so it never hides what stopped the transaction.
+                            let recorded = publish_group(
                                 &mut group,
                                 &mut written,
                                 &mut state.journal,
                                 &mut completed,
                                 &mut report,
                                 progress,
-                            )?;
-                            return Err(error);
+                            );
+                            return Err(match recorded {
+                                Ok(()) => error,
+                                Err(record) => Error::NotRecorded {
+                                    error: Box::new(error),
+                                    record: Box::new(record),
+                                },
+                            });
                         }
                     };
                     written.absorb(wrote);
@@ -1884,6 +1976,16 @@ impl Transaction<Staged<'_>> {
                         pacnews: pacnews..report.pacnews.len(),
                         pacsaves: pacsaves..report.pacsaves.len(),
                     });
+                    if index == last {
+                        publish_group(
+                            &mut group,
+                            &mut written,
+                            &mut state.journal,
+                            &mut completed,
+                            &mut report,
+                            progress,
+                        )?;
+                    }
                 }
                 Step::Remove { entry, no_save } => {
                     progress(Event::StepStarted { index, total, step, replaces });
@@ -1920,14 +2022,6 @@ impl Transaction<Staged<'_>> {
                 }
             }
         }
-        publish_group(
-            &mut group,
-            &mut written,
-            &mut state.journal,
-            &mut completed,
-            &mut report,
-            progress,
-        )?;
 
         // `alpm-hooks(5)` says: "PostTransaction hooks will not run if the transaction
         // fails to complete for any reason." So this runs after the loop. The `?`s above skip
@@ -1962,26 +2056,35 @@ impl Transaction<Staged<'_>> {
 
 /// The last step of the group that starts at step `first`.
 ///
-/// A group is `first` and the install steps that follow it, up to a removal or a step that calls
-/// a `pre_*` function. `package` is the position in `packages` of the package `first` installs. A stop or a failure
-/// can end a group earlier, never later.
+/// A group is `first` and the install steps that follow it. It ends before a removal and before a
+/// step that calls a `pre_*` function, because each sees every step before it recorded. It ends
+/// after a package that the system needs to start ([`crate::restart::needed_to_start`]), so that
+/// its files do not wait in memory for the packages that follow. A stop or a failure can end a
+/// group earlier, never later.
+///
+/// `package` is the position in `packages`, and in `added`, of the package `first` installs.
 fn group_end(
     steps: &[Step],
     packages: &[Prepared],
+    added: &[hook::trigger::Added],
     first: usize,
     package: usize,
     scriptlets: bool,
 ) -> usize {
     let mut last = first;
-    // A removal has no package, and ends the group. So the two lists stay aligned until then.
-    let installs = steps.iter().enumerate().skip(first).zip(packages.iter().skip(package));
-    for ((index, step), package) in installs {
+    // A removal has no package, and ends the group. So the lists stay aligned until then.
+    let installs =
+        steps.iter().enumerate().skip(first).zip(packages.iter().zip(added).skip(package));
+    for ((index, step), (package, added)) in installs {
         if !matches!(step, Step::Install { .. })
             || (index > first && scriptlets && package.calls_scriptlet_before())
         {
             break;
         }
         last = index;
+        if crate::restart::needed_to_start(added) {
+            break;
+        }
     }
     last
 }
@@ -2705,6 +2808,8 @@ pub(crate) mod tests {
         Cancel(usize),
         /// The package file of the step is gone, so its extraction fails.
         Lose(usize),
+        /// As `Lose`, and the local database is gone too, so no step before it can be recorded.
+        LoseDatabase(usize),
     }
 
     /// Installs `packages` in one transaction, each a name and its `.INSTALL` if it has one,
@@ -2760,9 +2865,13 @@ pub(crate) mod tests {
                     events.push(format!("started {index}"));
                     match cut {
                         Some(Cut::Cancel(at)) if at == index => raise.request(),
-                        Some(Cut::Lose(at)) if at == index => {
+                        Some(Cut::Lose(at) | Cut::LoseDatabase(at)) if at == index => {
                             let (cache, file) = caches.get(index).unwrap();
                             std::fs::remove_file(cache.path().join(file)).unwrap();
+                            if matches!(cut, Some(Cut::LoseDatabase(_))) {
+                                std::fs::remove_dir_all(db.join("local")).unwrap();
+                                std::fs::write(db.join("local"), b"").unwrap();
+                            }
                         }
                         _ => {}
                     }
@@ -2925,6 +3034,46 @@ pub(crate) mod tests {
         let recovery = record.recovery(&LocalDatabase::open(db.path().join("local")).unwrap());
         assert_eq!(names(&recovery.interrupted), ["ccc"]);
         assert_eq!(names(&recovery.install), ["ddd"]);
+    }
+
+    /// When the steps before a failed one cannot be recorded either, the error still names the
+    /// package that stopped the transaction.
+    #[test]
+    fn a_failure_to_record_does_not_hide_what_stopped_the_commit() {
+        let packages = [("aaa", None), ("bbb", None)];
+        let (db, _root, result, events) = commit_steps(&packages, Some(Cut::LoseDatabase(1)));
+        assert_eq!(events, ["started 0", "started 1", "flush 1"]);
+        let Error::NotRecorded { error, record } = result.unwrap_err() else {
+            panic!("one of the two failures is missing");
+        };
+        assert!(
+            matches!(&*error, Error::Io { path, .. } if path.ends_with("bbb-1.0.0-1-x86_64.pkg.tar")),
+            "{error:?}"
+        );
+        assert!(matches!(*record, Error::Database(_)), "{record:?}");
+        let journal = crate::journal::read(db.path()).unwrap().expect("the journal was removed");
+        assert!(journal.completed.is_empty());
+    }
+
+    /// A package the system needs to start ends its group when it replaces an installed version,
+    /// so it is flushed and recorded before the next package starts.
+    #[test]
+    fn a_package_needed_to_start_is_flushed_at_once() {
+        let packages = ["aaa", "glibc", "zzz"].map(|name| (name, None));
+        let (db, root, result, installed) = commit_steps(&packages, None);
+        result.unwrap();
+        assert!(installed.contains(&"flush 3".to_owned()), "a fresh install: {installed:?}");
+
+        let (result, upgraded) =
+            commit_steps_in(db.path(), root.path(), &packages, Some(Cut::Lose(2)));
+        assert!(matches!(result.unwrap_err(), Error::Io { .. }));
+        assert_eq!(
+            upgraded,
+            ["started 0", "started 1", "flush 2", "finished aaa", "finished glibc", "started 2"]
+        );
+        let record = crate::journal::read(db.path()).unwrap().expect("the journal was removed");
+        assert_eq!(record.completed, [0, 1]);
+        assert_eq!(record.groups, [0..=1]);
     }
 
     /// A step that calls only a `pre_*` function is the first of a group. The function runs once
@@ -5197,6 +5346,76 @@ pub(crate) mod tests {
         };
         assert_eq!(*discarded, crate::Discarded::Removed);
         assert!(!cache.path().join(name).exists(), "the refused file stayed in the cache");
+    }
+
+    /// Serves a cache, and announces its packages last one first, as if each had just arrived.
+    #[derive(Debug)]
+    struct Announcing(CacheDirSource);
+
+    impl crate::source::PackageSource for Announcing {
+        fn locate(&self, file_name: &PackageFileName) -> Result<crate::source::Location> {
+            self.0.locate(file_name)
+        }
+
+        fn discard(&self, location: &crate::source::Location) -> Result<bool> {
+            self.0.discard(location)
+        }
+
+        fn prefetch_with(
+            &self,
+            file_names: &[PackageFileName],
+            ready: &(dyn Fn(&PackageFileName) + Sync),
+        ) -> Result<()> {
+            file_names.iter().rev().for_each(ready);
+            Ok(())
+        }
+    }
+
+    /// A package checked as it arrives changes no answer. The refusal returned is still the first
+    /// one in step order, a refused package still comes before an archive that cannot be read,
+    /// and only the package it names is removed.
+    #[test]
+    fn a_refusal_found_during_the_downloads_keeps_its_place() {
+        let file = |name: &str| format!("{name}-1.0.0-1-x86_64.pkg.tar");
+        for early in [false, true] {
+            let cache = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let mut published = HashMap::new();
+            // `aaa` is the published file, and no archive. The others are not the published ones.
+            for name in ["aaa", "bbb", "ccc"] {
+                let cached = cache.path().join(file(name));
+                std::fs::write(&cached, b"not an archive").unwrap();
+                let expected = if name == "aaa" { cached } else { other.path().join(name) };
+                if name != "aaa" {
+                    std::fs::write(&expected, b"another build").unwrap();
+                }
+                published.insert(file(name), published_for(&expected, None));
+            }
+            let steps = ["aaa", "bbb", "ccc"]
+                .map(|name| Step::Install {
+                    package: file(name).parse().unwrap(),
+                    reason: PackageInstallReason::Explicit,
+                })
+                .to_vec();
+            let cached = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+            let source: Box<dyn crate::source::PackageSource> =
+                if early { Box::new(Announcing(cached)) } else { Box::new(cached) };
+            let (db, root) = (dbpath(), tempfile::tempdir().unwrap());
+            let lock = DbLock::acquire(db.path()).unwrap();
+
+            let error = Transaction::new(root.path(), db.path(), steps, Verification::Disabled)
+                .published(published)
+                .verify(&lock, source.as_ref())
+                .unwrap_err();
+
+            let Error::ChecksumMismatch { package, discarded, .. } = &error else {
+                panic!("expected a checksum mismatch, got {error:?}");
+            };
+            assert!(package.ends_with(file("bbb")), "{package:?}, early: {early}");
+            assert_eq!(*discarded, crate::Discarded::Removed);
+            let left = ["aaa", "bbb", "ccc"].map(|name| cache.path().join(file(name)).exists());
+            assert_eq!(left, [true, false, true], "early: {early}");
+        }
     }
 
     /// A package that matches its database's checksum installs, and `%VALIDATION%` says what

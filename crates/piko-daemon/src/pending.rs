@@ -77,6 +77,7 @@ fn entry(root: &Path, pending: &Pending) -> PendingEntry {
     let verdict = match pending.verdict {
         Verdict::TargetMissing => verdict::TARGET_MISSING,
         Verdict::Identical => verdict::IDENTICAL,
+        Verdict::Differs if pending.is_protected() => verdict::PROTECTED,
         Verdict::Differs => verdict::DIFFERS,
         Verdict::Unreadable => verdict::UNREADABLE,
     };
@@ -165,8 +166,9 @@ pub(crate) fn check_resolution(resolution: &str, merged: &[u8]) -> Result<(), Er
 /// Resolves `pacfile` as `resolution` says, with the resolutions `piko merge` offers for it.
 ///
 /// A pair that cannot be read can only be left alone. A numbered `.pacsave` and a pending file
-/// whose installed file is gone can only be removed. Only a pair that differs can be
-/// overwritten or merged.
+/// whose installed file is gone can only be removed, and so can the pending file of a file only
+/// this system can fill (`Pending::is_protected`). Only a pair that differs can be overwritten or
+/// merged.
 ///
 /// # Errors
 ///
@@ -194,12 +196,14 @@ pub(crate) fn resolve(
 
 /// The action `resolution` asks for on `pending`, if it applies.
 fn action<'a>(pending: &Pending, resolution: &str, merged: &'a [u8]) -> Option<Action<'a>> {
-    let differs = pending.verdict == Verdict::Differs && pending.kind.is_mergeable();
+    let replaceable = pending.verdict == Verdict::Differs
+        && pending.kind.is_mergeable()
+        && !pending.is_protected();
     match (resolution, pending.verdict) {
         (_, Verdict::Unreadable) => None,
         (resolution::REMOVE, _) => Some(Action::Remove),
-        (resolution::OVERWRITE, _) if differs => Some(Action::Overwrite),
-        (resolution::MERGE, _) if differs => Some(Action::UseMerged { contents: merged }),
+        (resolution::OVERWRITE, _) if replaceable => Some(Action::Overwrite),
+        (resolution::MERGE, _) if replaceable => Some(Action::UseMerged { contents: merged }),
         _ => None,
     }
 }

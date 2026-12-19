@@ -137,12 +137,19 @@ impl System {
     /// Lists `etc/foo.conf` in the `%BACKUP%` of `foo`, with `target` as its contents, and
     /// `pacnew` beside it.
     pub(crate) fn with_pacnew(self, target: &[u8], pacnew: &[u8]) -> Self {
+        self.with_pacnew_of("foo.conf", target, pacnew)
+    }
+
+    /// As [`System::with_pacnew`], for the file `name` of `etc`.
+    fn with_pacnew_of(self, name: &str, target: &[u8], pacnew: &[u8]) -> Self {
         let root = self.root();
-        let files = "%FILES%\netc/\netc/foo.conf\nusr/\nusr/bin/\nusr/bin/foo\n\n\
-                     %BACKUP%\netc/foo.conf\td41d8cd98f00b204e9800998ecf8427e\n";
+        let files = format!(
+            "%FILES%\netc/\netc/{name}\nusr/\nusr/bin/\nusr/bin/foo\n\n\
+             %BACKUP%\netc/{name}\td41d8cd98f00b204e9800998ecf8427e\n"
+        );
         std::fs::write(root.join("var/lib/pacman/local/foo-1.0.0-1/files"), files).unwrap();
-        std::fs::write(root.join("etc/foo.conf"), target).unwrap();
-        std::fs::write(root.join("etc/foo.conf.pacnew"), pacnew).unwrap();
+        std::fs::write(root.join("etc").join(name), target).unwrap();
+        std::fs::write(root.join("etc").join(format!("{name}.pacnew")), pacnew).unwrap();
         self
     }
 
@@ -687,6 +694,36 @@ fn a_pending_file_is_found_by_a_fresh_scan_and_offered_its_resolutions_alone() {
     });
     assert!(!root.join("etc/foo.conf.pacnew").exists());
     assert_eq!(std::fs::read(root.join("etc/foo.conf")).unwrap(), b"same\n");
+}
+
+/// The accounts of a system are in no package. The service says so in the list, and refuses to
+/// write over them whatever the caller sends.
+#[test]
+fn a_protected_file_can_only_lose_its_pending_file() {
+    let accounts = b"root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n";
+    let system =
+        System::new().with_pacnew_of("passwd", accounts, b"root:x:0:0::/root:/usr/bin/bash\n");
+    let root = system.root();
+    let pacfile = root.join("etc/passwd.pacnew").display().to_string();
+
+    with_manager(&system, async |manager| {
+        let (entries, _) = manager.list_pending().await.unwrap();
+        let verdicts: Vec<&str> = entries.iter().map(|entry| entry.5.as_str()).collect();
+        assert_eq!(verdicts, [verdict::PROTECTED]);
+
+        for (resolution, merged) in
+            [(resolution::OVERWRITE, &b""[..]), (resolution::MERGE, &b"merged\n"[..])]
+        {
+            let error = manager.resolve_pending(&pacfile, resolution, merged).await.unwrap_err();
+            assert!(matches!(Error::from(error), Error::InvalidArguments(_)), "{resolution}");
+        }
+        assert_eq!(std::fs::read(root.join("etc/passwd")).unwrap(), accounts);
+
+        let failure = manager.resolve_pending(&pacfile, resolution::REMOVE, &[]).await.unwrap();
+        assert!(failure.is_empty(), "{failure:?}");
+    });
+    assert!(!root.join("etc/passwd.pacnew").exists());
+    assert_eq!(std::fs::read(root.join("etc/passwd")).unwrap(), accounts);
 }
 
 /// A resolution is refused while a transaction runs.

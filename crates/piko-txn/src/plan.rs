@@ -19,8 +19,9 @@ use piko_db::repo::RepoName;
 use piko_db::solve::{Origin, Plan, SolvableId, Step as SolveStep, Universe};
 use piko_sig::Policy;
 
+use crate::ahead::{self, Candidate};
 use crate::source::{CacheDirSource, DownloadTarget, DownloadingSource, PackageSource, PlanSource};
-use crate::transaction::{Expected, Published, Validation, Verification};
+use crate::transaction::{Expected, Published, Rules, Validation, Verification};
 use crate::{Error, Result, Step};
 
 /// How each incoming package's install reason is decided.
@@ -678,10 +679,10 @@ pub struct DownloadOnlyOutcome {
 /// It also defers the complaint to an install that might happen on another day.
 ///
 /// The one thing not transcribed is libalpm's *phase* order. It downloads every package and
-/// then validates them all. This function checks each one as it arrives, matching
-/// `Transaction::verify`'s own loop, which locates and checks step by step. piko fails fast
-/// the same way in both of its paths. That is worth more than reproducing the order in which
-/// pacman reports the same refusal.
+/// then validates them all. This function checks each one as it arrives, while the others are
+/// still downloaded, as `Transaction::verify` does. A refusal found that way waits for the
+/// downloads to end, and the first one in step order is returned. That is worth more than
+/// reproducing the order in which pacman reports the same refusal.
 ///
 /// `on_outcome` is called once per package, in step order, immediately after it is located
 /// and checked, before the next one is attempted. This lets a caller report progress as it
@@ -713,31 +714,47 @@ pub fn download_only(
     // the whole transaction would then report downloading nothing. That is the failure above,
     // in reverse.
     let cached: Vec<bool> = installs.iter().map(|package| cache.contains(package)).collect();
-    source.prefetch(&installs)?;
-
-    for (package, was_cached) in installs.iter().zip(cached) {
-        let location = source.locate(package)?;
-        let validation = crate::transaction::validate_package(
-            plan.verification(),
-            plan.policies(),
-            plan.published().get(&package.to_string()),
-            package,
-            location.path(),
-        )
-        .map_err(|refusal| match refusal {
-            Error::ChecksumMismatch { .. } | Error::SignatureRejected { unsigned: false, .. } => {
-                crate::transaction::discard(source, &location, refusal)
+    let candidates: Vec<Candidate<'_>> = installs.iter().map(Candidate::new).collect();
+    let rules = Rules {
+        verification: plan.verification(),
+        policies: plan.policies(),
+        published: plan.published(),
+    };
+    // Each package is checked as it arrives, and its refusal waits for its place in the order.
+    let early = |index: usize| {
+        if let Some(candidate) = candidates.get(index)
+            && source.contains(candidate.package)
+            && candidate.locate(source).is_ok()
+        {
+            let _ = candidate.validate(&rules);
+        }
+    };
+    let refused = ahead::during_prefetch(
+        source,
+        &installs,
+        crate::transaction::verify_threads(),
+        early,
+        |fetched| {
+            fetched?;
+            for (index, (candidate, was_cached)) in candidates.iter().zip(cached).enumerate() {
+                let size = candidate.locate(source)?.size();
+                let Some(Ok(validation)) = candidate.validate(&rules) else {
+                    return Ok(Some(index));
+                };
+                on_outcome(DownloadOnlyOutcome {
+                    package: candidate.package.clone(),
+                    was_cached,
+                    size,
+                    validation: *validation,
+                });
             }
-            other => other,
-        })?;
-        on_outcome(DownloadOnlyOutcome {
-            package: package.clone(),
-            was_cached,
-            size: location.size(),
-            validation,
-        });
+            Ok::<_, Error>(None)
+        },
+    )?;
+    match refused.and_then(|index| candidates.into_iter().nth(index)) {
+        Some(candidate) => Err(crate::transaction::refusal(source, candidate, None)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]

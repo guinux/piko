@@ -150,6 +150,9 @@ impl Localize for Error {
             Self::Cancelled { completed, total } => Message::new("txn-error-cancelled")
                 .arg("completed", *completed)
                 .arg("total", *total),
+            Self::NotRecorded { error, record } => Message::new("txn-error-not-recorded")
+                .arg("error", error.message())
+                .arg("record", record.message()),
             Self::SignatureRejected { package, refusal, discarded, .. } => {
                 Message::new("txn-error-signature-rejected")
                     .arg("package", shown(package))
@@ -209,6 +212,9 @@ impl Localize for Error {
             Self::UnusableSource { path, reason } => Message::new("txn-error-unusable-source")
                 .arg("path", shown(path))
                 .arg("reason", said(reason)),
+            Self::ProtectedFile { path } => {
+                Message::new("txn-error-protected-file").arg("path", shown(path))
+            }
             Self::PlanInconsistent { id } => {
                 Message::new("txn-error-plan-inconsistent").arg("id", format!("{id:?}"))
             }
@@ -653,6 +659,10 @@ mod tests {
             },
             Error::HooksUnusable { problems: vec!["a".to_owned(), "b".to_owned()] },
             Error::Cancelled { completed: 1, total: 3 },
+            Error::NotRecorded {
+                error: Box::new(Error::NotARemoval),
+                record: Box::new(Error::EmptyOwnerTarget),
+            },
             Error::SignatureRejected {
                 package: path(),
                 refusal: SignatureRefusal::Policy(piko_sig::Rejection::MissingRequired),
@@ -726,6 +736,7 @@ mod tests {
                 installed: None,
             },
             Error::UnusableSource { path: path(), reason: "bad".to_owned() },
+            Error::ProtectedFile { path: path() },
             Error::NotARemoval,
             Error::NoRepositoryCandidate { name: "foo".to_owned() },
             Error::RepositoryPackageUnreadable {
@@ -782,6 +793,7 @@ mod tests {
                 | Error::HookAborted { .. }
                 | Error::HooksUnusable { .. }
                 | Error::Cancelled { .. }
+                | Error::NotRecorded { .. }
                 | Error::SignatureRejected { .. }
                 | Error::SignatureUncheckable { .. }
                 | Error::ChecksumMismatch { .. }
@@ -792,6 +804,7 @@ mod tests {
                 | Error::NoWritableCacheDir { .. }
                 | Error::PlanStale { .. }
                 | Error::UnusableSource { .. }
+                | Error::ProtectedFile { .. }
                 | Error::Download(_)
                 | Error::PlanInconsistent { .. }
                 | Error::NotARemoval

@@ -1518,6 +1518,27 @@ impl Refresher {
         cancel: &Cancel,
         progress: &(dyn Fn(Event) + Sync),
     ) -> Vec<Result<PathBuf>> {
+        self.fetch_packages_with(cache_dir, wanted, concurrency, cancel, progress, &|_| {})
+    }
+
+    /// As [`Refresher::fetch_packages`], and calls `fetched` with the index into `wanted` of each
+    /// package as soon as its file, and its `.sig` if one was asked for, are in `cache_dir`.
+    ///
+    /// `fetched` is not called for a package that fails. It runs on the thread of the transfer,
+    /// before that thread starts another one. So it must hand its work over rather than do it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Refresher::fetch_packages`].
+    pub fn fetch_packages_with(
+        &self,
+        cache_dir: &Path,
+        wanted: &[PackageFetch<'_>],
+        concurrency: Concurrency,
+        cancel: &Cancel,
+        progress: &(dyn Fn(Event) + Sync),
+        fetched: &(dyn Fn(usize) + Sync),
+    ) -> Vec<Result<PathBuf>> {
         if let Some(duplicate) =
             first_duplicate(wanted.iter().map(|fetch| fetch.file_name.to_string()))
         {
@@ -1535,7 +1556,14 @@ impl Refresher {
             &schedule,
             concurrency.downloads().min(wanted.len()),
             cancel,
-            |job| self.fetch_one(cache_dir, *job.item, concurrency, job.worker, cancel, progress),
+            |job| {
+                let result =
+                    self.fetch_one(cache_dir, *job.item, concurrency, job.worker, cancel, progress);
+                if result.is_ok() {
+                    fetched(job.index);
+                }
+                result
+            },
             || Err(Error::Cancelled),
         )
     }

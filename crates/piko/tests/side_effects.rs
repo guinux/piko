@@ -3183,6 +3183,43 @@ fn merge_overwrite_moves_the_pacnew_into_place() {
     );
 }
 
+/// The accounts of a system are in no package. The menu offers neither a merge nor the package's
+/// file, and their letters are refused.
+#[test]
+fn merge_never_replaces_a_protected_file() {
+    let sandbox = Sandbox::new();
+    let install = |version: &str, shipped: &str| {
+        std::fs::write(
+            sandbox.path(&format!("cache/accounts-{version}-x86_64.pkg.tar")),
+            package_tar_with_backups(
+                "accounts",
+                version,
+                &[("etc/passwd", shipped)],
+                &["etc/passwd"],
+            ),
+        )
+        .unwrap();
+        sandbox.write_repo(&[("accounts", version, &[])]);
+        let output = sandbox.run_install(&["accounts"], &[]);
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    let mine = b"root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n";
+    install("1.0.0-1", "root:x:0:0::/root:/bin/bash\n");
+    std::fs::write(sandbox.path("root/etc/passwd"), mine).unwrap();
+    install("2.0.0-1", "root:x:0:0::/root:/usr/bin/bash\n");
+
+    let printed = text(&sandbox.run_merge(&[], Some("o\nm\nc\nq\n")));
+    assert!(printed.contains("piko never replaces it"), "{printed}");
+    assert!(printed.contains("(V)iew") && !printed.contains("(O)verwrite"), "{printed}");
+    assert!(sandbox.path("root/etc/passwd.pacnew").exists(), "{printed}");
+    assert_eq!(std::fs::read(sandbox.path("root/etc/passwd")).unwrap(), mine);
+
+    let output = sandbox.run_merge(&[], Some("r\n"));
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!sandbox.path("root/etc/passwd.pacnew").exists());
+    assert_eq!(std::fs::read(sandbox.path("root/etc/passwd")).unwrap(), mine);
+}
+
 #[test]
 fn merge_remove_deletes_only_the_pacnew() {
     let sandbox = Sandbox::new();

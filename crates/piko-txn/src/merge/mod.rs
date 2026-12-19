@@ -31,7 +31,7 @@
 //! caller never *acts* on a joined path: every write goes through a [`crate::rootfs::Resolved`], so the
 //! directory acted in is the object that was checked.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use alpm_types::{FullVersion, Name};
 
@@ -60,6 +60,24 @@ pub use self::{
 pub(crate) const PACNEW_SUFFIX: &str = ".pacnew";
 /// The suffix a package manager gives the version the user had.
 pub(crate) const PACSAVE_SUFFIX: &str = ".pacsave";
+
+/// The files a package ships as a skeleton, and that only this system can fill, root-relative.
+///
+/// `filesystem` ships a `passwd` that holds `root` alone, a `shadow` with no password in it, and an
+/// `fstab` with no mount. The package's copy in place of the installed one deletes every account,
+/// or leaves a system that does not start. A merge is no safer: the accounts follow the `root` line
+/// with no line between them that both sides keep, so a package that changes that line makes one
+/// conflict of all of them, and its side deletes them.
+const PROTECTED: [&str; 8] = [
+    "etc/passwd",
+    "etc/shadow",
+    "etc/group",
+    "etc/gshadow",
+    "etc/subuid",
+    "etc/subgid",
+    "etc/fstab",
+    "etc/crypttab",
+];
 
 /// Which suffix a pending file carries.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -135,6 +153,21 @@ pub struct Pending {
     pub installed_version: FullVersion,
     /// How the pair compares.
     pub verdict: Verdict,
+}
+
+impl Pending {
+    /// Whether the installed file holds data only this system has: its accounts, its mounts or its
+    /// encrypted volumes.
+    ///
+    /// [`apply`] refuses to write such a file, whatever the kind of the pending file: a
+    /// `.pacsave` is as blind to an account added since as a `.pacnew` is. A frontend offers to
+    /// show the difference and to remove the pending file, and nothing else. The user makes a
+    /// change by hand, with `vipw`, `vigr` or an editor.
+    #[must_use]
+    pub fn is_protected(&self) -> bool {
+        let parts = || self.target.components().filter(|part| *part != Component::CurDir);
+        PROTECTED.iter().any(|protected| parts().eq(Path::new(protected).components()))
+    }
 }
 
 /// Why one candidate could not be examined.

@@ -189,7 +189,10 @@ pub enum StepOutcome<'a> {
 #[non_exhaustive]
 pub enum VerifyEvent {
     /// One install candidate has been located (downloaded if it was not already cached) and
-    /// had its signature checked. Its archive has not been opened yet.
+    /// had its signature checked. Its archive can have been read already, when it arrived before
+    /// the others (see [`PackageSource::prefetch_with`](crate::PackageSource::prefetch_with)).
+    ///
+    /// These events start once the downloads are over, so they never mix with a download's.
     ///
     /// This fires only for [`Step::Install`], for the same reason as
     /// [`PackageVerified`](Self::PackageVerified). It exists because signature checking hashes

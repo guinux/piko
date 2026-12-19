@@ -849,6 +849,11 @@ pub enum Command {
     /// conflict. With no older build in a cache directory, each difference is a conflict, and
     /// a merge is done this way too.
     ///
+    /// Some files hold data only this system has: /etc/passwd, /etc/shadow, /etc/group,
+    /// /etc/gshadow, /etc/subuid, /etc/subgid, /etc/fstab and /etc/crypttab. piko never writes
+    /// over them, because the package's version has no account and no mount of yours. It offers to
+    /// view the difference, and to remove the pending file. Make the changes you want by hand.
+    ///
     /// The pending files are found through the %BACKUP% entries of the installed packages, so
     /// each one arrives with the package that declared it.
     ///

@@ -158,8 +158,8 @@ pub trait PackageSource: fmt::Debug + Send + Sync {
     /// Fetches whatever in `file_names` is not already on hand, ahead of the per-file
     /// [`PackageSource::locate`] calls that follow.
     ///
-    /// This makes downloads parallel without moving any verification. The loops that follow
-    /// stay unchanged; they simply find their packages already in the cache.
+    /// This makes downloads parallel without a second place that can refuse a package. The loops
+    /// that follow stay unchanged; they simply find their packages already in the cache.
     ///
     /// # Every failure but cancellation is deliberately dropped
     ///
@@ -186,6 +186,28 @@ pub trait PackageSource: fmt::Debug + Send + Sync {
     /// [`Error::MountTableUnreadable`], and nothing else.
     fn prefetch(&self, _file_names: &[PackageFileName]) -> Result<()> {
         Ok(())
+    }
+
+    /// As [`PackageSource::prefetch`], and calls `ready` with each package that is on hand while
+    /// others are still fetched, so that a caller can check it without waiting for them.
+    ///
+    /// `ready` gets a name of `file_names`, and only one that [`PackageSource::locate`] now
+    /// answers without a download. It can run on any thread, and must return at once: a download
+    /// waits for it. A package that could not be fetched is not announced. Nothing is announced
+    /// when there is nothing to fetch, because the caller then waits for nothing.
+    ///
+    /// The default announces nothing, which is always correct: a caller checks in its own pass
+    /// each package that was not announced.
+    ///
+    /// # Errors
+    ///
+    /// As [`PackageSource::prefetch`].
+    fn prefetch_with(
+        &self,
+        file_names: &[PackageFileName],
+        _ready: &(dyn Fn(&PackageFileName) + Sync),
+    ) -> Result<()> {
+        self.prefetch(file_names)
     }
 
     /// Removes a package file this source served, and the `.sig` beside it, after the
@@ -674,6 +696,14 @@ impl PackageSource for PlanSource {
     fn prefetch(&self, file_names: &[PackageFileName]) -> Result<()> {
         self.files.prefetch(file_names)
     }
+
+    fn prefetch_with(
+        &self,
+        file_names: &[PackageFileName],
+        ready: &(dyn Fn(&PackageFileName) + Sync),
+    ) -> Result<()> {
+        self.files.prefetch_with(file_names, ready)
+    }
 }
 
 /// The prefix of the staging directory a [`FileSource`] creates under a cache directory.
@@ -811,6 +841,15 @@ impl PackageSource for FileSource {
     /// `DownloadingSource` looking for a repository it has no target for. That is harmless, but it
     /// would report a download that is not going to happen.
     fn prefetch(&self, file_names: &[PackageFileName]) -> Result<()> {
+        self.prefetch_with(file_names, &|_| {})
+    }
+
+    /// A named file is never announced, so the caller's own pass checks it.
+    fn prefetch_with(
+        &self,
+        file_names: &[PackageFileName],
+        ready: &(dyn Fn(&PackageFileName) + Sync),
+    ) -> Result<()> {
         let remaining: Vec<PackageFileName> = file_names
             .iter()
             .filter(|file_name| {
@@ -821,7 +860,7 @@ impl PackageSource for FileSource {
         if remaining.is_empty() {
             return Ok(());
         }
-        self.inner.prefetch(&remaining)
+        self.inner.prefetch_with(&remaining, ready)
     }
 }
 
@@ -1014,12 +1053,23 @@ impl PackageSource for DownloadingSource {
     /// wrong with it far better, and avoiding that duplicate report is why this method exists.
     /// See the trait's documentation for why nothing but cancellation comes back from here.
     fn prefetch(&self, file_names: &[PackageFileName]) -> Result<()> {
+        self.prefetch_with(file_names, &|_| {})
+    }
+
+    /// Announces what the cache holds already once the downloads are about to start, then each
+    /// package as it arrives.
+    fn prefetch_with(
+        &self,
+        file_names: &[PackageFileName],
+        ready: &(dyn Fn(&PackageFileName) + Sync),
+    ) -> Result<()> {
+        let (cached, missing): (Vec<_>, Vec<_>) =
+            file_names.iter().partition(|file_name| self.cache.contains(file_name));
         // Deduplicated: a batch refuses to fetch one destination twice. Two workers would
         // otherwise race for the same atomic-write temporary.
         let mut seen = std::collections::HashSet::new();
-        let wanted: Vec<piko_net::PackageFetch<'_>> = file_names
-            .iter()
-            .filter(|file_name| !self.cache.contains(file_name))
+        let wanted: Vec<piko_net::PackageFetch<'_>> = missing
+            .into_iter()
             .filter_map(|file_name| {
                 let name = file_name.to_string();
                 let target = self.targets.get(&name)?;
@@ -1054,12 +1104,20 @@ impl PackageSource for DownloadingSource {
             )?;
         }
 
-        let results = self.refresher.fetch_packages(
+        for file_name in cached {
+            ready(file_name);
+        }
+        let results = self.refresher.fetch_packages_with(
             self.download_dir.path(),
             &wanted,
             self.concurrency,
             &self.cancel,
             self.progress.as_ref(),
+            &|index| {
+                if let Some(fetch) = wanted.get(index) {
+                    ready(fetch.file_name);
+                }
+            },
         );
         for result in results {
             if let Err(error @ piko_net::Error::Cancelled) = result {
@@ -1909,6 +1967,71 @@ mod tests {
         // The one-response server is spent, so a `locate` that downloaded would fail here.
         let location = source.locate(&file_name()).unwrap();
         assert_eq!(std::fs::read(location.path()).unwrap(), b"fetched ahead of time");
+    }
+
+    /// The names `prefetch_with` announces for `wanted`, sorted.
+    fn announced(source: &dyn PackageSource, wanted: &[PackageFileName]) -> Vec<String> {
+        let names = std::sync::Mutex::new(Vec::new());
+        source.prefetch_with(wanted, &|name| names.lock().unwrap().push(name.to_string())).unwrap();
+        let mut names = names.into_inner().unwrap();
+        names.sort();
+        names
+    }
+
+    /// A package is announced once it is on hand: at the start when the cache holds it, on its
+    /// arrival when it is downloaded, and never when the download fails. With nothing to fetch,
+    /// nothing is announced.
+    #[test]
+    fn a_prefetch_announces_each_package_that_is_on_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = |name: &str| format!("{name}-1.0.0-1-x86_64.pkg.tar.zst");
+        write(dir.path(), &name("cached"), b"already here");
+        let targets = HashMap::from([
+            (name("fetched"), target(serve(ok_response(b"just arrived")))),
+            // A port with nothing behind it.
+            (name("missing"), target("http://127.0.0.1:1".to_owned())),
+        ]);
+        let source = DownloadingSource::new(
+            [dir.path().to_path_buf()],
+            targets,
+            piko_net::Cancel::new(),
+            piko_net::Concurrency::new(4),
+            piko_net::DownloadSettings::unconfined(),
+            |_| {},
+        )
+        .unwrap();
+        let wanted: Vec<PackageFileName> =
+            ["missing", "fetched", "cached"].map(|each| name(each).parse().unwrap()).to_vec();
+
+        assert_eq!(announced(&source, &wanted), [name("cached"), name("fetched")]);
+        let on_hand = wanted.split_first().unwrap().1;
+        assert!(announced(&source, on_hand).is_empty(), "nothing was left to fetch");
+    }
+
+    /// A file named on the command line is never announced: each lookup of it stages a copy.
+    #[test]
+    fn a_named_file_is_never_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("named.pkg.tar.zst");
+        std::fs::write(&named, b"the build the user named").unwrap();
+        let fetched = "bar-1.0.0-1-x86_64.pkg.tar.zst";
+        let cache = tempfile::tempdir().unwrap();
+        let inner = DownloadingSource::new(
+            [cache.path().to_path_buf()],
+            HashMap::from([(fetched.to_owned(), target(serve(ok_response(b"arrived"))))]),
+            piko_net::Cancel::new(),
+            piko_net::Concurrency::new(4),
+            piko_net::DownloadSettings::unconfined(),
+            |_| {},
+        )
+        .unwrap();
+        let source = FileSource::new(
+            HashMap::from([(PACKAGE.to_owned(), named)]),
+            cache.path(),
+            Box::new(inner),
+        )
+        .unwrap();
+        assert_eq!(announced(&source, &[file_name(), fetched.parse().unwrap()]), [fetched]);
     }
 
     /// A prefetch that could not fetch a package is **not** an error. The package is simply

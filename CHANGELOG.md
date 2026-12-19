@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko check-updates --norefresh` compares with the databases already on disk and downloads
   nothing. It reads the databases of the last check when they are newer than those of the system,
   as `piko-gui` does, and names their repositories after the summary.
+- `piko_txn::PackageSource::prefetch_with` announces each package that is on hand while others are
+  downloaded, and `piko_net::Refresher::fetch_packages_with` does it for a batch. A source that
+  does not implement the first one works as before.
 - `piko_txn::session::UpdateCheck` has `refresh_with`, which takes a freshness policy and an
   observer of the downloads, `last_refresh`, and `usable`.
 
@@ -28,6 +31,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   packages that follow are extracted too, in the order of the plan. Only a `pre_install`, a
   `pre_upgrade` or a removal makes piko write the packages before it to the disk first. After a
   power loss, `piko report` can name more packages to reinstall.
+- An update of `glibc`, `systemd`, a kernel or CPU microcode is written to the disk before the next
+  package starts, so a power loss later in the transaction does not damage it.
+- Each package is checked as soon as it is downloaded, while the others still arrive: its
+  signature, then its archive. `piko install -w` checks the signatures the same way. The refusals
+  and their order do not change. For an update of 100 packages (1.45 GB), this saves about 5 s.
 - `piko` names the package whose `.INSTALL` function runs. A frontend receives
   `piko_txn::progress::Event::ScriptletStarted` for a `post_*` function after the
   `Event::FlushStarted` of its group.
@@ -39,6 +47,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - After a Ctrl+C or a package that fails to install, `piko report` no longer offers `--overwrite '*'`
   for the packages that never started. The journal names the first of them, and
   `piko_txn::journal::Record` gives it as `stopped`.
+- When a package fails to install and the packages before it cannot be recorded either, piko shows
+  both errors. It showed only the second one, so the package that stopped the transaction was not
+  named. `piko_txn::Error` has `NotRecorded`.
 - A Ctrl+C during a commit says that piko finishes the packages in progress first, and that a second
   one leaves them half applied.
 - With `CheckSpace`, an update no longer warns about each file that `NoExtract` kept off the disk.
@@ -52,6 +63,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- piko never replaces `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid`,
+  `/etc/subgid`, `/etc/fstab` or `/etc/crypttab` with a `.pacnew` or a `.pacsave`, nor with a merge
+  of one. The version of the package has no account and no mount of the system. `piko merge` and
+  `piko-gui` show the difference and offer to remove the pending file. `piko_txn::merge::apply`
+  fails with `Error::ProtectedFile`, `piko_txn::merge::Pending::is_protected` names these files, and
+  the D-Bus service lists them with the new verdict `protected`.
 - `piko check` reports a setuid, setgid or sticky bit added to a file of a package.
 - As root, piko neither writes nor reads the databases of a check for updates in a directory that
   another user could change, as `sudo -E` can give it. `CheckFailure::Untrusted` says which one.

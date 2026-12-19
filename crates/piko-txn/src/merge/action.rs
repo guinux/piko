@@ -75,9 +75,14 @@ pub enum Outcome {
 ///
 /// # Errors
 ///
-/// [`Error::UnsafeArchivePath`] or [`Error::PathEscapesRoot`] if a path does not resolve inside
-/// the root, and [`Error::Io`] if a rename, a removal or a write fails.
+/// [`Error::ProtectedFile`] for [`Action::Overwrite`] and [`Action::UseMerged`] when
+/// [`Pending::is_protected`], [`Error::UnsafeArchivePath`] or [`Error::PathEscapesRoot`] if a path
+/// does not resolve inside the root, and [`Error::Io`] if a rename, a removal or a write fails.
 pub fn apply(root: &RootDir, pending: &Pending, action: Action<'_>) -> Result<Outcome> {
+    // Refused here and not only left out of a menu, so no frontend can forget the rule.
+    if matches!(action, Action::Overwrite | Action::UseMerged { .. }) && pending.is_protected() {
+        return Err(Error::ProtectedFile { path: pending.target.clone() });
+    }
     match action {
         Action::Skip => Ok(Outcome::Skipped),
         Action::Remove => {
@@ -313,6 +318,52 @@ mod tests {
         assert!(matches!(outcome, Outcome::Overwritten { .. }), "got {outcome:?}");
         assert!(!dir.path().join("etc/foo.conf.pacnew").exists());
         assert_eq!(std::fs::read(dir.path().join("etc/foo.conf")).unwrap(), b"theirs");
+    }
+
+    /// The accounts, the mounts and the encrypted volumes of a system are in no package. Neither
+    /// the package's copy nor a merge is written over them, and the pending file can be removed.
+    #[test]
+    fn a_protected_file_is_never_written() {
+        for name in
+            ["passwd", "shadow", "group", "gshadow", "subuid", "subgid", "fstab", "crypttab"]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("etc").join(name);
+            let pacnew = dir.path().join("etc").join(format!("{name}.pacnew"));
+            std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+            std::fs::write(&target, b"mine").unwrap();
+            std::fs::write(&pacnew, b"theirs").unwrap();
+            let root = RootDir::open(dir.path()).unwrap();
+            let protected = Pending {
+                pacfile: PathBuf::from(format!("etc/{name}.pacnew")),
+                target: PathBuf::from(format!("etc/{name}")),
+                ..pending()
+            };
+
+            for action in [Action::Overwrite, Action::UseMerged { contents: b"merged" }] {
+                let err = apply(&root, &protected, action).unwrap_err();
+                assert!(matches!(err, Error::ProtectedFile { .. }), "{name}: {err:?}");
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"mine", "{name}");
+            assert!(pacnew.exists(), "{name}");
+
+            apply(&root, &protected, Action::Remove).unwrap();
+            assert!(!pacnew.exists(), "{name}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"mine", "{name}");
+        }
+    }
+
+    /// Only the exact paths are protected, however `%BACKUP%` spells them.
+    #[test]
+    fn a_protected_file_is_known_by_its_whole_path() {
+        let protected =
+            |target: &str| Pending { target: PathBuf::from(target), ..pending() }.is_protected();
+        assert!(protected("etc/passwd"));
+        assert!(protected("./etc//passwd"));
+        assert!(!protected("etc/foo.conf"));
+        assert!(!protected("etc/foo/passwd"));
+        assert!(!protected("etc/passwd.conf"));
+        assert!(!protected("passwd"));
     }
 
     /// The merged file is the user's file with changes folded in, so it keeps the user's

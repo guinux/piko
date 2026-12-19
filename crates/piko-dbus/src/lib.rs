@@ -329,6 +329,10 @@ pub mod verdict {
     pub const IDENTICAL: &str = "identical";
     /// The two files differ.
     pub const DIFFERS: &str = "differs";
+    /// The two files differ, and the installed one holds data only this system has: its
+    /// accounts, its mounts or its encrypted volumes. `ResolvePending` accepts
+    /// [`super::resolution::REMOVE`] alone.
+    pub const PROTECTED: &str = "protected";
     /// One of the two cannot be read. A problem of `ListPending` says why.
     pub const UNREADABLE: &str = "unreadable";
 }

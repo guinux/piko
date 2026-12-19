@@ -427,11 +427,12 @@ fn describe_step(step: &piko_txn::Step, replaces: Option<&piko_db::EntryName>) -
 /// Drives the "Downloading packages" → "Verifying signatures" → "Verifying packages" →
 /// "Checking file conflicts" rows through one `Transaction::verify_with_progress` call.
 ///
-/// The four rows are mutually exclusive in time. `verify_with_progress` checks every signature
-/// before it reads any archive: `SignatureChecked` fires for each package during the first
-/// stage, and `PackageVerified` for each package during the second. Each stage runs on a few
-/// threads, so an event counts the packages finished so far, in no set order. So this only ever
-/// has at most one row open at once: each event finishes whatever came before it starts.
+/// The four rows are mutually exclusive in time. `verify_with_progress` reports in stages, once the
+/// downloads are over: `SignatureChecked` fires for each package during the first stage, and
+/// `PackageVerified` for each package during the second. A package checked during the downloads is
+/// counted in the same stages. Each stage runs on a few threads, so an event counts the packages
+/// finished so far, in no set order. So this only ever has at most one row open at once: each event
+/// finishes whatever came before it starts.
 ///
 /// As [`CommitDriver`], a finished phase is cleared and reprinted as a plain checkmark line
 /// rather than left as a permanent `indicatif` row. See that struct's doc comment for why.

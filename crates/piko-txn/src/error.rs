@@ -526,6 +526,20 @@ pub enum Error {
         total: usize,
     },
 
+    /// A step failed to extract, and the steps before it could not all be recorded either.
+    ///
+    /// The commit flushes and records the steps already extracted before it returns the failure
+    /// of the step that stopped it. When that fails too, both causes are kept: `error` names the
+    /// package that stopped the transaction, and `record` says why the journal leaves steps
+    /// before it outstanding.
+    #[error("{error}; the packages before it could not all be recorded as installed: {record}")]
+    NotRecorded {
+        /// Why the transaction stopped.
+        error: Box<Error>,
+        /// Why the steps before it could not be recorded.
+        record: Box<Error>,
+    },
+
     /// A package's signature does not satisfy the configured `SigLevel`.
     ///
     /// The package is intact as far as piko knows. What failed is the *policy*. This is
@@ -685,6 +699,16 @@ pub enum Error {
         path: PathBuf,
         /// Why it cannot be used.
         reason: String,
+    },
+
+    /// A pending file would replace a file that holds data only this system has.
+    #[error(
+        "{} holds data of this system that no package has, so piko never replaces it",
+        shown(path)
+    )]
+    ProtectedFile {
+        /// The installed file, root-relative.
+        path: PathBuf,
     },
 
     /// Downloading a package failed.

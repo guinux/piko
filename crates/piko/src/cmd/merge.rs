@@ -291,6 +291,9 @@ fn offer_removal(
 }
 
 /// Asks what to do with one pair, and does it.
+///
+/// A pair whose installed file only this system can fill ([`Pending::is_protected`]) can be
+/// viewed, skipped or removed: `merge::apply` writes neither the pending file nor a merge over it.
 fn ask(
     root_dir: &RootDir,
     root: &Path,
@@ -310,17 +313,24 @@ fn ask(
     );
     let _ = writeln!(out, "\n{line}");
 
-    let letters = ['v', 'm', 'c', 's', 'r', 'o', 'q'];
-    let prompt = format!("{} ", crate::i18n::tr!("merge-menu", label = label.to_string()));
+    let (letters, menu): (&[char], String) = if entry.is_protected() {
+        let line = crate::i18n::tr!("merge-protected", target = piko_db::printable_path(&target));
+        let _ = writeln!(out, "{line}");
+        (&['v', 's', 'r', 'q'], crate::i18n::tr!("merge-menu-protected", label = label))
+    } else {
+        (&['v', 'm', 'c', 's', 'r', 'o', 'q'], crate::i18n::tr!("merge-menu", label = label))
+    };
+    let prompt = format!("{menu} ");
     loop {
         // No `SIGINT` handler is installed here. `piko merge` downloads nothing, so there is
         // nothing to cancel gracefully, and Ctrl+C keeps the default disposition: it kills
         // this process at the prompt, and reaches a merge program through the foreground
         // process group once one is running.
-        match choose(out, &prompt, &letters, 6) {
+        // Past the last letter, a closed stdin names none of them, which quits.
+        match letters.get(choose(out, &prompt, letters, letters.len())) {
             // (V)iew. The pair is compared again afterwards. The user may have edited the two
             // into agreement inside the difference program, which leaves nothing to ask about.
-            0 => {
+            Some('v') => {
                 if !self::view(root, cache_dirs, entry, programs, out) {
                     return Decided::Failed;
                 }
@@ -329,21 +339,21 @@ fn ask(
                 }
             }
             // (M)erge.
-            1 => match self::merge_one(root_dir, root, cache_dirs, entry, programs, out) {
+            Some('m') => match self::merge_one(root_dir, root, cache_dirs, entry, programs, out) {
                 Some(decided) => return decided,
                 None => continue,
             },
             // (C)hoose a side for each conflict.
-            2 => {
+            Some('c') => {
                 let base = self::find_base(cache_dirs, entry, programs.bases.as_ref(), out);
                 match self::merge_by_lines(root_dir, root, entry, base.as_deref(), programs, out) {
                     Some(decided) => return decided,
                     None => continue,
                 }
             }
-            3 => return Decided::Done,
-            4 => return self::carry_out(root_dir, root, entry, Action::Remove, out),
-            5 => return self::carry_out(root_dir, root, entry, Action::Overwrite, out),
+            Some('s') => return Decided::Done,
+            Some('r') => return self::carry_out(root_dir, root, entry, Action::Remove, out),
+            Some('o') => return self::carry_out(root_dir, root, entry, Action::Overwrite, out),
             _ => return Decided::Quit,
         }
     }

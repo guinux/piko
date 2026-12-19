@@ -135,6 +135,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod ahead;
 pub mod conflict;
 mod error;
 mod error_message;

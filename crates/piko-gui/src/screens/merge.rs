@@ -68,7 +68,8 @@ pub(crate) struct Offers {
 
 /// The resolutions `piko merge` offers for `entry`, which are the ones the service accepts: none
 /// for a pair that cannot be read, removal for any other, and the other two only for a pair that
-/// differs, of a kind with a current version to merge with.
+/// differs, of a kind with a current version to merge with. A protected file differs too, under a
+/// verdict of its own, so it gets removal alone.
 pub(crate) fn offers(entry: &Entry) -> Offers {
     if entry.verdict == verdict::UNREADABLE {
         return Offers::default();
@@ -634,9 +635,15 @@ impl Merge {
         if let Comparison::Read { merged: Some(merged), .. } = comparison {
             let blocks = merged.differences();
             if blocks > MAX_DIFFERENCES {
-                widgets.detail.append(&note(&tr!("gui-merge-too-many", count = blocks)));
+                let text = if entry.verdict == verdict::PROTECTED {
+                    tr!("gui-merge-too-many-protected", count = blocks)
+                } else {
+                    tr!("gui-merge-too-many", count = blocks)
+                };
+                widgets.detail.append(&note(&text));
             } else {
-                append_comparison(&widgets.detail, entry, merged, &self.choices, sender);
+                let choices = offers.merge.then_some(self.choices.as_slice());
+                append_comparison(&widgets.detail, entry, merged, choices, sender);
                 if offers.merge {
                     let preview = code("", None);
                     let expander = gtk::Expander::builder()
@@ -808,6 +815,9 @@ fn heading(entry: &Entry, comparison: Option<&Comparison>) -> gtk::Box {
         None => String::new(),
         Some(Comparison::Failed(reason)) => reason.clone(),
         Some(Comparison::Read { target_found: false, .. }) => tr!("gui-merge-detail-missing"),
+        Some(Comparison::Read { .. }) if entry.verdict == verdict::PROTECTED => {
+            tr!("gui-merge-detail-protected")
+        }
         Some(Comparison::Read { merged: None, .. }) => tr!("gui-merge-detail-binary"),
         Some(Comparison::Read { .. }) if entry.verdict == verdict::IDENTICAL => {
             tr!("gui-merge-detail-identical")
@@ -835,11 +845,14 @@ fn heading(entry: &Entry, comparison: Option<&Comparison>) -> gtk::Box {
 }
 
 /// The tiles that count the blocks, then each conflict, then the changes merged on their own.
+///
+/// `choices` is the side chosen for each conflict, or `None` when no merge is offered: the
+/// conflicts then show the two sides with nothing to choose.
 fn append_comparison(
     container: &gtk::Box,
     entry: &Entry,
     merged: &Merged,
-    choices: &[Option<Side>],
+    choices: Option<&[Option<Side>]>,
     sender: &ComponentSender<Merge>,
 ) {
     let tally = merged.tally();
@@ -880,7 +893,7 @@ fn append_comparison(
     };
     let lines = merged.first_lines();
     let mut conflict = 0_usize;
-    if conflicts > 0 {
+    if conflicts > 0 && choices.is_some() {
         let heading = gtk::Label::builder()
             .label(tr!("gui-merge-conflicts-heading"))
             .xalign(0.0)
@@ -899,7 +912,7 @@ fn append_comparison(
                 let card = conflict_card(
                     conflict,
                     line,
-                    choices.get(conflict).copied().flatten(),
+                    choices.map(|choices| choices.get(conflict).copied().flatten()),
                     (ours, &ours_label),
                     (theirs, &theirs_label),
                     sender,
@@ -948,11 +961,12 @@ fn append_comparison(
     }
 }
 
-/// A conflict: the two sides, and the one chosen, if the user chose one.
+/// A conflict: the two sides, and the one chosen, if the user chose one. `chosen` is `None` when
+/// there is nothing to choose, and the sides then have no check button.
 fn conflict_card(
     index: usize,
     line: usize,
-    chosen: Option<Side>,
+    chosen: Option<Option<Side>>,
     ours: (&str, &str),
     theirs: (&str, &str),
     sender: &ComponentSender<Merge>,
@@ -989,19 +1003,21 @@ fn conflict_card(
             .margin_start(14)
             .margin_end(14)
             .build();
-        let check = gtk::CheckButton::builder()
-            .active(chosen == Some(side))
-            .valign(gtk::Align::Center)
-            .build();
-        check.set_group(group.as_ref());
-        group.get_or_insert_with(|| check.clone());
-        let input = sender.input_sender().clone();
-        check.connect_toggled(move |check| {
-            if check.is_active() {
-                input.emit(MergeInput::Choose(index, side));
-            }
-        });
-        row.append(&check);
+        if let Some(chosen) = chosen {
+            let check = gtk::CheckButton::builder()
+                .active(chosen == Some(side))
+                .valign(gtk::Align::Center)
+                .build();
+            check.set_group(group.as_ref());
+            group.get_or_insert_with(|| check.clone());
+            let input = sender.input_sender().clone();
+            check.connect_toggled(move |check| {
+                if check.is_active() {
+                    input.emit(MergeInput::Choose(index, side));
+                }
+            });
+            row.append(&check);
+        }
         row.append(&code(lines, None));
         row.append(
             &gtk::Label::builder()
@@ -1244,6 +1260,8 @@ mod tests {
         assert_eq!(offers(&entry("pacnew", verdict::DIFFERS)), all);
         assert_eq!(offers(&entry("pacsave", verdict::DIFFERS)), all);
         assert_eq!(offers(&entry("pacsave.2", verdict::DIFFERS)), remove);
+        assert_eq!(offers(&entry("pacnew", verdict::PROTECTED)), remove);
+        assert_eq!(offers(&entry("pacsave", verdict::PROTECTED)), remove);
         assert_eq!(offers(&entry("pacnew", verdict::IDENTICAL)), remove);
         assert_eq!(offers(&entry("pacnew", verdict::TARGET_MISSING)), remove);
         assert_eq!(offers(&entry("pacnew", verdict::UNREADABLE)), Offers::default());
@@ -1277,6 +1295,8 @@ mod tests {
         let binary = Comparison::Read { target_found: true, merged: None };
         assert_eq!(recommended(&differs, &binary), None);
         assert!(!offered(&differs, &binary).merge);
+        let protected = entry("pacnew", verdict::PROTECTED);
+        assert_eq!(recommended(&protected, &read(Some("a\nb\n"))), None);
         let identical = entry("pacnew", verdict::IDENTICAL);
         assert_eq!(recommended(&identical, &read(None)), Some(resolution::REMOVE));
     }
