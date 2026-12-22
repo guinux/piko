@@ -2094,7 +2094,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "piko"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "alpm-types",
  "clap",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "piko-daemon"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "piko-db",
  "piko-db-write",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "piko-db"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "alpm-common",
  "alpm-db",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "piko-db-write"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "alpm-types",
  "piko-db",
@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "piko-dbus"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "piko-i18n",
  "serde",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "piko-gui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "alpm-types",
  "piko-db",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "piko-i18n"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "piko-net"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "alpm-types",
  "landlock",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "piko-sig"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "gpgme",
  "piko-db",
@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "piko-sig-write"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "gpgme",
  "piko-db",
@@ -2250,7 +2250,7 @@ dependencies = [
 
 [[package]]
 name = "piko-txn"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "alpm-pkginfo",
  "alpm-types",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "piko-updates"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "piko-db",
  "piko-db-write",
