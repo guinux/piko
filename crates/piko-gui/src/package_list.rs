@@ -6,9 +6,14 @@
 //! Each row has a check box that marks its package in the selection of the window
 //! (`crate::selection`), and Space marks the selected row. The mark is separate from the
 //! selected row, which is the package the details show.
+//!
+//! Shift with a click on a check box, or with Space, gives the state of the last box the user
+//! changed (the [`Anchor`]) to every row between the two. The range holds the rows the filters
+//! keep, so a hidden package never gets a mark.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use relm4::gtk;
@@ -77,6 +82,14 @@ pub(crate) struct PackageRow {
     /// its check box is disabled. `None` for a package that can be installed, and for an
     /// installed one, which can always be removed.
     pub(crate) held: Option<String>,
+}
+
+impl PackageRow {
+    /// Whether the package cannot be marked: it is not installed, and [`PackageRow::held`] is
+    /// set.
+    const fn is_held(&self) -> bool {
+        !self.installed && self.held.is_some()
+    }
 }
 
 impl Ord for PackageRow {
@@ -383,7 +396,9 @@ impl PackageList {
                 open(key);
             }
         });
-        mark_with_space(&list);
+        let anchor = SharedAnchor::default();
+        mark_with_clicks(&list, &anchor);
+        mark_with_space(&list, anchor);
         // The rows draw the card themselves, so its border scrolls with them.
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -507,22 +522,155 @@ fn mark_ends(item: &gtk::ListItem, count: u32) {
     }
 }
 
-/// Makes Space mark the package of the selected row of `list`, or remove its mark.
-fn mark_with_space(list: &TypedListView<Listed, gtk::SingleSelection>) {
+/// The row whose check box the user changed last, where a range starts. It is a package and not
+/// a position, because a filter moves the rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Anchor {
+    key: PackageKey,
+    /// Whether the change marked the package. The anchor counts only while this is still true
+    /// of the selection: a mark that was refused, or that another widget changed, starts no
+    /// range.
+    marked: bool,
+}
+
+type SharedAnchor = Rc<RefCell<Option<Anchor>>>;
+
+/// What a range does to the selection.
+#[derive(Debug, Eq, PartialEq)]
+enum Range {
+    Mark(Vec<String>, Kind),
+    Unmark(Vec<String>),
+}
+
+/// The range from `anchor` to the row at `position` of `model`, both included. `marked` gives
+/// the mark of a package.
+///
+/// A range that marks leaves out the held packages and those that get the other kind of mark,
+/// so it is never refused for mixing the two. `None` when there is no range: the anchor is
+/// hidden or out of date, it is the row itself, or the range has no mark to remove.
+fn range_to(
+    model: &impl IsA<gtk::gio::ListModel>,
+    anchor: &Anchor,
+    position: u32,
+    marked: impl Fn(&str) -> Option<Kind>,
+) -> Option<Range> {
+    let kind = marked(anchor.key.name());
+    if kind.is_some() != anchor.marked {
+        return None;
+    }
+    let start = (0..model.n_items())
+        .find(|&index| with_row(model, index, |row| row.key == anchor.key) == Some(true))?;
+    if start == position {
+        return None;
+    }
+    // A search lists a package once for each repository that has it.
+    let names: BTreeSet<String> = (start.min(position)..=start.max(position))
+        .filter_map(|index| {
+            with_row(model, index, |row| {
+                let name = row.key.name();
+                let taken = match kind {
+                    Some(kind) => Kind::of(row.installed) == kind && !row.is_held(),
+                    None => marked(name).is_some(),
+                };
+                taken.then(|| name.to_owned())
+            })
+            .flatten()
+        })
+        .collect();
+    let names: Vec<String> = names.into_iter().collect();
+    match kind {
+        Some(kind) => Some(Range::Mark(names, kind)),
+        None if names.is_empty() => None,
+        None => Some(Range::Unmark(names)),
+    }
+}
+
+/// Marks the package at `position`, or removes its mark, and makes it the anchor. A held
+/// package gets no mark.
+fn toggle_at(model: &gtk::SingleSelection, anchor: &SharedAnchor, position: u32) {
+    let Some(row) = row_at(model, position) else { return };
+    let name = row.key.name();
+    if row.is_held() && selection::marked(name).is_none() {
+        return;
+    }
+    selection::toggle(name, Kind::of(row.installed));
+    let marked = selection::marked(name).is_some();
+    *anchor.borrow_mut() = Some(Anchor { key: row.key, marked });
+}
+
+/// Applies the range from the anchor to `position`. With no range, changes the row alone.
+fn extend_to(model: &gtk::SingleSelection, anchor: &SharedAnchor, position: u32) {
+    let range = anchor
+        .borrow()
+        .as_ref()
+        .and_then(|anchor| range_to(model, anchor, position, selection::marked));
+    match range {
+        Some(Range::Mark(names, kind)) => selection::mark_all(&names, kind),
+        Some(Range::Unmark(names)) => selection::unmark_all(&names),
+        None => toggle_at(model, anchor, position),
+    }
+}
+
+/// Makes a click on a check box of `list` set the anchor, and Shift with a click apply a range.
+fn mark_with_clicks(list: &TypedListView<Listed, gtk::SingleSelection>, anchor: &SharedAnchor) {
+    let Some(factory) = list.view.factory().and_downcast::<gtk::SignalListItemFactory>() else {
+        return;
+    };
+    let model = list.selection_model.clone();
+    let anchor = Rc::clone(anchor);
+    factory.connect_setup(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+        let Some(row) = item.child() else { return };
+        let Some(mark) = row.first_child().and_downcast::<gtk::CheckButton>() else { return };
+        let click = gtk::GestureClick::new();
+        // On the row, not on the check box: the box toggles itself from a gesture of this same
+        // phase, and a claim keeps a click from the children of a widget, not from the other
+        // gestures of the widget.
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (item, model, anchor) = (item.downgrade(), model.clone(), Rc::clone(&anchor));
+        let mark = mark.downgrade();
+        click.connect_pressed(move |click, _, x, y| {
+            let picked = click.widget().and_then(|row| row.pick(x, y, gtk::PickFlags::DEFAULT));
+            let on_mark = picked.zip(mark.upgrade()).is_some_and(|(picked, mark)| {
+                picked == *mark.upcast_ref::<gtk::Widget>() || picked.is_ancestor(&mark)
+            });
+            if !on_mark {
+                return;
+            }
+            let Some(position) = item.upgrade().map(|item| item.position()) else { return };
+            if click.current_event_state().contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                click.set_state(gtk::EventSequenceState::Claimed);
+                extend_to(&model, &anchor, position);
+            } else if let Some(key) = key_at(&model, position) {
+                // The check box changes the mark after this handler.
+                let marked = selection::marked(key.name()).is_none();
+                *anchor.borrow_mut() = Some(Anchor { key, marked });
+            }
+        });
+        row.add_controller(click);
+    });
+}
+
+/// Makes Space mark the package of the selected row of `list`, or remove its mark, and Shift
+/// with Space apply a range.
+fn mark_with_space(list: &TypedListView<Listed, gtk::SingleSelection>, anchor: SharedAnchor) {
     let keys = gtk::EventControllerKey::new();
     // Before the row: a list item takes Space to select itself.
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let model = list.selection_model.clone();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
-        if key != gtk::gdk::Key::space || !modifiers.is_empty() {
+        let shift = modifiers == gtk::gdk::ModifierType::SHIFT_MASK;
+        let position = model.selected();
+        if key != gtk::gdk::Key::space
+            || !(shift || modifiers.is_empty())
+            || position == gtk::INVALID_LIST_POSITION
+        {
             return gtk::glib::Propagation::Proceed;
         }
-        let Some(row) = row_at(&model, model.selected()) else {
-            return gtk::glib::Propagation::Proceed;
-        };
-        let held = !row.installed && row.held.is_some();
-        if !held || selection::marked(row.key.name()).is_some() {
-            selection::toggle(row.key.name(), Kind::of(row.installed));
+        if shift {
+            extend_to(&model, &anchor, position);
+        } else {
+            toggle_at(&model, &anchor, position);
         }
         gtk::glib::Propagation::Stop
     });
@@ -530,12 +678,17 @@ fn mark_with_space(list: &TypedListView<Listed, gtk::SingleSelection>) {
 }
 
 fn row_at(model: &impl IsA<gtk::gio::ListModel>, position: u32) -> Option<PackageRow> {
-    if position == gtk::INVALID_LIST_POSITION {
-        return None;
-    }
-    let item = model.item(position)?;
-    let row = item.downcast::<gtk::glib::BoxedAnyObject>().ok()?;
-    row.try_borrow::<Listed>().ok().map(|listed| listed.row.clone())
+    with_row(model, position, Clone::clone)
+}
+
+/// What `read` finds in the row at `position`. `None` past the end of the list.
+fn with_row<T>(
+    model: &impl IsA<gtk::gio::ListModel>,
+    position: u32,
+    read: impl FnOnce(&PackageRow) -> T,
+) -> Option<T> {
+    let item = model.item(position)?.downcast::<gtk::glib::BoxedAnyObject>().ok()?;
+    item.try_borrow::<Listed>().ok().map(|listed| read(&listed.row))
 }
 
 fn key_at(model: &impl IsA<gtk::gio::ListModel>, position: u32) -> Option<PackageKey> {
@@ -601,5 +754,73 @@ mod tests {
         let mut second = row("bash", "", None);
         second.row.order = 1;
         assert!(first < second);
+    }
+
+    /// A list of rows: the name of each, whether it is installed, and whether it is held.
+    fn rows(rows: &[(&str, bool, bool)]) -> gtk::gio::ListStore {
+        let store = gtk::gio::ListStore::new::<gtk::glib::BoxedAnyObject>();
+        for (name, installed, held) in rows {
+            let mut listed = row(name, "", installed.then_some(true));
+            listed.row.held = held.then(|| "IgnorePkg".to_owned());
+            store.append(&gtk::glib::BoxedAnyObject::new(listed));
+        }
+        store
+    }
+
+    fn anchor(name: &str, marked: bool) -> Anchor {
+        Anchor { key: PackageKey::Installed(name.to_owned()), marked }
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_range_marks_the_rows_from_the_anchor_in_both_directions() {
+        let list = rows(&["a", "b", "c", "d"].map(|name| (name, false, false)));
+        let marked = |name: &str| (name == "b").then_some(Kind::Install);
+        let to = |position| range_to(&list, &anchor("b", true), position, marked);
+        assert_eq!(to(3), Some(Range::Mark(names(&["b", "c", "d"]), Kind::Install)));
+        assert_eq!(to(0), Some(Range::Mark(names(&["a", "b"]), Kind::Install)));
+        assert_eq!(to(1), None);
+    }
+
+    #[test]
+    fn a_range_leaves_out_the_other_kind_and_the_held_packages() {
+        let list = rows(&[
+            ("a", false, false),
+            ("installed", true, false),
+            ("held", false, true),
+            ("z", false, false),
+        ]);
+        let install = |name: &str| (name == "a").then_some(Kind::Install);
+        assert_eq!(
+            range_to(&list, &anchor("a", true), 3, install),
+            Some(Range::Mark(names(&["a", "z"]), Kind::Install))
+        );
+        let remove = |name: &str| (name == "installed").then_some(Kind::Remove);
+        assert_eq!(
+            range_to(&list, &anchor("installed", true), 3, remove),
+            Some(Range::Mark(names(&["installed"]), Kind::Remove))
+        );
+    }
+
+    #[test]
+    fn a_range_from_an_unmarked_anchor_removes_the_marks() {
+        let list = rows(&["a", "b", "c", "d"].map(|name| (name, false, false)));
+        let marked = |name: &str| matches!(name, "b" | "d").then_some(Kind::Install);
+        let from = anchor("a", false);
+        assert_eq!(range_to(&list, &from, 2, marked), Some(Range::Unmark(names(&["b"]))));
+        // Nothing to remove: the click changes its own row.
+        assert_eq!(range_to(&list, &from, 2, |_| None), None);
+    }
+
+    #[test]
+    fn an_anchor_that_is_hidden_or_out_of_date_starts_no_range() {
+        let list = rows(&["a", "b"].map(|name| (name, false, false)));
+        let all = |_: &str| Some(Kind::Install);
+        assert_eq!(range_to(&list, &anchor("hidden", true), 1, all), None);
+        assert_eq!(range_to(&list, &anchor("a", true), 1, |_| None), None);
+        assert_eq!(range_to(&list, &anchor("a", false), 1, all), None);
     }
 }

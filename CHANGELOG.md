@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Shift with a click on a check box of `piko-gui`, or with Space, marks every package shown from
+  the last one marked. After a mark is removed, it removes the marks of the range.
 - `piko-gui` opens at the size it had when it closed, and maximized if it was.
 - `piko` has a manual page for each command, in English: `man piko`, `man piko-install`,
   `man piko-key-init`.

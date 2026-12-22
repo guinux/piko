@@ -117,6 +117,15 @@ impl Selection {
         self.names.remove(name)
     }
 
+    /// Removes the mark of each of `names`. Whether one of them had a mark.
+    fn unmark_all(&mut self, names: &[String]) -> bool {
+        let count = self.names.len();
+        for name in names {
+            self.names.remove(name);
+        }
+        self.names.len() != count
+    }
+
     /// Removes the marks a transaction has done: a package to install that is installed, and a
     /// package to remove that is not. `installed` says whether a package is installed. Whether
     /// a mark was removed.
@@ -173,7 +182,7 @@ pub(crate) fn toggle(name: &str, kind: Kind) {
     send(&event);
 }
 
-/// Marks each of `names` with `kind`, all of them or none: the marks of a group.
+/// Marks each of `names` with `kind`, all of them or none: the marks of a group or of a range.
 pub(crate) fn mark_all(names: &[String], kind: Kind) {
     if let Some(event) = SELECTION.with_borrow_mut(|selection| selection.mark_all(names, kind)) {
         send(&event);
@@ -188,6 +197,13 @@ pub(crate) fn replace(names: &[String], kind: Kind) {
 
 pub(crate) fn unmark(name: &str) {
     if SELECTION.with_borrow_mut(|selection| selection.unmark(name)) {
+        send(&Event::Changed);
+    }
+}
+
+/// Removes the mark of each of `names`, as one change.
+pub(crate) fn unmark_all(names: &[String]) {
+    if SELECTION.with_borrow_mut(|selection| selection.unmark_all(names)) {
         send(&Event::Changed);
     }
 }
@@ -305,6 +321,18 @@ mod tests {
             (0..piko_dbus::MAX_TARGETS).map(|index| format!("p{index}")).collect();
         assert_eq!(selection.mark_all(&many, Kind::Install), Some(Event::Full));
         assert_eq!(names(&selection), ["bash", "zsh"]);
+    }
+
+    #[test]
+    fn unmarking_a_range_keeps_the_other_marks() {
+        let mut selection = Selection::default();
+        for name in ["bash", "fish", "zsh"] {
+            selection.toggle(name, Kind::Install);
+        }
+        let range = ["bash", "nano", "zsh"].map(str::to_owned);
+        assert!(selection.unmark_all(&range));
+        assert_eq!(names(&selection), ["fish"]);
+        assert!(!selection.unmark_all(&range));
     }
 
     #[test]

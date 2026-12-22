@@ -102,6 +102,7 @@ fn described() -> Vec<(String, Vec<(String, Keys)>)> {
     ];
     let packages = vec![
         (tr!("gui-shortcut-mark"), Keys::Widget("space")),
+        (tr!("gui-shortcut-mark-range"), Keys::Widget("<Shift>space")),
         (tr!("gui-shortcut-apply"), action(APPLY_SELECTION)),
         (tr!("gui-shortcut-back"), Keys::Widget("<Alt>Left")),
         (tr!("gui-details-close"), Keys::Widget("Escape")),
