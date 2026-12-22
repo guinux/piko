@@ -3,20 +3,14 @@
 //!
 //! # Several packages at a time
 //!
-//! A check hashes every file the package owns. So the command is dominated by reads the kernel
-//! is servicing, not by anything this process computes. Measured over 1258 packages on this
-//! machine: 67 s of wall clock. User time is 13 s and system time 19 s. Half the run is a
-//! thread waiting for a disk.
+//! A check hashes every file the package owns, so half of a serial run is a thread waiting for a
+//! disk: over 1258 packages, 67 s of wall clock for 32 s of processor time. The packages are
+//! therefore checked several at a time. `LocalDatabase` and `LocalPackage` are `Send + Sync` with
+//! lock-free reads, so this needs no lock and no shared state.
 //!
-//! The packages are therefore checked several at a time. `LocalDatabase` and `LocalPackage` are
-//! `Send + Sync` with lock-free reads. That makes this a scheduling change, not a design one.
-//! No lock is introduced, and no shared state is written.
-//!
-//! **Nothing is printed from a worker.** A worker renders its package's verdict into buffers.
-//! The main thread writes them out afterwards, in database order. This is the rule the download
-//! pool already follows, and it keeps the output identical to the serial loop's. Two workers
-//! cannot interleave their lines. The order does not depend on which disk read finished
-//! first.
+//! **Nothing is printed from a worker.** A worker renders its package's verdict into buffers. The
+//! main thread writes them out afterwards, in database order. So two workers cannot interleave
+//! their lines, and the order does not depend on which disk read finished first.
 
 use std::{
     path::Path,
@@ -92,7 +86,6 @@ struct Checked {
     out: Vec<u8>,
     /// What it wrote as an error, destined for stderr.
     err: Vec<u8>,
-    /// Whether anything was wrong with the package.
     failed: bool,
 }
 
@@ -112,6 +105,9 @@ fn workers(packages: usize) -> usize {
 /// package's cost is the size of its file list. That ranges from a handful of files to
 /// `linux-firmware`'s thousands, so a fixed split leaves most threads idle.
 ///
+/// The calling thread is one of the workers. So when the system refuses a thread, the others, or
+/// this one alone, check every package.
+///
 /// A worker that panicked is re-raised rather than absorbed. Nothing here can panic, so one
 /// that did would be a bug. Absorbing it would turn that bug into a run that quietly checked
 /// fewer packages than it reported.
@@ -122,35 +118,36 @@ fn run_checks(
     row: &Row,
 ) -> Vec<Checked> {
     let cursor = AtomicUsize::new(0);
-    let collected: Vec<Vec<(usize, Checked)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers(packages.len()))
-            .map(|_| {
-                let cursor = &cursor;
-                scope.spawn(move || {
-                    let mut mine = Vec::new();
-                    loop {
-                        // `fetch_add` hands each index to exactly one worker. Nothing else is
-                        // shared mutably, so `Relaxed` is the whole synchronisation needed.
-                        // The results travel back through `join`, which orders them.
-                        let index = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(package) = packages.get(index) else { break };
+    let worker = || {
+        let mut mine = Vec::new();
+        loop {
+            // `fetch_add` hands each index to exactly one worker. Nothing else is shared
+            // mutably, so `Relaxed` is the whole synchronisation needed. The results travel back
+            // through `join`, which orders them.
+            let index = cursor.fetch_add(1, Ordering::Relaxed);
+            let Some(package) = packages.get(index) else { break };
 
-                        let mut out = Vec::new();
-                        let mut err = Vec::new();
-                        let failed = check(package, root, no_extract, &mut out, &mut err)
-                            == ExitCode::FAILURE;
-                        mine.push((index, Checked { out, err, failed }));
-                        row.inc(1);
-                    }
-                    mine
-                })
-            })
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let failed = check(package, root, no_extract, &mut out, &mut err) == ExitCode::FAILURE;
+            mine.push((index, Checked { out, err, failed }));
+            row.inc(1);
+        }
+        mine
+    };
+    let collected: Vec<Vec<(usize, Checked)>> = std::thread::scope(|scope| {
+        // `Scope::spawn` panics when the system refuses a thread. The first refusal ends the
+        // iterator, because the next thread would be refused too.
+        let handles: Vec<_> = (1..workers(packages.len()))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
             .collect();
+        let mine = worker();
         handles
             .into_iter()
             .map(|handle| {
                 handle.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload))
             })
+            .chain(std::iter::once(mine))
             .collect()
     });
 

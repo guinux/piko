@@ -19,7 +19,6 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// What the program knows when it starts.
     pub(crate) fn new(found: Found, watcher: bool) -> Self {
         Self { found, watcher, ..Self::default() }
     }
@@ -31,12 +30,10 @@ impl State {
         self.hidden = false;
     }
 
-    /// The user hid the icon.
     pub(crate) fn hide(&mut self) {
         self.hidden = true;
     }
 
-    /// Whether the icon shows.
     pub(crate) fn shows_icon(&self) -> bool {
         self.checked && !self.hidden && self.watcher && !self.found.updates.is_empty()
     }

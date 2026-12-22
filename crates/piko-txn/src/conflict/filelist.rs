@@ -1,9 +1,7 @@
 //! A package's file list, and the set operations conflict detection is built from.
 //!
-//! This module is transcribed from `filelist.c`, with one deliberate difference in
-//! `FileList::intersection`. The target check in `conflict` does not call it: it indexes every
-//! target's paths once instead. The method stays, in tests only, as the pairwise reference that
-//! check is tested against.
+//! This module is transcribed from `filelist.c`. `FileList::intersection` serves tests only, as the
+//! pairwise reference that the target check of `conflict` is tested against.
 //!
 //! # Two comparisons, not one
 //!
@@ -14,13 +12,10 @@
 //! - **ignoring a trailing slash** (`_alpm_filelist_pathcmp`) — used only by
 //!   `_alpm_filelist_intersection`.
 //!
-//! One package can ship `usr/lib/foo` as a file while another ships `usr/lib/foo/` as a
-//! directory. The second comparison is what lets the intersection see that. It is a real
-//! conflict, and an exact comparison would miss it entirely. Everywhere else the exact
-//! comparison is the right one, because the question there is "does this package own
-//! precisely this entry".
-//!
-//! This module keeps both comparisons, under names that say which is which.
+//! One package can ship `usr/lib/foo` as a file while another ships `usr/lib/foo/` as a directory.
+//! The second comparison is what lets the intersection see that conflict. Everywhere else the exact
+//! comparison is the right one, because the question there is "does this package own precisely this
+//! entry".
 
 /// A package's file list, sorted, as `%FILES%` and a package archive both spell it.
 ///

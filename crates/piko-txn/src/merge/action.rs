@@ -10,12 +10,18 @@
 //! replaced, so it takes the package's mode and owner. That is what the package says its
 //! configuration file should be, and it is what `mv` does in `pacdiff`.
 //!
-//! [`Action::UseMerged`] truncates the target in place. The inode survives, so the mode, the
+//! [`Action::UseMerged`] writes the target in place. The inode survives, so the mode, the
 //! owner, the ACLs, the hard links and any open descriptor all survive with it. A merged file
 //! is the user's file with changes folded in, so it keeps the user's file's identity. Writing a
 //! temporary and renaming it would reset the mode to the temporary's and break hard links; `cp`
-//! in `pacdiff` truncates for the same reason. The cost is that a crash mid-write leaves a
-//! partial file, which is the trade `cp` makes too.
+//! in `pacdiff` truncates for the same reason.
+//!
+//! A write in place can stop half-way, and the file it stops in is the user's only copy. So the
+//! merged file is first written whole beside the target, under the `.piko-merged` suffix. On a full
+//! disk, that is the write that fails, and the target is untouched. When the second write fails all
+//! the same, the target gets its own contents back. The copy is removed at the end of both. It
+//! stays after a crash, and when the target could not be put back. The next merge of that file
+//! is then refused, and names it.
 
 use std::path::{Path, PathBuf};
 
@@ -77,7 +83,8 @@ pub enum Outcome {
 ///
 /// [`Error::ProtectedFile`] for [`Action::Overwrite`] and [`Action::UseMerged`] when
 /// [`Pending::is_protected`], [`Error::UnsafeArchivePath`] or [`Error::PathEscapesRoot`] if a path
-/// does not resolve inside the root, and [`Error::Io`] if a rename, a removal or a write fails.
+/// does not resolve inside the root, and [`Error::Io`] if a rename, a removal or a write fails:
+/// the target then holds what it held. [`Error::MergeCutShort`] if a merge damaged it.
 pub fn apply(root: &RootDir, pending: &Pending, action: Action<'_>) -> Result<Outcome> {
     // Refused here and not only left out of a menu, so no frontend can forget the rule.
     if matches!(action, Action::Overwrite | Action::UseMerged { .. }) && pending.is_protected() {
@@ -103,8 +110,9 @@ pub fn apply(root: &RootDir, pending: &Pending, action: Action<'_>) -> Result<Ou
             })
         }
         Action::UseMerged { contents } => {
+            use std::io::Write as _;
             let resolved = root.resolve_parent(&pending.target)?;
-            self::truncate_and_write(&resolved, &pending.target, contents)?;
+            self::write_merged(&resolved, &pending.target, |file| file.write_all(contents))?;
             let pacname = self::pacname(pending)?;
             rustix::fs::unlinkat(resolved.dir(), &pacname, AtFlags::empty())
                 .map_err(|source| Error::io(&pending.pacfile, IoAction::Remove, source.into()))?;
@@ -183,15 +191,27 @@ pub fn remove_if_identical(root: &RootDir, pending: &Pending, max: u64) -> Resul
     Ok(Outcome::Removed { pacfile: pending.pacfile.clone() })
 }
 
-/// Writes `contents` over the file `resolved` names, keeping its inode.
+/// The end of the name of the copy that holds a merged file while the target is written.
+const MERGED_SUFFIX: &str = ".piko-merged";
+
+/// Writes a merged file over the file `resolved` names, keeping its inode, with `write`.
+///
+/// `write` is called for the copy, then for the target: see the module documentation.
 ///
 /// `O_NOFOLLOW` is the protection: a target that has become a symlink fails here rather than
 /// being followed out of the root. `O_NONBLOCK` keeps a FIFO from blocking the open.
-fn truncate_and_write(resolved: &Resolved, path: &Path, contents: &[u8]) -> Result<()> {
+fn write_merged(
+    resolved: &Resolved,
+    path: &Path,
+    mut write: impl FnMut(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = rustix::fs::openat(
         resolved.dir(),
         resolved.name(),
-        OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        flags | OFlags::RDWR | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map_err(|source| Error::io(path, IoAction::Open, source.into()))?;
@@ -204,11 +224,60 @@ fn truncate_and_write(resolved: &Resolved, path: &Path, contents: &[u8]) -> Resu
             reason: "not a regular file".to_owned(),
         });
     }
+    let mut target = std::fs::File::from(fd);
+    let mut old = Vec::new();
+    let max = hash::MAX_BACKUP_BYTES;
+    (&mut target)
+        .take(max.saturating_add(1))
+        .read_to_end(&mut old)
+        .map_err(|source| Error::io(path, IoAction::Read, source))?;
+    if old.len() as u64 > max {
+        // It could not be put back.
+        return Err(hash::too_large(resolved.name(), max));
+    }
 
-    use std::io::Write as _;
-    let mut file = std::fs::File::from(fd);
-    file.write_all(contents).map_err(|source| Error::io(path, IoAction::Write, source))?;
-    file.sync_all().map_err(|source| Error::io(path, IoAction::Write, source))
+    let mut name = resolved.name().to_os_string();
+    name.push(MERGED_SUFFIX);
+    let copy = path.with_file_name(&name);
+    let remove = || {
+        let _ = rustix::fs::unlinkat(resolved.dir(), &name, AtFlags::empty());
+    };
+    // `O_EXCL`, so the copy that a crash left is never lost. It can be the only whole file.
+    rustix::fs::openat(
+        resolved.dir(),
+        &name,
+        flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|source| Error::io(&copy, IoAction::Create, source.into()))
+    .and_then(|fd| {
+        let mut file = std::fs::File::from(fd);
+        write(&mut file).and_then(|()| file.sync_all()).map_err(|source| {
+            remove();
+            Error::io(&copy, IoAction::Write, source)
+        })
+    })?;
+
+    let mut replace = |write: &mut dyn FnMut(&mut std::fs::File) -> std::io::Result<()>| {
+        target.rewind()?;
+        target.set_len(0)?;
+        write(&mut target)?;
+        target.sync_all()
+    };
+    if let Err(source) = replace(&mut write) {
+        let error = Error::io(path, IoAction::Write, source);
+        if replace(&mut |file| file.write_all(&old)).is_err() {
+            return Err(Error::MergeCutShort {
+                path: path.to_path_buf(),
+                copy,
+                error: Box::new(error),
+            });
+        }
+        remove();
+        return Err(error);
+    }
+    remove();
+    Ok(())
 }
 
 /// The pending file's own name, beside its target in the same directory.
@@ -385,6 +454,52 @@ mod tests {
         let after = std::fs::metadata(&target).unwrap();
         assert_eq!(after.ino(), before.ino(), "the inode must survive");
         assert_eq!(after.permissions().mode() & 0o777, 0o600);
+    }
+
+    /// The target is written only once the merged file is whole beside it, and gets its own
+    /// contents back when that write fails.
+    #[test]
+    fn a_merge_that_cannot_be_written_keeps_the_user_s_file() {
+        use std::io::Write as _;
+
+        let (dir, root) = root(b"mine", b"theirs");
+        let names = || std::fs::read_dir(dir.path().join("etc")).unwrap().count();
+        let target = Path::new("etc/foo.conf");
+        let resolved = root.resolve_parent(target).unwrap();
+
+        // The first write is the copy's, and the second one the target's.
+        for fails_at in [1, 2] {
+            let mut writes = 0;
+            let failed = write_merged(&resolved, target, |file| {
+                writes += 1;
+                file.write_all(b"mer")?;
+                if writes == fails_at {
+                    Err(std::io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(failed, Err(Error::Io { .. })), "{failed:?}");
+            assert_eq!(writes, fails_at);
+            assert_eq!(std::fs::read(dir.path().join(target)).unwrap(), b"mine");
+            assert_eq!(names(), 2, "a copy was left");
+        }
+    }
+
+    /// The copy that a crash left can hold the only whole file. It stops the next merge.
+    #[test]
+    fn a_merged_copy_left_by_a_crash_is_kept() {
+        let (dir, root) = root(b"mi", b"theirs");
+        let copy = dir.path().join("etc/foo.conf.piko-merged");
+        std::fs::write(&copy, b"merged").unwrap();
+
+        let failed = apply(&root, &pending(), Action::UseMerged { contents: b"other" });
+        assert!(
+            matches!(&failed, Err(Error::Io { path, .. }) if path.ends_with("foo.conf.piko-merged")),
+            "{failed:?}"
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"merged");
+        assert_eq!(std::fs::read(dir.path().join("etc/foo.conf")).unwrap(), b"mi");
     }
 
     /// A target that has become a symlink must fail rather than be followed out of the root.

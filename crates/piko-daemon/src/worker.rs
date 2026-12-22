@@ -1,11 +1,9 @@
 //! The work behind one transaction object, on a thread of its own.
 //!
-//! The worker refreshes through `piko_txn::session::refresh`, plans through
-//! `piko_txn::session::prepare_install` and `prepare_removal`, and runs through
-//! `piko_txn::session::execute`, as the CLI does. What is left here is what a service does
-//! differently from a terminal: it asks its questions through signals, waits for calls instead
-//! of reading a terminal, reads package files from descriptors, and sends every sentence as a
-//! message.
+//! The worker refreshes, plans and runs through `piko_txn::session`, as the CLI does. What is left
+//! here is what a service does differently from a terminal: it asks its questions through signals,
+//! waits for calls instead of reading a terminal, reads package files from descriptors, and sends
+//! every sentence as a message.
 
 use std::fs::File;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -35,8 +33,10 @@ use piko_txn::session::{
 };
 use piko_txn::{
     CacheDirSource, PackageSource, ReasonPolicy, Step, TargetKind, Transaction, TransactionPlan,
+    Verified,
 };
 
+use crate::authority::Authority;
 use crate::emitter::Emitter;
 use crate::service::{Reservation, Service};
 use crate::transaction::{Control, Phase, SharedPhase, TransactionObject};
@@ -44,7 +44,6 @@ use crate::transaction::{Control, Phase, SharedPhase, TransactionObject};
 /// The options of `Install` and `InstallFiles`.
 #[derive(Clone, Debug)]
 pub(crate) struct InstallOptions {
-    /// `--needed`.
     pub(crate) needed: bool,
     /// `--asdeps`, `--asexplicit`, or neither.
     pub(crate) reasons: ReasonPolicy,
@@ -54,7 +53,6 @@ pub(crate) struct InstallOptions {
     pub(crate) overwrite: Vec<String>,
 }
 
-/// The options of `Upgrade`.
 #[derive(Clone, Debug)]
 pub(crate) struct UpgradeOptions {
     /// Refresh the databases first, as `-Syu`.
@@ -65,7 +63,6 @@ pub(crate) struct UpgradeOptions {
     pub(crate) overwrite: Vec<String>,
 }
 
-/// The options of `Refresh`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RefreshOptions {
     /// Download every database whole, as `-Syy`.
@@ -83,7 +80,6 @@ pub(crate) struct PackageFile {
     pub(crate) length: u64,
 }
 
-/// What the caller asked for.
 #[derive(Debug)]
 pub(crate) enum Request {
     /// Install packages: by name from the repositories, and from package files.
@@ -124,11 +120,13 @@ impl Request {
     }
 }
 
-/// One transaction's worker.
 #[derive(Debug)]
 pub(crate) struct Worker {
     pub(crate) service: Arc<Service>,
+    /// Asked to withdraw the authentication dialog of a `Commit` once the transaction ends.
+    pub(crate) authority: Arc<Authority>,
     pub(crate) connection: zbus::Connection,
+    /// Dropped with the worker, which frees the service for the next transaction.
     pub(crate) reservation: Reservation,
     pub(crate) phase: SharedPhase,
     pub(crate) control: Receiver<Control>,
@@ -154,7 +152,10 @@ impl Worker {
     /// Runs the transaction to its end, sends `Finished`, removes the object, and frees the
     /// service for the next one.
     pub(crate) fn run(self, request: &Request) {
-        let outcome = self.drive(request);
+        let outcome = guarded(&self.phase, || self.drive(request));
+        // A `Commit` may still wait for polkit: a cancel, a caller that left or a plan that
+        // ran out of time ended the transaction while the user was asked.
+        zbus::block_on(self.authority.cancel_transaction(self.reservation.number));
         self.phase.set(Phase::Finished);
         self.emitter.finished(outcome);
         let removed = self
@@ -163,7 +164,6 @@ impl Worker {
             .remove::<TransactionObject, _>(self.reservation.path.as_str());
         // The object is gone either way once the connection closes.
         let _ = zbus::block_on(removed);
-        self.service.release(self.reservation.number);
     }
 
     /// The transaction from `Start` to its outcome.
@@ -186,9 +186,20 @@ impl Worker {
                 {
                     return stopped;
                 }
-                let staging = match Staging::copy(&self.service.config.staging, files) {
+                let total = files.iter().fold(0_u64, |sum, file| sum.saturating_add(file.length));
+                let mut sent = None::<Instant>;
+                let mut copied = |done: u64| {
+                    let due = sent.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
+                    if due || done == total {
+                        sent = Some(Instant::now());
+                        self.emitter.progress(phase::COPY, "", done, total);
+                    }
+                };
+                let dir = &self.service.config.staging;
+                let staging = match Staging::copy(dir, files, &self.cancel, &mut copied) {
                     Ok(staging) => staging,
-                    Err(message) => {
+                    Err(CopyStop::Cancelled) => return outcome::DECLINED,
+                    Err(CopyStop::Failed(message)) => {
                         self.emitter.notice(level::ERROR, &message);
                         return outcome::REFUSED;
                     }
@@ -332,15 +343,34 @@ impl Worker {
             Ok(report) => report,
             Err(failure) => return self.fail(&failure),
         };
+        for problem in &report.problems {
+            self.emitter.notice(level::WARNING, &problem.message());
+        }
+        let zone = self.service.config.zone;
+        let date = |at: u64| {
+            piko_txn::history::render_timestamp(i64::try_from(at).unwrap_or(i64::MAX), zone)
+        };
         for database in &report.databases {
             let result = match &database.result {
-                Ok(done) => match done.outcome {
-                    Outcome::UpToDate => refreshed::UP_TO_DATE,
-                    Outcome::Kept => refreshed::KEPT,
-                    // `Updated`, and an outcome this version does not know: the refresh
-                    // succeeded, and a database may have changed.
-                    _ => refreshed::UPDATED,
-                },
+                Ok(done) => {
+                    // The notes first, then the conclusion they lead to when the database in
+                    // place was kept.
+                    let file = database.file_name();
+                    for note in &done.notes {
+                        let level = if note.is_warning() { level::WARNING } else { level::NOTE };
+                        self.emitter.notice(level, &note.message(&file, &date));
+                    }
+                    if let Some(kept) = done.kept_message(&file, &date) {
+                        self.emitter.notice(level::WARNING, &kept);
+                    }
+                    match done.outcome {
+                        Outcome::UpToDate => refreshed::UP_TO_DATE,
+                        Outcome::Kept => refreshed::KEPT,
+                        // `Updated`, and an outcome this version does not know: the refresh
+                        // succeeded, and a database may have changed.
+                        _ => refreshed::UPDATED,
+                    }
+                }
                 Err(error) => {
                     self.emitter.notice(level::WARNING, &error.message());
                     refreshed::FAILED
@@ -409,7 +439,7 @@ impl Worker {
             return outcome::DECLINED;
         }
         // A removal only frees space, and libalpm checks none for it.
-        self.execute(system, removable.transaction, &source, false, request)
+        self.execute(system, removable.transaction, &source, false, request, &[])
     }
 
     /// Installs `names` from the repositories and the package files at `files`, as `wanted`
@@ -461,6 +491,16 @@ impl Worker {
             Ok(targets) => targets,
             Err(error) => return self.fail(&error),
         };
+        // Before the plan, as libalpm warns when it loads a file. The verification names the
+        // problems of the other packages.
+        let mut problems_shown = Vec::new();
+        for target in &targets.files {
+            let name = target.candidate().name().to_string();
+            for problem in target.problems() {
+                self.emitter.notice(level::WARNING, &problem.message_for(&name));
+            }
+            problems_shown.push(name);
+        }
         let candidates = targets.candidates();
 
         let mut questions = Questions { worker: self, next: 1, declined: false };
@@ -507,7 +547,11 @@ impl Worker {
             Ok(source) => source,
             Err(error) => return self.fail(&error),
         };
-        self.execute(system, plan, &source, system.settings.check_space, request)
+        for notice in source.download_dir().notices() {
+            self.emitter.notice(level::WARNING, &notice);
+        }
+        let check_space = system.settings.check_space;
+        self.execute(system, plan, &source, check_space, request, &problems_shown)
     }
 
     /// Runs `plan` through `piko_txn::session::execute`, and names its outcome.
@@ -518,6 +562,7 @@ impl Worker {
         source: &dyn PackageSource,
         check_space: bool,
         request: &Request,
+        problems_shown: &[String],
     ) -> &'static str {
         let settings = &system.settings;
         let recording = piko_txn::history::Recording::new(
@@ -536,35 +581,26 @@ impl Worker {
             .overwrite(Overwrite::from_patterns(request.overwrite().to_vec(), &system.root))
             .cancel(self.cancel.clone());
 
-        let mut observer = Signals { emitter: &self.emitter, hook: String::new() };
+        let mut observer = Signals { emitter: &self.emitter, hook: String::new(), problems_shown };
         let executed = session::execute(transaction, source, &mut observer);
         if let Some(error) = &executed.lock_not_removed {
             self.emitter.notice(level::WARNING, &error.message());
         }
         match executed.outcome {
             Ok(report) => {
-                for run in &report.scriptlets {
-                    self.emitter.scriptlet_output(
-                        &run.package,
-                        run.kind.as_str(),
-                        run.outcome.succeeded(),
-                        &run.outcome.output,
-                    );
-                }
-                let left = left_behind(&system.root, &report.pacnews, &report.pacsaves);
-                if !left.is_empty() {
-                    self.emitter.pending_left(&left);
-                }
-                if !report.restart_advised.is_empty() {
-                    self.emitter.restart_advised(&report.restart_advised);
-                }
+                self.side_effects(system, &report);
                 outcome::COMMITTED
             }
             Err(stopped) => {
+                // What the steps that ran left. They are not run again.
+                self.side_effects(system, &stopped.report);
                 if let piko_txn::Error::FileConflicts { conflicts } = &stopped.error {
                     self.emitter.file_conflicts(conflicts);
                 }
                 self.emitter.notice(level::ERROR, &stopped.error.message());
+                for remedy in stopped.error.remedies() {
+                    self.emitter.notice(level::REMEDY, &remedy);
+                }
                 match stopped.left {
                     Left::Refused if self.cancel.is_requested() => outcome::DECLINED,
                     Left::Refused => outcome::REFUSED,
@@ -573,6 +609,29 @@ impl Worker {
                     Left::PartWay => outcome::PART_WAY,
                 }
             }
+        }
+    }
+
+    /// Sends what the steps of a commit did that the user must know, whether it completed or
+    /// stopped.
+    fn side_effects(&self, system: &System, report: &piko_txn::Report) {
+        for run in &report.scriptlets {
+            self.emitter.scriptlet_output(
+                &run.package,
+                run.kind.as_str(),
+                run.outcome.succeeded(),
+                &run.outcome.output,
+            );
+        }
+        for warning in report.warnings() {
+            self.emitter.notice(level::WARNING, &warning);
+        }
+        let left = left_behind(&system.root, &report.pacnews, &report.pacsaves);
+        if !left.is_empty() {
+            self.emitter.pending_left(&left);
+        }
+        if !report.restart_advised.is_empty() {
+            self.emitter.restart_advised(&report.restart_advised);
         }
     }
 }
@@ -604,6 +663,10 @@ fn steps(plan: &TransactionPlan) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The shortest time between two `Progress` signals that count the bytes of a download or a
+/// copy.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
 /// The download events of a transaction, as `Progress` signals.
 ///
 /// A file sends its own signal when it starts and when it ends. Between them, the bytes of every
@@ -613,7 +676,6 @@ fn download_sink(
     emitter: Arc<Emitter>,
     total: u64,
 ) -> impl Fn(piko_net::Event) + Send + Sync + 'static {
-    const INTERVAL: Duration = Duration::from_millis(100);
     let received = Mutex::new((0_u64, None::<Instant>));
     move |event| match event {
         piko_net::Event::Started { file, total: size, .. } => {
@@ -622,7 +684,7 @@ fn download_sink(
         piko_net::Event::Progress { bytes, .. } => {
             let mut state = received.lock().unwrap_or_else(PoisonError::into_inner);
             state.0 = state.0.saturating_add(bytes);
-            let due = state.1.is_none_or(|last| last.elapsed() >= INTERVAL);
+            let due = state.1.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
             if due {
                 state.1 = Some(Instant::now());
                 let sum = state.0;
@@ -631,7 +693,11 @@ fn download_sink(
             }
         }
         piko_net::Event::Downloaded { file, .. } => emitter.download(&file, 1, 1),
-        _ => {}
+        other => {
+            if let Some(notice) = other.notice() {
+                emitter.notice(level::WARNING, &notice);
+            }
+        }
     }
 }
 
@@ -679,6 +745,18 @@ impl Questions<'_> {
     }
 }
 
+/// The outcome of `drive`, or the outcome of a transaction whose worker panicked in it.
+///
+/// A panic is a fault of the service, which the default hook writes to its journal. The
+/// transaction still ends with `Finished`, so its caller is not left waiting, and its object is
+/// still removed. A panic after `Commit` may have stopped the commit part way, as the journal of
+/// the transaction then records; before it, nothing has changed.
+fn guarded(phase: &SharedPhase, drive: impl FnOnce() -> &'static str) -> &'static str {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(drive)).unwrap_or_else(|_| {
+        if phase.get() == Phase::Running { outcome::PART_WAY } else { outcome::REFUSED }
+    })
+}
+
 /// `name-version` of each package in `ids`.
 fn describe(universe: &Universe<'_>, ids: &[SolvableId]) -> Vec<String> {
     ids.iter()
@@ -690,7 +768,6 @@ fn describe(universe: &Universe<'_>, ids: &[SolvableId]) -> Vec<String> {
         .collect()
 }
 
-/// Every index of `choices`, in order.
 fn every_index(choices: &[String]) -> Vec<u32> {
     (0..choices.len()).map(|index| u32::try_from(index).unwrap_or(u32::MAX)).collect()
 }
@@ -747,6 +824,8 @@ struct Signals<'a> {
     emitter: &'a Emitter,
     /// The file name of the hook that runs, which its output lines name.
     hook: String,
+    /// The packages whose `.PKGINFO` problems were sent before the plan, by name.
+    problems_shown: &'a [String],
 }
 
 /// `value` as a `u64`, which every `usize` fits on the platforms piko builds for.
@@ -770,6 +849,23 @@ impl Observer for Signals<'_> {
                 self.emitter.progress(phase::DISK_SPACE, "", 0, 0);
             }
             _ => {}
+        }
+    }
+
+    /// Sends what the disk-space estimate could not measure, and the `.PKGINFO` problems of the
+    /// packages not named before the plan: each part of the check that passed on less than it
+    /// should have read.
+    fn verified(&mut self, transaction: &Transaction<Verified<'_>>) {
+        for problem in transaction.space_problems() {
+            self.emitter.notice(level::WARNING, &problem.message());
+        }
+        for (package, problems) in transaction.package_problems() {
+            if self.problems_shown.iter().any(|name| name == package) {
+                continue;
+            }
+            for problem in &problems {
+                self.emitter.notice(level::WARNING, &problem.message_for(package));
+            }
         }
     }
 
@@ -815,8 +911,28 @@ impl RefreshObserver for RefreshSignals<'_> {
                 self.emitter.download(&file, 0, total.unwrap_or(0));
             }
             piko_net::Event::Downloaded { file, .. } => self.emitter.download(&file, 1, 1),
-            _ => {}
+            other => {
+                if let Some(notice) = other.notice() {
+                    self.emitter.notice(level::WARNING, &notice);
+                }
+            }
         }
+    }
+}
+
+/// Why the copy of the package files stopped.
+#[derive(Debug)]
+enum CopyStop {
+    /// The transaction was cancelled: by its caller, by the caller's departure, or by a
+    /// terminate request.
+    Cancelled,
+    /// The copy failed, for this reason.
+    Failed(Message),
+}
+
+impl From<Message> for CopyStop {
+    fn from(message: Message) -> Self {
+        Self::Failed(message)
     }
 }
 
@@ -841,7 +957,17 @@ impl Staging {
     /// One transaction runs at a time, so `dir` holds only what a process that was killed left
     /// behind: it is removed first, then created again with mode 0700. The copies must fit the
     /// free space of its filesystem.
-    fn copy(dir: &Path, files: &[PackageFile]) -> Result<Self, Message> {
+    ///
+    /// The files can hold up to `piko_dbus::MAX_FILES` times `piko_dbus::MAX_FILE_SIZE` bytes,
+    /// so `cancel` is checked before each block: a cancel stops the copy within one block, and
+    /// the directory is removed. `copied` is told the bytes of every file copied so far, after
+    /// each block.
+    fn copy(
+        dir: &Path,
+        files: &[PackageFile],
+        cancel: &Cancel,
+        copied: &mut dyn FnMut(u64),
+    ) -> Result<Self, CopyStop> {
         if files.is_empty() {
             return Ok(Self { dir: None, paths: Vec::new() });
         }
@@ -850,7 +976,7 @@ impl Staging {
         };
         match std::fs::remove_dir_all(dir) {
             Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
-                return Err(dir_error(piko_db_write::IoAction::Remove, source));
+                return Err(dir_error(piko_db_write::IoAction::Remove, source).into());
             }
             _ => {}
         }
@@ -863,8 +989,13 @@ impl Staging {
         let mut staging = Self { dir: Some(dir.to_path_buf()), paths: Vec::new() };
         piko_txn::space::check_download(dir, files.iter().map(|file| file.length))
             .map_err(|error| error.message())?;
+        let mut done = 0_u64;
         for (index, file) in files.iter().enumerate() {
-            staging.paths.push(copy_one(dir, index, file)?);
+            let mut add = |bytes: u64| {
+                done = done.saturating_add(bytes);
+                copied(done);
+            };
+            staging.paths.push(copy_one(dir, index, file, cancel, &mut add)?);
         }
         Ok(staging)
     }
@@ -873,7 +1004,6 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         if let Some(dir) = &self.dir {
-            // A process that is killed leaves the directory behind; the next copy removes it.
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -885,8 +1015,15 @@ impl Drop for Staging {
 /// The copy reads at explicit offsets, so the descriptor's position, which the caller shares,
 /// is left alone. A file that grew since the check is copied up to the checked length, and the
 /// package it then holds is refused when it is read. A file that shrinks while it is copied is
-/// refused.
-fn copy_one(dir: &Path, index: usize, file: &PackageFile) -> Result<PathBuf, Message> {
+/// refused. A cancel stops the copy before the next block. `copied` is told the bytes of each
+/// block once it is written.
+fn copy_one(
+    dir: &Path,
+    index: usize,
+    file: &PackageFile,
+    cancel: &Cancel,
+    copied: &mut dyn FnMut(u64),
+) -> Result<PathBuf, CopyStop> {
     let partial = dir.join(format!("{index}.part"));
     let write_error = |action, source| {
         piko_db_write::Error::Io { path: partial.clone(), action, source }.message()
@@ -909,17 +1046,22 @@ fn copy_one(dir: &Path, index: usize, file: &PackageFile) -> Result<PathBuf, Mes
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut offset = 0_u64;
     while offset < length {
+        if cancel.is_requested() {
+            return Err(CopyStop::Cancelled);
+        }
         let wanted =
             usize::try_from(length.saturating_sub(offset)).unwrap_or(usize::MAX).min(buffer.len());
         let Some(chunk) = buffer.get_mut(..wanted) else { break };
         let read = file.file.read_at(chunk, offset).map_err(read_error)?;
         if read == 0 {
-            return Err(read_error(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
+            return Err(read_error(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)).into());
         }
         let Some(written) = chunk.get(..read) else { break };
         std::io::Write::write_all(&mut copy, written)
             .map_err(|source| write_error(piko_db_write::IoAction::Write, source))?;
-        offset = offset.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        let read = u64::try_from(read).unwrap_or(u64::MAX);
+        offset = offset.saturating_add(read);
+        copied(read);
     }
     copy.sync_all().map_err(|source| write_error(piko_db_write::IoAction::Sync, source))?;
     drop(copy);
@@ -930,7 +1072,7 @@ fn copy_one(dir: &Path, index: usize, file: &PackageFile) -> Result<PathBuf, Mes
         Ok(Format::Gzip) => "pkg.tar.gz",
         Ok(Format::Xz) => "pkg.tar.xz",
         Ok(Format::Uncompressed) => "pkg.tar",
-        Err(unsupported) => return Err(unsupported.message()),
+        Err(unsupported) => return Err(unsupported.message().into()),
     };
     let named = dir.join(format!("{index}.{suffix}"));
     std::fs::rename(&partial, &named)
@@ -974,7 +1116,10 @@ mod tests {
         std::fs::write(source.path(), &bytes).unwrap();
         let file = PackageFile { file: File::open(source.path()).unwrap(), length: 10 };
 
-        let staging = Staging::copy(&dir, &[file]).unwrap();
+        let mut copied = Vec::new();
+        let staging =
+            Staging::copy(&dir, &[file], &Cancel::new(), &mut |done| copied.push(done)).unwrap();
+        assert_eq!(copied, [10], "the copy reports the bytes it copied");
         assert!(!dir.join("left-behind").exists());
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
@@ -985,6 +1130,35 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// A cancel stops the copy before its next block, and removes the directory.
+    #[test]
+    fn a_cancelled_copy_stops_and_leaves_nothing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("staging");
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), [0x28, 0xb5, 0x2f, 0xfd, 7, 7]).unwrap();
+        let file = PackageFile { file: File::open(source.path()).unwrap(), length: 6 };
+        let cancel = Cancel::new();
+        cancel.request();
+
+        let stopped = Staging::copy(&dir, &[file], &cancel, &mut drop).map(|_| ()).unwrap_err();
+        assert!(matches!(stopped, CopyStop::Cancelled), "{stopped:?}");
+        assert!(!dir.exists());
+    }
+
+    /// A worker that panics still ends its transaction with an outcome: the system changed
+    /// nothing before `Commit`, and may have changed part way after it.
+    #[test]
+    #[expect(clippy::panic, reason = "the test stands for a fault of the worker")]
+    fn a_worker_that_panics_still_ends_its_transaction() {
+        let phase = SharedPhase::new();
+        assert_eq!(guarded(&phase, || outcome::COMMITTED), outcome::COMMITTED);
+        phase.set(Phase::Planned);
+        assert_eq!(guarded(&phase, || panic!("a fault while planning")), outcome::REFUSED);
+        phase.set(Phase::Running);
+        assert_eq!(guarded(&phase, || panic!("a fault while committing")), outcome::PART_WAY);
+    }
+
     /// The flush of a group of installs is a phase of its own, with the number of packages.
     #[test]
     fn a_flush_is_sent_as_a_phase() {
@@ -992,7 +1166,7 @@ mod tests {
         let (server, client) = connect(true, unused_service());
         let emitter = Emitter::new(&server, "/org/manjaro/Piko1/Transaction/1", None).unwrap();
         let mut stream = zbus::MessageStream::from(&client);
-        let mut signals = Signals { emitter: &emitter, hook: String::new() };
+        let mut signals = Signals { emitter: &emitter, hook: String::new(), problems_shown: &[] };
 
         signals.commit(Event::FlushStarted { steps: 3 });
 
@@ -1012,7 +1186,7 @@ mod tests {
         let (server, client) = connect(true, unused_service());
         let emitter = Emitter::new(&server, "/org/manjaro/Piko1/Transaction/1", None).unwrap();
         let mut stream = zbus::MessageStream::from(&client);
-        let mut signals = Signals { emitter: &emitter, hook: String::new() };
+        let mut signals = Signals { emitter: &emitter, hook: String::new(), problems_shown: &[] };
 
         signals.commit(Event::ScriptletOutputLine {
             package: "foo",

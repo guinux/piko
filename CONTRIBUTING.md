@@ -1,14 +1,14 @@
 # Contributing to piko
 
-## Building
+## Building and testing
 
 ```bash
 cargo build --workspace
 cargo test --workspace
 ```
 
-Some tests are `#[ignore]`d because they read the real system (`/var/lib/pacman`,
-`/etc/pacman.conf`) rather than a fixture. They only make sense on an actual installation:
+The tests use fixtures. The `#[ignore]`d tests read the real system (`/var/lib/pacman`,
+`/etc/pacman.conf`), and only make sense on an Arch installation:
 
 ```bash
 cargo test --workspace -- --ignored
@@ -16,7 +16,7 @@ cargo test --workspace -- --ignored
 
 ## Before opening a pull request
 
-All of the following must pass:
+These must pass:
 
 ```bash
 cargo fmt --all --check

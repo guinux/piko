@@ -2,7 +2,7 @@
 
 /// One thing happening while a database or a package is fetched.
 ///
-/// An event duplicates no information the returned `Result<Outcome>` does not already carry,
+/// An event duplicates no information the returned result does not already carry,
 /// with one exception: [`Event::HostSkipped`], a notice for a person, which has no place in a
 /// result that can succeed through another server. [`crate::Refresher::refresh`] takes no
 /// callback, and produces the same effect without one. Nothing here may be used to decide
@@ -11,10 +11,10 @@
 /// # Events are per-file, and several files can be in flight
 ///
 /// A sink is called from whichever worker owns the transfer, so with `ParallelDownloads > 1`
-/// events for different files interleave. So every event does one of two things. It names its
-/// file, as [`Event::Started`] and [`Event::Downloaded`] do. Or it is safe to add up across
-/// files, as [`Event::Progress`] is. That one reports a delta rather than a running total, for
-/// exactly this reason. A sink that needs to know which transfers are live pairs `Started`
+/// events for different files interleave. So every event but [`Event::Installed`] does one of
+/// two things. It names its file, as [`Event::Started`] and [`Event::Downloaded`] do. Or it is
+/// safe to add up across files, as [`Event::Progress`] is. That one reports a delta rather than
+/// a running total, for exactly this reason. A sink that needs to know which transfers are live pairs `Started`
 /// with `Downloaded` by file name.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -53,10 +53,15 @@ pub enum Event {
         /// What kind of file it was.
         kind: Kind,
     },
-    /// The database (and its signature, if any) verified and were renamed into place.
+    /// The file (and its signature, if any) were renamed into place: a database after it
+    /// verified, or a package.
     ///
     /// This is the only event that means "done" — the same point
-    /// [`crate::refresh::Outcome::Updated`] is returned for.
+    /// [`crate::refresh::Outcome::Updated`] is returned for a database.
+    ///
+    /// The one event that neither names its file nor adds up across files. A sink that shows
+    /// several files at once pairs it with nothing: [`Event::Downloaded`] names the file whose
+    /// bytes are complete, and the returned result says which ones were installed.
     Installed,
     /// A host failed its third request, and this `Refresher` does not ask it again.
     ///

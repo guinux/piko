@@ -54,20 +54,20 @@ fn entry(listed: &ListedKey) -> KeyEntry {
         // `Other`, and an origin this version does not know.
         _ => (origin::OTHER, String::new()),
     };
-    (
-        key.fingerprint.clone(),
-        key.user_ids.clone(),
-        origin.to_owned(),
+    KeyEntry {
+        fingerprint: key.fingerprint.clone(),
+        user_ids: key.user_ids.clone(),
+        origin: origin.to_owned(),
         keyring,
-        level(key.validity).to_owned(),
-        level(key.owner_trust).to_owned(),
-        key.algorithm.clone(),
-        seconds(key.created),
-        seconds(key.expires),
-        key.is_disabled,
-        key.is_revoked,
-        key.is_expired,
-    )
+        validity: level(key.validity).to_owned(),
+        owner_trust: level(key.owner_trust).to_owned(),
+        algorithm: key.algorithm.clone(),
+        created: seconds(key.created),
+        expires: seconds(key.expires),
+        disabled: key.is_disabled,
+        revoked: key.is_revoked,
+        expired: key.is_expired,
+    }
 }
 
 /// A trust level as the wire spells it.

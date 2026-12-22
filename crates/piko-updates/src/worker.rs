@@ -84,7 +84,6 @@ fn command(argument: &str, conf: &Path, check: &UpdateCheck) -> Command {
     command
 }
 
-/// Downloads each database of `conf` that a server has newer than its copy.
 pub(crate) fn download(conf: &Path, check: &UpdateCheck) -> bool {
     let config = match PacmanConfig::open(conf) {
         Ok(config) => config,

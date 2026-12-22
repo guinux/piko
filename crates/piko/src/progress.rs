@@ -109,14 +109,11 @@ impl Row {
         self.bar.set_length(len);
     }
 
-    /// Leaves the message in place and swaps the spinner for a green check. It freezes whatever
-    /// count or byte total the row last showed, permanently.
+    /// Leaves the message in place, swaps the spinner for a green check, and freezes the count or
+    /// the byte total the row last showed.
     ///
-    /// For a caller with a small, bounded number of rows it intends to keep on screen for the
-    /// whole run. `cmd::refresh`'s one row per configured repository is that caller.
-    /// [`Self::finish_and_clear`] is what [`VerifyDriver`] and [`CommitDriver`] use instead. A row
-    /// that could number in the hundreds, one package or one hook, cannot be kept this way. See
-    /// this module's doc comment.
+    /// For a small, bounded number of rows that stay on screen for the whole run. A row that could
+    /// number in the hundreds uses [`Self::finish_and_clear`].
     pub(crate) fn finish(self) {
         self.bar.set_style(style(self.kind, true));
         self.bar.finish();
@@ -132,13 +129,8 @@ impl Row {
         self.bar.finish();
     }
 
-    /// Removes the row from the display entirely, rather than leaving it checked off.
-    ///
-    /// What [`VerifyDriver`] and [`CommitDriver`] call on every row they open. Printing its final
-    /// text as a plain line follows immediately; see this module's doc comment.
-    /// [`VerifyDriver::finish_download`] also uses this bare, with no reprint, for the head row
-    /// naming in-flight downloads. That row has nothing worth freezing once nothing is left in
-    /// flight. The byte total the download row itself settled on already says what was fetched.
+    /// Removes the row from the display entirely, rather than leaving it checked off. The caller
+    /// prints its final text as a plain line, if it has one: see the module documentation.
     pub(crate) fn finish_and_clear(self) {
         self.bar.finish_and_clear();
     }
@@ -200,7 +192,12 @@ impl StepList {
 
     fn add(&self, kind: Kind, text: &str, len: u64) -> Row {
         let bar = self.mp.add(ProgressBar::new(len));
-        bar.enable_steady_tick(std::time::Duration::from_millis(100));
+        // indicatif starts a thread for the tick, and panics when the system refuses it. So the
+        // row ticks only if a thread starts now. Without the tick, the spinner moves only when
+        // the row changes.
+        if std::thread::Builder::new().spawn(|| {}).is_ok() {
+            bar.enable_steady_tick(std::time::Duration::from_millis(100));
+        }
         bar.set_style(style(kind, false));
         bar.set_message(text.to_owned());
         Row { bar, kind }
@@ -284,19 +281,18 @@ pub(crate) fn download_sink(
                     head.set_message(in_flight(&live));
                 }
             }
-            E::HostSkipped { host } => report_skipped_host(&host),
-            // `Event` is `#[non_exhaustive]`.
-            _ => {}
+            // `Event` is `#[non_exhaustive]`. A host skipped is the one event with a notice.
+            other => report_notice(&other),
         }
     }
 }
 
-/// Says that a download stopped asking `host`, above the live rows, as libalpm warns
-/// (`dload.c:201`).
-fn report_skipped_host(host: &str) {
-    suspend_active(|| {
-        crate::output::warn(crate::i18n::tr!("progress-host-skipped", host = host));
-    });
+/// Says what `event` tells a person, if anything, above the live rows: a download that stopped
+/// asking a host, as libalpm warns (`dload.c:201`).
+fn report_notice(event: &piko_net::Event) {
+    if let Some(notice) = event.notice() {
+        suspend_active(|| crate::output::warn(crate::i18n::render(&notice)));
+    }
 }
 
 /// Everything `install` needs to hand a `DownloadingSource` its progress sink.
@@ -341,11 +337,8 @@ pub(crate) fn clear_download_rows(row: Option<Row>, head: Option<Row>) {
     }
 }
 
-/// Drives a per-repository download [`Row`] for `piko refresh`.
-///
-/// Each `piko refresh` row covers exactly one database file, so its total is not known until the
-/// download's own `Started` event reports it. The grouped multi-file install-download row differs:
-/// its total comes from the plan, up front.
+/// Drives a per-repository download [`Row`] for `piko refresh`. The row covers one database file,
+/// so its total comes from the download's own `Started` event.
 pub(crate) fn database_download_sink(row: Row) -> impl Fn(piko_net::Event) + Send + Sync + 'static {
     move |event: piko_net::Event| {
         use piko_net::{Event as E, Kind};
@@ -355,19 +348,15 @@ pub(crate) fn database_download_sink(row: Row) -> impl Fn(piko_net::Event) + Sen
                 row.set_position(0);
             }
             E::Progress { kind, bytes } if kind != Kind::Signature => row.inc(bytes),
-            E::HostSkipped { host } => report_skipped_host(&host),
-            // `Event` is `#[non_exhaustive]`. A signature download gets no visible progress:
-            // it is a few hundred bytes, over before a human perceives it.
-            _ => {}
+            // A signature download gets no visible progress: it is a few hundred bytes. A host
+            // skipped is the one event with a notice.
+            other => report_notice(&other),
         }
     }
 }
 
-/// Clears `row` and reprints `text` as a plain, checked-off line. It goes through
-/// [`StepList::suspend`], so it lands in ordinary scrollback rather than `indicatif`'s managed
-/// area. This is the convention this module's doc comment explains. Every caller with a row that
-/// could recur many times uses this instead of [`Row::finish`]. Those are a resolved dependency
-/// set, a package, a hook, and a download or verify phase.
+/// Clears `row` and reprints `text` as a plain, checked-off line, through [`StepList::suspend`].
+/// See the module documentation for why.
 pub(crate) fn settle_row(steplist: &StepList, out: &mut impl std::io::Write, row: Row, text: &str) {
     settle_row_indented(steplist, out, row, "", text);
 }
@@ -700,15 +689,11 @@ impl<'a, W: std::io::Write> CommitDriver<'a, W> {
         settle_row_indented(steplist, out, open.row.clone(), &indent, &open.text);
     }
 
-    /// Names whatever is running, then writes and immediately flushes one line of its output.
+    /// Names whatever is running, then writes and immediately flushes one line of its output,
+    /// indented under the innermost open row.
     ///
-    /// The indent comes from the innermost open row. So the one decision about how deep a line
-    /// sits is made here, rather than at each event arm.
-    ///
-    /// `out` is a `BufWriter` (`main.rs`). `piko list` writes over a thousand lines and wants it
-    /// buffered. That is exactly wrong for a line meant to appear the instant it happens. Without
-    /// an explicit flush it sits in the buffer until 8 KiB accumulates or the process exits. A live
-    /// transaction would then print in bursts instead of one line at a time.
+    /// `out` is a `BufWriter` (`main.rs`). Without the flush, a live transaction would print in
+    /// bursts of 8 KiB instead of one line at a time.
     fn print_line(&mut self, text: &str) {
         self.announce();
         let innermost = self.scriptlet.as_ref().or(self.current.as_ref());
@@ -789,7 +774,7 @@ fn print_step_result(
                 let _ = writeln!(out, "  {text}");
             }
         }
-        (piko_txn::Step::Remove { .. }, StepOutcome::Removed { pacsaves }) => {
+        (piko_txn::Step::Remove { .. }, StepOutcome::Removed { pacsaves, .. }) => {
             for pacsave in *pacsaves {
                 let text =
                     crate::i18n::tr!("progress-pacsave", path = piko_db::printable_path(pacsave));
@@ -834,12 +819,8 @@ mod tests {
         Event::ScriptletFinished { package: "foo", kind: ScriptletKind::PostInstall, outcome }
     }
 
-    /// Returns what a driver wrote, with styling removed.
-    ///
-    /// `console` decides on color by testing file descriptor 1, never the sink it is handed. So a
-    /// suite run from a terminal styles the ✓ these tests capture into a `Vec<u8>`, and a piped one
-    /// does not. The subject here is which lines come out, in which order, at which indent. The
-    /// colors are [`crate::style`]'s to test.
+    /// Returns what a driver wrote, with styling removed: `console` styles the output of a suite
+    /// run from a terminal, and not of a piped one.
     fn rendered(out: Vec<u8>) -> String {
         let text = String::from_utf8(out).unwrap();
         console::strip_ansi_codes(&text).into_owned()

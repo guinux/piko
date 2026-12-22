@@ -24,7 +24,6 @@ impl SyncDir {
         Self { _dbpath: dbpath, sync }
     }
 
-    /// The sync directory.
     pub fn path(&self) -> &Path {
         &self.sync
     }

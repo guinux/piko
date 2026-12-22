@@ -125,12 +125,11 @@ impl DbLock {
 impl Drop for DbLock {
     /// Best-effort release.
     ///
-    /// A failure here cannot be reported. That is the whole reason [`DbLock::release`]
-    /// exists. Leaving the file behind is the safe direction to fail in. A stale lock stops
-    /// the next writer. A lock wrongly believed released would let two writers run at once.
+    /// A failure here cannot be reported, which is why [`DbLock::release`] exists. Leaving the file
+    /// behind is the safe direction to fail in. A stale lock stops the next writer. A lock wrongly
+    /// believed released would let two writers run at once.
     ///
-    /// Nothing is removed after [`DbLock::release`], which has already unlinked the file. A
-    /// second unlink could remove a lock another process took in between.
+    /// Nothing is removed after [`DbLock::release`], which has already unlinked the file.
     fn drop(&mut self) {
         if self.file.take().is_some() {
             let _ = std::fs::remove_file(&self.path);

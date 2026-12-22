@@ -68,7 +68,6 @@ fn installed_and_cached(limit: usize) -> Option<Vec<(PathBuf, String)>> {
     Some(found.into_iter().map(|(_, path, text)| (path, text)).take(limit).collect())
 }
 
-/// Reads and parses a package's `.PKGINFO`.
 fn pkginfo(archive_path: &Path) -> Option<PkgInfo> {
     let mut raw = None;
     walk(archive_path, &PackageLimits::default(), |member, contents| {
@@ -121,11 +120,8 @@ fn built_desc_matches_what_pacman_recorded() {
             }
             let ours = built.get(key);
             let theirs = theirs.get(key);
-            // 169 of this machine's 1157 entries have no `%XDATA%`, even though their
-            // package's `.PKGINFO` does. Sampling twelve of them confirms this. It is
-            // historical drift in the database, not something piko should reproduce. A
-            // current pacman writes the section, and 988 entries here have it. So the
-            // section is compared where pacman recorded one, and skipped where it did not.
+            // A current pacman writes `%XDATA%`, but 169 of 1157 entries here lack it. The
+            // section is compared only where pacman recorded one.
             if key == "XDATA" && theirs.is_none() {
                 continue;
             }

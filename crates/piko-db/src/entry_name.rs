@@ -9,9 +9,9 @@
 //! example-package-1:1.0.0-1
 //! ```
 //!
-//! This is the only piece of the format the official `alpm-*` crates do not implement.
-//! `PackageFileName` and `InstalledPackage` both parse a similar shape, but both require a
-//! trailing `-<architecture>` component. Neither accepts `example-package-1:1.0.0-1`.
+//! The official `alpm-*` crates have no parser for this name. `PackageFileName` and
+//! `InstalledPackage` both parse a similar shape, but both require a trailing `-<architecture>`
+//! component. Neither accepts `example-package-1:1.0.0-1`.
 //!
 //! [alpm-db]: https://alpm.archlinux.page/specifications/alpm-db.7.html
 

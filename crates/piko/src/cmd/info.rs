@@ -88,14 +88,11 @@ pub fn repo(
 /// `piko info <name>...` (default source, neither `--installed` nor `--repo` given): each named
 /// package's metadata.
 ///
-/// Checks installed packages first. For any name not installed, checks `dbs`, the configured
-/// repositories, in file (priority) order. An installed package is printed with the first of
-/// `dbs` that holds it, as its repository.
+/// An installed package is printed with the first of `dbs` that holds it, as its repository.
 ///
-/// `dbs` need not hold every configured repository. The caller opens only as many as are
-/// needed to find every name, installed or not. A foreign package opens them all.
-/// That goes through [`crate::context::open_repos_for_packages`], the same as
-/// [`crate::cmd::files::files_installed_then_repos`].
+/// `dbs` need not hold every configured repository, only enough of them to find every name,
+/// installed or not: see [`crate::context::open_repos_for_packages`]. A foreign package opens them
+/// all.
 pub fn installed_then_repos(
     local: &LocalDatabase,
     dbs: &[RepoDatabase],

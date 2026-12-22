@@ -1,9 +1,7 @@
-//! One module per database a subcommand reads: the local database, a repository archive, the
-//! two together, and the configuration file.
+//! The subcommands, one module per family.
 //!
-//! Every function here returns [`std::process::ExitCode`] rather than a `Result`. A subcommand's
-//! failure modes are already reported at the point they happen (through `output::report`). The
-//! caller only needs to know whether to exit non-zero.
+//! A function that a subcommand dispatches to returns [`std::process::ExitCode`] rather than a
+//! `Result`, when it reports each failure at the point it happens (through `output::report`).
 
 pub mod check;
 pub mod conf;

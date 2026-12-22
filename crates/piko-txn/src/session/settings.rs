@@ -19,11 +19,7 @@ pub struct Overrides {
     /// The default `LogFile` is then inside that root, as the default `DBPath` is (pacman's
     /// `setdefaults`, `conf.c`). A `LogFile` directive still wins.
     pub root_named: bool,
-    /// `--cachedir`: searched before every `CacheDir`.
-    ///
-    /// These are added in front of the configured list, they do not replace it. pacman does the
-    /// same: `pacman -Sc --cachedir /tmp/a --cachedir /tmp/b` over a configured `/tmp/c` reports
-    /// all three, in that order.
+    /// `--cachedir`: searched before every `CacheDir`. See [`cache_dirs`].
     pub cache_dirs: Vec<PathBuf>,
     /// `--hookdir`: replaces the system hook directory and every `HookDir`. See
     /// [`crate::hook::directories`].
@@ -34,20 +30,16 @@ pub struct Overrides {
 
 /// The keyring, and the three `SigLevel` directives a transaction can hold a package to.
 ///
-/// Which directive applies is decided per package, not per transaction, because pacman decides
-/// it per package:
+/// Which directive applies is decided per package, not per transaction, because pacman decides it
+/// per package:
 ///
 /// - A package resolved through a repository is held to that repository's own `SigLevel`
 ///   ([`piko_db::config::RepositoryConfig::effective_sig_level`]), which inherits
-///   [`Signing::sig_level`] when the section sets none. [`crate::TransactionPlan::new`] resolves
-///   it per candidate. A package from a repository no section configures is refused there, never
-///   held to [`Signing::sig_level`] instead, which may check nothing.
+///   [`Signing::sig_level`] when the section sets none. [`crate::TransactionPlan::new`] resolves it
+///   per candidate. A package from a repository no section configures is refused there, never held
+///   to [`Signing::sig_level`] instead, which may check nothing.
 /// - A package file named by path is held to `LocalFileSigLevel`.
 /// - A package file named by URL is held to `RemoteFileSigLevel`.
-///
-/// The split between the last two is `pacman -U`'s: `upgrade.c` partitions its targets on
-/// `strstr(i->data, "://")`, and loads each half under its own directive. [`crate::classify`]
-/// makes the same split.
 #[derive(Clone, Debug)]
 pub struct Signing {
     /// `GPGDir`: where the keyring is.
@@ -260,7 +252,7 @@ mod tests {
     /// The configured `HookDir` reaches the list, after the root-joined system directory.
     /// [`crate::hook::directories`] tests the rest of the rule.
     #[test]
-    fn a_configured_hookdir_is_not_resolved_inside_the_root() {
+    fn a_configured_hookdir_follows_the_system_directory() {
         let (_dir, config) = parse("HookDir = /etc/pacman.d/hooks/\n");
 
         let settings = Settings::from_config(&config, Path::new("/mnt"), Overrides::default());

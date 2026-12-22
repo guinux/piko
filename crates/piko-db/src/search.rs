@@ -370,12 +370,8 @@ pub enum LocalOrRepo<'a> {
 
 /// Resolves `name` against `local` first, then `dbs` in file (priority) order.
 ///
-/// `piko files` and `piko info` both default to this rule when neither `--installed` nor
-/// `--repo` narrows the source. Check what is already on the system before any repository.
-/// Among repositories, prefer the one `pacman.conf` lists first. This function holds the
-/// only copy of that rule, rather than letting each call site keep its own near-identical
-/// copy. The same logic appearing at more than one call site is a sign it belongs in a shared
-/// function instead.
+/// `piko files` and `piko info` both default to this rule when neither `--installed` nor `--repo`
+/// narrows the source.
 #[must_use]
 pub fn resolve_installed_or_repo<'a>(
     local: &'a LocalDatabase,

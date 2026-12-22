@@ -15,5 +15,7 @@ workspace = true
 # `Message` only, without the catalog: the service sends messages, and a frontend that renders
 # them turns the catalog on itself.
 piko-i18n.workspace = true
+# The structs of the interface: named fields, written on the wire as the tuple they replace.
+serde.workspace = true
 # The client half only. The service half is `piko-daemon`'s.
 zbus = { workspace = true, features = ["proxy"] }

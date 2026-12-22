@@ -498,10 +498,7 @@ mod tests {
     #[test]
     fn buildinfo_and_pkginfo_entries_are_not_checked_or_counted() {
         let root = TempDir::new().unwrap();
-        // Neither is ever extracted under `root`, so checking them like ordinary root
-        // entries reports both as missing. Measured against a live system: `pacman -Qkk
-        // pacman` reports nothing for ".BUILDINFO" or ".PKGINFO" at all, and excludes both
-        // from its own total-files count.
+        // Neither is ever extracted under `root`, and `pacman -Qkk` reports nothing about either.
         let stanza = "./.BUILDINFO type=file uid=0 gid=0 mode=644 time=1.0 size=1 \
                        sha256digest=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n\
                        ./.PKGINFO type=file uid=0 gid=0 mode=644 time=1.0 size=1 \
@@ -515,11 +512,8 @@ mod tests {
 
     #[test]
     fn a_backup_file_that_cannot_be_hashed_is_still_a_hard_error() {
-        // pacman's own `check_file_cksum` (`check.c`) returns an error unconditionally when
-        // it cannot even calculate a checksum. It softens only an actual mismatch, once both
-        // sides are computed. So `CreateHashDigest` must stay out of the softened set for
-        // backup files. With it in, `piko check audit` counts one altered file fewer than
-        // `pacman -Qkk audit` does on a live system.
+        // pacman softens a backup file's mismatch only once both checksums are computed
+        // (`check_file_cksum`, `check.c`). A checksum it cannot compute stays an error.
         let problem = FileProblem {
             path: PathBuf::from("etc/foo.conf"),
             error: PathValidationError::CreateHashDigest {

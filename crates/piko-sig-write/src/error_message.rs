@@ -1,5 +1,5 @@
-//! The [`Message`] of each error this crate returns, and of each [`OwnerTrust`], for a frontend
-//! that renders it in the language of its user.
+//! The [`Message`] of each error this crate returns, of each [`OwnerTrust`] and of each
+//! [`SkipReason`], for a frontend that renders it in the language of its user.
 //!
 //! Each message renders in English exactly as the type's `Display` writes it. The tests below
 //! build one value of every variant and compare the two.
@@ -10,6 +10,7 @@ use piko_i18n::{Localize, Message};
 
 use crate::admin::OwnerTrust;
 use crate::error::{Error, Operation};
+use crate::populate::SkipReason;
 
 impl Localize for Error {
     fn message(&self) -> Message {
@@ -27,9 +28,15 @@ impl Localize for Error {
             Self::KeyNotFound { home, keyid } => Message::new("sig-error-key-not-found")
                 .arg("keyid", keyid.as_str())
                 .arg("home", home.display().to_string()),
+            Self::KeyAmbiguous { home, keyid } => Message::new("sig-error-key-ambiguous")
+                .arg("keyid", keyid.as_str())
+                .arg("home", home.display().to_string()),
             Self::SecretKeyRefused { home, keyid } => Message::new("sig-error-secret-key-refused")
                 .arg("keyid", keyid.as_str())
                 .arg("home", home.display().to_string()),
+            Self::KeyringName { name } => {
+                Message::new("sig-error-keyring-name").arg("name", name.as_str())
+            }
             Self::PopulateFile { path, reason } => Message::new("sig-error-populate-file")
                 .arg("path", path.display().to_string())
                 .arg("reason", reason.as_str()),
@@ -50,6 +57,7 @@ impl Localize for Operation {
             Self::Import => "sig-admin-op-import",
             Self::ListKeys => "sig-admin-op-list-keys",
             Self::LocallySign => "sig-admin-op-locally-sign",
+            Self::LookUpKey => "sig-admin-op-look-up-key",
             Self::OpenConfFile => "sig-admin-op-open-conf-file",
             Self::OpenKeyring => "sig-admin-op-open-keyring",
             Self::Read => "sig-admin-op-read",
@@ -69,6 +77,25 @@ impl Localize for Operation {
             Self::UseKeyringFile => "sig-admin-op-use-keyring-file",
             Self::WriteConfFile => "sig-admin-op-write-conf-file",
         })
+    }
+}
+
+impl Localize for SkipReason {
+    fn message(&self) -> Message {
+        let named = |id: &'static str, fingerprint: &String| {
+            Message::new(id).arg("key", fingerprint.as_str())
+        };
+        match self {
+            Self::NotInKeyring { fingerprint } => named("sig-skip-not-in-keyring", fingerprint),
+            Self::Disabled { fingerprint } => named("sig-skip-disabled", fingerprint),
+            Self::MissingFingerprint => Message::new("sig-skip-missing-fingerprint"),
+            Self::NotHexadecimal => Message::new("sig-skip-not-hexadecimal"),
+            Self::NotFullFingerprint => Message::new("sig-skip-not-full-fingerprint"),
+            Self::MissingTrustLevel => Message::new("sig-skip-missing-trust-level"),
+            Self::TrustLevelNotANumber => Message::new("sig-skip-trust-level-not-a-number"),
+            Self::TrustLevelOutOfRange => Message::new("sig-skip-trust-level-out-of-range"),
+            Self::UnassignableTrustLevel => Message::new("sig-skip-unassignable-trust-level"),
+        }
     }
 }
 
@@ -104,7 +131,9 @@ mod tests {
             Error::KeyringUnusable { home: home(), reason: "not a directory".to_owned() },
             Error::NoMasterKey { home: home() },
             Error::KeyNotFound { home: home(), keyid: "0123456789ABCDEF".to_owned() },
+            Error::KeyAmbiguous { home: home(), keyid: "a@example.invalid".to_owned() },
             Error::SecretKeyRefused { home: home(), keyid: "0123456789ABCDEF".to_owned() },
+            Error::KeyringName { name: "../other/vendor".to_owned() },
             Error::PopulateFile {
                 path: PathBuf::from("/usr/share/pacman/keyrings/archlinux.gpg"),
                 reason: "it is not a regular file".to_owned(),
@@ -122,6 +151,7 @@ mod tests {
                 Operation::Import,
                 Operation::ListKeys,
                 Operation::LocallySign,
+                Operation::LookUpKey,
                 Operation::OpenConfFile,
                 Operation::OpenKeyring,
                 Operation::Read,
@@ -155,7 +185,9 @@ mod tests {
                 | Error::Gpgme { .. }
                 | Error::NoMasterKey { .. }
                 | Error::KeyNotFound { .. }
+                | Error::KeyAmbiguous { .. }
                 | Error::SecretKeyRefused { .. }
+                | Error::KeyringName { .. }
                 | Error::PopulateFile { .. } => {}
             }
         }
@@ -179,6 +211,45 @@ mod tests {
             for language in Language::ALL {
                 let rendered =
                     Catalog::new(*language, Placeables::Plain).try_format(&level.message());
+                assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
+            }
+        }
+    }
+
+    /// Each reason renders as `Display` writes it, and every language has it.
+    #[test]
+    fn the_english_catalog_renders_each_skip_reason_as_display_does() {
+        let fingerprint = "A".repeat(40);
+        let reasons = [
+            SkipReason::NotInKeyring { fingerprint: fingerprint.clone() },
+            SkipReason::Disabled { fingerprint },
+            SkipReason::MissingFingerprint,
+            SkipReason::NotHexadecimal,
+            SkipReason::NotFullFingerprint,
+            SkipReason::MissingTrustLevel,
+            SkipReason::TrustLevelNotANumber,
+            SkipReason::TrustLevelOutOfRange,
+            SkipReason::UnassignableTrustLevel,
+        ];
+        let english = Catalog::new(Language::English, Placeables::Plain);
+        for reason in reasons {
+            // A match with no wildcard arm: a new variant fails to compile here until it has a
+            // sample above.
+            match &reason {
+                SkipReason::NotInKeyring { .. }
+                | SkipReason::Disabled { .. }
+                | SkipReason::MissingFingerprint
+                | SkipReason::NotHexadecimal
+                | SkipReason::NotFullFingerprint
+                | SkipReason::MissingTrustLevel
+                | SkipReason::TrustLevelNotANumber
+                | SkipReason::TrustLevelOutOfRange
+                | SkipReason::UnassignableTrustLevel => {}
+            }
+            assert_eq!(english.try_format(&reason.message()), Ok(reason.to_string()));
+            for language in Language::ALL {
+                let rendered =
+                    Catalog::new(*language, Placeables::Plain).try_format(&reason.message());
                 assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
             }
         }

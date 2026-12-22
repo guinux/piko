@@ -18,7 +18,6 @@ const LIST: &str = "list";
 /// The name of the page that lists the packages of one repository.
 const PACKAGES: &str = "packages";
 
-/// The repositories screen.
 #[derive(Debug)]
 pub(crate) struct Repositories {
     /// The system, once it is read.
@@ -36,13 +35,10 @@ pub(crate) struct Repositories {
 /// The packages of one repository, with the number of the request that asked for them.
 #[derive(Debug)]
 pub(crate) struct Listed {
-    /// The number of the request.
     generation: u64,
-    /// A row for each package.
     rows: Vec<PackageRow>,
 }
 
-/// What the repositories screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum RepositoriesInput {
     /// The system is read, or could not be.
@@ -53,14 +49,11 @@ pub(crate) enum RepositoriesInput {
     Back,
     /// Keep the packages that hold this text.
     Filter(String),
-    /// Show the details of a package.
     Open(PackageKey),
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct RepositoriesWidgets {
-    /// The states of the screen.
     states: States,
     /// The two pages: the repositories, and the packages of one.
     pages: gtk::Stack,
@@ -74,7 +67,6 @@ pub(crate) struct RepositoriesWidgets {
     subtitle: gtk::Label,
     /// The text filter of its packages.
     entry: gtk::SearchEntry,
-    /// The states of the package page.
     packages: States,
 }
 

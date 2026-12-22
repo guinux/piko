@@ -366,6 +366,56 @@ fn a_stale_database_is_reported_after_a_bounded_number_of_probes() {
     assert_eq!(last.join().unwrap().len(), 1, "only the unblocking connection");
 }
 
+/// A probe is a search for a newer database, not the refresh itself. A probe whose signature
+/// cannot be checked is a note that ends the probes, and the refresh keeps its outcome.
+#[test]
+fn a_refused_probe_is_a_note_and_ends_the_probes() {
+    let sync = SyncDir::new();
+    let live = database("installed", T1);
+    install(sync.path(), &live, T1);
+    let (current, _) = serve(vec![not_modified()]);
+    // A newer database, and no signature. The policy asks for a check and no keyring is given,
+    // so the signature cannot be checked.
+    let (probe, _) = serve(vec![
+        ok(&database("newer", T2), T2),
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    ]);
+    let (next, next_handle) = serve(vec![not_modified()]);
+    let servers = [current, probe.clone(), next.clone()];
+
+    let now = T1 + 46 * 86_400;
+    let checked = Policy::for_database(
+        piko_db::config::SigLevel::DATABASE | piko_db::config::SigLevel::DATABASE_OPTIONAL,
+    );
+    let repos = [RepoRefresh::new("core", DatabaseKind::Db, &servers, checked, policy_at(now))];
+    let refreshed = Refresher::default()
+        .refresh_all(
+            sync.path(),
+            &common::lock(sync.path()),
+            &repos,
+            None,
+            Concurrency::new(1),
+            false,
+            &Cancel::new(),
+            &|_, _| {},
+        )
+        .pop()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(refreshed.outcome, Outcome::UpToDate);
+    assert_eq!(installed(sync.path()), live);
+    let [FreshnessNote::ProbeRefused { server, .. }, FreshnessNote::Stale { probed: 1, .. }] =
+        refreshed.notes.as_slice()
+    else {
+        panic!("{:?}", refreshed.notes);
+    };
+    assert_eq!(*server, format!("{probe}/core.db"));
+    // The third mirror was never asked. Unblock its listener so its thread can finish.
+    drop(std::net::TcpStream::connect(next.trim_start_matches("http://")));
+    assert_eq!(next_handle.join().unwrap().len(), 1, "only the unblocking connection");
+}
+
 /// A `.files` archive is not checked for age: it installs nothing, and dating a large one
 /// costs a full decompression on every refresh.
 #[test]

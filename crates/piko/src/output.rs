@@ -136,6 +136,22 @@ macro_rules! emit {
 
 pub(crate) use emit;
 
+/// Reads one answer line from stdin into `line`, and returns how many bytes it read. A closed
+/// stdin or a read error returns 0.
+///
+/// When stdin is a terminal, the input typed before the question is discarded first, as
+/// pacman's `flush_term_input` does before each question. A key pressed while the plan was
+/// resolved or a package downloaded is not an answer to a question the user had not seen. An
+/// Enter typed early would otherwise accept the transaction, since the default answer is yes.
+fn read_answer(line: &mut String) -> usize {
+    let stdin = std::io::stdin();
+    if rustix::termios::isatty(&stdin) {
+        // A failure keeps the typed input, which is what happens without a terminal anyway.
+        let _ = rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush);
+    }
+    stdin.read_line(line).unwrap_or(0)
+}
+
 /// Prints `prompt` and waits for a yes/no answer, defaulting to `default` on an empty line.
 ///
 /// This is pacman's `question` (`util.c:1705`). Its two wrappers differ by exactly this
@@ -158,7 +174,7 @@ pub fn confirm(out: &mut impl std::io::Write, prompt: &str, default: bool) -> bo
         return false;
     }
     let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+    if read_answer(&mut line) == 0 {
         return false;
     }
     let answer = line.trim();
@@ -199,7 +215,7 @@ pub fn select(out: &mut impl std::io::Write, prompt: &str, count: usize, default
             return default;
         }
         let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+        if read_answer(&mut line) == 0 {
             return default;
         }
         match parse_selection(&line, count) {
@@ -244,7 +260,7 @@ pub fn multiselect(out: &mut impl std::io::Write, prompt: &str, count: usize) ->
             return vec![true; count].into();
         }
         let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+        if read_answer(&mut line) == 0 {
             return vec![true; count].into();
         }
         if let Some(selected) = parse_multiselect(&line, count) {
@@ -287,7 +303,7 @@ pub fn choose(
             return on_eof;
         }
         let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+        if read_answer(&mut line) == 0 {
             return on_eof;
         }
         if let Some(index) = parse_letter(&line, letters) {

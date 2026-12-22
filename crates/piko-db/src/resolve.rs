@@ -1,100 +1,41 @@
-//! Resolving a package name to a single sync-repository package, honoring `pacman.conf`'s
-//! repository order (priority) and each repository's `Usage` directive.
+//! Resolving a package name against the configured repositories, in `pacman.conf`'s order
+//! (priority) and under each repository's `Usage`.
 //!
-//! [`SyncRepos::find_literal_satisfier`] mirrors the *literal name* step of libalpm's
-//! `resolvedep` (`deps.c`). It walks configured repositories in file order, which **is**
-//! priority. It skips any whose `Usage` lacks `Install` and `Upgrade`
-//! (`db->usage & (ALPM_DB_USAGE_INSTALL|ALPM_DB_USAGE_UPGRADE)`). It returns the first exact
-//! name match. This is the "a name can legitimately exist in both `core` and `extra`" case. It
-//! is the order-and-gate piece of dependency resolution, which stands on its own ahead of the
-//! rest.
+//! This is `resolvedep` (`deps.c`), as a query that asks nothing and logs nothing.
+//! [`SyncRepos::find_satisfiers`] runs its two steps, in its order:
 //!
-//! [`IgnoreList`] additionally applies `pacman.conf`'s `IgnorePkg`/`IgnoreGroup`, matching
-//! `alpm_pkg_should_ignore` (`package.c`). A literal match whose name or whose group is ignored
-//! is treated as if that repository did not carry it at all. Resolution then falls through to
-//! the next repository in priority order. That is libalpm's non-interactive path through
-//! `resolvedep`, where `prompt == 0` means warn and `continue` rather than asking
-//! `ALPM_QUESTION_INSTALL_IGNOREPKG`. piko never asks that question. An ignored package is
-//! reported and left alone, never installed.
+//! 1. **Literal match first, and only.** [`SyncRepos::find_literal_satisfier`] walks the
+//!    repositories in file order, skips any whose `Usage` lacks both `Install` and `Upgrade`, and
+//!    returns the first package of that name whose version satisfies the constraint. A hit is the
+//!    whole result: `%PROVIDES%` is not read. A package satisfies its own name here, without
+//!    listing it in `%PROVIDES%`.
+//! 2. **`%PROVIDES%` scan, only if step 1 found nothing usable.** This step does not stop at the
+//!    first repository. It collects every package whose `%PROVIDES%` satisfies the dependency, in
+//!    repository-then-scan order. It skips a package that carries the name itself, whose version
+//!    step 1 refused, as the `pkg->name_hash != dep->name_hash` guard of `resolvedep` does. A
+//!    soname is never a package's name, so only this step answers one.
 //!
-//! Nothing is logged here, since `piko-db` never calls a logging macro. The reason travels as a
-//! return value instead. [`IgnoreList::reason`] answers *which* list covered a package and which
-//! pattern matched. [`SyncRepos::ignored_satisfiers`] answers what an empty
-//! [`SyncRepos::find_satisfiers`] threw away. Without them, an ignored match and a genuinely
-//! absent one are indistinguishable. A caller reporting "not found in any configured repository"
-//! for an ignored package then states something false.
+//! `depcmp` decides whether one entry satisfies one dependency.
 //!
-//! [`SyncRepos::find_literal_satisfier`] also honors a version constraint, if `dep` carries one
-//! (`foo>=1.0`, `foo=1.2.3-1`, ...). This is `_alpm_depcmp_literal`'s other half in `deps.c`:
-//! name equality *and* `dep_vercmp(pkg->version, dep->mod, dep->version)`. Nothing here
-//! reimplements comparison or parsing. `PackageRelation`'s `FromStr` impl already splits a
-//! dependency string into `name`/`version_requirement`, where a bare name yields `None`,
-//! matching `ALPM_DEP_MOD_ANY`'s "any version satisfies".
-//! [`alpm_types::VersionRequirement::is_satisfied_by`] already evaluates the operator. That
-//! includes `dep_vercmp`'s own `parseEVR`-derived rule: a constraint with no `pkgrel` is
-//! satisfied by any `pkgrel` of a matching `pkgver`. The only piece piko supplies is one
-//! conversion:
-//! [`crate::repo::RepoPackage::version`]'s [`alpm_types::FullVersion`] (mandatory `pkgrel`)
-//! becomes the [`alpm_types::Version`] (optional `pkgrel`) `VersionRequirement` compares
-//! against. That is a lossless `From` conversion the crate already provides. A version mismatch
-//! is treated exactly like an [`IgnoreList`] mismatch. That repository's match is skipped, and
-//! resolution falls through to the next repository in priority order. `resolvedep`'s per-db loop
-//! does the same when `_alpm_depcmp_literal` returns false.
+//! libalpm asks `ALPM_QUESTION_SELECT_PROVIDER` when step 2 finds several packages. This module
+//! returns the whole list. The planner narrows it: [`crate::solve::ambiguities`] returns the
+//! question as data, and [`crate::solve::Request::choose_provider`] answers it.
 //!
-//! [`SyncRepos::find_satisfiers`] implements the rest of `resolvedep`'s two-step control flow.
-//! That includes its `%PROVIDES%` step. That step covers a soname (`lib:libfoo.so.1`,
-//! `libfoo.so=1-64`, ...) as well as a plain named relation (`provides = python` satisfying a
-//! dependency on `python3`). It returns every match rather than picking one. Real libalpm
-//! collects a `providers` list and asks `ALPM_QUESTION_SELECT_PROVIDER` when there is more than
-//! one. This module asks nothing. It returns the whole list and leaves the choice to the caller.
-//! The planner is where that choice is made. [`crate::solve::ambiguities`] returns the question
-//! as data, and [`crate::solve::Request::choose_provider`] answers it, so that a library still
-//! prompts nobody. Two steps, in this exact order, mirroring `resolvedep` (`deps.c`)
-//! field-for-field:
+//! A package that [`IgnoreList`] covers is treated as if its repository did not carry it, so
+//! resolution falls through to the next one. That is `resolvedep` with `prompt == 0`. piko never
+//! asks `ALPM_QUESTION_INSTALL_IGNOREPKG`: it reports an ignored package and leaves it alone.
+//! [`IgnoreList::reason`] and [`SyncRepos::ignored_satisfiers`] say what was passed over, so that a
+//! caller does not report an ignored package as absent.
 //!
-//! 1. **Literal match first, and only.** If [`SyncRepos::find_literal_satisfier`] finds a match,
-//!    that single package *is* the result. Step 2 is not even attempted. This is where "a
-//!    package automatically provides its own name and version" comes from. Self-satisfaction is
-//!    `_alpm_depcmp_literal`, not something a package needs to list in its own `%PROVIDES%`.
-//!    Real libalpm's step 1 `return`s immediately on a literal hit, before ever looking at
-//!    `%PROVIDES%`. Only the earliest-priority repository's literal match is ever considered
-//!    here, same as [`SyncRepos::find_literal_satisfier`] alone.
-//! 2. **`%PROVIDES%` scan, only if step 1 found nothing usable** (absent everywhere, or every
-//!    occurrence was `IgnorePkg`'d or version-mismatched). Unlike step 1, this does not stop at
-//!    the first repository. Every `Usage`-gated, non-ignored package across *every* configured
-//!    repository whose `%PROVIDES%` satisfies `dep` is collected, in repository-then-scan order.
-//!    That is real libalpm's `providers` list, gathered across all `dbs` rather than truncated
-//!    at the first hit. A package literally named `dep`'s name is skipped here even when its
-//!    version did not satisfy step 1. That matches `resolvedep`'s own
-//!    `pkg->name_hash != dep->name_hash` guard: a same-named-but-wrong-version package cannot
-//!    reappear as its own "provider". For a soname target this step is the *only* one that ever
-//!    runs, since a soname is never a package's own name. A `%PROVIDES%` entry then counts only
-//!    if it is [`alpm_types::RelationOrSoname`]'s derived structural equality with `dep`. That
-//!    is the **alpm-soname** "exact match" rule, with no compatible-range notion to evaluate.
-//!    For a plain name/version target, a `%PROVIDES%` entry only counts if it is itself an
-//!    exact-version provide (`foo=1.2.3`, i.e. `VersionComparison::Equal`) whenever `dep`
-//!    carries a version constraint. `_alpm_depcmp_provides` (`deps.c`) never lets an unversioned
-//!    provide satisfy a versioned dependency, nor a non-`=` one. That is matched here
-//!    field-for-field.
+//! # What is not here
 //!
-//! This intentionally does **not** use the `alpm-soname` crate. That crate *extracts* soname
-//! data from ELF files (`SONAME`/`NEEDED` fields) to *produce* `%DEPENDS%`/`%PROVIDES%` entries
-//! at package-build time (`makepkg`'s `autodeps`). piko is a database reader. It only ever
-//! *consumes* those entries once a repository has recorded them as text. So there is no ELF file
-//! to scan, and nothing for `alpm-soname` to do here.
-//!
-//! Three things this module does **not** do live in [`crate::solve`] instead. They are
-//! conflict/replacement handling, the already-installed-provider short-circuit real libalpm's
-//! `resolvedep` applies before prompting, and the provider question itself. Those are
-//! `solve::solve_with_removals`/`solve::sysupgrade`, `solve::universe`'s installed-providers
-//! pass, and `solve::ambiguities`, reached through `piko plan`/`piko install`/`piko update`.
-//! This module remains the single-query API neither concept belongs in.
-//!
-//! Other libalpm call sites gate on a different `Usage` mask entirely.
-//! `alpm_sync_get_new_version` (`-Qu`, [`crate::local::LocalDatabase::check_updates`] here) applies no
-//! gate at all, and sync.c's `-Su` target collection gates on `Upgrade` alone. So this module
-//! intentionally does not become a shared primitive for those. Each caller's gate is a distinct
-//! policy, not a variation to parameterize away.
+//! - Conflicts, replacements, and the installed provider that `resolvedep` prefers before it
+//!   prompts are in [`crate::solve`].
+//! - The `Usage` gate of other libalpm call sites. `alpm_sync_get_new_version` (`-Qu`) applies
+//!   none, and the target collection of `-Su` gates on `Upgrade` alone. Each gate is a policy of
+//!   its own.
+//! - The `alpm-soname` crate. It extracts sonames from ELF files when a package is built, and piko
+//!   only reads the entries a database records.
 
 use alpm_types::{PackageRelation, RelationOrSoname};
 
@@ -104,48 +45,43 @@ use crate::{
     repo::{RepoDatabase, RepoName, RepoPackage},
 };
 
-/// The first installed package that satisfies `dep`, if any — `alpm_find_satisfier` (`deps.c`)
-/// over the local database.
+/// The first installed package that satisfies `dep`, if any: `alpm_find_satisfier` (`deps.c`) over
+/// the local database.
 ///
-/// The repository-side functions below answer "what could I install". This answers "what is
-/// already here", a different question with different callers. libalpm's hook engine asks it
-/// for every `Depends` line of every triggered hook (`hook.c:507`), and `pacman -Qi` asks it for
-/// every optional dependency it marks ` [installed]` (`package.c:163`).
+/// libalpm's hook engine asks this for every `Depends` line of a triggered hook (`hook.c:507`), and
+/// `pacman -Qi` for every optional dependency it marks ` [installed]` (`package.c:163`).
 ///
-/// # A package with an unreadable `desc` is an error, not a package that provides nothing
+/// A package whose `%PROVIDES%` cannot be read is an error, not a package that provides nothing.
+/// "Not satisfied" would skip a hook the system needs. The failure decides only when nothing else
+/// does: a readable package that satisfies `dep` is the answer, wherever it is in the list.
 ///
-/// Name and version come from the directory name and are always available, so the *literal*
-/// half of `_alpm_depcmp` can always be evaluated. `%PROVIDES%` cannot, since it needs `desc`.
-/// The failure is returned rather than treated as an entry with no `%PROVIDES%`. That treatment
-/// would silently answer "not satisfied" for a dependency that is in fact met. This is the
-/// crate's lazy-loading rule (see [`Lazy`](crate::Lazy)), applied to a question with a sharp cost.
-/// Getting it wrong means skipping a hook the system needed.
-///
-/// The read is the **eager** tier, [`crate::local::LocalPackage::eager`], never the full typed parse.
-/// `%PROVIDES%` is the only field this needs. The eager tier is the tier that holds it.
-///
-/// The typed parse converts `%LICENSE%`, `%PACKAGER%`, `%VALIDATION%` and the checksum fields
-/// as well. So it fails on an entry whose relation sections are readable. One malformed field
-/// in one unrelated entry would then answer "not satisfied" for every hook `Depends`. A
-/// `PreTransaction` hook with `AbortOnFail` refuses the transaction on that answer.
+/// Only the relation sections are read, never the typed `desc`. One malformed field in one
+/// unrelated entry then does not answer for every hook.
 ///
 /// # Errors
 ///
-/// [`crate::SharedError`] if an entry's relation sections cannot be read, and no earlier package
-/// satisfied `dep` literally.
+/// [`crate::SharedError`] for the first entry whose relation sections cannot be read, if no package
+/// satisfies `dep`.
 pub fn installed_satisfier<'a>(
     local: &'a crate::local::LocalDatabase,
     dep: &PackageRelation,
 ) -> std::result::Result<Option<&'a crate::local::LocalPackage>, crate::SharedError> {
+    let mut unreadable = None;
     for package in local.iter() {
         if depcmp::literal_satisfies(package.name(), package.version(), dep) {
             return Ok(Some(package));
         }
-        if depcmp::satisfies(package.name(), package.version(), package.eager()?.provides(), dep) {
-            return Ok(Some(package));
+        match package.eager() {
+            Ok(eager) if eager.provides().iter().any(|each| depcmp::provides(each, dep)) => {
+                return Ok(Some(package));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                unreadable.get_or_insert(error);
+            }
         }
     }
-    Ok(None)
+    unreadable.map_or(Ok(None), Err)
 }
 
 /// One configured repository, paired with its opened database.
@@ -819,7 +755,6 @@ Foobar McFooface <foobar@mcfooface.org>
             list.iter().map(|entry| (*entry).to_owned()).collect()
         }
 
-        /// Whether `list` selects `text`.
         fn selects(list: &[String], text: &str) -> bool {
             PatternList::new(list.to_vec()).matches(text)
         }
@@ -1404,13 +1339,9 @@ Foobar McFooface <foobar@mcfooface.org>
         assert_eq!(names, ["example", "other-example"]);
     }
 
-    /// `installed_satisfier` reads the eager tier, which holds `%PROVIDES%`.
-    ///
-    /// The entry named `aaa` carries an `%ARCH%` the typed parse refuses. Two things must
-    /// still work past it. A package listed after it is found. Its own `%PROVIDES%` is read.
-    ///
-    /// The hook engine's `Depends` check is the only caller, and it reads an error as "nothing
-    /// satisfies this". One malformed field would otherwise answer for every hook.
+    /// `installed_satisfier` reads the eager tier. The entry named `aaa` carries an `%ARCH%` the
+    /// typed parse refuses. A package listed after it is still found, and its own `%PROVIDES%` is
+    /// still read.
     #[test]
     fn a_desc_only_the_typed_parse_refuses_still_answers_a_dependency() {
         let db = crate::fixture::DbFixture::new();
@@ -1432,5 +1363,33 @@ Foobar McFooface <foobar@mcfooface.org>
 
         let provided = installed_satisfier(&local, &"snapshot-tool".parse().unwrap()).unwrap();
         assert_eq!(provided.map(|package| package.name().as_ref()), Some("aaa"));
+    }
+
+    /// The entry listed first has a `%DEPENDS%` line that does not parse, so its `%PROVIDES%` is
+    /// unknown. A later package still answers, by name or by a provide. Without one, the answer is
+    /// the failure, never "not satisfied".
+    #[test]
+    fn an_unreadable_entry_does_not_hide_a_later_satisfier() {
+        let db = crate::fixture::DbFixture::new();
+        let entry = |name: &str, section: &str| {
+            let desc = crate::fixture::MINIMAL_DESC_V1
+                .replacen("%NAME%\nfoo", &format!("%NAME%\n{name}"), 1)
+                .replacen("%BASE%\nfoo", &format!("%BASE%\n{name}"), 1)
+                + section;
+            db.package(&format!("{name}-1.0.0-1"))
+                .desc(&desc)
+                .files(crate::fixture::MINIMAL_FILES)
+                .build();
+        };
+        entry("aaa", "%DEPENDS%\nnot a relation\n\n");
+        entry("timeshift", "%PROVIDES%\nsnapshot-tool\nlibsnap.so=1-64\n\n");
+
+        let local = crate::local::LocalDatabase::open(db.path()).unwrap();
+        for wanted in ["timeshift", "snapshot-tool", "libsnap.so"] {
+            let found = installed_satisfier(&local, &wanted.parse().unwrap()).unwrap();
+            assert_eq!(found.map(|package| package.name().as_ref()), Some("timeshift"), "{wanted}");
+        }
+        let error = installed_satisfier(&local, &"absent".parse().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("aaa-1.0.0-1"), "{error}");
     }
 }

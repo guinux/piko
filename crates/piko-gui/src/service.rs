@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use piko_dbus::{KeyList, ManagerProxy, PendingContents, PendingEntry, WireMessage, action};
 use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 
-use crate::transaction::client::{Failure, failure};
+use crate::transaction::client::{Failure, failure, unavailable};
 
 /// The manager of the service, on a new connection to the system bus.
 async fn manager() -> Result<ManagerProxy<'static>, Failure> {
@@ -16,12 +16,6 @@ async fn manager() -> Result<ManagerProxy<'static>, Failure> {
     ManagerProxy::new(&connection).await.map_err(unavailable)
 }
 
-/// The failure of a connection to the system bus.
-fn unavailable(error: zbus::Error) -> Failure {
-    Failure::Unavailable(error.to_string())
-}
-
-/// The keys of the signature keyring.
 pub(crate) async fn list_keys() -> Result<KeyList, Failure> {
     manager().await?.list_keys().await.map_err(failure)
 }

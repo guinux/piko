@@ -42,7 +42,6 @@ fn piko_command() -> Command {
     command
 }
 
-/// A `.PKGINFO` for `name` at `version`.
 fn pkginfo(name: &str, version: &str, depends: &[&str], backups: &[&str]) -> String {
     let depends: String = depends.iter().map(|entry| format!("depend = {entry}\n")).collect();
     let backups: String = backups.iter().map(|entry| format!("backup = {entry}\n")).collect();
@@ -618,7 +617,6 @@ impl Sandbox {
         std::fs::write(self.path("db/sync/test.db"), piko_db::fixture::gzip_tar(&entries)).unwrap();
     }
 
-    /// Runs `piko install` for `targets`, with the given extra arguments.
     fn run_install(&self, targets: &[&str], extra: &[&str]) -> Output {
         self.run_install_as(Path::new(PIKO), targets, extra)
     }
@@ -675,7 +673,6 @@ impl Sandbox {
     }
 
     /// Runs `piko install foo`, registering `foo` at `version` in the `test` repository first.
-    /// The convenience every existing test in this file uses.
     fn install(&self, version: &str, extra: &[&str]) -> Output {
         self.write_repo(&[("foo", version, &[])]);
         self.run_install(&["foo"], extra)
@@ -1217,7 +1214,7 @@ fn a_hook_the_removal_deletes_does_not_run_afterwards() {
 
 /// An install of a newer version must leave exactly one entry.
 ///
-/// `install_step` must remove the entry installed under this name, whatever its version.
+/// An upgrade must remove the entry installed under this name, whatever its version.
 /// Matching on name *and* version leaves `foo-1.0.0-1` and `foo-2.0.0-1` side by side after an
 /// upgrade. The reader then finds two entries for one name and keeps the older one. The database
 /// reports a version that is not on disk.
@@ -1354,8 +1351,8 @@ fn a_force_removed_dependency_does_not_take_its_dependents_with_it() {
     assert!(!sandbox.path("root/usr/bin/bar").exists(), "the broken dependency was repaired");
     assert!(!seen.contains(BROKEN_WARNING), "install was asked about baz, not foo:\n{seen}");
 
-    // Then with `bar` gone from the repository too. This is the reported system's shape: a
-    // dependency no repository can supply, so the clause would have no satisfier at all.
+    // Then with `bar` gone from the repository too: no repository can supply the dependency, so the
+    // clause would have no satisfier at all.
     sandbox.write_repo(&[("foo", "1.0.0-1", &["bar"]), ("qux", "1.0.0-1", &[])]);
     let output = sandbox.run_install(&["qux"], &[]);
     let seen = text(&output);
@@ -1614,9 +1611,8 @@ fn holdpkg_applies_to_the_nodeps_path_too() {
 /// reaching `InstallOptions::sysupgrade` would leave the second half reporting "nothing to do".
 /// It would not silently do the right thing anyway.
 ///
-/// Pinned because `install` and `update` share one dispatch helper (`main::sync`). `sysupgrade`
-/// is one of exactly two fields that tell the two subcommands apart. The other, `as_deps`, is
-/// covered by `asdeps_downgrades_the_named_target_as_well`.
+/// Pinned because `install` and `update` share one dispatch helper (`main::sync`), and
+/// `sysupgrade` is one of the fields that tell the two subcommands apart.
 #[test]
 fn update_downgrade_moves_a_package_backwards_and_nothing_else_does() {
     let sandbox = Sandbox::new();
@@ -2147,6 +2143,78 @@ fn root_slash_skips_the_chroot_but_not_the_chdir() {
     assert_eq!(seen.trim(), "/", "the command did not see / as its working directory:\n{seen}");
 }
 
+/// A scriptlet or a hook leads a session of its own. A Ctrl+C on the terminal then reaches piko
+/// alone, and the step that runs can finish before the transaction stops.
+#[test]
+fn a_command_in_the_root_leads_a_session_of_its_own() {
+    let output = piko_command()
+        .args([
+            "__exec-in-root",
+            "/",
+            "/bin/sh",
+            "-c",
+            "read -r line < /proc/self/stat; echo $line",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let seen = text(&output);
+    assert!(output.status.success(), "{seen}");
+    // `pid (comm) state ppid pgrp session tty_nr …`, and the shell's name holds no space.
+    let fields: Vec<&str> = seen.split_whitespace().collect();
+    let [pid, _, _, _, group, session, terminal, ..] = fields.as_slice() else {
+        panic!("unexpected /proc/self/stat: {seen}");
+    };
+    assert_eq!((group, session), (pid, pid), "{seen}");
+    assert_eq!(*terminal, "0", "the command still has a terminal: {seen}");
+}
+
+/// `piko report` names the hooks that the completed steps call for and that never ran, and ends
+/// with the command that runs them. Without it, a new kernel has no initramfs and nothing says
+/// so.
+#[test]
+fn a_report_names_the_hooks_that_did_not_run() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    let installed = sandbox.install("1.0.0-1", &[]);
+    assert!(installed.status.success(), "{}", text(&installed));
+    let hooks = sandbox.path("root/usr/share/libalpm/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(
+        hooks.join("90-foo.hook"),
+        "[Trigger]\nType = Package\nOperation = Upgrade\nTarget = foo\n\n\
+         [Action]\nWhen = PostTransaction\nExec = /bin/true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sandbox.path("db/piko-journal"),
+        format!(
+            "piko-journal 1\nroot {}\ndbpath {}\n\
+             step 0 install foo-1.0.0-1-x86_64.pkg.tar\nreason 0 explicit\nbegin\ndone 0\n",
+            sandbox.path("root").display(),
+            sandbox.path("db").display()
+        ),
+    )
+    .unwrap();
+
+    let report = piko_command()
+        .arg("report")
+        .arg("--config")
+        .arg(sandbox.path("pacman.conf"))
+        .arg("--dbpath")
+        .arg(sandbox.path("db"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let seen = text(&report);
+    assert!(report.status.success(), "{seen}");
+    assert!(seen.contains("These hooks run after the last step"), "{seen}");
+    assert!(seen.contains("  90-foo.hook"), "{seen}");
+    let commands: Vec<&str> = seen.lines().filter(|line| line.contains("  piko ")).collect();
+    assert!(matches!(commands.as_slice(), [only] if only.ends_with(" --asexplicit foo")), "{seen}");
+}
+
 /// The whole sequence, with a working chroot.
 ///
 /// `#[ignore]`d because it needs unprivileged user and mount namespaces, plus a `/bin/sh` and
@@ -2173,6 +2241,13 @@ fn chrooted_scriptlets_and_hooks_really_run() {
          [Action]\nDescription = Saying hello...\nWhen = PostTransaction\n\
          Exec = /bin/sh -c 'echo HOOK_RAN; echo \"HOOK_PATH=$PATH\"; \
          echo \"HOOK_LEAK=${PIKO_TEST_LEAK:-unset}\"'\n",
+    );
+    // The loop ends only at the end of its input, so this also checks that the input is closed.
+    sandbox.write_hook(
+        "60-targets.hook",
+        "[Trigger]\nOperation = Install\nType = Package\nTarget = foo\n\n\
+         [Action]\nWhen = PostTransaction\nNeedsTargets\n\
+         Exec = /bin/sh -c 'while read -r name; do echo \"TARGET=$name\"; done; echo TARGETS_END'\n",
     );
 
     let probe = Command::new("unshare")
@@ -2236,6 +2311,10 @@ fn chrooted_scriptlets_and_hooks_really_run() {
     );
     assert!(seen.contains("HOOK_LEAK=unset"), "the hook inherited piko's environment:\n{seen}");
     assert!(seen.contains("Saying hello..."), "the description was not shown:\n{seen}");
+    assert!(
+        seen.contains("TARGET=foo") && seen.contains("TARGETS_END"),
+        "the hook did not read its targets:\n{seen}"
+    );
     assert!(
         !seen.contains("50-hello.hook"),
         "the hook's file name leaked into the display:\n{seen}"
@@ -2358,7 +2437,6 @@ fn populate_shell(root: &Path) -> bool {
 // files a real run writes, and never touch `/var/log/pacman.log`.
 // ---------------------------------------------------------------------------
 
-/// Runs `piko history` against a sandbox, with the given extra arguments.
 fn run_history(sandbox: &Sandbox, extra: &[&str]) -> Output {
     piko_command()
         .arg("history")
@@ -3502,4 +3580,30 @@ fn a_refused_removal_offers_the_cascade_only_when_it_can_help() {
     let seen = text(&unknown);
     assert!(seen.contains("no installed package or group named nothing"), "{seen}");
     assert!(!seen.contains(HINT), "{seen}");
+}
+
+/// `check` gives the same answer when the system refuses every new thread: the calling thread
+/// then checks every package, and the progress row does not tick.
+#[test]
+fn check_gives_the_same_answer_when_every_thread_is_refused() {
+    let sandbox = Sandbox::new();
+    sandbox.set_root_dir();
+    for name in ["aaa", "bbb", "ccc"] {
+        let entry = sandbox.path("db/local").join(format!("{name}-1.0.0-1"));
+        std::fs::create_dir_all(entry).unwrap();
+    }
+    let check = |refused: bool| {
+        let mut command = piko_command();
+        command.arg("check").arg("--config").arg(sandbox.path("pacman.conf"));
+        command.arg("--dbpath").arg(sandbox.path("db")).stdin(Stdio::null());
+        if refused {
+            // A stack larger than the address space, so that no thread can start.
+            command.env("RUST_MIN_STACK", (1_u64 << 62).to_string());
+        }
+        command.output().unwrap()
+    };
+    let (usual, refused) = (check(false), check(true));
+    assert!(text(&usual).contains("bbb"), "{}", text(&usual));
+    assert_eq!(text(&refused), text(&usual));
+    assert_eq!(refused.status.code(), usual.status.code());
 }

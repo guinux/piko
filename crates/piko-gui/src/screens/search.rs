@@ -18,7 +18,6 @@ use crate::side_pane::SidePane;
 use crate::states::States;
 use crate::system::{Loaded, System};
 
-/// The search screen.
 #[derive(Debug)]
 pub(crate) struct Search {
     /// The system, once it is read.
@@ -29,9 +28,7 @@ pub(crate) struct Search {
     generation: u64,
     /// The results beside the details of the selected one.
     pane: SidePane,
-    /// The search field, which the window puts in its header bar.
     entry: gtk::SearchEntry,
-    /// The button that shows the filters, which the window puts in its header bar.
     filters: gtk::ToggleButton,
 }
 
@@ -42,14 +39,12 @@ impl Search {
     }
 }
 
-/// What the search screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum SearchInput {
     /// The system is read, or could not be.
     Loaded(Loaded),
     /// Search for this text.
     Query(String),
-    /// Show the details of a package.
     Open(PackageKey),
     /// Keep the results of the repository at this index, or every result.
     Repository(Option<usize>),
@@ -60,13 +55,11 @@ pub(crate) enum SearchInput {
 /// The results of one search, with its number.
 #[derive(Debug)]
 pub(crate) struct Results {
-    /// The number of the search.
     generation: u64,
     /// The rows, most relevant first.
     rows: Vec<PackageRow>,
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct SearchWidgets {
     /// The states of the results column.

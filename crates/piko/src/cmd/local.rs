@@ -97,7 +97,6 @@ impl<'a> Installed<'a> {
         Self { local, dependents: OnceCell::new() }
     }
 
-    /// The installed database.
     pub const fn local(&self) -> &'a LocalDatabase {
         self.local
     }

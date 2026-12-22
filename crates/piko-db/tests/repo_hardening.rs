@@ -126,8 +126,7 @@ fn a_decompression_bomb_is_caught_as_limit_exceeded_not_a_parse_error() {
     );
 }
 
-/// The bound must stop the allocation, which means firing during the walk rather than after
-/// it. Otherwise every `desc` in an oversized archive is parsed before the error.
+/// The bound fires during the walk, so that it stops the parse of an oversized archive.
 #[test]
 fn an_archive_with_too_many_packages_is_refused() {
     let fixture = RepoFixture::new();
@@ -341,9 +340,8 @@ fn file_lists_rejects_a_package_that_did_not_come_from_this_database() {
     assert!(matches!(&*err, Error::ForeignPackage { .. }), "got {err:?}");
 }
 
-/// The property the whole `FilesArena` module exists for. pacman refreshes `.db` and `.files`
-/// independently, and they routinely disagree about which build is current. 12 of `core`'s 296
-/// real packages disagree. Serving the wrong build's paths must never happen silently.
+/// pacman refreshes `.db` and `.files` independently, so they routinely disagree about which build
+/// is current. The paths of the wrong build must never be served silently.
 mod files_version_skew {
     use super::{RepoDatabase, RepoFixture, RepoName, RepoOpenOptions, desc_for, entry};
     use piko_db::{Error, fixture::MINIMAL_REPO_FILES};
@@ -391,6 +389,50 @@ mod files_version_skew {
                 assert_eq!(files_version.to_string(), "1-1");
             }
             other => panic!("expected FilesVersionSkew, got {other:?}"),
+        }
+    }
+
+    /// A `files` member that does not parse is named with its cause, and costs no other package its
+    /// list: from a `.files` read on demand, from a targeted walk, and from a `.files` opened alone.
+    #[test]
+    fn a_malformed_file_list_is_reported_with_its_cause() {
+        let fixture = RepoFixture::new();
+        let desc = |name: &str| (format!("{}/desc", entry(name, "1-1")), desc_for(name, "1-1"));
+        let files = |name: &str, text: &str| (format!("{}/files", entry(name, "1-1")), text.into());
+        let write = |archive: &str, members: &[(String, String)]| {
+            let members: Vec<(&str, &[u8])> =
+                members.iter().map(|(path, text)| (path.as_str(), text.as_bytes())).collect();
+            fixture.write_gzip_archive(archive, &members);
+        };
+        let list = [
+            desc("bad"),
+            files("bad", "%FILES%\n/absolute\n\n"),
+            desc("good"),
+            files("good", MINIMAL_REPO_FILES),
+        ];
+        write("repo.db", &[desc("bad"), desc("good")]);
+        write("repo.files", &list);
+        write("alone.files", &list);
+
+        let check = |error: &Error| {
+            assert!(
+                matches!(error, Error::RepoFilesUnparsable { name, source }
+                    if name.as_ref() == "bad" && source.to_string().contains("/absolute")),
+                "got {error:?}"
+            );
+        };
+        for repo in ["repo", "alone"] {
+            let repo = RepoName::parse(repo).unwrap();
+            let db = RepoDatabase::open_repo_with(fixture.path(), &repo, RepoOpenOptions::new())
+                .unwrap();
+            let (bad, good) = (db.get_str("bad").unwrap(), db.get_str("good").unwrap());
+
+            let mut targeted = db.file_lists([bad, good]);
+            assert!(targeted.pop().unwrap().1.is_ok());
+            check(&targeted.pop().unwrap().1.unwrap_err());
+
+            check(&bad.file_list().unwrap_err());
+            assert!(good.file_list().is_ok());
         }
     }
 
@@ -514,10 +556,7 @@ fn relation_limit(max: usize) -> RepoOpenOptions {
     RepoOpenOptions::new().limits(Limits { repo_max_relations: max, ..Limits::default() })
 }
 
-/// A relation line of two bytes parses into about 100, and a repetitive member compresses at
-/// more than 1000:1. So the byte bounds cannot stop this allocation: without a count, a 59 KiB
-/// archive parses into 3.7 GiB. The entries are counted instead, and each one before it is
-/// parsed.
+/// The entries are counted because the byte bounds do not limit what a parse builds from them.
 ///
 /// The fourth entry here does not parse. Counted after the parse, it would drop the package as
 /// `InvalidDesc` and the open would succeed. Counted before, the open fails on the bound.

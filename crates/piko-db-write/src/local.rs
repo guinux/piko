@@ -150,9 +150,6 @@ impl<'lock> LocalDbWriter<'lock> {
 
         let version = root.join(ALPM_DB_VERSION_FILE);
         if fs_util::exists_no_follow(&version) {
-            // An existing database must already be a version this build understands.
-            // Silently overwriting the marker would be exactly the corruption-papering the
-            // reader refuses to do.
             piko_db::local::check_schema_version(&root, &limits)?;
         } else {
             atomic_write(&version, format!("{ALPM_DB_VERSION}\n").as_bytes())?;
@@ -368,34 +365,15 @@ impl<'lock> LocalDbWriter<'lock> {
 
 /// One entry's files, staged as temporaries and made durable together.
 ///
-/// # Why this exists next to [`LocalDbWriter::write_record`]
+/// [`LocalDbWriter::write_record`] costs an `fsync` of the data and one of the directory for each
+/// file. Here one directory `fsync` covers every rename of the entry, and the data `fsync`s
+/// overlap, one thread per file, so that the filesystem merges them: 260 ms -> 113 ms for a
+/// 42-package upgrade on btrfs.
 ///
-/// [`LocalDbWriter::write_record`] is correct per *file*, and pays for that correctness per file
-/// too. It costs an `fsync` of the data and an `fsync` of the directory, each one a filesystem
-/// transaction commit. An entry is three or four files, so a 42-package upgrade issues 252
-/// `fsync`s for 126 files. Measured on this machine's btrfs, that is **260 ms**. It is comparable
-/// to the whole read side of `piko update`, and invisible in any command that only plans.
-///
-/// The directory `fsync`s are the easy half. A rename becomes durable when the directory is
-/// synced. So syncing it once after the last rename makes *every* rename durable, not just the
-/// last. Three become one.
-///
-/// The data `fsync`s cannot be removed, only overlapped. They are latency-bound rather than
-/// CPU-bound, and a thread blocked in `fsync` costs nothing but a stack. Issuing an entry's three
-/// together lets the filesystem merge them into fewer commits. That is why [`Self::commit`] uses
-/// a scoped thread per staged file rather than a loop.
-///
-/// Measured on the same 42-package upgrade: **260 ms → 113 ms, 2.3x.**
-///
-/// # What this does not change
-///
-/// The crash-safety property is the one [`LocalDbWriter::write_record`] documents, and slightly
-/// stronger. No `rename` happens until **every** staged file's data is durable. So an interruption
-/// cannot leave an entry with a new `desc` beside an old `files`. It is still per-entry, not
-/// per-transaction. See this module's header.
-///
-/// The entry is built in a staging directory outside `local/`, and moved into place whole. See
-/// this module's note on atomicity.
+/// No `rename` happens until **every** staged file's data is durable. So an interruption cannot
+/// leave an entry with a new `desc` beside an old `files`. The entry is built in a staging
+/// directory outside `local/`, and moved into place whole. This holds per entry, not per
+/// transaction: see the module documentation.
 ///
 /// Dropping without [`Self::commit`] removes the staging directory, so a failed step leaves the
 /// database exactly as it was.
@@ -415,6 +393,15 @@ pub struct EntryWrite {
     staged: Vec<Temporary>,
     /// Set once the staging directory has become the entry, so `Drop` leaves it alone.
     committed: bool,
+}
+
+/// An entry moved out of `local/`, and where it went.
+#[derive(Debug)]
+struct Parked {
+    /// Its place in `local/`.
+    entry: PathBuf,
+    /// Its place in `piko-staging/old/`.
+    moved_to: PathBuf,
 }
 
 impl EntryWrite {
@@ -449,9 +436,7 @@ impl EntryWrite {
         check_member_name(name)?;
         let mut temporary = Temporary::create(&self.dir.join(name))?;
         temporary.write_all(contents)?;
-        // After the write, which would otherwise move the time forward again. Before
-        // `commit`'s sync, which is what makes it durable. The rename does not touch the time:
-        // it travels with the inode.
+        // After the write, which would otherwise move the time forward again.
         if let Some(time) = modified {
             temporary.set_modified(time)?;
         }
@@ -474,10 +459,15 @@ impl EntryWrite {
     /// The moved-out entries are deleted last. A failure there is not an error: they are out of
     /// the database already, and the next [`LocalDbWriter::new`] removes them.
     ///
+    /// If a step fails before the new entry is in, each entry moved out is moved back. The next
+    /// [`LocalDbWriter::new`] deletes what is in `piko-staging`, so an entry left there is lost,
+    /// and the package with it. If an entry cannot be moved back either, the database has no entry
+    /// for the package, as after a crash in stage 2.
+    ///
     /// # Errors
     ///
     /// [`Error::Io`] if any `fsync` or `rename` fails, or if an entry this one replaces is not a
-    /// real directory. Until stage 3, the staging directory is removed on failure.
+    /// real directory. Until the new entry is in, the staging directory is removed on failure.
     pub fn commit(mut self) -> Result<()> {
         // On an error, every temporary not yet renamed is dropped, which removes it.
         self.sync_all_staged()?;
@@ -489,9 +479,29 @@ impl EntryWrite {
         sync_directory(&self.dir)?;
 
         let mut parked = Vec::new();
+        if let Err(error) = self.replace(&mut parked) {
+            self.put_back(&parked);
+            return Err(error);
+        }
+        self.committed = true;
+        sync_directory(&self.local)?;
+
+        for entry in parked {
+            let _ = std::fs::remove_dir_all(entry.moved_to);
+        }
+        Ok(())
+    }
+
+    /// Moves out each entry this one replaces, recording it in `parked`, and moves this one in.
+    ///
+    /// On an error the new entry is not in `local/`, and `parked` holds what was moved out.
+    fn replace(&self, parked: &mut Vec<Parked>) -> Result<()> {
         for replaced in &self.replaced {
             match std::fs::symlink_metadata(replaced) {
-                Ok(metadata) if metadata.is_dir() => parked.push(park(replaced, &self.old)?),
+                Ok(metadata) if metadata.is_dir() => {
+                    let moved_to = park(replaced, &self.old)?;
+                    parked.push(Parked { entry: replaced.clone(), moved_to });
+                }
                 Ok(_) => return Err(not_an_entry(replaced)),
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
                 Err(source) => return Err(Error::io(replaced, IoAction::Metadata, source)),
@@ -500,32 +510,39 @@ impl EntryWrite {
         if !parked.is_empty() {
             sync_directory(&self.local)?;
         }
-
         std::fs::rename(&self.dir, &self.destination)
-            .map_err(|source| Error::io(&self.destination, IoAction::Rename, source))?;
-        self.committed = true;
-        sync_directory(&self.local)?;
-
-        for entry in parked {
-            let _ = std::fs::remove_dir_all(entry);
-        }
-        Ok(())
+            .map_err(|source| Error::io(&self.destination, IoAction::Rename, source))
     }
 
-    /// `fsync`s every staged temporary, one scoped thread each.
+    /// Moves each entry of `parked` back to its place in `local/`.
     ///
-    /// `File::sync_all` takes `&self` and `File` is `Sync`, so the threads borrow the staged
-    /// files rather than owning them. An entry has three or four files, so this spawns three or
-    /// four threads that are immediately blocked on the kernel. The point is overlap, not CPU
-    /// parallelism.
+    /// A failure is not reported: the caller returns the error that stopped the commit, and the
+    /// step it names is the one to run again in both cases.
+    fn put_back(&self, parked: &[Parked]) {
+        for entry in parked {
+            let _ = std::fs::rename(&entry.moved_to, &entry.entry);
+        }
+        if !parked.is_empty() {
+            let _ = sync_directory(&self.local);
+        }
+    }
+
+    /// `fsync`s every staged temporary, one scoped thread each, so that the waits overlap.
     fn sync_all_staged(&self) -> Result<()> {
         std::thread::scope(|scope| {
-            let handles: Vec<_> =
-                self.staged.iter().map(|entry| scope.spawn(move || entry.sync())).collect();
+            let mut first_error = None;
+            let mut handles = Vec::new();
+            for entry in &self.staged {
+                // `Scope::spawn` panics when the system refuses a thread, in the middle of a
+                // transaction. The flush does not need one, so it then runs here.
+                match std::thread::Builder::new().spawn_scoped(scope, || entry.sync()) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => first_error = first_error.or(entry.sync().err()),
+                }
+            }
 
             // Every handle is joined before the first failure is returned. So no thread is
             // left running against a `Temporary` this function is about to hand back.
-            let mut first_error = None;
             for handle in handles {
                 match handle.join() {
                     Ok(Ok(())) => {}
@@ -610,7 +627,6 @@ fn check_member_name(name: &str) -> Result<()> {
     }
 }
 
-/// The file name a record of this kind is stored under.
 const fn file_name(kind: RecordKind) -> &'static str {
     match kind {
         RecordKind::Desc => "desc",
@@ -687,15 +703,8 @@ pub(crate) fn ensure_unreplaced(file: &File, temp: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `contents` to `path` so that `path` is never observed partially written.
-///
-/// The sequence is the standard one, and every step earns its place.
-///
-/// 1. Write to `path.new`. A crash here leaves the target untouched.
-/// 2. `fsync` it. Without this the rename can be durable while the data is not. A crash then
-///    yields an *empty* file rather than no file.
-/// 3. `rename` over the target. This is atomic within a directory.
-/// 4. `fsync` the directory. This makes the rename itself durable.
+/// Writes `contents` to `path` so that `path` is never observed partially written. The module
+/// documentation gives the sequence.
 fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     atomic_write_at(path, contents, None)
 }
@@ -747,22 +756,18 @@ impl Temporary {
         Ok(temporary)
     }
 
-    /// The temporary's path.
     pub(crate) fn path(&self) -> &Path {
         &self.temp
     }
 
-    /// The path the temporary is published at.
     pub(crate) fn destination(&self) -> &Path {
         &self.destination
     }
 
-    /// The open temporary, to write into.
     pub(crate) const fn file_mut(&mut self) -> &mut File {
         &mut self.file
     }
 
-    /// Writes all of `bytes`.
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         self.file.write_all(bytes).map_err(|source| Error::io(&self.temp, IoAction::Write, source))
     }
@@ -817,25 +822,29 @@ impl Drop for Temporary {
 /// rather than following it. One retry, not a loop: if the file reappears immediately,
 /// something else is writing to this database, and stopping is correct.
 pub(crate) fn create_temp(temp: &Path) -> Result<File> {
-    use rustix::fs::OFlags;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut options = File::options();
-    options
-        .write(true)
-        .create_new(true)
-        .mode(FILE_MODE)
-        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed());
-
-    match options.open(temp) {
+    match create_exclusive(temp) {
         Ok(file) => Ok(file),
         Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
             std::fs::remove_file(temp)
                 .map_err(|source| Error::io(temp, IoAction::Remove, source))?;
-            options.open(temp).map_err(|source| Error::io(temp, IoAction::Create, source))
+            create_exclusive(temp).map_err(|source| Error::io(temp, IoAction::Create, source))
         }
         Err(source) => Err(Error::io(temp, IoAction::Create, source)),
     }
+}
+
+/// Creates `path` with `O_EXCL`, so it fails with [`std::io::ErrorKind::AlreadyExists`] on any
+/// path that is already there. See [`create_temp`] for the flags.
+pub(crate) fn create_exclusive(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
 }
 
 /// The temporary sibling an atomic write to `path` goes through.
@@ -1097,6 +1106,53 @@ mod tests {
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "the target was written");
     }
 
+    /// The new entry cannot be moved in, so the old one goes back, whole. The next writer empties
+    /// `piko-staging`: an entry left there is a package lost.
+    #[test]
+    fn an_entry_write_that_cannot_publish_puts_the_old_entry_back() {
+        let harness = Harness::new();
+        let lock = harness.lock();
+        let writer = LocalDbWriter::new(harness.dbpath(), &lock, Limits::default()).unwrap();
+        let old = entry("foo-1.0.0-1");
+        writer.create_entry(&old).unwrap();
+        writer.write_record(&old, &desc("foo", "1.0.0-1")).unwrap();
+
+        let mut staged = writer.entry_write(&entry("foo-2.0.0-1"), Some(&old)).unwrap();
+        staged.record(&desc("foo", "2.0.0-1")).unwrap();
+        // A destination in a directory that does not exist: only the last `rename` fails.
+        staged.destination = harness.dbpath().join("absent").join("foo-2.0.0-1");
+        let err = staged.commit().unwrap_err();
+        assert!(matches!(err, Error::Io { action: IoAction::Rename, .. }), "got {err:?}");
+
+        drop(writer);
+        drop(LocalDbWriter::new(harness.dbpath(), &lock, Limits::default()).unwrap());
+        let local = LocalDatabase::open(harness.dbpath().join(LOCAL_DIR)).unwrap();
+        let versions: Vec<_> = local.iter().map(|package| package.version().to_string()).collect();
+        assert_eq!(versions, ["1.0.0-1"]);
+        let desc = std::fs::read_to_string(local.path().join("foo-1.0.0-1/desc")).unwrap();
+        assert!(desc.contains("1.0.0-1"), "{desc}");
+    }
+
+    /// Two entries are replaced and the second is refused. The first one, already moved out, goes
+    /// back.
+    #[test]
+    fn an_entry_write_refused_half_way_puts_back_what_it_moved_out() {
+        let harness = Harness::new();
+        let lock = harness.lock();
+        let writer = LocalDbWriter::new(harness.dbpath(), &lock, Limits::default()).unwrap();
+        let (old, new) = (entry("foo-1.0.0-1"), entry("foo-2.0.0-1"));
+        writer.create_entry(&new).unwrap();
+        writer.write_raw(&new, "install", b"kept", None).unwrap();
+        std::os::unix::fs::symlink(harness.dbpath(), writer.entry_path(&old)).unwrap();
+
+        let mut staged = writer.entry_write(&new, Some(&old)).unwrap();
+        staged.record(&desc("foo", "2.0.0-1")).unwrap();
+        let err = staged.commit().unwrap_err();
+
+        assert!(matches!(err, Error::Io { action: IoAction::Remove, .. }), "got {err:?}");
+        assert_eq!(std::fs::read(writer.entry_path(&new).join("install")).unwrap(), b"kept");
+    }
+
     /// What an interrupted writer left in `piko-staging` is removed by the next writer, and never
     /// read as an entry.
     #[test]
@@ -1136,7 +1192,6 @@ mod tests {
         let lock = harness.lock();
         let err = LocalDbWriter::new(harness.dbpath(), &lock, Limits::default()).unwrap_err();
         assert!(matches!(&err, Error::Read(piko_db::Error::SchemaVersion(_))), "got {err:?}");
-        // And it left the marker alone.
         assert_eq!(std::fs::read_to_string(root.join(ALPM_DB_VERSION_FILE)).unwrap(), "8\n");
     }
 
@@ -1222,7 +1277,6 @@ mod tests {
 
         let text = std::fs::read_to_string(writer.entry_path(&name).join("desc")).unwrap();
         assert_eq!(text, "%NAME%\nfoo\n\n%VERSION%\n2.0.0-1\n\n");
-        // The temporary file must not survive a successful write.
         assert!(!writer.entry_path(&name).join("desc.new").exists());
     }
 

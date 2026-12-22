@@ -15,11 +15,13 @@ use crate::error::{
     said, shown,
 };
 use crate::extract::decision::RefuseReason;
+use crate::history::Problem as RecordProblem;
 use crate::journal::Unreadable;
 use crate::merge::Problem;
+use crate::pkginfo::{PkgInfoError, Problem as PkgInfoProblem};
 use crate::rootfs::UnsafePath;
 use crate::source::{RejectedCacheDir, RejectionReason, SkipReason, Skipped};
-use crate::space::PartitionSpace;
+use crate::space::{PartitionSpace, Problem as SpaceProblem};
 
 /// One mebibyte, the unit [`PartitionSpace`] is rendered in.
 const MIB: u64 = 1024 * 1024;
@@ -153,6 +155,15 @@ impl Localize for Error {
             Self::NotRecorded { error, record } => Message::new("txn-error-not-recorded")
                 .arg("error", error.message())
                 .arg("record", record.message()),
+            Self::MergeCutShort { path, copy, error } => Message::new("txn-error-merge-cut-short")
+                .arg("path", shown(path))
+                .arg("copy", shown(copy))
+                .arg("reason", error.message()),
+            Self::JournalNotRemoved { error, journal } => {
+                Message::new("txn-error-journal-not-removed")
+                    .arg("error", error.message())
+                    .arg("journal", journal.message())
+            }
             Self::SignatureRejected { package, refusal, discarded, .. } => {
                 Message::new("txn-error-signature-rejected")
                     .arg("package", shown(package))
@@ -268,6 +279,22 @@ impl Localize for Error {
     }
 }
 
+impl Error {
+    /// What the user can do about this error, as messages to show after it: none for most.
+    ///
+    /// A journal left by a previous run refuses every transaction, and `piko report` prints
+    /// what that run did and the commands that finish it.
+    #[must_use]
+    pub fn remedies(&self) -> Vec<Message> {
+        match self {
+            Self::UnfinishedTransaction { .. } | Self::JournalUnreadable { .. } => {
+                vec![Message::new("txn-remedy-unfinished")]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Localize for Skipped {
     fn message(&self) -> Message {
         Message::new("txn-skipped")
@@ -311,6 +338,72 @@ impl Localize for RejectionReason {
                 .arg("distrust", distrust.message()),
             Self::Untestable => Message::new("txn-rejection-untestable"),
         }
+    }
+}
+
+impl Localize for SpaceProblem {
+    fn message(&self) -> Message {
+        match self {
+            Self::MountPointUnknown { path } => {
+                Message::new("txn-space-mount-point-unknown").arg("path", shown(path))
+            }
+            Self::MountUnreadable { mount_point, reason } => {
+                Message::new("txn-space-mount-unreadable")
+                    .arg("path", shown(mount_point))
+                    .arg("reason", said(reason))
+            }
+            Self::FileUnreadable { path } => {
+                Message::new("txn-space-file-unreadable").arg("path", shown(path))
+            }
+        }
+    }
+}
+
+impl Localize for PkgInfoError {
+    fn message(&self) -> Message {
+        match self {
+            Self::Malformed { line } => {
+                Message::new("txn-pkginfo-malformed").arg("line", line.to_string())
+            }
+            Self::Missing { key } => Message::new("txn-pkginfo-missing").arg("key", *key),
+            Self::Duplicate { key } => Message::new("txn-pkginfo-duplicate").arg("key", *key),
+            // `Debug` quotes the value and escapes what a terminal must not receive, as
+            // `Display` does.
+            Self::Invalid { key, value, reason } => Message::new("txn-pkginfo-invalid")
+                .arg("key", *key)
+                .arg("value", format!("{value:?}"))
+                .arg("reason", said(reason)),
+        }
+    }
+}
+
+impl Localize for PkgInfoProblem {
+    fn message(&self) -> Message {
+        match self {
+            Self::InvalidField(error) => {
+                Message::new("txn-pkginfo-invalid-field").arg("error", error.message())
+            }
+            Self::MissingKey { key } => {
+                Message::new("txn-pkginfo-missing-key").arg("key", format!("{key:?}"))
+            }
+            Self::UnknownKey { key, line } => Message::new("txn-pkginfo-unknown-key")
+                .arg("key", format!("{key:?}"))
+                .arg("line", line.to_string()),
+            Self::UnknownKeysDropped { count } => {
+                Message::new("txn-pkginfo-unknown-keys-dropped").arg("count", *count)
+            }
+        }
+    }
+}
+
+impl Localize for RecordProblem {
+    fn message(&self) -> Message {
+        let (id, path, reason) = match self {
+            Self::Log { path, reason } => ("txn-record-log", path, reason),
+            Self::Store { path, reason } => ("txn-record-store", path, reason),
+            Self::Sync { path, reason } => ("txn-record-sync", path, reason),
+        };
+        Message::new(id).arg("path", shown(path)).arg("reason", said(reason))
     }
 }
 
@@ -663,6 +756,15 @@ mod tests {
                 error: Box::new(Error::NotARemoval),
                 record: Box::new(Error::EmptyOwnerTarget),
             },
+            Error::MergeCutShort {
+                path: path(),
+                copy: path(),
+                error: Box::new(Error::NotARemoval),
+            },
+            Error::JournalNotRemoved {
+                error: Box::new(Error::NotARemoval),
+                journal: Box::new(Error::EmptyOwnerTarget),
+            },
             Error::SignatureRejected {
                 package: path(),
                 refusal: SignatureRefusal::Policy(piko_sig::Rejection::MissingRequired),
@@ -794,6 +896,8 @@ mod tests {
                 | Error::HooksUnusable { .. }
                 | Error::Cancelled { .. }
                 | Error::NotRecorded { .. }
+                | Error::MergeCutShort { .. }
+                | Error::JournalNotRemoved { .. }
                 | Error::SignatureRejected { .. }
                 | Error::SignatureUncheckable { .. }
                 | Error::ChecksumMismatch { .. }
@@ -852,6 +956,57 @@ mod tests {
                 let rendered = catalog.try_format(&problem.message());
                 if *language == Language::English {
                     assert_eq!(rendered, Ok(problem.to_string()));
+                } else {
+                    assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
+                }
+            }
+        }
+    }
+
+    /// One value of every variant of the problems that do not stop a transaction: the
+    /// disk-space estimate, a `.PKGINFO` and a record, each with its `Display`.
+    fn every_warning() -> Vec<(String, Message)> {
+        let reason = "Permission denied".to_owned();
+        let space = [
+            SpaceProblem::MountPointUnknown { path: path() },
+            SpaceProblem::MountUnreadable { mount_point: path(), reason: reason.clone() },
+            SpaceProblem::FileUnreadable { path: path() },
+        ];
+        let pkginfo = [
+            PkgInfoProblem::InvalidField(PkgInfoError::Malformed { line: 4 }),
+            PkgInfoProblem::InvalidField(PkgInfoError::Missing { key: "pkgname" }),
+            PkgInfoProblem::InvalidField(PkgInfoError::Duplicate { key: "pkgver" }),
+            PkgInfoProblem::InvalidField(PkgInfoError::Invalid {
+                key: "builddate",
+                value: "soon\u{1b}".to_owned(),
+                reason: "not a number".to_owned(),
+            }),
+            PkgInfoProblem::MissingKey { key: "size" },
+            PkgInfoProblem::UnknownKey { key: "colour".to_owned(), line: 12 },
+            PkgInfoProblem::UnknownKeysDropped { count: 1 },
+            PkgInfoProblem::UnknownKeysDropped { count: 3 },
+        ];
+        let records = [
+            RecordProblem::Log { path: path(), reason: reason.clone() },
+            RecordProblem::Store { path: path(), reason: reason.clone() },
+            RecordProblem::Sync { path: path(), reason },
+        ];
+        let mut all: Vec<(String, Message)> =
+            space.iter().map(|each| (each.to_string(), each.message())).collect();
+        all.extend(pkginfo.iter().map(|each| (each.to_string(), each.message())));
+        all.extend(pkginfo.iter().map(|each| (format!("foo: {each}"), each.message_for("foo"))));
+        all.extend(records.iter().map(|each| (each.to_string(), each.message())));
+        all
+    }
+
+    #[test]
+    fn the_english_catalog_renders_each_warning_as_display_does() {
+        for language in Language::ALL {
+            let catalog = Catalog::new(*language, Placeables::Plain);
+            for (display, message) in every_warning() {
+                let rendered = catalog.try_format(&message);
+                if *language == Language::English {
+                    assert_eq!(rendered.as_deref(), Ok(display.as_str()));
                 } else {
                     assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
                 }

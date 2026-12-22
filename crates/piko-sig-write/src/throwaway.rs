@@ -26,13 +26,10 @@ impl Deref for ThrowawayAdmin {
 }
 
 impl ThrowawayAdmin {
-    /// A keyring whose master key is ed25519, not `init`'s real RSA-4096. This exercises every
-    /// real GPGME operation `init`/`lsign`/`set_owner_trust`/`disable`/`delete`/`list_keys`
-    /// drive, without RSA-4096's wall-clock cost. `init`'s own key generation is covered
-    /// separately, `#[ignore]`d, in `tests/key_real_system.rs`.
+    /// A keyring whose master key is ed25519, not `init`'s real RSA-4096, whose generation is slow.
+    /// `tests/key_real_system.rs` covers that generation.
     ///
-    /// `None` if GnuPG cannot be reached at all here, the same graceful skip
-    /// `piko-sig/tests/signed_database.rs` uses.
+    /// `None` if GnuPG cannot be reached at all here, so that a test skips.
     pub(crate) fn new() -> Option<Self> {
         let home = private_dir()?;
         piko_sig::open_context(home.path())

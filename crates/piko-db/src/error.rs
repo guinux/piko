@@ -185,6 +185,14 @@ pub enum Error {
         max: usize,
     },
 
+    /// The packages the planner looked up for dependencies and conflicts exceeded
+    /// [`Limits::solve_max_lookups`](crate::Limits::solve_max_lookups).
+    #[error("planning would look up more than {max} packages for the dependencies and conflicts")]
+    TooManyLookups {
+        /// The configured maximum.
+        max: usize,
+    },
+
     /// The encoding exceeded
     /// [`Limits::solve_max_clauses`](crate::Limits::solve_max_clauses).
     #[error("planning would emit more than {max} clauses")]
@@ -399,6 +407,16 @@ pub enum Error {
         source: Box<crate::eager::DescFieldError>,
     },
 
+    /// A package's `files` member in the `.files` archive does not parse.
+    #[error("{name}: failed to read the file list in the .files archive")]
+    RepoFilesUnparsable {
+        /// The package whose `files` member could not be parsed.
+        name: Name,
+        /// The underlying parse failure. Boxed for the reason [`Self::RepoDescFields`] documents.
+        #[source]
+        source: Box<crate::meta::files::FilesError>,
+    },
+
     /// A package's file list is absent from the `.files` archive that was consulted.
     ///
     /// Distinct from [`Error::FilesVersionSkew`]. Here the package simply is not there,
@@ -456,9 +474,7 @@ pub enum Error {
 
     /// A recognized configuration directive had a value it does not accept.
     ///
-    /// Covers every "recognized key, invalid value" case (`ParallelDownloads`, `SigLevel`,
-    /// `Usage`, `CleanMethod`, ...) with one variant rather than one per directive. All render
-    /// the same shape of message, mirroring `conf.c`'s own
+    /// One variant covers every such directive, with the shape of `conf.c`'s own message:
     /// `"config file %s, line %d: invalid value for '%s' : '%s'"`.
     #[error(
         "{} line {line}: invalid value for '{directive}': '{value}' ({reason})",
@@ -526,7 +542,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// Builds an [`Error::Io`] for `path`.
     pub(crate) fn io(path: impl Into<PathBuf>, action: IoAction, source: std::io::Error) -> Self {
         Self::Io { path: path.into(), action, source }
     }

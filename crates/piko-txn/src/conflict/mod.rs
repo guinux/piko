@@ -1,69 +1,35 @@
 //! File-conflict detection: does this transaction try to write a file that is not its own?
 //!
-//! `_alpm_db_find_fileconflicts` (`conflict.c:404`) performs two checks. piko keeps the same
-//! two names because they answer genuinely different questions:
+//! `_alpm_db_find_fileconflicts` (`conflict.c:404`) performs two checks. piko keeps the same two
+//! names because they answer different questions:
 //!
 //! 1. **target against target** — two packages in the same transaction both ship a path;
-//! 2. **target against the filesystem** — something is already at a path a package will
-//!    write, and no rule explains it.
+//! 2. **target against the filesystem** — something is already at a path a package will write, and
+//!    no rule explains it.
 //!
-//! Check 1 is pure set arithmetic and lives in `filelist`. Check 2's rules are pure and
-//! live in `decision`. What is left here is the part that has to touch a disk. It `lstat`s
-//! each path inside the root, and asks the local database who owns what.
+//! Check 1 is pure set arithmetic and lives in `filelist`. Check 2's rules are pure and live in
+//! `decision`. What is left here is the part that has to touch a disk. It `lstat`s each path inside
+//! the root, and asks the local database who owns what.
 //!
 //! # Why this is not optional
 //!
-//! Everything else in this crate refuses three things. It refuses to leave the installation
-//! root, to follow a symlink, and to put a file where a directory is. None of that helps against
-//! a
-//! package that simply ships `usr/bin/ls`. Extraction would write it. The local database would
-//! record two owners for one path. Removing either package would then delete a file the other
-//! still needs. This check is the only safeguard against that outcome. That is why it runs
-//! during [`crate::Transaction::verify`], the last state from which abandoning the transaction
-//! leaves the system untouched.
+//! Nothing else in this crate stops a package that simply ships `usr/bin/ls`. Extraction would
+//! write it, the local database would record two owners for one path, and removing either package
+//! would delete a file the other still needs. So this check runs during
+//! [`crate::Transaction::verify`], from which abandoning the transaction leaves the system
+//! untouched.
 //!
 //! # What it costs
 //!
-//! Two of the rules ask the whole local database who owns a path. That forces every installed
-//! package's `files` to be read. libalpm has the same data resident for other reasons; piko does
-//! not. [`crate::owner::Owners`] defers the load to the first query that actually needs one, and
-//! shares it afterwards. A transaction whose packages ship no backup files and hit no conflicts
-//! never pays it. `files_of`, asked for every target, reads only the package that it names, so it
-//! does not start the load.
+//! Two of the rules ask the whole local database who owns a path, which reads every installed
+//! package's `files`. [`crate::owner::Owners`] defers that to the first query that needs it. A
+//! transaction whose packages ship no backup files and hit no conflicts never pays it.
 //!
-//! Deferring the load is not the whole cost, and the rest is easy to miss. Most of that type's
-//! accessors ask "who owns this path". That genuinely has to consider every installed package.
-//! But those accessors run rarely: once per reported conflict, or only for a backup file.
-//! Its `files_of` is the opposite. It asks "what does *this named package* own". `examine`
-//! calls it once per path **per other target in the transaction**. So a linear scan of the
-//! installed set sits inside two nested loops. The check becomes quadratic in the size of the
-//! plan.
-//!
-//! Measured against this machine's database, with 85 677 paths held constant while the target
-//! count varied. 1 target 5.1 s, 16 targets 7.0 s, 64 targets 13.7 s, 200 targets **32.0 s**.
-//! With `files_of` indexed by name, the same runs are 6.5 / 5.1 / 5.5 / **7.1** s. The target
-//! count nearly stops mattering. The remaining ~5 s is the `lstat` of every path, which is the
-//! work the check exists to do. Both versions report the same 72 516 conflicts.
-//!
-//! Indexing `files_of` left one scan of the target list per path: `examine`'s "is this path
-//! changing hands between two targets" question. That question is now answered from `Handover`,
-//! built once per [`check`]. The measurement below uses the case that exercises it hardest.
-//! Targets are rotated so that *every* path is new to its target, and owned by another target's
-//! installed version:
-//!
-//! | targets | paths | per-path scan | indexed |
-//! | --- | --- | --- | --- |
-//! | 20 | 6 201 | 0.73 s | 0.70 s |
-//! | 50 | 15 024 | 1.10 s | 1.02 s |
-//! | 100 | 49 757 | 3.34 s | 2.80 s |
-//! | 200 | 85 677 | 5.75 s | 4.55 s |
-//! | 400 | 140 181 | **11.29 s** | **6.68 s** |
-//!
-//! No size is slower. That was worth checking rather than assuming. The index has to be built
-//! before it can save anything. A plan of twenty packages is the ordinary case, while four
-//! hundred is `kde-applications-meta`. It costs one entry per distinct path across
-//! the targets' installed file lists. Every row above produces byte-identical output,
-//! `skip_remove` included (115 256 entries in the last one), checked by digest.
+//! What each target owns is asked for every path, so both lookups are indexed. A scan in their
+//! place makes the check grow with the product of the targets and the paths. For 200 targets and 85
+//! 677 paths, the index of `files_of` by name takes the check from 32.0 s to 7.1 s. `Handover`
+//! answers "is this path changing hands between two targets": for 400 targets and 140 181 paths, it
+//! takes the check from 11.29 s to 6.68 s. What remains is the `lstat` of every path.
 
 pub(crate) mod decision;
 pub(crate) mod filelist;
@@ -325,12 +291,11 @@ impl std::fmt::Debug for Overwrite {
 
 /// Checks `targets` against each other and against the filesystem under `root`.
 ///
-/// `removals` names the packages this transaction removes. This is what lets a path being
-/// vacated stop being a conflict. `overwrite` answers the `--overwrite` patterns. It is a
-/// predicate rather than a pattern list for the same reason [`crate::install::Filters`] is.
+/// `removals` names the packages this transaction removes. This is what lets a path being vacated
+/// stop being a conflict. `overwrite` answers the `--overwrite` patterns.
 ///
-/// Nothing here fails. A path that does not exist, a path the root cannot reach, and a
-/// directory that cannot be read are each an answer, not a failure.
+/// Nothing here fails. A path that does not exist, a path the root cannot reach, and a directory
+/// that cannot be read are each an answer, not a failure.
 #[must_use]
 pub fn check(
     root: &RootDir,
@@ -350,51 +315,27 @@ pub fn check(
 
 /// One target's entry, keyed by the path `_alpm_filelist_intersection` compares on.
 ///
-/// Ordered as `(stripped path, target, spelling)`. Sorting on this tuple groups every target
-/// that ships one path together. It orders the group by target and then by spelling, which is
-/// the order the nested loops this replaces produced.
+/// Ordered as `(stripped path, target, spelling)`. Sorting on this tuple groups every target that
+/// ships one path together.
 type Shipped<'a> = (&'a str, usize, &'a str);
 
 /// Check 1: every target against every other target (`conflict.c:432`).
 ///
 /// # Not a loop over pairs
 ///
-/// `conflict.c:432` is a double loop calling `_alpm_filelist_intersection` on each pair. That is
-/// quadratic in the number of targets *and* linear in the file lists. `FileList::intersection`
-/// builds a map of the whole right-hand list every time it is called. A 500-package transaction
-/// would take ~125 000 intersections, each rebuilding a map of a list it had already seen
-/// hundreds of times.
+/// `conflict.c:432` is a double loop calling `_alpm_filelist_intersection` on each pair, which is
+/// quadratic in the number of targets. A path can only collide if two targets ship it, so the work
+/// belongs to the *paths*. Every entry of every target is sorted once by stripped path, and a run
+/// of equal paths that comes from a single target is skipped whole. For 800 real file lists and 280
+/// 362 paths, that takes 1.59 s where the double loop takes 20.38 s.
 ///
-/// A path can only collide if two targets ship it, so the work belongs to the *paths*, not to
-/// the pairs. Every entry of every target is sorted once by stripped path. A run of equal
-/// stripped paths that comes from a single target is skipped whole, and that is almost all of
-/// them. Only a genuinely shared path is expanded into pairs, and there are few.
+/// A shared *directory* is not a conflict, and nearly every package ships `usr/`. Such a group
+/// holds one run per target, and its expansion into pairs would be quadratic again. So a group
+/// whose entries are all directories is dropped in one linear scan.
 ///
-/// The second fast path is the one that is easy to leave out, and it would undo most of this. A
-/// shared *directory* is not a conflict, and `usr/`, `usr/bin/`, and `usr/share/` are shipped by
-/// nearly every package. Those groups hold one run per target. Expanding them into pairs anyway
-/// would put the target count straight back inside a quadratic. A group whose entries are all
-/// directories is therefore dropped in one linear scan.
-///
-/// The result is identical, ordering included. `found` is sorted by
-/// `(first target, second target, spelling)` before anything is reported. That matches exactly
-/// what the nested loops emitted. The outer loop ascends, the inner loop ascends, and each
-/// intersection yields the left-hand list in its own sorted order.
-///
-/// The measurement below uses real package file lists, each duplicated under a second name so
-/// that every path genuinely collides. The root is empty, so check 2 returns immediately:
-///
-/// | targets | paths | pairwise | indexed |
-/// | --- | --- | --- | --- |
-/// | 100 | 30 048 | 405 ms | 168 ms |
-/// | 200 | 99 514 | 2.66 s | 551 ms |
-/// | 400 | 171 354 | 7.30 s | 983 ms |
-/// | 800 | 280 362 | **20.38 s** | **1.59 s** |
-///
-/// The pairwise column roughly triples per doubling. The indexed one tracks the path count.
-/// Both produce the same conflicts in the same order, 115 257 of them in the last row. Checked
-/// by digest, and pinned for the small cases by
-/// `the_indexed_check_agrees_with_the_pairwise_loop`.
+/// The result is libalpm's, ordering included: `found` is sorted by
+/// `(first target, second target, spelling)`, the order the double loop emits.
+/// `the_indexed_check_agrees_with_the_pairwise_loop` pins it.
 fn check_targets(targets: &[Target], overwrite: &Overwrite, into: &mut Check) {
     let mut entries: Vec<Shipped<'_>> = Vec::new();
     for (index, target) in targets.iter().enumerate() {
@@ -412,12 +353,8 @@ fn check_targets(targets: &[Target], overwrite: &Overwrite, into: &mut Check) {
             continue;
         }
 
-        // Two packages owning one directory is normal, and a pair is spared only when *both*
-        // sides are directories. So a group that is all directories yields nothing whatever
-        // its size. That case is worth a linear scan. `usr/`, `usr/bin/`, and `usr/share/` are
-        // shipped by nearly every package on the system, so these groups hold one run per
-        // target. Expanding them into pairs anyway would put the target count back inside a
-        // quadratic. That is what the sort above exists to avoid.
+        // A pair is spared only when *both* sides are directories. So a group that is all
+        // directories yields nothing, whatever its size.
         if group.iter().all(|(_, _, entry)| is_directory(entry)) {
             continue;
         }
@@ -503,11 +440,8 @@ impl Handover {
 
 /// Indexes every target's installed file list by path, once per [`check`].
 ///
-/// This replaces a scan of every target for every path, which made check 2 grow with the
-/// product of the two. The keys are the paths **exactly as the installed package spells them**,
-/// because the lookup it serves is `FileList::contains`, which compares exactly. A directory
-/// recorded as `usr/lib/` is therefore never matched by a query for `usr/lib` — the same
-/// behaviour the scan had.
+/// The keys are the paths **exactly as the installed package spells them**, as `FileList::contains`
+/// compares them. A directory recorded as `usr/lib/` is never matched by a query for `usr/lib`.
 fn handovers(owners: &mut Owners<'_>, targets: &[Target]) -> HashMap<String, Handover> {
     let mut index: HashMap<String, Handover> = HashMap::new();
     for (position, target) in targets.iter().enumerate() {
@@ -539,8 +473,6 @@ fn check_filesystem(
     limits: &WalkLimits,
     into: &mut Check,
 ) {
-    // This is built once for the whole check, not consulted per target per path. See
-    // `handovers`.
     let handovers = self::handovers(owners, targets);
 
     for target in targets {
@@ -551,6 +483,9 @@ fn check_filesystem(
             Some(old) => target.files.difference(old).into_iter().map(ToOwned::to_owned).collect(),
             None => target.files.iter().map(ToOwned::to_owned).collect(),
         };
+        if let Some(old) = &installed {
+            check_kept_paths(root, owners, target, old, targets, removals, into);
+        }
 
         let mut index = 0_usize;
         while let Some(spelled) = new_paths.get(index) {
@@ -609,6 +544,43 @@ fn check_filesystem(
     }
 }
 
+/// Reports the paths both versions of `target` ship that extraction cannot reach any more.
+///
+/// The installed version owns these paths, so nothing that is at one of them is a conflict. But
+/// the user can have put a symbolic link in the place of a directory on the way, after that
+/// version was installed. The upgrade keeps the link, because no package put it there, and
+/// extraction does not write through it.
+///
+/// Files of one directory share their answer, so the list names one path for each directory.
+fn check_kept_paths(
+    root: &RootDir,
+    owners: &mut Owners<'_>,
+    target: &Target,
+    installed: &FileList,
+    targets: &[Target],
+    removals: &[String],
+    into: &mut Check,
+) {
+    let mut examined: Option<&Path> = None;
+    for spelled in target.files.iter().filter(|path| installed.contains(path)) {
+        let path = Path::new(strip_dir(spelled));
+        let parent = path.parent();
+        if examined == parent {
+            continue;
+        }
+        examined = parent;
+        if let Located::Blocked { component, reason } = locate(root, path)
+            && !vacated(owners, &component, targets, removals)
+        {
+            into.conflicts.push(FileConflict {
+                package: target.name.clone(),
+                path: path.to_path_buf(),
+                blocker: Blocker::Unreachable { component, reason },
+            });
+        }
+    }
+}
+
 /// Answers every question [`decide`] asks about one path.
 #[expect(
     clippy::too_many_arguments,
@@ -662,9 +634,8 @@ fn examine(
         }
     }
 
-    // Is it changing hands between two packages this transaction upgrades? Only the *other*
-    // targets matter; a collision between two targets is check 1's business. This is answered
-    // from the precomputed index rather than by scanning every target. See `Handover`.
+    // Is it changing hands between two packages this transaction upgrades? Only the *other* targets
+    // matter; a collision between two targets is check 1's business.
     let previous_owner = if context.owned_by_removal {
         None
     } else {
@@ -1273,10 +1244,8 @@ mod tests {
         }
     }
 
-    /// `conflict.c:432`'s double loop, transcribed, so the rewrite above is checked against the
-    /// algorithm it replaced rather than against a description of it.
-    ///
-    /// This is the same technique `filelist.rs` uses to pin `_alpm_filelist_intersection`.
+    /// `conflict.c:432`'s double loop, transcribed: the reference the indexed check is tested
+    /// against.
     fn paired_check_targets(targets: &[Target], overwrite: &Overwrite, into: &mut Check) {
         for (index, first) in targets.iter().enumerate() {
             for second in targets.iter().skip(index.saturating_add(1)) {
@@ -1627,6 +1596,27 @@ mod tests {
         let result =
             run(&root, &local, &[target("app", &["opt/", "opt/app/", "opt/app/bin"])], &[]);
         assert!(result.is_clear(), "{:?}", result.conflicts);
+    }
+
+    /// A path both versions ship is refused too when the user put a link on the way to it. The
+    /// upgrade keeps that link, so extraction would stop in the middle of the commit.
+    #[test]
+    fn a_link_put_in_the_place_of_a_directory_refuses_the_paths_both_versions_ship() {
+        let files = ["opt/", "opt/app/", "opt/app/bin", "opt/app/lib"];
+        let (_keep, local) = database(&[("app-0.9.0-1", &files)]);
+        let (_dir, root) =
+            filesystem(&[("data/opt/app/bin", Entry::File), ("opt", Entry::SymlinkTo("data/opt"))]);
+
+        let result = run(&root, &local, &[target("app", &files)], &[]);
+
+        let refused: Vec<&Path> =
+            result.conflicts.iter().map(|conflict| conflict.path.as_path()).collect();
+        assert_eq!(refused, [Path::new("opt/app"), Path::new("opt/app/bin")]);
+        assert!(result.conflicts.iter().all(|conflict| conflict.blocker
+            == Blocker::Unreachable {
+                component: PathBuf::from("opt"),
+                reason: crate::Obstacle::Symlink
+            }));
     }
 
     /// But a link the new version still ships stays, and so stays in the way.

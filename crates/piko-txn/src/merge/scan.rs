@@ -301,7 +301,6 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(joined)
 }
 
-/// What follows `prefix` in `name`, if `name` starts with it.
 fn strip_prefix(name: &OsStr, prefix: &OsStr) -> Option<OsString> {
     let bytes = name.as_bytes();
     let head = prefix.as_bytes();

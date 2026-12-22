@@ -21,20 +21,14 @@ pub(crate) fn search<'a, 'q>(
 
 /// A package's searchable `desc` text, lowercased once.
 ///
-/// `%PROVIDES%` and `%GROUPS%` are free. `%DESC%` is one of the deferred fields, so searching
-/// descriptions is what forces the full parse. A package whose deferred `desc` will not parse
-/// stays searchable by name, provides, and groups rather than dropping out of results entirely.
-/// The failure is not swallowed: [`RepoPackage::desc`] still returns it, cached, on every
-/// access. A load failure must always surface on access and never look like an empty result —
-/// this is that rule at work. [`search`] itself has no channel to report the failure through;
-/// that is the caller's job.
+/// None of it forces the full parse of [`RepoPackage::desc`]: `%PROVIDES%` and `%GROUPS%` are
+/// parsed at open, and `%DESC%` is read from the retained text. On 15 808 packages, that is 33 ms
+/// instead of 265 ms, and 38 MB of memory instead of 107 MB. A package whose full `desc` does not
+/// parse stays searchable, and [`RepoPackage::desc`] still returns the failure on every access.
 fn searchable_from(package: &RepoPackage) -> Searchable {
     Searchable {
         provides: Searchable::provide_names(package.provides()),
-        description: package
-            .desc()
-            .map(|desc| desc.description().to_lowercase())
-            .unwrap_or_default(),
+        description: package.description().to_lowercase(),
         groups: package.groups().iter().map(|group| group.to_lowercase()).collect(),
     }
 }
@@ -171,6 +165,17 @@ Foobar McFooface <foobar@mcfooface.org>
         let pkg = package("bar", &text);
 
         assert_eq!(best_match_of(&pkg, "foo"), Some(MatchKind::DescriptionContains));
+    }
+
+    /// The description is read from the text, so an invalid field elsewhere in the `desc` does
+    /// not hide it, and a search converts no `desc`.
+    #[test]
+    fn a_description_is_found_when_another_field_is_invalid() {
+        let text = desc_text("foo", "a web browser", "").replace("x86_64\n\n", "not an arch!\n\n");
+        let packages = [package("foo", &text)];
+
+        assert_eq!(search(&packages, ["browser"]).len(), 1);
+        assert!(packages.iter().all(|package| package.desc().is_err()), "the arch must be invalid");
     }
 
     #[test]

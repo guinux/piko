@@ -277,14 +277,14 @@ impl UpdateCheck {
             .max_by_key(|refresh| refresh.at)
     }
 
-    /// Makes the directory, and holds the `flock` that keeps a second check out until the file
+    /// Makes the directory, and holds the `flock` that keeps a second check out until the value
     /// returned is dropped.
     ///
     /// The kernel releases a `flock` when its process ends, whatever the way. So the process
     /// that holds it knows that a `db.lck` still in the directory belongs to a check that was
     /// killed, and removes it. No other tool writes to this directory: this is why the rule
     /// that a `db.lck` is never removed for the user does not apply here.
-    fn hold(&self) -> Result<File, CheckFailure> {
+    fn hold(&self) -> Result<Running, CheckFailure> {
         let failed = |path: &Path| {
             let path = path.to_owned();
             move |source| CheckFailure::Directory { path, source }
@@ -310,8 +310,20 @@ impl UpdateCheck {
         let left = self.dir.join(LOCK_FILE);
         match std::fs::remove_file(&left) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(&left)(error)),
-            _ => Ok(file),
+            _ => Ok(Running(file)),
         }
+    }
+}
+
+/// The `flock` that one check holds on [`RUNNING_FILE`], released when this is dropped.
+#[derive(Debug)]
+struct Running(File);
+
+impl Drop for Running {
+    /// Unlocks the file rather than only closing it. A process that another thread starts holds a
+    /// copy of the descriptor until it runs its program, and the lock lasts as long as any copy.
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
     }
 }
 

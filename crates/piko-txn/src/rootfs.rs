@@ -280,6 +280,22 @@ impl RootDir {
         .ok()
     }
 
+    /// Whether something is at `relative` once every symbolic link on the way is followed.
+    ///
+    /// It only answers for a message: nothing is opened for reading, and nothing is written
+    /// there. Each link is resolved inside the root, an absolute one included. A path that
+    /// cannot be examined counts as absent.
+    pub(crate) fn exists_through_links(&self, relative: &Path) -> bool {
+        rustix::fs::openat2(
+            &self.fd,
+            relative,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT,
+        )
+        .is_ok()
+    }
+
     /// Opens `part` inside `current`, refusing to follow a symlink.
     ///
     /// `O_NOFOLLOW` closes the hole: on a symlink, the open fails instead of resolving it.

@@ -38,8 +38,7 @@
 //! - **A result or a report is `#[non_exhaustive]`:** [`FormatError`],
 //!   [`audit::Discrepancy`]. Match it with a wildcard arm.
 //! - **A closed set is exhaustive:** [`Arg`] and [`Placeables`]. A new kind of argument changes
-//!   what every renderer must do. An [`Arg::Message`] nests a message in another, so an error
-//!   quotes its reason in the same language.
+//!   what every renderer must do.
 //! - [`Language`] is `#[non_exhaustive]`. A new translation is not a breaking change.
 //! - [`Message`] has private fields. Build it with [`Message::new`] and [`Message::arg`].
 

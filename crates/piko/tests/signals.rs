@@ -115,3 +115,33 @@ fn a_terminate_request_stops_a_refresh_and_never_forces_the_exit() {
     assert!(stderr.contains("Stopping: terminate request received..."), "{stderr}");
     assert_eq!(leftovers(dir.path()), Vec::<std::path::PathBuf>::new());
 }
+
+/// A refresh does not start when the system refuses the thread of the signal handler. It says so,
+/// and it downloads nothing.
+#[test]
+fn a_refresh_stops_when_the_signal_handler_cannot_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("pacman.conf");
+    let log = dir.path().join("pacman.log");
+    std::fs::create_dir(dir.path().join("db")).unwrap();
+    std::fs::write(
+        &config,
+        format!("[options]\nLogFile = {}\n\n[core]\nServer = http://127.0.0.1:1/\n", log.display()),
+    )
+    .unwrap();
+    let output = piko_command()
+        // A stack larger than the address space, so that no thread can start.
+        .env("RUST_MIN_STACK", (1_u64 << 62).to_string())
+        .arg("refresh")
+        .arg("--config")
+        .arg(&config)
+        .arg("--dbpath")
+        .arg(dir.path().join("db"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("could not start the signal handler"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(leftovers(dir.path()), Vec::<std::path::PathBuf>::new());
+}

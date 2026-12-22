@@ -50,10 +50,27 @@ pub(crate) fn satisfies(
     if literal_satisfies(name, version, dep) {
         return true;
     }
-    provides.iter().any(|provided| match provided {
+    provides.iter().any(|provided| self::provides(provided, dep))
+}
+
+/// Whether one `%PROVIDES%` entry satisfies the named relation `dep`.
+///
+/// `libfoo.so` is also a valid package name, so a `%CONFLICTS%` entry can name a shared object.
+/// libalpm compares both as text, and a provide `libfoo.so=1-64` is then a provide of version
+/// `1-64`. An **alpm-sonamev2** provide holds a `:`, which no package name does, so it never
+/// matches.
+pub(crate) fn provides(provided: &RelationOrSoname, dep: &PackageRelation) -> bool {
+    match provided {
         RelationOrSoname::Relation(provided) => relation_provide_satisfies(dep, provided),
-        RelationOrSoname::SonameV1(_) | RelationOrSoname::SonameV2(_) => false,
-    })
+        RelationOrSoname::SonameV1(soname) => {
+            v1_name(provided) == Some(dep.name.as_ref())
+                && dep.version_requirement.as_ref().is_none_or(|requirement| {
+                    soname_v1_version(soname)
+                        .is_some_and(|version| requirement.is_satisfied_by(&version))
+                })
+        }
+        RelationOrSoname::SonameV2(_) => false,
+    }
 }
 
 /// `_alpm_depcmp_literal` (`deps.c`): whether a package called `name` at `version` is itself
@@ -81,14 +98,10 @@ pub(crate) fn version_satisfies(version: &FullVersion, dep: &PackageRelation) ->
 /// helpful fallback.
 pub(crate) fn provides_satisfies(provided: &RelationOrSoname, dep: &RelationOrSoname) -> bool {
     match (dep, provided) {
-        (RelationOrSoname::Relation(dep), RelationOrSoname::Relation(provided)) => {
-            relation_provide_satisfies(dep, provided)
-        }
+        (RelationOrSoname::Relation(dep), provided) => self::provides(provided, dep),
 
-        // **alpm-sonamev2** (`lib:libfoo.so.1`) is matched by exact structural equality — the
-        // "exact match" rule the specification states. It never cross-matches the v1 forms.
-        // The `lib:` prefix makes the two grammars unambiguous, so a near-miss is a false
-        // positive here too, not a helpful fallback.
+        // An **alpm-sonamev2** (`lib:libfoo.so.1`) matches by exact structural equality, as the
+        // specification states, and never matches a v1 form.
         (RelationOrSoname::SonameV2(_), _) | (_, RelationOrSoname::SonameV2(_)) => provided == dep,
 
         // Everything else is v1.
@@ -306,6 +319,24 @@ mod tests {
         assert!(literal_satisfies(&name, &version("1.0-3"), &dep("foo=1.0")));
     }
 
+    /// `%CONFLICTS%` holds named relations, and `libfoo.so` is one. `_alpm_depcmp` matches it
+    /// against a soname provide as it matches any other name.
+    #[test]
+    fn a_conflict_on_a_shared_object_matches_a_soname_provide() {
+        let name: Name = "foo".parse().unwrap();
+        let satisfied = |provided: &str, wanted: &str| {
+            satisfies(&name, &version("1.0.0-1"), &[relation(provided)], &dep(wanted))
+        };
+
+        assert!(satisfied("libfoo.so=1-64", "libfoo.so"));
+        assert!(satisfied("libfoo.so", "libfoo.so"));
+        assert!(satisfied("libfoo.so=2-64", "libfoo.so>1"));
+        assert!(!satisfied("libfoo.so=1-64", "libfoo.so>=2"));
+        assert!(!satisfied("libfoo.so", "libfoo.so=1"), "an unversioned provide has no version");
+        assert!(!satisfied("libbar.so=1-64", "libfoo.so"));
+        assert!(!satisfied("lib:libfoo.so.1", "libfoo.so"));
+    }
+
     #[test]
     fn a_soname_matches_only_an_identical_provide() {
         let want = relation("lib:libexample.so.1");
@@ -357,13 +388,9 @@ mod tests {
         assert!(dep_name(&relation("libexample.so=1-64")).is_none());
     }
 
-    /// A real-world case: `gimp` requires `libgegl-npd-0.4.so=libgegl-npd-0.4.so-64`,
-    /// satisfied by `gegl`'s identical `%PROVIDES%` entry. `SonameV1::Unversioned` reuses the
-    /// soname text as the "version", so the reassembled `<version>-<arch>` string
-    /// (`libgegl-npd-0.4.so-64`) is not a valid `<pkgver>-<pkgrel>`. `Version::from_str`
-    /// rejects it even though `dep` and `provided` are the identical struct. libalpm has no
-    /// such parse step. It feeds the two raw strings straight to `alpm_pkg_vercmp`, which
-    /// compares identical strings equal regardless of grammar.
+    /// A real case: `gimp` requires `libgegl-npd-0.4.so=libgegl-npd-0.4.so-64`, which `gegl`
+    /// provides in the same words. The soname used as a version is no valid `<pkgver>-<pkgrel>`, so
+    /// the equality test must come before the parse.
     #[test]
     fn an_unversioned_soname_whose_version_text_is_not_a_valid_version_still_matches_itself() {
         let want = relation("libgegl-npd-0.4.so=libgegl-npd-0.4.so-64");

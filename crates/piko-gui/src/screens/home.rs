@@ -18,19 +18,23 @@ use crate::screens::installed::{self, Kinds};
 use crate::screens::updates::{self, Totals};
 use crate::shortcuts;
 use crate::states::States;
-use crate::system::{Loaded, System};
+use crate::system::{Loaded, Reads, System};
+use crate::widgets::boxed_list;
 
 /// How many transactions the screen shows, newest first.
 const RECENT: usize = 3;
 
+/// How many problems of the read of the system the screen names before it counts the rest.
+const PROBLEMS_SHOWN: usize = 5;
+
 /// The widest the content grows, in pixels. A wider window centers it.
 const CONTENT_WIDTH: i32 = 880;
 
-/// The home screen.
 #[derive(Debug)]
 pub(crate) struct Home {
     /// The system, once it is read.
     system: Option<Arc<System>>,
+    reads: Reads,
     /// What the screen shows of it, once it is found.
     found: Option<Found>,
     /// How many pending files the service lists; 0 while it lists none, or needs a password.
@@ -40,13 +44,11 @@ pub(crate) struct Home {
 }
 
 impl Home {
-    /// The search field, for the window to give it the focus.
     pub(crate) const fn field(&self) -> &gtk::SearchEntry {
         &self.entry
     }
 }
 
-/// What the home screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum HomeInput {
     /// The system is read, or could not be.
@@ -63,7 +65,6 @@ pub(crate) enum HomeInput {
 /// What the home screen asks the window for, or tells it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum HomeOutput {
-    /// Show this screen.
     Show(Screen),
     /// Show the installed packages of this kind.
     ShowKind(Reason),
@@ -86,6 +87,8 @@ pub(crate) struct Found {
     recent: Result<Vec<Entry>, String>,
     /// The repositories whose database cannot be opened.
     unreadable: Vec<String>,
+    /// What the read of the system went past, rendered.
+    problems: Vec<String>,
 }
 
 /// One thing that waits for the user.
@@ -95,18 +98,15 @@ struct Attention {
     title: String,
     /// What the user needs to know about it.
     detail: String,
-    /// The name of its icon.
     icon: &'static str,
     /// Whether something is wrong, rather than only to tidy.
     warning: bool,
-    /// The place that shows it in full.
-    target: HomeOutput,
+    /// The place that shows it in full, or `None` when the row shows it all.
+    target: Option<HomeOutput>,
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct HomeWidgets {
-    /// The states of the screen.
     states: States,
     /// Whether the system is up to date.
     status: Status,
@@ -125,9 +125,7 @@ pub(crate) struct HomeWidgets {
 /// The card that says whether the system is up to date.
 #[derive(Debug)]
 struct Status {
-    /// The card.
     card: gtk::Box,
-    /// Its icon.
     icon: gtk::Image,
     /// How many updates are available.
     title: gtk::Label,
@@ -148,7 +146,7 @@ impl Component for Home {
     type Init = gtk::SearchEntry;
     type Root = gtk::Box;
     type Widgets = HomeWidgets;
-    type CommandOutput = Found;
+    type CommandOutput = (u64, Found);
 
     fn init_root() -> Self::Root {
         gtk::Box::new(gtk::Orientation::Vertical, 0)
@@ -229,7 +227,7 @@ impl Component for Home {
         root.append(&field);
         root.append(states.widget());
         ComponentParts {
-            model: Self { system: None, found: None, pending: 0, entry },
+            model: Self { system: None, reads: Reads::default(), found: None, pending: 0, entry },
             widgets: HomeWidgets {
                 states,
                 status,
@@ -254,9 +252,13 @@ impl Component for Home {
                 widgets.states.loading();
                 self.found = None;
                 self.system = Some(Arc::clone(&system));
-                sender.spawn_oneshot_command(move || find(&system));
+                let read = self.reads.start();
+                sender.spawn_oneshot_command(move || (read, find(&system)));
             }
-            HomeInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
+            HomeInput::Loaded(Err(reason)) => {
+                self.reads.forget();
+                widgets.states.unreadable(&reason);
+            }
             HomeInput::Pending(count) => {
                 self.pending = count;
                 self.show(widgets, &sender);
@@ -269,10 +271,13 @@ impl Component for Home {
     fn update_cmd_with_view(
         &mut self,
         widgets: &mut Self::Widgets,
-        found: Self::CommandOutput,
+        (read, found): Self::CommandOutput,
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
+        if !self.reads.is_last(read) {
+            return;
+        }
         if let Ok(totals) = &found.updates {
             tell(&sender, HomeOutput::Updates(totals.count));
         }
@@ -304,9 +309,14 @@ impl Home {
                 icon.add_css_class("warning");
             }
             let row = link_row(&each.title, &each.detail, &icon);
-            row.add_suffix(&accessible::icon("go-next-symbolic"));
-            let sender = sender.clone();
-            row.connect_activated(move |_| tell(&sender, each.target.clone()));
+            match each.target {
+                Some(target) => {
+                    row.add_suffix(&accessible::icon("go-next-symbolic"));
+                    let sender = sender.clone();
+                    row.connect_activated(move |_| tell(&sender, target.clone()));
+                }
+                None => row.set_activatable(false),
+            }
             widgets.attention_list.append(&row);
         }
     }
@@ -415,7 +425,7 @@ fn attention(found: &Found, warning: &str, pending: usize) -> Vec<Attention> {
             detail: format!("{} · {}", entry.title, problem),
             icon: "dialog-warning-symbolic",
             warning: true,
-            target: HomeOutput::ShowTransaction(entry.key()),
+            target: Some(HomeOutput::ShowTransaction(entry.key())),
         });
     }
     if !found.unreadable.is_empty() {
@@ -424,7 +434,23 @@ fn attention(found: &Found, warning: &str, pending: usize) -> Vec<Attention> {
             detail: found.unreadable.join(", "),
             icon: "dialog-warning-symbolic",
             warning: true,
-            target: HomeOutput::Show(Screen::Repositories),
+            target: Some(HomeOutput::Show(Screen::Repositories)),
+        });
+    }
+    if !found.problems.is_empty() {
+        // The first ones, and how many more: a database at its bound of diagnostics holds more
+        // than a row can show.
+        let mut detail: Vec<String> = found.problems.iter().take(PROBLEMS_SHOWN).cloned().collect();
+        let more = found.problems.len().saturating_sub(PROBLEMS_SHOWN);
+        if more > 0 {
+            detail.push(tr!("gui-home-problems-more", count = more));
+        }
+        rows.push(Attention {
+            title: tr!("gui-home-problems", count = found.problems.len()),
+            detail: detail.join("\n"),
+            icon: "dialog-warning-symbolic",
+            warning: true,
+            target: None,
         });
     }
     if !warning.is_empty() {
@@ -433,7 +459,7 @@ fn attention(found: &Found, warning: &str, pending: usize) -> Vec<Attention> {
             detail: warning.to_owned(),
             icon: "dialog-warning-symbolic",
             warning: true,
-            target: HomeOutput::Show(Screen::Updates),
+            target: Some(HomeOutput::Show(Screen::Updates)),
         });
     }
     if let Some(reason) = &found.kinds.orphans_unknown {
@@ -442,7 +468,7 @@ fn attention(found: &Found, warning: &str, pending: usize) -> Vec<Attention> {
             detail: reason.clone(),
             icon: "dialog-warning-symbolic",
             warning: true,
-            target: HomeOutput::Show(Screen::Installed),
+            target: Some(HomeOutput::Show(Screen::Installed)),
         });
     }
     if pending > 0 {
@@ -451,7 +477,7 @@ fn attention(found: &Found, warning: &str, pending: usize) -> Vec<Attention> {
             detail: tr!("gui-home-pending-detail"),
             icon: Screen::Merge.icon(),
             warning: true,
-            target: HomeOutput::Show(Screen::Merge),
+            target: Some(HomeOutput::Show(Screen::Merge)),
         });
     }
     if found.kinds.orphans > 0 {
@@ -460,7 +486,7 @@ fn attention(found: &Found, warning: &str, pending: usize) -> Vec<Attention> {
             detail: tr!("gui-home-orphans-detail", size = i18n::size(found.kinds.orphans_size)),
             icon: Screen::Installed.icon(),
             warning: false,
-            target: HomeOutput::ShowKind(Reason::Orphan),
+            target: Some(HomeOutput::ShowKind(Reason::Orphan)),
         });
     }
     rows
@@ -505,7 +531,6 @@ fn fill_recent(
     }
 }
 
-/// The icon of a transaction of this kind.
 const fn kind_icon(kind: Kind) -> &'static str {
     match kind {
         Kind::Install => "list-add-symbolic",
@@ -538,15 +563,6 @@ fn link_row(title: &str, detail: &str, icon: &gtk::Image) -> adw::ActionRow {
     row
 }
 
-/// An empty list drawn as a card.
-fn boxed_list() -> gtk::ListBox {
-    gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build()
-}
-
-/// The heading of a section.
 fn heading(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
@@ -557,7 +573,6 @@ fn heading(text: &str) -> gtk::Label {
         .build()
 }
 
-/// `content` under `heading`.
 fn section(heading: &impl IsA<gtk::Widget>, content: &impl IsA<gtk::Widget>) -> gtk::Box {
     let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
     section.append(heading);
@@ -580,7 +595,6 @@ fn tile() -> (gtk::Button, gtk::Label, gtk::Label) {
     (button, count, text)
 }
 
-/// What the screen shows of `system`.
 fn find(system: &System) -> Found {
     Found {
         updates: updates::totals(system),
@@ -592,6 +606,7 @@ fn find(system: &System) -> Found {
             .filter(|repository| repository.database.is_err())
             .map(|repository| repository.name.clone())
             .collect(),
+        problems: system.problems.clone(),
     }
 }
 
@@ -622,10 +637,11 @@ mod tests {
             kinds: Kinds::default(),
             recent: Ok(outcomes.iter().map(|each| history::entry(&record(each), None)).collect()),
             unreadable: Vec::new(),
+            problems: Vec::new(),
         }
     }
 
-    fn targets(rows: Vec<Attention>) -> Vec<HomeOutput> {
+    fn targets(rows: Vec<Attention>) -> Vec<Option<HomeOutput>> {
         rows.into_iter().map(|row| row.target).collect()
     }
 
@@ -639,18 +655,34 @@ mod tests {
     fn each_thing_that_waits_leads_to_its_screen_and_the_problems_come_first() {
         let mut found = found(&[Outcome::Interrupted]);
         found.unreadable = vec!["extra".to_owned()];
+        found.problems = vec!["local: database entry \"x\" is a symlink, ignoring it".to_owned()];
         found.kinds.orphans = 2;
         let key = found.recent.as_ref().unwrap().first().unwrap().key();
         assert_eq!(
             targets(attention(&found, "core is too old", 1)),
             [
-                HomeOutput::ShowTransaction(key),
-                HomeOutput::Show(Screen::Repositories),
-                HomeOutput::Show(Screen::Updates),
-                HomeOutput::Show(Screen::Merge),
-                HomeOutput::ShowKind(Reason::Orphan),
+                Some(HomeOutput::ShowTransaction(key)),
+                Some(HomeOutput::Show(Screen::Repositories)),
+                None,
+                Some(HomeOutput::Show(Screen::Updates)),
+                Some(HomeOutput::Show(Screen::Merge)),
+                Some(HomeOutput::ShowKind(Reason::Orphan)),
             ]
         );
+    }
+
+    /// The problems of the read are listed in their row, the first ones, then how many more.
+    #[test]
+    fn the_problems_of_the_read_are_listed_up_to_a_bound() {
+        let mut found = found(&[]);
+        found.problems = (0..PROBLEMS_SHOWN + 2).map(|each| format!("problem {each}")).collect();
+        let rows = attention(&found, "", 0);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = rows.first().unwrap();
+        let lines: Vec<&str> = row.detail.lines().collect();
+        assert_eq!(lines.len(), PROBLEMS_SHOWN + 1, "{lines:?}");
+        assert_eq!(lines.first(), Some(&"problem 0"));
+        assert!(row.warning);
     }
 
     #[test]

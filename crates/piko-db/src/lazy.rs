@@ -186,8 +186,8 @@ mod tests {
             let pointers: Vec<_> =
                 handles.into_iter().map(|handle| handle.join().unwrap()).collect();
 
-            // `get_or_init` may run the initializer on more than one thread under contention.
-            // Exactly one result is ever published, so every thread sees the same address.
+            // `get_or_init` runs one initializer and stores one result, so every thread sees
+            // the same address.
             let first = pointers.first().copied().unwrap();
             assert!(
                 pointers.iter().all(|&pointer| pointer == first),

@@ -11,7 +11,6 @@ use piko_txn::history::{Action, Outcome, Query, Record};
 use crate::output::{emit, report as report_error};
 use crate::style::{ChangeKind, checkmark};
 
-/// What `piko history` was asked to show.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// `--last`, or `None` for `--all`.
@@ -75,10 +74,10 @@ pub fn history(
 
     // One pass over every action that will actually print, before the first line. Widths
     // grown block by block would make an early transaction's columns wrong once a later,
-    // wider one appears. `cmd::plan::column_widths` and `cmd::search` both follow this rule.
+    // wider one appears. `cmd::plan` and `cmd::search` both follow this rule.
     let widths = Widths::over(&records, &options);
     for (index, record) in records.iter().enumerate() {
-        // A block is several lines now, so the blocks need separating. Not before the first.
+        // A block is several lines, so an empty line separates two of them.
         if index > 0 && !options.quiet {
             emit!(out, "");
         }
@@ -131,12 +130,11 @@ fn shown_actions<'a>(record: &'a Record, options: &'a Options) -> impl Iterator<
 /// Prints one transaction.
 ///
 /// Returns an [`ExitCode`] rather than nothing, following the convention
-/// [`crate::style::render_list_field`] sets. `emit!` returns from its enclosing function on a
-/// write failure, so a helper that writes hands that decision back to its caller.
+/// [`crate::style::render_list_field`] sets. `emit!` returns from its enclosing function on a write
+/// failure, so a helper that writes hands that decision back to its caller.
 ///
-/// Every free-text field is escaped by `piko_db::printable`: the command line, the caller, the
-/// failure reason, each action's package name and versions, and the `.pacnew`/`.pacsave` paths.
-/// A package chose those paths, and any tool that writes `pacman.log` chose the rest.
+/// Every free-text field is escaped by `piko_db::printable`: a package or another tool that writes
+/// `pacman.log` chose it.
 fn print_record(
     record: &Record,
     options: &Options,

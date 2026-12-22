@@ -4,13 +4,13 @@
 //! the results depend on what is installed. Run them explicitly:
 //!
 //! ```text
-//! cargo test -p piko-db --test write_real_system -- --ignored --nocapture
+//! cargo test -p piko-db-write --test write_real_system -- --ignored --nocapture
 //! ```
 //!
 //! **Nothing here writes to the real database.** The system database is read; anything
 //! written goes to a `tempfile::TempDir`.
 //!
-//! The claim under test is the one the whole `write` module rests on: piko writes back a
+//! The claim under test is the one the whole crate rests on: piko writes back a
 //! `desc` or `files` file that is byte-identical to what pacman wrote. Every installed
 //! package is checked, not a sample, because the failures that matter here are rare. The
 //! `(null)` backup hashes that motivated [`piko_db_write::Record`] occur on 2 of 1158
@@ -95,8 +95,8 @@ fn assert_round_trips(kind: RecordKind, file_name: &str) {
 
 /// The acceptance gate: rewriting an untouched `desc` must change nothing at all.
 ///
-/// `alpm-db`'s own `Display` fails this on 125 of 1158 entries. See the table in
-/// `write::record`'s module documentation.
+/// `alpm-db`'s own `Display` fails this on 125 of 1158 entries. See the
+/// documentation of the `record` module.
 #[test]
 #[ignore = "requires a real ALPM local database"]
 fn every_installed_desc_round_trips_byte_for_byte() {
@@ -114,7 +114,7 @@ fn every_installed_files_round_trips_byte_for_byte() {
 /// The whole database, copied through the writer into a temporary dbpath and compared byte
 /// for byte against the original.
 ///
-/// This is the acceptance gate for the `write` module. It exercises [`EntryName::new`],
+/// This is the acceptance gate for the crate. It exercises [`EntryName::new`],
 /// [`LocalDbWriter::create_entry`] and [`LocalDbWriter::write_record`]. With them it exercises
 /// the entire temp-file/fsync/rename path, at the scale and messiness of a real system.
 ///

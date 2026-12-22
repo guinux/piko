@@ -64,7 +64,6 @@ pub(crate) struct Skipped {
     /// The member's path as it appeared in the archive, or a placeholder if it was not
     /// valid UTF-8.
     pub(crate) path: String,
-    /// Why it was skipped.
     pub(crate) reason: SkipReason,
 }
 
@@ -257,9 +256,7 @@ fn open_bounded(
 /// Which of an entry directory's two metadata members a tar member is.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Member {
-    /// The `desc` member.
     Desc,
-    /// The `files` member.
     Files,
 }
 
@@ -285,19 +282,13 @@ impl Member {
 /// What [`classify_member`] made of one tar member's path.
 enum Classified {
     /// A well-formed `<name>-<version>/desc` or `/files` member of a regular file.
-    Accepted {
-        /// The parsed entry directory name.
-        entry_name: EntryName,
-        /// Which member it is.
-        member: Member,
-    },
+    Accepted { entry_name: EntryName, member: Member },
     /// The path was not valid UTF-8, so there is no path to report.
     NonUtf8,
     /// The member is not one this format defines, and is reported with its path.
     Rejected {
         /// The member's path as it appeared in the archive.
         path: String,
-        /// Why it was rejected.
         reason: SkipReason,
     },
 }
@@ -608,16 +599,11 @@ fn check_file_list_length(
 
 /// Splits `raw_path` into `(directory, member)` if it has exactly two normal components.
 ///
-/// Anything else is rejected by returning `None`, which the caller turns into
-/// [`SkipReason::UnexpectedShape`]. That covers extra nesting, a leading `..` or `/`, and a single
-/// component. There is no filesystem write anywhere in this crate, so this is about refusing a
-/// malformed shape, not preventing extraction. A `..` component still cannot reach
-/// `Component::Normal`, so it is rejected the same way regardless.
+/// Returns `None` for anything else: extra nesting, a leading `..` or `/`, a single component. The
+/// caller turns that into [`SkipReason::UnexpectedShape`].
 ///
-/// Note that [`Path::components`] normalises away interior `.` components, so `foo-1.0.0-1/./desc`
-/// splits exactly as `foo-1.0.0-1/desc` does. That is why [`walk`]'s duplicate check is keyed on
-/// this function's output rather than on the raw path. The two spellings denote the same member,
-/// and must be treated as such.
+/// [`Path::components`] drops an interior `.` component, so `foo-1.0.0-1/./desc` splits exactly as
+/// `foo-1.0.0-1/desc` does. The two spellings denote the same member.
 fn two_components_of(raw_path: &Path) -> Option<(&str, &str)> {
     let mut components = raw_path.components();
     let (Some(Component::Normal(dir)), Some(Component::Normal(member)), None) =

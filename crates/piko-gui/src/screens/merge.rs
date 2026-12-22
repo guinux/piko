@@ -18,6 +18,7 @@ use crate::service;
 use crate::states::States;
 use crate::transaction::client::Failure;
 use crate::transaction::pages::failure_text;
+use crate::widgets::{boxed_list, clear};
 
 /// The width of the list of files, in pixels, beside the comparison.
 const LIST_WIDTH: i32 = 340;
@@ -43,9 +44,8 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// The file `entry` describes.
     fn from_entry(entry: PendingEntry) -> Self {
-        let (pacfile, target, kind, package, version, verdict) = entry;
+        let PendingEntry { pacfile, target, kind, package, version, verdict } = entry;
         Self { pacfile, target, kind, package, version, verdict }
     }
 
@@ -120,7 +120,6 @@ fn can_apply(chosen: Option<&str>, choices: &[Option<Side>]) -> bool {
     }
 }
 
-/// The last component of `path`.
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -132,14 +131,12 @@ pub(crate) enum Comparison {
     Failed(String),
     /// The pair was read.
     Read {
-        /// Whether the installed file is there.
         target_found: bool,
         /// The comparison, when both files are text.
         merged: Option<Merged>,
     },
 }
 
-/// The pair `contents` holds, compared.
 fn compare(contents: PendingContents) -> Comparison {
     let (failure, target_found, target, pacfile, base_found, base) = contents;
     if !failure.is_empty() {
@@ -153,20 +150,17 @@ fn compare(contents: PendingContents) -> Comparison {
     Comparison::Read { target_found, merged }
 }
 
-/// A message of the service, rendered.
 fn render(message: &WireMessage) -> String {
     decode_message(message)
         .map_or_else(|_| tr!("gui-transaction-unreadable"), |message| i18n::render(&message))
 }
 
-/// The `.pacnew` screen.
 #[derive(Debug)]
 pub(crate) struct Merge {
     /// Whether the list is to be asked for again the next time the screen is shown.
     stale: bool,
     /// The number of the last listing. An answer of an older one is dropped.
     generation: u64,
-    /// The pending files.
     entries: Vec<Entry>,
     /// The file to show once the list comes, absolute.
     wanted: Option<String>,
@@ -174,17 +168,14 @@ pub(crate) struct Merge {
     selected: Option<usize>,
     /// The number of the last read. An answer of an older one is dropped.
     read: u64,
-    /// The comparison of the file shown.
     comparison: Option<Comparison>,
     /// The side chosen for each conflict, in order: none until the user chooses one.
     choices: Vec<Option<Side>>,
     /// The resolution the user chose for the file shown: one of `piko_dbus::resolution`.
     chosen: Option<&'static str>,
-    /// Whether a resolution runs.
     resolving: bool,
 }
 
-/// What the `.pacnew` screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum MergeInput {
     /// The screen is shown: list the files, the first time and after a change.
@@ -221,16 +212,12 @@ pub(crate) enum MergeCommand {
     Counted(u64, Option<usize>),
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct MergeWidgets {
-    /// The states of the screen.
     states: States,
     /// The banner that offers to remove the identical files.
     banner: adw::Banner,
-    /// The list of the files.
     list: gtk::ListBox,
-    /// The comparison of the file shown.
     detail: gtk::Box,
     /// The problems met while listing.
     problems: gtk::Box,
@@ -526,7 +513,6 @@ impl Merge {
         let (entries, problems) = match listed {
             Ok(listed) => listed,
             Err(failure) => {
-                // The next time the screen is shown, the list is asked for again.
                 self.stale = true;
                 widgets.banner.set_revealed(false);
                 widgets.bar.set_revealed(false);
@@ -591,7 +577,6 @@ impl Merge {
         }
     }
 
-    /// Reads the pair of the file at `index`.
     fn open(&mut self, widgets: &mut MergeWidgets, index: usize, sender: &ComponentSender<Self>) {
         let Some(entry) = self.entries.get(index) else { return };
         self.selected = Some(index);
@@ -707,7 +692,6 @@ impl Merge {
         });
     }
 
-    /// Resolves the file shown as `chosen` says.
     fn resolve(
         &mut self,
         widgets: &MergeWidgets,
@@ -736,7 +720,6 @@ impl Merge {
         });
     }
 
-    /// Disables the buttons while a resolution runs.
     fn start_resolving(&mut self, widgets: &MergeWidgets) {
         self.resolving = true;
         widgets.detail.set_sensitive(false);
@@ -754,7 +737,6 @@ fn resolved(answer: Result<WireMessage, Failure>) -> Option<String> {
     }
 }
 
-/// The row of one file in the list.
 fn entry_row(entry: &Entry) -> gtk::ListBoxRow {
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -844,24 +826,12 @@ fn heading(entry: &Entry, comparison: Option<&Comparison>) -> gtk::Box {
     heading
 }
 
-/// The tiles that count the blocks, then each conflict, then the changes merged on their own.
-///
-/// `choices` is the side chosen for each conflict, or `None` when no merge is offered: the
-/// conflicts then show the two sides with nothing to choose.
-fn append_comparison(
-    container: &gtk::Box,
-    entry: &Entry,
-    merged: &Merged,
-    choices: Option<&[Option<Side>]>,
-    sender: &ComponentSender<Merge>,
-) {
-    let tally = merged.tally();
-    if tally == Tally::default() {
-        return;
-    }
+/// The tiles that count the blocks of `tally`: the conflicts and the changes of each side for
+/// a three-way merge, the differences for a two-way one.
+fn tiles(tally: Tally, three_way: bool) -> gtk::Box {
     let Tally { conflicts, theirs, ours, .. } = tally;
     let tiles = gtk::Box::builder().spacing(10).homogeneous(true).build();
-    if merged.three_way {
+    if three_way {
         tiles.append(&tile(
             &conflicts.to_string(),
             &tr!("gui-merge-tally-conflicts", count = conflicts),
@@ -884,7 +854,26 @@ fn append_comparison(
             "warning",
         ));
     }
-    container.append(&tiles);
+    tiles
+}
+
+/// The tiles that count the blocks, then each conflict, then the changes merged on their own.
+///
+/// `choices` is the side chosen for each conflict, or `None` when no merge is offered: the
+/// conflicts then show the two sides with nothing to choose.
+fn append_comparison(
+    container: &gtk::Box,
+    entry: &Entry,
+    merged: &Merged,
+    choices: Option<&[Option<Side>]>,
+    sender: &ComponentSender<Merge>,
+) {
+    let tally = merged.tally();
+    if tally == Tally::default() {
+        return;
+    }
+    let conflicts = tally.conflicts;
+    container.append(&tiles(tally, merged.three_way));
 
     let (ours_label, theirs_label) = if entry.is_pacsave() {
         (tr!("gui-merge-side-installed"), tr!("gui-merge-side-saved"))
@@ -902,17 +891,16 @@ fn append_comparison(
             .build();
         container.append(&heading);
     }
-    let changes = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
+    let changes = boxed_list();
     for (block, line) in merged.blocks.iter().zip(lines) {
         match block {
             Block::Conflict { ours, theirs, .. } => {
                 let card = conflict_card(
                     conflict,
                     line,
-                    choices.map(|choices| choices.get(conflict).copied().flatten()),
+                    choices.map_or(Choice::Fixed, |choices| {
+                        Choice::Open(choices.get(conflict).copied().flatten())
+                    }),
                     (ours, &ours_label),
                     (theirs, &theirs_label),
                     sender,
@@ -961,12 +949,20 @@ fn append_comparison(
     }
 }
 
-/// A conflict: the two sides, and the one chosen, if the user chose one. `chosen` is `None` when
-/// there is nothing to choose, and the sides then have no check button.
+/// Whether the user chooses a side of a conflict, and the side chosen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Choice {
+    /// No merge is offered: the sides have no check button.
+    Fixed,
+    /// The user chooses a side: the side chosen so far, if any.
+    Open(Option<Side>),
+}
+
+/// A conflict: the two sides, and the side `choice` says the user chose.
 fn conflict_card(
     index: usize,
     line: usize,
-    chosen: Option<Option<Side>>,
+    choice: Choice,
     ours: (&str, &str),
     theirs: (&str, &str),
     sender: &ComponentSender<Merge>,
@@ -1003,7 +999,7 @@ fn conflict_card(
             .margin_start(14)
             .margin_end(14)
             .build();
-        if let Some(chosen) = chosen {
+        if let Choice::Open(chosen) = choice {
             let check = gtk::CheckButton::builder()
                 .active(chosen == Some(side))
                 .valign(gtk::Align::Center)
@@ -1085,7 +1081,6 @@ fn code(lines: &str, style: Option<&str>) -> gtk::Label {
     label
 }
 
-/// A tile with a count and what it counts.
 fn tile(value: &str, label: &str, style: &str) -> gtk::Box {
     let tile = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -1155,10 +1150,7 @@ fn options(
             .css_classes(["heading"])
             .build(),
     );
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
+    let list = boxed_list();
     let recommended = recommended(entry, comparison);
     let mut group: Option<gtk::CheckButton> = None;
     let mut merge_check = None;
@@ -1226,13 +1218,6 @@ fn note(text: &str) -> gtk::Label {
         .wrap(true)
         .css_classes(["dim-label", "caption"])
         .build()
-}
-
-/// Removes every child of `container`.
-fn clear(container: &gtk::Box) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
 }
 
 #[cfg(test)]

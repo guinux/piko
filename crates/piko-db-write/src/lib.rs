@@ -20,9 +20,7 @@
 //!    `desc` that no longer parses. See [`LocalDbWriter`].
 //!
 //! 2. **A rewrite changes only what it was asked to change.** Round-tripping a `desc` through
-//!    `alpm-db`'s parsed types loses information. Measured against the 1158 entries on the
-//!    machine this was developed against, it rewrites 105 `%URL%` values, reorders
-//!    `%REASON%`/`%GROUPS%` in 20 entries, and drops 3 `%BACKUP%` entries outright. The writer
+//!    `alpm-db`'s parsed types loses information, `%BACKUP%` entries included. The writer
 //!    therefore keeps its own raw-preserving representation; see [`Record`].
 //!
 //! [`DbLock`] handles concurrency. It is byte-compatible with pacman's `db.lck`, not with any

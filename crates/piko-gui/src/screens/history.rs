@@ -12,7 +12,8 @@ use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 use crate::accessible;
 use crate::i18n::tr;
 use crate::states::States;
-use crate::system::{Loaded, System};
+use crate::system::{Loaded, Reads, System};
+use crate::widgets::{boxed_list, clear};
 
 /// How many transactions the screen shows, newest first.
 const SHOWN: usize = 200;
@@ -61,7 +62,6 @@ pub(crate) enum Filter {
 }
 
 impl Filter {
-    /// Whether the list shows `entry`.
     fn keeps(self, entry: &Entry) -> bool {
         match self {
             Self::All => true,
@@ -78,12 +78,10 @@ struct Counts {
     installed: usize,
     /// Upgraded or downgraded.
     upgraded: usize,
-    /// Removed.
     removed: usize,
 }
 
 impl Counts {
-    /// The counts of `actions`.
     fn of(actions: &[Action]) -> Self {
         let count =
             |wanted: fn(&Action) -> bool| actions.iter().filter(|each| wanted(each)).count();
@@ -113,26 +111,23 @@ impl Counts {
     }
 }
 
-/// The history screen.
 #[derive(Debug)]
 pub(crate) struct History {
     /// The transactions, newest first.
     entries: Rc<Vec<Entry>>,
-    /// Which transactions the list shows.
     filter: Filter,
     /// The text a package name must hold, in lowercase. Empty keeps every transaction.
     text: String,
     /// The index in `entries` of the transaction whose details show.
     selected: Option<usize>,
-    /// Whether a worker thread reads the history.
     reading: bool,
+    reads: Reads,
     /// The transaction to select once the history is read.
     reveal: Option<Key>,
     /// The number of the last build of the list. A build of an older one stops.
     generation: Rc<Cell<u64>>,
 }
 
-/// What the history screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum HistoryInput {
     /// The system is read, or could not be.
@@ -180,7 +175,6 @@ pub(crate) struct Entry {
     pub(crate) title: String,
     /// How many packages it installed, upgraded and removed.
     meta: String,
-    /// What it mostly did.
     pub(crate) kind: Kind,
     /// Whether it did not complete.
     incident: bool,
@@ -196,14 +190,12 @@ pub(crate) struct Entry {
     changes: Vec<(String, String, String, &'static str)>,
     /// The command line that asked for it.
     command: Option<String>,
-    /// The hooks it ran.
     hooks: Vec<String>,
     /// The `.pacnew` and `.pacsave` files it left.
     left: Vec<String>,
 }
 
 impl Entry {
-    /// What tells this transaction from the others.
     pub(crate) fn key(&self) -> Key {
         Key { started: self.started, title: self.title.clone() }
     }
@@ -226,16 +218,12 @@ type Indices = Rc<RefCell<Vec<usize>>>;
 struct DayList {
     /// The heading of the day.
     day: String,
-    /// The rows.
     list: gtk::ListBox,
-    /// The index in the entries of each row.
     indices: Indices,
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct HistoryWidgets {
-    /// The states of the screen.
     states: States,
     /// The field that filters by package name.
     entry: gtk::SearchEntry,
@@ -243,7 +231,6 @@ pub(crate) struct HistoryWidgets {
     toggles: adw::ToggleGroup,
     /// The groups of transactions, one per day.
     days: gtk::Box,
-    /// The details of the selected transaction.
     details: gtk::Box,
 }
 
@@ -253,7 +240,7 @@ impl Component for History {
     type Init = ();
     type Root = gtk::Box;
     type Widgets = HistoryWidgets;
-    type CommandOutput = Read;
+    type CommandOutput = (u64, Read);
 
     fn init_root() -> Self::Root {
         gtk::Box::new(gtk::Orientation::Vertical, 0)
@@ -344,6 +331,7 @@ impl Component for History {
             text: String::new(),
             selected: None,
             reading: false,
+            reads: Reads::default(),
             reveal: None,
             generation: Rc::new(Cell::new(0)),
         };
@@ -361,9 +349,14 @@ impl Component for History {
             HistoryInput::Loaded(Ok(system)) => {
                 widgets.states.loading();
                 self.reading = true;
-                sender.spawn_oneshot_command(move || read(&system));
+                let read = self.reads.start();
+                sender.spawn_oneshot_command(move || (read, self::read(&system)));
             }
-            HistoryInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
+            HistoryInput::Loaded(Err(reason)) => {
+                self.reads.forget();
+                self.reading = false;
+                widgets.states.unreadable(&reason);
+            }
             HistoryInput::Filter(filter) => {
                 self.filter = filter;
                 self.refilter(widgets, &sender);
@@ -398,10 +391,13 @@ impl Component for History {
     fn update_cmd_with_view(
         &mut self,
         widgets: &mut Self::Widgets,
-        read: Self::CommandOutput,
+        (number, read): Self::CommandOutput,
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
+        if !self.reads.is_last(number) {
+            return;
+        }
         self.reading = false;
         let reveal = self.reveal.take();
         let entries = match read {
@@ -451,9 +447,7 @@ impl History {
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         let days = widgets.days.clone();
-        while let Some(child) = days.first_child() {
-            days.remove(&child);
-        }
+        clear(&days);
         let shown: Vec<usize> = (0..self.entries.len())
             .filter(|index| self.entries.get(*index).is_some_and(|entry| self.shows(entry)))
             .collect();
@@ -473,7 +467,6 @@ impl History {
         let selected = self.selected;
         let input = sender.input_sender().clone();
         let mut shown = shown.into_iter();
-        // The group being filled: its day, its list, and the index of the entry of each row.
         let mut group: Option<DayList> = None;
         let lists: Rc<RefCell<Vec<gtk::ListBox>>> = Rc::default();
         gtk::glib::idle_add_local(move || {
@@ -505,12 +498,9 @@ impl History {
         });
     }
 
-    /// Shows the details of the selected transaction.
     fn show_details(&self, widgets: &HistoryWidgets) {
         let details = &widgets.details;
-        while let Some(child) = details.first_child() {
-            details.remove(&child);
-        }
+        clear(details);
         let Some(entry) = self.selected.and_then(|index| self.entries.get(index)) else { return };
         let heading =
             gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
@@ -655,14 +645,6 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
     gtk::Label::builder().label(text).xalign(0.0).wrap(true).css_classes(classes).build()
 }
 
-/// An empty list drawn as a card.
-fn boxed_list() -> gtk::ListBox {
-    gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build()
-}
-
 /// `content` under the heading `title`.
 fn section(title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
     let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
@@ -673,7 +655,6 @@ fn section(title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
     section
 }
 
-/// The label of the toggle of `filter`.
 fn filter_label(filter: Filter) -> String {
     match filter {
         Filter::All => tr!("gui-history-filter-all"),
@@ -969,6 +950,7 @@ mod tests {
             text: text.to_owned(),
             selected: None,
             reading: false,
+            reads: Reads::default(),
             reveal: None,
             generation: Rc::default(),
         };

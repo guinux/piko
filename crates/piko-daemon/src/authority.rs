@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(test)]
 use std::task::{Poll, Waker};
 
@@ -14,9 +16,23 @@ use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 /// user dismissed the authentication dialog.
 const DISMISSED: &str = "polkit.dismissed";
 
-/// What decides whether a caller may run an action.
+/// What decides whether a caller may run an action, and the checks that wait for its answer.
+///
+/// polkit can ask the user to authenticate, and a check then waits as long as the user takes.
+/// Each check has a cancellation ID of its own, so the service can withdraw the dialog when the
+/// answer no longer matters: the transaction it was for has ended, or its caller has left the
+/// bus. A withdrawn check answers with an error, which refuses.
 #[derive(Debug)]
-pub(crate) enum Authority {
+pub(crate) struct Authority {
+    decider: Decider,
+    waiting: Mutex<Vec<Waiting>>,
+    /// The number of the next check, from which its cancellation ID is made.
+    next: AtomicU64,
+}
+
+/// Who answers a check.
+#[derive(Debug)]
+enum Decider {
     /// polkit's `org.freedesktop.PolicyKit1.Authority`, on the system bus.
     Polkit(AuthorityProxy<'static>),
     /// The same answer for every caller and every action, for the tests.
@@ -31,40 +47,88 @@ pub(crate) enum Authority {
     Gate(Arc<Gate>),
 }
 
-/// An answer a test gives when it chooses, for [`Authority::Gate`].
+#[derive(Debug)]
+struct Waiting {
+    /// Its cancellation ID, unique in this process.
+    id: String,
+    /// The unique bus name of the caller it is about.
+    caller: Option<String>,
+    /// The transaction whose `Commit` asks, if one does.
+    transaction: Option<u64>,
+}
+
+/// A check in [`Authority::waiting`], removed when this is dropped: when the check is answered,
+/// and when the call that waits for it is dropped.
+struct Registered<'a> {
+    authority: &'a Authority,
+    id: String,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.authority.waiting().retain(|waiting| waiting.id != self.id);
+    }
+}
+
+/// An answer a test gives when it chooses, for [`Authority::gate`].
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
-    /// Whether an action is asked for, the answer once the test gives it, and the task that
-    /// waits for it.
-    state: Mutex<(bool, Option<bool>, Option<Waker>)>,
+    state: Mutex<GateState>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct GateState {
+    /// Whether an action other than the plan action is asked for.
+    asked: bool,
+    /// The answer, once the test gives it.
+    answer: Option<bool>,
+    /// Whether the service withdrew a check that waits.
+    cancelled: bool,
+    /// The task that waits for the answer.
+    waker: Option<Waker>,
 }
 
 #[cfg(test)]
 impl Gate {
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Whether an action other than the plan action is asked for.
     pub(crate) fn asked(&self) -> bool {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+        self.state().asked
+    }
+
+    /// Whether the service withdrew a check that waits, as it asks polkit to.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.state().cancelled
     }
 
     /// Answers each waiting check, and each later one, with `allowed`.
     pub(crate) fn open(&self, allowed: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.1 = Some(allowed);
-        if let Some(waker) = state.2.take() {
+        let mut state = self.state();
+        state.answer = Some(allowed);
+        if let Some(waker) = state.waker.take() {
             waker.wake();
         }
     }
 
-    /// The answer, once the test gives it.
+    /// Records that the service withdrew a check. The answer is still the test's to give, so a
+    /// test can also answer after a withdrawal, as polkit can when the two cross.
+    fn cancel(&self) {
+        self.state().cancelled = true;
+    }
+
     async fn answer(&self) -> bool {
         std::future::poll_fn(|context| {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 = true;
-            match state.1 {
+            let mut state = self.state();
+            state.asked = true;
+            match state.answer {
                 Some(allowed) => Poll::Ready(allowed),
                 None => {
-                    state.2 = Some(context.waker().clone());
+                    state.waker = Some(context.waker().clone());
                     Poll::Pending
                 }
             }
@@ -76,24 +140,69 @@ impl Gate {
 impl Authority {
     /// polkit's authority, reached over `connection`.
     pub(crate) async fn polkit(connection: &zbus::Connection) -> zbus::Result<Self> {
-        Ok(Self::Polkit(AuthorityProxy::new(connection).await?))
+        Ok(Self::new(Decider::Polkit(AuthorityProxy::new(connection).await?)))
     }
 
-    /// Whether the sender of the message `header` describes may run `action`.
+    /// The same answer for every caller and every action.
+    #[cfg(test)]
+    pub(crate) fn fixed(allowed: bool) -> Self {
+        Self::new(Decider::Fixed(allowed))
+    }
+
+    /// Yes for `actions`, no for every other.
+    #[cfg(test)]
+    pub(crate) fn only(actions: Vec<&'static str>) -> Self {
+        Self::new(Decider::Only(actions))
+    }
+
+    /// Yes for the plan action, and the answer of `gate` for every other.
+    #[cfg(test)]
+    pub(crate) fn gate(gate: Arc<Gate>) -> Self {
+        Self::new(Decider::Gate(gate))
+    }
+
+    fn new(decider: Decider) -> Self {
+        Self { decider, waiting: Mutex::new(Vec::new()), next: AtomicU64::new(1) }
+    }
+
+    /// The checks that wait. A thread that panicked while it held the lock left the list
+    /// whole: each change is one call on it.
+    fn waiting(&self) -> MutexGuard<'_, Vec<Waiting>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the sender of the message `header` describes may run `action`. `transaction` is
+    /// the number of the transaction whose `Commit` asks, if one does.
     ///
     /// The subject is the sender's unique bus name, which the bus itself vouches for. polkit
     /// may ask the user to authenticate, through the agent of their session, so this call can
-    /// take as long as the user takes.
+    /// take as long as the user takes, or until the service withdraws it
+    /// ([`Authority::cancel_transaction`], [`Authority::cancel_caller`]).
     ///
     /// # Errors
     ///
-    /// [`Error::NotAuthorized`] when polkit refuses, when the message names no sender, and when
-    /// polkit cannot be asked at all. Each refuses: the check fails closed.
-    /// [`Error::Dismissed`] when polkit refuses because the user dismissed its authentication
-    /// dialog.
-    pub(crate) async fn check(&self, header: &Header<'_>, action: &str) -> Result<(), Error> {
-        match self {
-            Self::Polkit(proxy) => {
+    /// [`Error::NotAuthorized`] when polkit refuses, when the message names no sender, when
+    /// polkit cannot be asked at all, and when the service withdrew the check. Each refuses: the
+    /// check fails closed. [`Error::Dismissed`] when polkit refuses because the user dismissed
+    /// its authentication dialog.
+    pub(crate) async fn check(
+        &self,
+        header: &Header<'_>,
+        action: &str,
+        transaction: Option<u64>,
+    ) -> Result<(), Error> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let id = format!("piko-daemon-{number}");
+        let caller = header.sender().map(|name| name.as_str().to_owned());
+        self.waiting().push(Waiting { id: id.clone(), caller, transaction });
+        let _registered = Registered { authority: self, id: id.clone() };
+        self.ask(header, action, &id).await
+    }
+
+    /// The answer to one check, whose cancellation ID is `id`.
+    async fn ask(&self, header: &Header<'_>, action: &str, id: &str) -> Result<(), Error> {
+        match &self.decider {
+            Decider::Polkit(proxy) => {
                 let subject = Subject::new_for_message_header(header).map_err(|_| {
                     Error::NotAuthorized(format!("{action}: the call names no sender"))
                 })?;
@@ -103,7 +212,7 @@ impl Authority {
                         action,
                         &HashMap::new(),
                         CheckAuthorizationFlags::ALLOW_USER_INTERACTION,
-                        "",
+                        id,
                     )
                     .await
                     .map_err(|error| {
@@ -126,17 +235,17 @@ impl Authority {
                 }
             }
             #[cfg(test)]
-            Self::Fixed(true) => Ok(()),
+            Decider::Fixed(true) => Ok(()),
             #[cfg(test)]
-            Self::Fixed(false) => Err(Error::NotAuthorized(action.to_owned())),
+            Decider::Fixed(false) => Err(Error::NotAuthorized(action.to_owned())),
             #[cfg(test)]
-            Self::Only(actions) if actions.contains(&action) => Ok(()),
+            Decider::Only(actions) if actions.contains(&action) => Ok(()),
             #[cfg(test)]
-            Self::Only(_) => Err(Error::NotAuthorized(action.to_owned())),
+            Decider::Only(_) => Err(Error::NotAuthorized(action.to_owned())),
             #[cfg(test)]
-            Self::Gate(_) if action == piko_dbus::action::PLAN => Ok(()),
+            Decider::Gate(_) if action == piko_dbus::action::PLAN => Ok(()),
             #[cfg(test)]
-            Self::Gate(gate) => {
+            Decider::Gate(gate) => {
                 if gate.answer().await {
                     Ok(())
                 } else {
@@ -144,5 +253,72 @@ impl Authority {
                 }
             }
         }
+    }
+
+    /// Withdraws the checks the `Commit` of transaction `number` waits for. The transaction has
+    /// ended, so its authentication dialog asks for nothing any more.
+    pub(crate) async fn cancel_transaction(&self, number: u64) {
+        self.cancel(|waiting| waiting.transaction == Some(number)).await;
+    }
+
+    /// Withdraws the checks about the caller `name`, which has left the bus: nobody waits for
+    /// their answer.
+    pub(crate) async fn cancel_caller(&self, name: &str) {
+        self.cancel(|waiting| waiting.caller.as_deref() == Some(name)).await;
+    }
+
+    /// Withdraws each check that waits and `matches` selects.
+    async fn cancel(&self, matches: impl Fn(&Waiting) -> bool) {
+        for id in self.ids(matches) {
+            match &self.decider {
+                // A check answered meanwhile has no ID any more, and polkit refuses its
+                // cancellation: there is nothing left to withdraw.
+                Decider::Polkit(proxy) => {
+                    let _ = proxy.cancel_check_authorization(&id).await;
+                }
+                #[cfg(test)]
+                Decider::Gate(gate) => gate.cancel(),
+                #[cfg(test)]
+                Decider::Fixed(_) | Decider::Only(_) => {}
+            }
+        }
+    }
+
+    /// The cancellation IDs of the checks that wait and `matches` selects.
+    fn ids(&self, matches: impl Fn(&Waiting) -> bool) -> Vec<String> {
+        let waiting = self.waiting();
+        waiting.iter().filter(|each| matches(each)).map(|each| each.id.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A withdrawal selects the checks of its transaction, or of its caller, and no other. A
+    /// check leaves the list once it is answered.
+    #[test]
+    fn a_withdrawal_selects_its_own_checks() {
+        let authority = &Authority::fixed(true);
+        let register = move |caller: &str, transaction: Option<u64>| {
+            let id = format!("{caller}-{transaction:?}");
+            authority.waiting().push(Waiting {
+                id: id.clone(),
+                caller: Some(caller.to_owned()),
+                transaction,
+            });
+            Registered { authority, id }
+        };
+        let first = register(":1.1", Some(1));
+        let _second = register(":1.1", None);
+        let _third = register(":1.2", Some(2));
+
+        let of_one = authority.ids(|waiting| waiting.transaction == Some(1));
+        assert_eq!(of_one, [":1.1-Some(1)"]);
+        let of_caller = authority.ids(|waiting| waiting.caller.as_deref() == Some(":1.1"));
+        assert_eq!(of_caller, [":1.1-Some(1)", ":1.1-None"]);
+
+        drop(first);
+        assert!(authority.ids(|waiting| waiting.transaction == Some(1)).is_empty());
     }
 }

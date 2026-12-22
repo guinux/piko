@@ -15,9 +15,8 @@
 //!
 //! The stale-signature test covers a different question. A repository database changes content
 //! under a fixed name. So a `.sig` left from an earlier refresh vouches for bytes that no
-//! longer exist. piko itself never reads that file; it checks a signature at download and at
-//! open. Pacman verifies at open too, and shares `/var/lib/pacman/sync` with piko. A stale file
-//! left there makes the next `pacman -Sy` reject a database piko installed correctly.
+//! longer exist. piko and pacman both verify at open, and share `/var/lib/pacman/sync`. A stale
+//! file left there makes both reject a database piko installed correctly.
 
 #![expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 
@@ -147,7 +146,7 @@ fn keyring() -> Option<(tempfile::TempDir, Keyring)> {
     Some((home, opened))
 }
 
-/// The `304` guard, in the path that never had it. The message must name the status.
+/// A `304` to a signature request is refused, and the message must name the status.
 #[test]
 fn a_not_modified_answer_to_a_signature_request_is_reported_as_such() {
     let dir = SyncDir::new();
@@ -172,7 +171,7 @@ fn an_empty_signature_body_is_refused_rather_than_handed_to_the_verifier() {
     let error = refresh(dir.path(), &url, None, optional()).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("empty signature"), "{message}");
-    // Specifically not GPGME's "No data", which is what the old code reported.
+    // Specifically not GPGME's "No data", which names the wrong culprit.
     assert!(!message.contains("No data"), "{message}");
     assert!(!dir.path().join("core.db").exists(), "a database was installed anyway");
 }
@@ -198,16 +197,11 @@ fn a_signature_from_a_previous_refresh_is_removed_when_the_server_has_none() {
     );
 }
 
-/// A mirror that serves the database but cannot be asked for its signature loses **both** to
-/// the next mirror.
+/// A mirror that serves the database but cannot be asked for its signature loses **both** to the
+/// next mirror: the two must come from one server, or a well-behaved mirror could vouch for a
+/// hostile one.
 ///
-/// The signature has to come from the same server as the database. Otherwise a well-behaved
-/// mirror could vouch for a hostile one. That rule decides the recovery too. The next server
-/// supplies the pair. Failing the whole repository instead lets one mirror's transient `500` on
-/// a `.sig` end a refresh four other mirrors could have served.
-///
-/// The second mirror's bytes are what must land. That is the assertion this test rests on. A
-/// test that kept the first mirror's database would pass on content alone.
+/// The second mirror's bytes are what must land.
 #[test]
 fn a_mirror_that_cannot_supply_a_signature_hands_the_whole_file_to_the_next_one() {
     let Some((_home, keyring)) = keyring() else { return };
@@ -250,10 +244,7 @@ fn a_signature_failure_on_every_mirror_fails_the_refresh() {
     assert!(!dir.path().join("core.db").exists(), "a database was installed anyway");
 }
 
-/// The other half of the same rule. It also shows why `Signature` has three cases rather than
-/// an `Option`. Under `SigLevel = Never`, no signature is ever requested, so the code learns
-/// nothing about whether the database is signed. Deleting the file here would destroy data
-/// over a question that was never asked.
+/// Under `SigLevel = Never` nothing says whether the database is signed, so the file must stay.
 #[test]
 fn a_signature_is_left_alone_when_the_policy_never_asks_for_one() {
     let dir = SyncDir::new();

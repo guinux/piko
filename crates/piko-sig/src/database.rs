@@ -46,33 +46,27 @@ pub enum DatabaseRefusal {
 ///
 /// # This is what libalpm does
 ///
-/// `sync_db_validate` (`be_sync.c:71`) runs at both ends: `_alpm_db_register_sync` calls it when
-/// a repository is registered (`be_sync.c:758`), and `alpm_db_update` calls it again after the
-/// download (`be_sync.c:248`). The open-time half needs no network to observe. Against a
-/// temporary `DBPath` holding a copy of `core.db`, `pacman -Sl core` lists packages normally with
-/// no `.sig` beside it, and fails with "invalid or corrupted database (PGP signature)" with a
-/// bogus one. So a database tampered with after a refresh, the window a download-time check
-/// cannot close, is caught when it is opened.
+/// `sync_db_validate` (`be_sync.c:71`) runs at both ends: `_alpm_db_register_sync` calls it when a
+/// repository is registered (`be_sync.c:758`), and `alpm_db_update` calls it again after the
+/// download (`be_sync.c:248`). So a database tampered with after a refresh, the window a
+/// download-time check cannot close, is caught when it is opened.
 ///
 /// # Before reading, on the path the reader takes
 ///
-/// The reader runs the check on each archive before the decompressor or a parser sees a byte,
-/// so a refused archive is never decompressed. It runs it on the path it is about to read, not
-/// on one recomputed from the repository name: the reader prefers `<repo>.db` and falls back to
+/// The reader runs the check on each archive before the decompressor or a parser sees a byte, so a
+/// refused archive is never decompressed. It runs it on the path it is about to read, not on one
+/// recomputed from the repository name: the reader prefers `<repo>.db` and falls back to
 /// `<repo>.files`, and a check that guessed `.db` could verify one file while the reader opened
 /// another.
 ///
 /// # What it costs
 ///
-/// About 20 ms per run that opens the repositories, measured on
-/// `piko plan --names plasma-meta` (412 ms without the check, 433 ms with it, interleaved
-/// medians of nine runs each). Almost all of it is one-time GPGME initialization. The keyring
-/// is opened again for each repository; keeping it open would save about 3 µs per repository.
+/// About 20 ms per run that opens the repositories, almost all of it one-time GPGME initialization.
 ///
 /// A `sig_level` that checks nothing opens no keyring: see [`crate::verify_database`].
 ///
-/// An accepted archive comes back with the time its signature was made, which the database
-/// keeps as its publication date.
+/// An accepted archive comes back with the time its signature was made, which the database keeps as
+/// its publication date.
 #[must_use]
 pub fn database_check(gpg_dir: &Path, sig_level: SigLevel) -> ArchiveCheck {
     let gpg_dir = gpg_dir.to_path_buf();
@@ -115,15 +109,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("core.db");
         std::fs::write(&archive, b"anything").unwrap();
-        let keyring = dir.path().join("gnupg");
-        std::fs::create_dir(&keyring).unwrap();
-        let check = database_check(&keyring, SigLevel::DATABASE);
+        let check = database_check(&dir.path().join("no-keyring"), SigLevel::DATABASE);
 
         let refusal = check(&archive).unwrap_err().downcast::<DatabaseRefusal>().unwrap();
         assert!(
             matches!(
                 *refusal,
-                DatabaseRefusal::Rejected { .. } | DatabaseRefusal::Uncheckable { .. }
+                DatabaseRefusal::Rejected { rejection: Rejection::MissingRequired, .. }
             ),
             "{refusal:?}"
         );

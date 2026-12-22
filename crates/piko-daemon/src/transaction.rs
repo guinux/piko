@@ -41,7 +41,6 @@ pub(crate) enum Phase {
     Planned,
     /// `Commit` asks polkit for the change. A refusal goes back to `Planned`.
     Authorizing,
-    /// Running.
     Running,
     /// Over. The object is about to be removed.
     Finished,
@@ -61,7 +60,10 @@ impl SharedPhase {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Moves to `phase`.
+    pub(crate) fn get(&self) -> Phase {
+        *self.lock()
+    }
+
     pub(crate) fn set(&self, phase: Phase) {
         *self.lock() = phase;
     }
@@ -82,6 +84,8 @@ impl SharedPhase {
 pub(crate) struct TransactionObject {
     /// The unique bus name of the caller that created it.
     pub(crate) owner: Option<String>,
+    /// Its number, which names the polkit checks its `Commit` waits for.
+    pub(crate) number: u64,
     pub(crate) phase: SharedPhase,
     pub(crate) control: Sender<Control>,
     pub(crate) cancel: Cancel,
@@ -106,7 +110,6 @@ impl TransactionObject {
         }
     }
 
-    /// Hands `control` to the worker.
     fn send(&self, control: Control) -> Result<(), Error> {
         self.control
             .send(control)
@@ -142,14 +145,15 @@ impl TransactionObject {
     ///
     /// Most requests ask polkit only for the plan action first, so the user sees the plan before
     /// they authenticate. A request that writes before its plan asked for the change already. A
-    /// refusal leaves the plan: the caller may commit again, or cancel. A
-    /// `Cancel` while polkit asks ends the transaction, and this call then runs nothing.
+    /// refusal leaves the plan: the caller may commit again, or cancel. A `Cancel` while polkit
+    /// asks ends the transaction, withdraws the authentication dialog, and this call then runs
+    /// nothing.
     async fn commit(&self, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
         self.check_owner(&header)?;
         self.phase.advance(Phase::Planned, Phase::Authorizing, "Commit")?;
         self.send(Control::Wait)?;
         for action in &self.commit_actions {
-            if let Err(refused) = self.authority.check(&header, action).await {
+            if let Err(refused) = self.authority.check(&header, action, Some(self.number)).await {
                 // The transaction may have ended while polkit asked; then nothing is left to
                 // commit, and the refusal is the answer either way.
                 if self.phase.advance(Phase::Authorizing, Phase::Planned, "Commit").is_ok() {
@@ -169,7 +173,7 @@ impl TransactionObject {
     /// Stops the transaction, at whatever step it is.
     async fn cancel(&self, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
         self.check_owner(&header)?;
-        if *self.phase.lock() == Phase::Finished {
+        if self.phase.get() == Phase::Finished {
             return Err(Error::InvalidState("the transaction is over".to_owned()));
         }
         self.cancel.request();

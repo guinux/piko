@@ -9,34 +9,15 @@ use crate::{
 
 /// A file that becomes visible at its destination only when [`Self::commit`] is called.
 ///
-/// # Why the temporary is never written through
+/// It streams into a temporary beside the destination, and exposes that path through
+/// [`AtomicFile::path`], so that a download can be **verified before it replaces the live file**.
+/// Dropping it without committing removes the temporary. A failed or rejected download leaves
+/// nothing behind.
 ///
-/// The destination resists symlink games by construction: `rename` replaces a symlink rather
-/// than resolving it. The *temporary* does not get this protection for free. The obvious
-/// `create(true).truncate(true)` follows a final symlink. A `core.db.new` planted as a symlink
-/// to `/etc/passwd` would then be truncated and filled by a process that typically runs as
-/// root.
+/// `rename` replaces a symlink at the destination rather than resolving it. A symlink planted at
+/// the temporary's own name is unlinked, never followed.
 ///
-/// This type reuses `local`'s `create_temp`, which opens `O_CREAT | O_EXCL | O_NOFOLLOW`. When
-/// it finds something already there, it **unlinks it and retries exactly once**. It uses
-/// `remove_file`, which removes a symlink rather than resolving it. A planted temporary is
-/// discarded rather than followed, and a leftover from a crashed write does not wedge the path
-/// permanently.
-///
-/// [`crate::LocalDbWriter`] already writes database entries atomically, but only from a `&[u8]`
-/// held in memory. That fits a `desc`. It does not fit a downloaded repository database:
-/// `extra.files` is about 50 MB on this machine. A downloaded file must also be **verified before
-/// it replaces the live one**. This requires the file to exist on disk, under a name the verifier
-/// can check, while the destination stays untouched.
-///
-/// [`AtomicFile`] provides this. It streams into a temporary beside the destination, and
-/// exposes that path through [`AtomicFile::path`] for inspection. It renames the temporary
-/// over the target only when [`AtomicFile::commit`] runs. Dropping it without committing
-/// removes the temporary, so
-/// a failed or rejected download leaves nothing behind.
-///
-/// The durability sequence matches [`crate::LocalDbWriter`]'s, for the same reason. It fsyncs
-/// the data before the rename. Otherwise a crash can make the rename durable while the
+/// The data is fsynced before the rename. Otherwise a crash can make the rename durable while the
 /// contents are not, leaving an empty file where a good one belongs.
 #[derive(Debug)]
 pub struct AtomicFile {
@@ -50,8 +31,8 @@ impl AtomicFile {
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if the temporary cannot be created. This includes the case where
-    /// something already exists at its path; the write is refused rather than overwriting it.
+    /// Returns [`Error`] if the temporary cannot be created. Something already at its path is
+    /// removed first, once. If it is back at the second try, the call fails.
     pub fn create(destination: &Path) -> Result<Self> {
         Ok(Self { temporary: Temporary::create(destination)?, modified: None })
     }
@@ -147,7 +128,6 @@ mod tests {
         drop(file);
     }
 
-    /// A rejected download costs nothing.
     #[test]
     fn dropping_without_committing_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();

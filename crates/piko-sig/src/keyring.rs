@@ -1,11 +1,13 @@
 //! Asking GnuPG whether a detached signature is good, and how far its key is trusted.
 //!
-//! This is the only module in piko that talks to GPGME, and it does as little as possible.
+//! This is the only module of this crate that talks to GPGME, and it does as little as possible.
 //! It turns a file and its `.sig` into a list of [`SignatureOutcome`]s. What those mean is
 //! [`decide`](crate::decide)'s job, and it needs no keyring to be tested.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::SystemTime,
 };
 
@@ -16,7 +18,10 @@ use crate::{
     error::{Error, Operation, Result},
 };
 
-/// Binds a GPGME context to `home` as its `GNUPGHOME`.
+/// Binds a GPGME context to `home` as its `GNUPGHOME`, with no access to the network.
+///
+/// No operation of either crate needs a keyserver, and a missing key is an answer, not a reason
+/// to fetch one. So what `gpg.conf` says about keyservers has no effect here.
 ///
 /// This is free-standing rather than a [`Keyring`] method. The `piko-sig-write` crate needs
 /// the identical binding for a directory that may not exist yet: `init`, before the `mkdir`.
@@ -51,6 +56,9 @@ pub fn open_context(home: &Path) -> Result<gpgme::Context> {
             reason: format!("engine home rejected: {source}"),
         }
     })?;
+    // GPGME then passes `--disable-dirmngr`, and GnuPG reaches the network only through `dirmngr`.
+    // `auto-key-retrieve` in `gpg.conf` makes GnuPG ask a keyserver for a missing key otherwise.
+    context.set_offline(true);
     Ok(context)
 }
 
@@ -118,12 +126,47 @@ pub fn ensure_trusted_keyring(home: &Path) -> Result<()> {
 
 /// A GnuPG keyring directory — pacman's is `/etc/pacman.d/gnupg`.
 ///
-/// Holds only the path. A GPGME context is created per verification rather than cached. A
-/// context is not `Sync`, so caching one would push that constraint onto every caller. The
-/// saving is invisible next to reading the package being verified.
+/// A GPGME context is created per verification rather than cached. A context is not `Sync`, so
+/// caching one would push that constraint onto every caller. The saving is invisible next to
+/// reading the package being verified.
+///
+/// What a check reads from a signing key is kept, and a clone shares it. A few packagers sign most
+/// packages, and each lookup of a key runs `gpg` once more. So a key disabled after its first
+/// signature is seen as disabled by the next [`Keyring::open`], not by this value. Open a keyring
+/// for each transaction, and do not keep one. The validity of the key is never kept: GnuPG states
+/// it with each signature, and a revocation too.
 #[derive(Clone, Debug)]
 pub struct Keyring {
     home: PathBuf,
+    /// The keys already looked up, by the fingerprint a signature gives.
+    ///
+    /// A lock, and not a `OnceLock`: the set grows with each new signer. No `gpg` runs under it.
+    keys: Arc<Mutex<HashMap<String, SigningKey>>>,
+}
+
+/// What a check reads from the key that made a signature.
+#[derive(Clone, Debug)]
+struct SigningKey {
+    disabled: bool,
+    /// The status of a signature from this key when the key is too weak, from [`weak_key`].
+    weakness: Option<Status>,
+    /// The primary user ID, escaped for display.
+    owner: Option<Box<str>>,
+}
+
+impl SigningKey {
+    /// Reads `key`, found by `fingerprint`.
+    fn new(key: &gpgme::Key, fingerprint: &str) -> Self {
+        Self {
+            disabled: key.is_disabled(),
+            weakness: weak_key(key, fingerprint),
+            // The primary user ID comes first, as in libalpm's `key->uids->uid`.
+            owner: key
+                .user_ids()
+                .next()
+                .map(|user_id| piko_db::printable(&user_id.to_string()).into_boxed_str()),
+        }
+    }
 }
 
 impl Keyring {
@@ -148,7 +191,7 @@ impl Keyring {
             return Err(Error::KeyringUnusable { home, reason: "not a directory".to_owned() });
         }
         ensure_trusted_keyring(&home)?;
-        let keyring = Self { home };
+        let keyring = Self { home, keys: Arc::default() };
         // Constructed and dropped purely to prove it can be.
         drop(keyring.context()?);
         Ok(keyring)
@@ -160,7 +203,6 @@ impl Keyring {
         &self.home
     }
 
-    /// A GPGME context bound to this keyring.
     fn context(&self) -> Result<gpgme::Context> {
         open_context(&self.home)
     }
@@ -228,18 +270,135 @@ impl Keyring {
             message: source.to_string(),
         })?;
 
-        result.signatures().map(|signature| describe(&mut context, path, &signature)).collect()
+        result.signatures().map(|signature| self.describe(&mut context, path, &signature)).collect()
+    }
+
+    /// Translates one GPGME signature into piko's own vocabulary.
+    ///
+    /// The status mapping is `signing.c:675`'s, and so is the disabled-key test after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Gpgme`] if the signing key is in the keyring but GnuPG cannot list it. The
+    /// disabled flag and the key's length live on that listing, so a key that cannot be listed
+    /// cannot be accepted.
+    fn describe(
+        &self,
+        context: &mut gpgme::Context,
+        path: &Path,
+        signature: &gpgme::Signature<'_>,
+    ) -> Result<SignatureOutcome> {
+        let fingerprint = signature.fingerprint().ok().map(str::to_owned);
+        let summary = signature.summary();
+
+        let status = match signature.status() {
+            Ok(()) => {
+                // A good signature whose key has since expired is reported through the summary,
+                // not through an error, and must stay distinguishable. See `decision`.
+                if summary.contains(gpgme::SignatureSummary::KEY_EXPIRED) {
+                    Status::KeyExpired
+                } else {
+                    Status::Valid
+                }
+            }
+            Err(error) => {
+                // Compared by code rather than matched: `gpg_error::Error`'s constants are
+                // associated consts, not variants, so a `match` on them is not available.
+                let code = error.code();
+                if code == gpgme::Error::SIG_EXPIRED.code() {
+                    Status::SigExpired
+                } else if code == gpgme::Error::KEY_EXPIRED.code() {
+                    Status::KeyExpired
+                } else if code == gpgme::Error::NO_PUBKEY.code() {
+                    Status::KeyUnknown
+                } else if code == gpgme::Error::CERT_REVOKED.code() {
+                    Status::KeyRevoked
+                } else {
+                    Status::Invalid
+                }
+            }
+        };
+
+        let unknown =
+            status == Status::KeyUnknown || summary.contains(gpgme::SignatureSummary::KEY_MISSING);
+        let key =
+            if unknown { None } else { self.signing_key(context, path, fingerprint.as_deref())? };
+
+        let status = if unknown {
+            Status::KeyUnknown
+        } else if key.as_ref().is_some_and(|key| key.disabled) {
+            // GnuPG reports a signature from a disabled key as good, with the key's usual
+            // validity: a disabled key is only noted, never refused, by `gpg --verify`. So the
+            // flag is read off the key itself, as `signing.c:695` does. This is what gives
+            // `piko key populate`'s `-revoked` list, and any manual `disable`, an effect.
+            Status::KeyDisabled
+        } else if summary.contains(gpgme::SignatureSummary::KEY_REVOKED) {
+            // GnuPG can report a revocation through the validity reason alone, with a status of
+            // `NO_ERROR`. The summary bit covers both routes.
+            Status::KeyRevoked
+        } else {
+            status
+        };
+
+        // Last, and only over a signature that verified: a bad one stays bad, whatever it hashed
+        // and whatever key made it.
+        let status = match status {
+            Status::Valid | Status::KeyExpired => weak_digest(signature.hash_algorithm())
+                .map(|algorithm| Status::WeakDigest { algorithm })
+                .or_else(|| key.as_ref().and_then(|key| key.weakness))
+                .unwrap_or(status),
+            other => other,
+        };
+
+        let trust = match signature.validity() {
+            gpgme::Validity::Full | gpgme::Validity::Ultimate => Trust::Full,
+            gpgme::Validity::Marginal => Trust::Marginal,
+            gpgme::Validity::Never => Trust::Never,
+            _ => Trust::Unknown,
+        };
+
+        let signer = key.and_then(|key| key.owner);
+        let created = signature.creation_time();
+        Ok(SignatureOutcome { status, trust, fingerprint, signer, created })
+    }
+
+    /// What the keyring holds about the key that made a signature, looked up once for each key.
+    ///
+    /// `gpgme_get_key` resolves a subkey's fingerprint to the key holding it. The disabled flag
+    /// belongs to that whole key, and the length to the subkey inside it. `EOF` means no key holds
+    /// it, which the signature's own status already reports. That answer is not kept.
+    fn signing_key(
+        &self,
+        context: &mut gpgme::Context,
+        path: &Path,
+        fingerprint: Option<&str>,
+    ) -> Result<Option<SigningKey>> {
+        let Some(fingerprint) = fingerprint else { return Ok(None) };
+        // A panic elsewhere cannot leave the map half-changed: an insertion is its only use.
+        let known = || self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = known().get(fingerprint) {
+            return Ok(Some(key.clone()));
+        }
+        match context.get_key(fingerprint) {
+            Ok(key) => {
+                let key = SigningKey::new(&key, fingerprint);
+                known().insert(fingerprint.to_owned(), key.clone());
+                Ok(Some(key))
+            }
+            Err(error) if error.code() == gpgme::Error::EOF.code() => Ok(None),
+            Err(error) => Err(Error::Gpgme {
+                path: path.to_path_buf(),
+                action: Operation::LookUpSigningKey,
+                message: error.to_string(),
+            }),
+        }
     }
 
     /// Verifies `path` against the `.sig` beside it and applies `policy`.
     ///
-    /// This is the whole check in one call. There are two callers: a package about to be
-    /// installed, and a repository database about to be opened. The rule they share is easy
-    /// to get subtly different between them.
-    ///
-    /// In particular, a missing `.sig` is not an error here. It produces no signatures, which
-    /// is [`decide`](crate::decide)'s "missing" case. So `Required` versus `Optional`
-    /// decides whether it is fatal, not whichever caller happened to stat the file.
+    /// A missing `.sig` is not an error here. It produces no signatures, which is
+    /// [`decide`](crate::decide)'s "missing" case. So `Required` versus `Optional` decides whether
+    /// it is fatal.
     ///
     /// # Errors
     ///
@@ -324,38 +483,28 @@ fn is_unsigned(signature: &Path) -> bool {
 }
 
 /// Verifies `archive`, a repository database, against `sig_level`. It opens the keyring at
-/// `gpg_dir` only if the resulting policy actually asks for a check, and the archive has a
-/// `.sig` to check.
+/// `gpg_dir` only if the resulting policy asks for a check, and the archive has a `.sig` to check.
 ///
-/// This is the open-time half of "checked at download and again at open"
-/// The download half is `piko_net::Refresher::install`'s job.
-/// A caller opening an already-local repository archive by name should call this instead of
-/// composing [`Policy::for_database`], [`Keyring::open`], and [`Keyring::check`] itself. The
-/// point is that a `SigLevel` alone is enough to ask the question. Opening a keyring costs
-/// ~13.5 ms the first time in a process and ~3 µs after (measured). Checking `policy.check`
-/// first is what keeps that cost off a repository with `SigLevel = Never`, or a system with
-/// no configured `SigLevel` at all. Such a caller pays nothing rather than merely tolerating
-/// a slow path.
+/// A caller opening an already-local repository archive should call this instead of composing
+/// [`Policy::for_database`], [`Keyring::open`], and [`Keyring::check`] itself. The first keyring of
+/// a process costs about 16 ms, because GPGME runs `gpgconf` three times, `gpg` and `gpgsm`. A
+/// repository with `SigLevel = Never`, or with no `.sig`, does not pay it.
 ///
-/// An archive with no `.sig` is decided by the policy alone, before the keyring is opened, as
-/// libalpm's `_alpm_gpgme_checksig` tests the `.sig` before `init_gpgme` (`signing.c:560`).
-/// `DatabaseOptional` then accepts it, and `DatabaseRequired` refuses it. Creating the first
-/// GPGME context runs `gpgconf` three times, `gpg` and `gpgsm`: 16 ms of each `piko info` run,
-/// on a system whose mirrors publish no database signature.
+/// An archive with no `.sig` is decided by the policy alone, as libalpm's `_alpm_gpgme_checksig`
+/// tests the `.sig` before `init_gpgme` (`signing.c:560`). `DatabaseOptional` then accepts it, and
+/// `DatabaseRequired` refuses it.
 ///
 /// # Errors
 ///
-/// Returns [`Error::KeyringUnusable`] if the policy demands a check and `gpg_dir` cannot be
-/// opened. Returns [`Error::Gpgme`] if a signature is present but GnuPG could not run. A
-/// signature that was checked and refused is not an error here. See [`Verdict::Rejected`].
+/// Returns [`Error::KeyringUnusable`] if the policy demands a check and `gpg_dir` cannot be opened.
+/// Returns [`Error::Gpgme`] if a signature is present but GnuPG could not run. A signature that was
+/// checked and refused is not an error here. See [`Verdict::Rejected`].
 pub fn verify_database(archive: &Path, gpg_dir: &Path, sig_level: SigLevel) -> Result<Verdict> {
     verify_database_dated(archive, gpg_dir, sig_level).map(|checked| checked.verdict)
 }
 
-/// As [`verify_database`], and also reports when the accepted signature was made.
-///
-/// A caller that judges how recent a database is wants this date. It is the only date about a
-/// signed database that a mirror cannot forge.
+/// As [`verify_database`], and also reports when the accepted signature was made, for a caller that
+/// judges how recent a database is.
 ///
 /// # Errors
 ///
@@ -381,91 +530,6 @@ fn stream(path: &Path, action: Operation) -> Result<gpgme::Data<'static>> {
     let file = piko_db::fs_util::open_following_symlinks(path)
         .map_err(|source| describe(source.to_string()))?;
     gpgme::Data::from_seekable_reader(file).map_err(|wrapped| describe(wrapped.error().to_string()))
-}
-
-/// Translates one GPGME signature into piko's own vocabulary.
-///
-/// The status mapping is `signing.c:675`'s, and so is the disabled-key test after it.
-///
-/// # Errors
-///
-/// [`Error::Gpgme`] if the signing key is in the keyring but GnuPG cannot list it. The
-/// disabled flag and the key's length live on that listing, so a key that cannot be listed
-/// cannot be accepted.
-fn describe(
-    context: &mut gpgme::Context,
-    path: &Path,
-    signature: &gpgme::Signature<'_>,
-) -> Result<SignatureOutcome> {
-    let fingerprint = signature.fingerprint().ok().map(str::to_owned);
-    let summary = signature.summary();
-
-    let status = match signature.status() {
-        Ok(()) => {
-            // A good signature whose key has since expired is reported through the summary,
-            // not through an error, and must stay distinguishable. See `decision`.
-            if summary.contains(gpgme::SignatureSummary::KEY_EXPIRED) {
-                Status::KeyExpired
-            } else {
-                Status::Valid
-            }
-        }
-        Err(error) => {
-            // Compared by code rather than matched: `gpg_error::Error`'s constants are
-            // associated consts, not variants, so a `match` on them is not available.
-            let code = error.code();
-            if code == gpgme::Error::SIG_EXPIRED.code() {
-                Status::SigExpired
-            } else if code == gpgme::Error::KEY_EXPIRED.code() {
-                Status::KeyExpired
-            } else if code == gpgme::Error::NO_PUBKEY.code() {
-                Status::KeyUnknown
-            } else if code == gpgme::Error::CERT_REVOKED.code() {
-                Status::KeyRevoked
-            } else {
-                Status::Invalid
-            }
-        }
-    };
-
-    let unknown =
-        status == Status::KeyUnknown || summary.contains(gpgme::SignatureSummary::KEY_MISSING);
-    let key = if unknown { None } else { signing_key(context, path, fingerprint.as_deref())? };
-
-    let status = if unknown {
-        Status::KeyUnknown
-    } else if key.as_ref().is_some_and(gpgme::Key::is_disabled) {
-        // GnuPG reports a signature from a disabled key as good, with the key's usual
-        // validity: a disabled key is only noted, never refused, by `gpg --verify`. So the
-        // flag is read off the key itself, as `signing.c:695` does. This is what gives
-        // `piko key populate`'s `-revoked` list, and any manual `disable`, an effect.
-        Status::KeyDisabled
-    } else if summary.contains(gpgme::SignatureSummary::KEY_REVOKED) {
-        // GnuPG can report a revocation through the validity reason alone, with a status of
-        // `NO_ERROR`. The summary bit covers both routes.
-        Status::KeyRevoked
-    } else {
-        status
-    };
-
-    // Last, and only over a signature that verified: a bad one stays bad, whatever it hashed
-    // and whatever key made it.
-    let status = match status {
-        Status::Valid | Status::KeyExpired => weak_digest(signature.hash_algorithm())
-            .map(|algorithm| Status::WeakDigest { algorithm })
-            .or_else(|| key.as_ref().and_then(|key| weak_key(key, fingerprint.as_deref())))
-            .unwrap_or(status),
-        other => other,
-    };
-
-    let trust = match signature.validity() {
-        gpgme::Validity::Full | gpgme::Validity::Ultimate => Trust::Full,
-        gpgme::Validity::Marginal => Trust::Marginal,
-        gpgme::Validity::Never => Trust::Never,
-        _ => Trust::Unknown,
-    };
-
-    Ok(SignatureOutcome { status, trust, fingerprint, created: signature.creation_time() })
 }
 
 /// The name of `algorithm` when it is too weak to sign with, or `None` when it is strong enough.
@@ -494,24 +558,36 @@ fn weak_digest(algorithm: gpgme::HashAlgorithm) -> Option<&'static str> {
 /// NIST SP 800-57 rates 2048 bits at 112-bit security, the floor it accepts until 2030.
 const MIN_RSA_BITS: usize = 2048;
 
-/// A [`Status::WeakKey`] when the subkey that made a signature is too weak to sign with, or
-/// `None` when it is strong enough.
+/// A [`Status::WeakKey`] when the subkey that made a signature is too weak to sign with, a
+/// [`Status::WeakPrimaryKey`] when the primary key above it is, or `None` when both are strong
+/// enough.
 ///
-/// The subkey is read from the keyring, not from the signature: only the key records its
-/// length. It is found by fingerprint, or by key ID when GnuPG reported only that.
+/// Both are read from the keyring, not from the signature: only the key records its length. The
+/// subkey is found by fingerprint, or by key ID when GnuPG reported only that. The primary key
+/// counts because it certifies the subkeys: whoever breaks it can add one, and the new subkey has
+/// the validity of the whole key.
+fn weak_key(key: &gpgme::Key, fingerprint: &str) -> Option<Status> {
+    let names = |candidate: Result<&str, _>| {
+        candidate.is_ok_and(|candidate: &str| candidate.eq_ignore_ascii_case(fingerprint))
+    };
+    let signing = key.subkeys().find(|subkey| names(subkey.fingerprint()) || names(subkey.id()));
+    if let Some((algorithm, bits)) = signing.as_ref().and_then(weakness) {
+        return Some(Status::WeakKey { algorithm, bits });
+    }
+    let (algorithm, bits) = key.primary_key().as_ref().and_then(weakness)?;
+    Some(Status::WeakPrimaryKey { algorithm, bits })
+}
+
+/// The algorithm and the length of `subkey` when it is too weak to trust, or `None` when it is
+/// strong enough. GPGME describes a primary key as a subkey too.
 ///
 /// A denylist, as for digests, so an algorithm newer than GPGME's list does not read as weak.
 /// DSA is refused at every size: FIPS 186-5 withdrew it for new signatures, and a signature
 /// made with a predictable nonce gives away the key. ElGamal signing is broken. RSA is refused
 /// below [`MIN_RSA_BITS`]. Elliptic-curve keys pass, because GnuPG offers no curve below
 /// 255 bits.
-fn weak_key(key: &gpgme::Key, fingerprint: Option<&str>) -> Option<Status> {
+fn weakness(subkey: &gpgme::Subkey<'_>) -> Option<(&'static str, usize)> {
     use gpgme::KeyAlgorithm as Algorithm;
-    let fingerprint = fingerprint?;
-    let names = |candidate: Result<&str, _>| {
-        candidate.is_ok_and(|candidate: &str| candidate.eq_ignore_ascii_case(fingerprint))
-    };
-    let subkey = key.subkeys().find(|subkey| names(subkey.fingerprint()) || names(subkey.id()))?;
     let algorithm = subkey.algorithm();
     let bits = subkey.length();
     let weak = match algorithm {
@@ -519,32 +595,7 @@ fn weak_key(key: &gpgme::Key, fingerprint: Option<&str>) -> Option<Status> {
         Algorithm::Rsa | Algorithm::RsaSign | Algorithm::RsaEncrypt => bits < MIN_RSA_BITS,
         _ => false,
     };
-    weak.then(|| Status::WeakKey {
-        algorithm: algorithm.name().unwrap_or("an unnamed algorithm"),
-        bits,
-    })
-}
-
-/// The key that made a signature, as the keyring holds it.
-///
-/// `gpgme_get_key` resolves a subkey's fingerprint to the key holding it. The disabled flag
-/// belongs to that whole key, and the length to the subkey inside it. `EOF` means no key holds
-/// it, which the signature's own status already reports.
-fn signing_key(
-    context: &mut gpgme::Context,
-    path: &Path,
-    fingerprint: Option<&str>,
-) -> Result<Option<gpgme::Key>> {
-    let Some(fingerprint) = fingerprint else { return Ok(None) };
-    match context.get_key(fingerprint) {
-        Ok(key) => Ok(Some(key)),
-        Err(error) if error.code() == gpgme::Error::EOF.code() => Ok(None),
-        Err(error) => Err(Error::Gpgme {
-            path: path.to_path_buf(),
-            action: Operation::LookUpSigningKey,
-            message: error.to_string(),
-        }),
-    }
+    weak.then(|| (algorithm.name().unwrap_or("an unnamed algorithm"), bits))
 }
 
 /// The largest detached signature piko downloads or copies: 16 KiB, libalpm's own bound
@@ -645,11 +696,8 @@ mod tests {
         assert!(Keyring::open(dir.path()).is_ok());
     }
 
-    /// A policy that asks for nothing must not pay to open a keyring at all. That is the
-    /// whole reason [`verify_database`] exists, rather than a caller composing
-    /// `Policy::for_database` + `Keyring::open` + `Keyring::check` itself. A directory that
-    /// cannot possibly be opened as one proves it. `Keyring::open` would return
-    /// `Error::KeyringUnusable` if it were even attempted.
+    /// A policy that asks for nothing opens no keyring. A directory that cannot be opened as one
+    /// proves it: `Keyring::open` would return `Error::KeyringUnusable`.
     #[test]
     fn verify_database_opens_no_keyring_when_the_policy_asks_for_nothing() {
         let verdict = verify_database(

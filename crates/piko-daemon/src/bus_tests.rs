@@ -122,12 +122,10 @@ fn serve(bus: &Bus, system: &System, authorize: bool) -> Served {
     serve_with(bus, system, if authorize { |_| true } else { |_| false })
 }
 
-/// The service, served on `bus`, with polkit answering `authorize` for each action.
 fn serve_with(bus: &Bus, system: &System, authorize: fn(&str) -> bool) -> Served {
     serve_polkit(bus, system, Polkit { authorize, dismissed: false, subjects: Arc::default() })
 }
 
-/// The service, served on `bus`, with `stand_in` as polkit.
 fn serve_polkit(bus: &Bus, system: &System, stand_in: Polkit) -> Served {
     let subjects = Arc::clone(&stand_in.subjects);
     let polkit = bus.connect();
@@ -139,21 +137,21 @@ fn serve_polkit(bus: &Bus, system: &System, stand_in: Polkit) -> Served {
 
     let service = service(system.conf());
     let connection = bus.connect();
-    let departures = zbus::block_on(async {
-        let authority = Authority::polkit(&connection).await?;
-        crate::start(&service, &connection, authority).await
+    let (authority, departures) = zbus::block_on(async {
+        let authority = Arc::new(Authority::polkit(&connection).await?);
+        let departures = crate::start(&service, &connection, Arc::clone(&authority)).await?;
+        zbus::Result::Ok((authority, departures))
     })
     .unwrap();
     let watched = Arc::clone(&service);
     // Ends when the bus stops.
     std::thread::spawn(move || {
         let _connection = connection;
-        zbus::block_on(crate::watch_departures(&watched, departures));
+        zbus::block_on(crate::watch_departures(&watched, &authority, departures));
     });
     Served { service, subjects, _polkit: polkit }
 }
 
-/// The transaction object at `path`, as `connection` sees it.
 async fn transaction<'a>(
     connection: &'a zbus::Connection,
     path: zbus::OwnedObjectPath,
@@ -161,7 +159,6 @@ async fn transaction<'a>(
     TransactionProxy::builder(connection).path(path).build().await.unwrap()
 }
 
-/// Asks the service to remove `foo`, from `connection`.
 async fn remove_foo(connection: &zbus::Connection) -> Result<zbus::OwnedObjectPath, Error> {
     let manager = ManagerProxy::new(connection).await.unwrap();
     manager.remove(&["foo"], HashMap::new()).await.map_err(Error::from)

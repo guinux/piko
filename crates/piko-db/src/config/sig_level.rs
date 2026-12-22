@@ -1,8 +1,9 @@
 //! `SigLevel`: the `ALPM_SIG_*`-shaped bitmask parsed from `SigLevel`/`LocalFileSigLevel`/
 //! `RemoteFileSigLevel` directives.
 //!
-//! Signature verification itself is a non-goal of piko (see the crate's top-level docs).
-//! This module exists purely so `pacman.conf` parses faithfully.
+//! This module only parses the level. `piko-sig` turns a resolved level into a policy, and
+//! verifies signatures against it.
+//!
 //! `LocalFileSigLevel`/`RemoteFileSigLevel` only partially override the global `SigLevel`.
 //! For example, `LocalFileSigLevel = PackageTrustAll` changes the package half but leaves
 //! the database half inherited from the global value. That is why this tracks a mask

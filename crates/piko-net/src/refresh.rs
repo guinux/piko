@@ -9,6 +9,7 @@ use std::{
 use alpm_types::PackageFileName;
 use piko_db::repo::freshness::{self as dating, Publication, Staleness};
 use piko_db_write::{AtomicFile, DbLock, ResumableFile};
+use piko_i18n::Localize as _;
 use piko_sig::{Checked, Keyring, Policy, Verdict};
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
     pool,
     progress::{Event, Kind},
     sandbox::{Failure, Sandbox, Timeouts},
-    transport::Transport,
+    transport::{Response, Transport},
 };
 
 /// What a refresh did to one repository.
@@ -60,13 +61,9 @@ pub struct Limits {
     /// Enforced against bytes actually received, not against `Content-Length`. The header is
     /// the mirror's claim, not a fact.
     pub max_bytes: u64,
-    /// Largest package archive that will be accepted.
+    /// Largest package archive that will be accepted, enforced against bytes actually received.
     ///
-    /// Unlike [`Limits::max_bytes`], this is not measured against one real file. A repository
-    /// has a database of a known size to benchmark, but packages vary by orders of magnitude.
-    /// `texlive-doc` is the largest known real Arch package at roughly 3.3 GB. 8 GB is generous
-    /// headroom above that rather than a measurement, enforced the same way: against bytes
-    /// actually received.
+    /// The default, 8 GB, clears the largest known Arch package, `texlive-doc` at roughly 3.3 GB.
     pub max_package_bytes: u64,
     /// How long a server may take to begin its response, once the request is sent.
     pub timeout: Duration,
@@ -153,8 +150,6 @@ impl Bound {
 }
 
 /// The cancellation flag and progress sink shared by everything a download call does.
-///
-/// Bundled for the same reason as [`Target`]: `cancel` and `progress` always travel together.
 #[derive(Clone, Copy)]
 struct Controls<'a> {
     cancel: &'a Cancel,
@@ -230,8 +225,6 @@ enum Step {
 }
 
 /// Everything about one database refresh that stays the same from server to server.
-///
-/// Bundled for the same reason as [`Target`] and [`Controls`].
 struct Attempt<'a> {
     name: &'a str,
     destination: &'a Path,
@@ -245,9 +238,6 @@ struct Attempt<'a> {
 }
 
 /// The temporaries a refresh has downloaded, and where the signature belongs.
-///
-/// Bundled for the same reason as [`Target`] and [`Controls`]. `install`'s parameter count
-/// would otherwise trip clippy's `too_many_arguments`, and these three always travel together.
 #[derive(Debug)]
 struct Downloaded {
     database: AtomicFile,
@@ -258,9 +248,10 @@ struct Downloaded {
 
 /// How long a connection may take to establish, separately from [`Limits::timeout`].
 ///
-/// Cancellation is observable between requests and between 64 KiB chunks, never inside a connect.
-/// So this is the longest a worker can ignore a Ctrl+C. Bounding it tightly keeps a cancellation
-/// prompt when one mirror in a batch has gone dark. A name lookup gets the same bound.
+/// In this process, cancellation is observable between requests and between 64 KiB chunks, never
+/// inside a connect. So this is the longest a worker can ignore a Ctrl+C there. Bounding it
+/// tightly keeps a cancellation prompt when one mirror in a batch has gone dark. A name lookup
+/// gets the same bound. A sandboxed request is killed on a cancellation, inside a connect too.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which of a repository's two archives a refresh asks for.
@@ -487,6 +478,26 @@ impl Refresher {
         }
     }
 
+    /// Sends one `GET` to `url`.
+    ///
+    /// The outer `Err` stops the whole transfer: a cancellation, or a sandbox that cannot run a
+    /// request, which every server would fail the same way. The inner `Err` is the reason this
+    /// request failed, which the caller turns into this server's failure.
+    fn get(
+        &self,
+        url: &str,
+        if_modified_since: Option<&str>,
+        range_start: Option<u64>,
+        cancel: &Cancel,
+    ) -> Result<std::result::Result<Response, String>> {
+        match self.transport.get(url, if_modified_since, range_start, cancel) {
+            Ok(response) => Ok(Ok(response)),
+            Err(_) if cancel.is_requested() => Err(Error::Cancelled),
+            Err(Failure::Sandbox(reason)) => Err(Error::Sandbox { reason }),
+            Err(Failure::Request(reason)) => Ok(Err(reason)),
+        }
+    }
+
     const fn timeouts(limits: &Limits) -> Timeouts {
         Timeouts { connect: CONNECT_TIMEOUT, response: limits.timeout, stall: limits.stall_timeout }
     }
@@ -546,10 +557,8 @@ impl Refresher {
 
     /// As [`Refresher::refresh`], reporting progress through `progress` as it happens.
     ///
-    /// `progress` is a narrow, deliberate exception to the rule that diagnostics are returned,
-    /// not logged. See [`Event`](crate::Event)'s documentation before treating this as license to
-    /// add another one. It is called synchronously and may be called many times per file. It
-    /// duplicates no information the returned `Result<Refreshed>` does not already carry.
+    /// `progress` is called synchronously, and may be called many times per file. See
+    /// [`Event`](crate::Event).
     ///
     /// # Errors
     ///
@@ -602,7 +611,8 @@ impl Refresher {
     /// is current. A server that offers only an older database is passed over, and if every
     /// server does that, the installed database is kept. Then, for a `.db` archive, the age
     /// check runs. A database older than the age limit sends the refresh to the servers not yet
-    /// tried, a few at most, for a newer one.
+    /// tried, a few at most, for a newer one. A probe's refused signature is a
+    /// [`FreshnessNote::ProbeRefused`] that ends the probes, and never fails the refresh.
     #[expect(
         clippy::too_many_arguments,
         reason = "the public `refresh_with_progress` this backs already documents why each \
@@ -693,6 +703,9 @@ impl Refresher {
         // nothing, and its lag already shows as a version-skew error when it is read.
         if kind == DatabaseKind::Db {
             let mut probed = 0_usize;
+            // A probe whose signature was refused ends the probes. Another server would only be
+            // one more chance at a yes, as in the server loop above.
+            let mut refused = false;
             while let Some(current) = baseline.get() {
                 match dating::staleness(current, freshness.now, freshness.max_age) {
                     Staleness::Fresh => break,
@@ -704,7 +717,9 @@ impl Refresher {
                         // Under `accept_older` the user chose an old snapshot on purpose, and a
                         // probe would accept anything at all. So there is nothing to probe for.
                         let next = order.get(tried).filter(|_| {
-                            !freshness.accept_older && probed < self.limits.freshness_probes
+                            !freshness.accept_older
+                                && !refused
+                                && probed < self.limits.freshness_probes
                         });
                         let Some(server) = next else {
                             notes.push(FreshnessNote::Stale {
@@ -722,7 +737,24 @@ impl Refresher {
                         }
                         probed = probed.saturating_add(1);
                         let url = format!("{}/{name}", server.trim_end_matches('/'));
-                        match self.attempt(&url, &attempt, false, &mut baseline)? {
+                        // The database in place already settled this refresh's outcome, so a
+                        // probe's refused signature is a note, never the refresh's failure.
+                        let step = match self.attempt(&url, &attempt, false, &mut baseline) {
+                            Ok(step) => step,
+                            Err(
+                                error @ (Error::SignatureRejected { .. }
+                                | Error::SignatureUncheckable { .. }),
+                            ) => {
+                                notes.push(FreshnessNote::ProbeRefused {
+                                    server: without_credentials(&url).into_owned(),
+                                    reason: error.message(),
+                                });
+                                refused = true;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        match step {
                             Step::Installed(note) => {
                                 notes.extend(note);
                                 outcome = Outcome::Updated;
@@ -765,15 +797,12 @@ impl Refresher {
         } = *attempt;
 
         // A conditional request uses the local file's mtime, which `fetch` stamped with the
-        // server's own `Last-Modified` when it downloaded the file. Sending back the exact
-        // value the server issued is not merely tidy. Measured against mirror.thekinrar.fr, a
-        // date later than its `Last-Modified` gets a full 200, even though RFC 7232 §3.3 asks
-        // for 304. The exact value gets 304 (3/3, at -1h/exact/+1h/+1d). Sending piko's own
-        // download time instead never saves a transfer.
+        // server's own `Last-Modified`. The exact value matters: a real mirror answers a later date
+        // with a full 200, even though RFC 7232 §3.3 asks for 304.
         //
         // A stamp later than the clock allows is not the server's answer to anything this client
-        // can use. Trusted, it would pass over every honest server until the clock reached it,
-        // and `force` would not help. So it is ignored, and the request is unconditional.
+        // can use. Trusted, it would pass over every honest server until the clock reached it, and
+        // `force` would not help. So it is ignored, and the request is unconditional.
         let stamp = local_stamp(destination).filter(|stamp| *stamp <= latest_stamp);
         let since = if force { None } else { stamp.map(http_date) };
         let local = LocalCopy {
@@ -819,11 +848,8 @@ impl Refresher {
         ) {
             Ok(signature) => signature,
             Err(error) if error.stops_every_server() => return Err(error),
-            // This server served the database but could not be asked for its signature: a
-            // 500, a timeout, a redirect. The two must come from one server, so the recovery is
-            // the next server for *both*. Pairing this database with someone else's signature
-            // is the thing that rule forbids. `database` is dropped uncommitted here, and
-            // `AtomicFile` takes its temporary with it, so the live file is untouched.
+            // The next server supplies *both* files. `database` is dropped uncommitted here, so the
+            // live file is untouched.
             Err(error) => return Ok(Step::Failed(attempt_reason(url, &error))),
         };
 
@@ -897,47 +923,27 @@ impl Refresher {
         if cancel.is_requested() {
             return Err(Error::Cancelled);
         }
-        let response = match self.transport.get(url, local.since, None, cancel) {
-            Ok(response) => response,
-            Err(_) if cancel.is_requested() => return Err(Error::Cancelled),
-            Err(Failure::Sandbox(reason)) => return Err(Error::Sandbox { reason }),
-            Err(Failure::Request(reason)) => {
-                return Err(Error::Io {
-                    path: PathBuf::from(&*without_credentials(url)),
-                    action: IoAction::Download,
-                    source: std::io::Error::other(reason),
-                });
-            }
-        };
+        let response = self
+            .get(url, local.since, None, cancel)?
+            .map_err(|reason| server_failure(url, reason))?;
 
-        // The status is inspected explicitly, and only 200 yields a body to install.
-        //
-        // Treating any other response as a body destroys data. A `304` has an empty body. A
-        // successful conditional request then looks like a successful download of nothing. Committing it truncates the live
-        // database to zero bytes, which was observed against a real mirror. Nothing downstream
-        // catches it. With no signature to contradict it, an empty file verifies fine under
-        // `DatabaseOptional`.
+        // Only 200 yields a body to install. A `304` has an empty body, and committing it would
+        // truncate the live database to zero bytes. Nothing downstream catches that: with no
+        // signature to contradict it, an empty file passes `DatabaseOptional`.
         match response.status {
             200 => {}
             // A `304` answers the `If-Modified-Since` this request carried. With none sent, there
             // may be no local copy at all, and "current" would report a database that does not
             // exist. So it is this server's failure, and the next server is asked.
             304 if local.since.is_none() => {
-                return Err(Error::Io {
-                    path: PathBuf::from(&*without_credentials(url)),
-                    action: IoAction::Download,
-                    source: std::io::Error::other(
-                        "the server answered \"not modified\" to an unconditional request",
-                    ),
-                });
+                return Err(server_failure(
+                    url,
+                    "the server answered \"not modified\" to an unconditional request",
+                ));
             }
             304 => return Ok(Fetched::NotModified),
             other => {
-                return Err(Error::Io {
-                    path: PathBuf::from(&*without_credentials(url)),
-                    action: IoAction::Download,
-                    source: std::io::Error::other(format!("unexpected HTTP status {other}")),
-                });
+                return Err(server_failure(url, format!("unexpected HTTP status {other}")));
             }
         }
 
@@ -971,10 +977,7 @@ impl Refresher {
             progress(Event::Progress { kind, bytes });
         })?;
 
-        // A repository database is a compressed tarball, so it is never
-        // legitimately empty. Even an empty tarball carries a gzip header. This is defense in
-        // depth behind the status check above. What it guards against is a silently truncated
-        // live database, not a visible error.
+        // Defense in depth behind the status check: even an empty tarball carries a gzip header.
         if written == 0 {
             return Err(Error::EmptyDownload { file: name.to_owned() });
         }
@@ -1041,14 +1044,9 @@ impl Refresher {
         }
 
         let range_start = (existing > 0).then_some(existing);
-        let response = match self.transport.get(url, None, range_start, cancel) {
-            Ok(response) => response,
-            Err(_) if cancel.is_requested() => return Err(Error::Cancelled),
-            Err(Failure::Sandbox(reason)) => return Err(Error::Sandbox { reason }),
-            Err(Failure::Request(reason)) => {
-                return Err(server_failure(url, reason));
-            }
-        };
+        let response = self
+            .get(url, None, range_start, cancel)?
+            .map_err(|reason| server_failure(url, reason))?;
         match (response.status, range_start) {
             (200, _) => {
                 if existing > 0 {
@@ -1136,25 +1134,17 @@ impl Refresher {
             return Err(Error::Cancelled);
         }
 
-        let response = match self.transport.get(&url, None, None, cancel) {
-            Ok(response) => response,
-            Err(_) if cancel.is_requested() => return Err(Error::Cancelled),
-            Err(Failure::Sandbox(reason)) => return Err(Error::Sandbox { reason }),
-            // A timeout or a TLS failure is not evidence of absence. Reporting it as "it is not
-            // signed" would send the user looking for the wrong problem.
-            Err(Failure::Request(reason)) => {
-                return Err(Error::SignatureUncheckable {
-                    file: name.to_owned(),
-                    reason: Uncheckable::Unreachable { url: shown.into_owned(), reason },
-                });
-            }
-        };
+        // A timeout or a TLS failure is not evidence of absence. Reporting it as "it is not
+        // signed" would send the user looking for the wrong problem.
+        let response =
+            self.get(&url, None, None, cancel)?.map_err(|reason| Error::SignatureUncheckable {
+                file: name.to_owned(),
+                reason: Uncheckable::Unreachable { url: shown.clone().into_owned(), reason },
+            })?;
         match response.status {
             200 => {}
-            // A 404 means this repository is simply not signed, which is the norm. Arch
-            // mirrors serve no `.db.sig` at all (measured: `core.db` is 200, `core.db.sig` is
-            // 404), which is why pacman ships `DatabaseOptional`. That is the policy's
-            // business, so it becomes "no signatures" and `decide` resolves it.
+            // This repository is not signed, as Arch's are not. That is the policy's business, so
+            // it becomes "no signatures" and `decide` resolves it.
             404 | 410 => return Ok(Signature::Absent),
             // Only 200 carries a signature. A 500 is not evidence of absence. A 3xx left over
             // after the redirect limit has an empty body: that is the same shape `fetch` guards
@@ -1249,9 +1239,8 @@ impl Refresher {
             Signature::Downloaded(signature) => signature.commit()?,
             // The server says there is none, and a database changes content under a fixed
             // name. So any `.sig` still sitting there vouches for bytes that have just been
-            // replaced. Nothing in piko reads it, since piko checks a signature at download and
-            // at open. But pacman verifies at open and shares this directory. Leaving the file
-            // behind makes the next `pacman -Sy` reject a database piko installed correctly.
+            // replaced. piko and pacman both verify at open, and share this directory. Leaving
+            // the file behind makes both reject a database piko installed correctly.
             //
             // Failure is ignored on purpose. The database is already in place and correct.
             // Refusing the whole refresh because a stale file could not be unlinked would turn
@@ -1419,7 +1408,7 @@ impl Refresher {
     /// Returns one result per entry, in `repos` order, regardless of the order the transfers
     /// actually finished in. A caller reports failures in configuration order, and its output
     /// does not depend on which mirror happened to be quick. A repository that fails does not
-    /// stop the others, matching the serial loop this replaces.
+    /// stop the others.
     ///
     /// Nothing is reported from a worker. Results come back as data for the caller to print
     /// once the batch has joined. That is why parallelism cannot interleave one repository's
@@ -1494,17 +1483,15 @@ impl Refresher {
         )
     }
 
-    /// Downloads every package in `wanted` into `cache_dir`, `concurrency.downloads()` at a
-    /// time, largest first.
+    /// Downloads every package in `wanted` into `cache_dir`, `concurrency.downloads()` at a time,
+    /// largest first.
     ///
     /// Returns one result per entry, in `wanted` order, for the same reason
     /// [`Refresher::refresh_all`] does. Verifies nothing — see
     /// [`Refresher::fetch_package_with_progress`] for why that stays with the caller.
     ///
-    /// Largest-first is [`PackageFetch::size`]'s only job. It measured as no gain on a link the
-    /// downloads already saturate. It is kept because it costs nothing. On a link they do not
-    /// saturate, it decides a good schedule from a bad one. A 3 GiB package started last is a run
-    /// that ends when it ends.
+    /// Largest-first is [`PackageFetch::size`]'s only job: a 3 GiB package started last would run
+    /// alone at the end.
     ///
     /// # Errors
     ///
@@ -1634,11 +1621,7 @@ fn stream_bounded_from(
 
 /// The failure of one request to `url`, which the next server may not share.
 fn server_failure(url: &str, reason: impl Into<String>) -> Error {
-    Error::Io {
-        path: PathBuf::from(&*without_credentials(url)),
-        action: IoAction::Download,
-        source: std::io::Error::other(reason.into()),
-    }
+    Error::Request { url: without_credentials(url).into_owned(), reason: reason.into() }
 }
 
 /// The first byte a `Content-Range` value covers, if the value is well formed.
@@ -1850,9 +1833,8 @@ mod tests {
             "Tue, 18 Aug 2026 18:18:06 UTC",
             "Tue, 18 Aug 2026 25:00:00 GMT",
             "Tue, 18 Xxx 2026 18:18:06 GMT",
-            // A leap second. `http_date` cannot produce one, so accepting it would break the
-            // round trip this pair is documented to be. It would parse to the next minute and
-            // render back differently, so the conditional request would stop matching.
+            // A leap second, which `http_date` cannot produce, so it would not survive a round
+            // trip.
             "Tue, 18 Aug 2026 23:59:60 GMT",
             // A day the month does not have.
             "Sat, 31 Feb 2026 00:00:00 GMT",

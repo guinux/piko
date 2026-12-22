@@ -126,26 +126,34 @@ pub struct Stopped {
     pub error: Error,
     /// What the stop left on disk.
     pub left: Left,
+    /// What the steps that ran did, empty when none did.
+    ///
+    /// A frontend shows its [`Report::warnings`], its failed scriptlets, and the `.pacnew` and
+    /// `.pacsave` files it names, as for a transaction that completed. Those steps are not run
+    /// again, so nothing says it later.
+    pub report: Report,
 }
 
 impl Stopped {
     /// A stop before the journal was written.
     fn refused(error: Error) -> Self {
-        Self { error, left: Left::Refused }
+        Self { error, left: Left::Refused, report: Report::default() }
     }
 
     /// A stop inside the commit, classed by what the database directory holds now.
     ///
     /// The journal is read rather than the error matched. A commit removes its journal when it
-    /// stops before its first step, and only then. A journal that cannot be read counts as
-    /// present: the commit may have applied a step.
-    fn in_commit(error: Error, dbpath: &Path) -> Self {
+    /// stops before its first step, and only then. One that could not be removed says that its
+    /// first step never started. A journal that cannot be read counts as present: the commit may
+    /// have applied a step.
+    fn in_commit(error: Error, dbpath: &Path, report: Report) -> Self {
         let left = match crate::journal::read(dbpath) {
             Ok(None) => Left::Unchanged,
+            Ok(Some(record)) if record.stopped == Some(0) => Left::Unchanged,
             _ if matches!(error, Error::Cancelled { .. }) => Left::Cancelled,
             _ => Left::PartWay,
         };
-        Self { error, left }
+        Self { error, left, report }
     }
 }
 
@@ -158,8 +166,9 @@ pub enum Left {
     /// Refused before the journal was written. The lock, verification, a stop requested before
     /// staging, or staging itself refused the transaction. Nothing changed.
     Refused,
-    /// The commit started, and stopped before its first step. It removed its journal, and
-    /// nothing changed. A `PreTransaction` hook that aborts the transaction stops here.
+    /// The commit started, and stopped before its first step. Nothing changed. A
+    /// `PreTransaction` hook that aborts the transaction stops here. The journal is gone, unless
+    /// the error is [`Error::JournalNotRemoved`].
     Unchanged,
     /// The user asked for a stop, and the commit stopped between two steps. The journal names
     /// the steps that ran.
@@ -200,7 +209,8 @@ pub fn execute(
         }
     };
     observer.locked();
-    let outcome = run_locked(transaction, &lock, source, observer, &dbpath);
+    let outcome =
+        run_locked(transaction, &lock, source, observer, &dbpath).map_err(|stopped| *stopped);
     Executed { outcome, lock_not_removed: lock.release().err() }
 }
 
@@ -211,18 +221,20 @@ fn run_locked(
     source: &dyn PackageSource,
     observer: &mut dyn Observer,
     dbpath: &Path,
-) -> Result<Report, Stopped> {
+) -> Result<Report, Box<Stopped>> {
     let verified = transaction
         .verify_with_progress(lock, source, &mut |event| observer.verify(event))
-        .map_err(Stopped::refused)?;
+        .map_err(|error| Box::new(Stopped::refused(error)))?;
     observer.verified(&verified);
     if let Some(error) = verified.cancelled() {
-        return Err(Stopped::refused(error));
+        return Err(Box::new(Stopped::refused(error)));
     }
-    let staged = verified.stage().map_err(Stopped::refused)?;
-    staged
-        .commit_with_progress(&mut |event| observer.commit(event))
-        .map_err(|error| Stopped::in_commit(error, dbpath))
+    let staged = verified.stage().map_err(|error| Box::new(Stopped::refused(error)))?;
+    let mut report = Report::default();
+    match staged.commit_into(&mut report, &mut |event| observer.commit(event)) {
+        Ok(()) => Ok(report),
+        Err(error) => Err(Box::new(Stopped::in_commit(error, dbpath, report))),
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +419,11 @@ mod tests {
         let transaction =
             Transaction::new(setup.root.path(), setup.db.path(), steps, Verification::Disabled)
                 .ownership(Ownership::Inherit)
+                .recording(crate::history::Recording::new(
+                    setup.db.path(),
+                    Some(setup.root.path().join("missing/pacman.log")),
+                    crate::history::LocalZone::UTC,
+                ))
                 .cancel(cancel.clone());
 
         let executed = execute(transaction, &source, &mut StopAtSecondStep(cancel));
@@ -418,6 +435,9 @@ mod tests {
             stopped.error
         );
         assert_eq!(stopped.left, Left::Cancelled);
+        // What the two steps that ran did, and what went wrong, still reach the frontend.
+        assert_eq!(stopped.report.installed.len(), 2);
+        assert_eq!(stopped.report.warnings().len(), 1, "{:?}", stopped.report);
         assert!(crate::journal::read(setup.db.path()).unwrap().is_some());
         assert!(!setup.lock_path().exists(), "the lock was not released");
     }
@@ -433,16 +453,22 @@ mod tests {
         };
 
         let db = dbpath();
-        assert_eq!(Stopped::in_commit(cancelled(), db.path()).left, Left::Unchanged);
-        assert_eq!(Stopped::in_commit(failed(), db.path()).left, Left::Unchanged);
+        let left = |error| Stopped::in_commit(error, db.path(), Report::default()).left;
+        assert_eq!(left(cancelled()), Left::Unchanged);
+        assert_eq!(left(failed()), Left::Unchanged);
 
         let root = tempfile::tempdir().unwrap();
-        let _journal = crate::journal::Journal::begin(db.path(), root.path(), &[]).unwrap();
-        assert_eq!(Stopped::in_commit(cancelled(), db.path()).left, Left::Cancelled);
-        assert_eq!(Stopped::in_commit(failed(), db.path()).left, Left::PartWay);
+        let mut journal = crate::journal::Journal::begin(db.path(), root.path(), &[]).unwrap();
+        assert_eq!(left(cancelled()), Left::Cancelled);
+        assert_eq!(left(failed()), Left::PartWay);
+
+        // A journal that could not be removed, of a commit whose first step never started.
+        journal.stopped(0).unwrap();
+        assert_eq!(left(cancelled()), Left::Unchanged);
+        assert_eq!(left(failed()), Left::Unchanged);
 
         // A journal that cannot be read may name a step that ran.
         std::fs::write(db.path().join(crate::journal::JOURNAL_FILE), "hello\n").unwrap();
-        assert_eq!(Stopped::in_commit(failed(), db.path()).left, Left::PartWay);
+        assert_eq!(left(failed()), Left::PartWay);
     }
 }

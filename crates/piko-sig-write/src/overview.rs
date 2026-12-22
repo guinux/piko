@@ -195,7 +195,6 @@ mod tests {
         assert_eq!(vendors, [("vendor".to_owned(), vec![full])]);
     }
 
-    /// No keyrings directory groups nothing, and is not a problem.
     #[test]
     fn a_missing_keyrings_directory_is_no_problem() {
         let dir = tempfile::tempdir().unwrap();

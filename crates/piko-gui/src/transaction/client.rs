@@ -13,14 +13,14 @@ use piko_dbus::{ManagerProxy, TransactionProxy, WireMessage, decode_message};
 use piko_i18n::Message;
 use zbus::export::futures_core::Stream;
 use zbus::message::Type;
-use zbus::{MatchRule, MessageStream, OwnedObjectPath, Variant};
+use zbus::names::{BusName, OwnedUniqueName, UniqueName};
+use zbus::{MatchRule, MessageStream, ObjectPath, OwnedObjectPath, Variant};
 
 /// What the user asks the service to do.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Request {
     /// Install these packages from the repositories, by name.
     Install(Vec<String>),
-    /// Install these package files.
     InstallFiles(Vec<PathBuf>),
     /// Remove these installed packages, by name.
     Remove(Vec<String>),
@@ -72,7 +72,6 @@ pub(crate) struct Question {
 pub(crate) struct Step {
     /// One of `piko_dbus::step`.
     pub(crate) action: String,
-    /// The package name.
     pub(crate) name: String,
     /// The version the step installs, or the version it removes.
     pub(crate) version: String,
@@ -94,7 +93,6 @@ pub(crate) struct Planned {
 pub(crate) struct Detail {
     /// One of `piko_dbus::change`.
     pub(crate) change: String,
-    /// The package name.
     pub(crate) name: String,
     /// The version the step installs, or the version it removes.
     pub(crate) version: String,
@@ -128,22 +126,17 @@ pub(crate) struct Progress {
     pub(crate) phase: String,
     /// What the signal is about: a file, a package, or nothing.
     pub(crate) subject: String,
-    /// How much is done.
     pub(crate) done: u64,
-    /// How much there is.
     pub(crate) total: u64,
 }
 
 /// What a scriptlet printed: the `ScriptletOutput` signal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Scriptlet {
-    /// The package the scriptlet belongs to.
     pub(crate) package: String,
     /// The scriptlet function, such as `post_install`.
     pub(crate) kind: String,
-    /// Whether it succeeded.
     pub(crate) succeeded: bool,
-    /// What it printed.
     pub(crate) lines: Vec<String>,
 }
 
@@ -183,7 +176,6 @@ pub(crate) enum Event {
     /// The service authorized the request and created the transaction. The proxy answers
     /// questions, commits and cancels it.
     Opened(TransactionProxy<'static>),
-    /// A choice the plan needs.
     Question(Question),
     /// A sentence for the user: its level, one of `piko_dbus::level`, and the message, or
     /// `None` when the message cannot be read.
@@ -202,7 +194,6 @@ pub(crate) enum Event {
     PendingLeft(Vec<String>),
     /// The installed packages that call for a restart, sent before the end.
     RestartAdvised(Vec<String>),
-    /// How far the transaction is.
     Progress(Progress),
     /// What a scriptlet printed, once the commit is over.
     Scriptlet(Scriptlet),
@@ -228,7 +219,6 @@ pub(crate) async fn run(request: Request, options: Options, out: impl Fn(Event))
     }
 }
 
-/// The conversation of [`run`].
 async fn converse(
     request: &Request,
     options: Options,
@@ -237,14 +227,10 @@ async fn converse(
     let connection = zbus::Connection::system().await.map_err(unavailable)?;
     let manager = ManagerProxy::new(&connection).await.map_err(unavailable)?;
     let path = call(&manager, request, options).await?;
+    let service = owner(&connection, manager.inner().destination()).await?;
 
     // Subscribed before `Start`, so no signal is missed.
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .interface(piko_dbus::TRANSACTION_INTERFACE)
-        .path(path.clone())
-        .build()
-        .map_err(failure)?;
+    let rule = signals_of(&service, &path).map_err(failure)?;
     let mut signals =
         MessageStream::for_match_rule(rule, &connection, None).await.map_err(failure)?;
     let transaction =
@@ -266,6 +252,35 @@ async fn converse(
             }
         }
     }
+}
+
+/// The unique name of the connection that owns `name` now: the service that answered the call,
+/// and that owns the transaction it created.
+async fn owner(
+    connection: &zbus::Connection,
+    name: &BusName<'_>,
+) -> Result<OwnedUniqueName, Failure> {
+    let bus = zbus::fdo::DBusProxy::new(connection).await.map_err(failure)?;
+    bus.get_name_owner(name.clone()).await.map_err(|error| failure(error.into()))
+}
+
+/// The rule that selects the signals of the transaction at `path`, sent by `service` alone.
+///
+/// The system bus lets every client send a signal to any other, and the path of a transaction
+/// is easy to guess. A rule with no sender would take a plan, a question or an end that another
+/// program sent, and show it as the service's. zbus gives the stream only the messages the rule
+/// matches, and it matches a unique name only: the well-known name of the service would match
+/// any sender.
+fn signals_of<'a>(
+    service: &'a UniqueName<'_>,
+    path: &'a ObjectPath<'_>,
+) -> zbus::Result<MatchRule<'a>> {
+    MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(service.as_ref())
+        .interface(piko_dbus::TRANSACTION_INTERFACE)
+        .path(path.as_ref())
+        .build()
 }
 
 /// Whether `request` takes `overwrite` patterns: the requests that install files.
@@ -351,18 +366,16 @@ fn event(message: &zbus::Message) -> zbus::Result<Option<Event>> {
             let (steps, disk_change): (Vec<piko_dbus::StepEntry>, i64) = body.deserialize()?;
             let steps = steps
                 .into_iter()
-                .map(|(change, name, version, from, download, installed, replaced, cause, by)| {
-                    Detail {
-                        change,
-                        name,
-                        version,
-                        from,
-                        download,
-                        installed,
-                        replaced,
-                        cause,
-                        cause_package: by,
-                    }
+                .map(|step| Detail {
+                    change: step.change,
+                    name: step.name,
+                    version: step.version,
+                    from: step.from,
+                    download: step.download,
+                    installed: step.installed_size,
+                    replaced: step.replaced_size,
+                    cause: step.cause,
+                    cause_package: step.cause_package,
                 })
                 .collect();
             Event::PlanDetails(Details { steps, disk_change })
@@ -371,7 +384,12 @@ fn event(message: &zbus::Message) -> zbus::Result<Option<Event>> {
             let (entries, total): (Vec<piko_dbus::ConflictEntry>, u64) = body.deserialize()?;
             let conflicts = entries
                 .into_iter()
-                .map(|(package, path, blocker, other)| Conflict { package, path, blocker, other })
+                .map(|entry| Conflict {
+                    package: entry.package,
+                    path: entry.path,
+                    blocker: entry.blocker,
+                    other: entry.other,
+                })
                 .collect();
             Event::FileConflicts(conflicts, total)
         }
@@ -404,7 +422,6 @@ fn event(message: &zbus::Message) -> zbus::Result<Option<Event>> {
     Ok(Some(event))
 }
 
-/// The failure of a call the service answered with `error`.
 pub(crate) fn failure(error: zbus::Error) -> Failure {
     match piko_dbus::Error::from(error) {
         piko_dbus::Error::Busy(_) => Failure::Busy,
@@ -421,6 +438,31 @@ pub(crate) fn failure(error: zbus::Error) -> Failure {
 }
 
 /// The failure of a connection to the system bus.
-fn unavailable(error: zbus::Error) -> Failure {
+pub(crate) fn unavailable(error: zbus::Error) -> Failure {
     Failure::Unavailable(error.to_string())
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+mod tests {
+    use super::*;
+
+    /// A signal another program sends to the path of the transaction is not followed: only the
+    /// service that created the transaction is.
+    #[test]
+    fn a_signal_from_another_sender_is_not_followed() {
+        let service = UniqueName::try_from(":1.7").unwrap();
+        let path = ObjectPath::try_from("/org/manjaro/Piko1/Transaction/1").unwrap();
+        let rule = signals_of(&service, &path).unwrap();
+        let finished = |sender: &str, path: &str| {
+            zbus::Message::signal(path, piko_dbus::TRANSACTION_INTERFACE, "Finished")
+                .sender(sender)
+                .build(&(piko_dbus::outcome::COMMITTED,))
+                .unwrap()
+        };
+
+        assert!(rule.matches(&finished(":1.7", "/org/manjaro/Piko1/Transaction/1")).unwrap());
+        assert!(!rule.matches(&finished(":1.99", "/org/manjaro/Piko1/Transaction/1")).unwrap());
+        assert!(!rule.matches(&finished(":1.7", "/org/manjaro/Piko1/Transaction/2")).unwrap());
+    }
 }

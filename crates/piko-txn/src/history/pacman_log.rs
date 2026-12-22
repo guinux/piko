@@ -21,7 +21,7 @@
 //! refresh of the repository databases, whichever tool ran it.
 
 use std::{
-    io::{BufRead as _, Read as _, Seek as _, Write as _},
+    io::{BufRead, Read as _, Seek as _, Write as _},
     path::Path,
 };
 
@@ -47,10 +47,11 @@ const REFRESH_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 /// Mode a log file is created with, matching `log.c`.
 const LOG_MODE: u32 = 0o644;
 
-/// Largest log a [`read`] will take in.
+/// How much of the end of a log [`read`] takes in.
 ///
 /// A `pacman.log` on a long-lived system runs to a few megabytes. This bound is generous
-/// without being unbounded. Every read in piko is bounded, and a log is as attacker-influenced
+/// without being unbounded. A longer log loses its oldest transactions, never the last ones.
+/// Every read in piko is bounded, and a log is as attacker-influenced
 /// as any other file on disk. It holds the output of every scriptlet that ever ran.
 pub(crate) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -196,7 +197,7 @@ pub struct Session {
     pub outcome: Outcome,
 }
 
-/// Reads and parses a log file, bounded by `MAX_LOG_BYTES`.
+/// Reads and parses a log file, or its last `MAX_LOG_BYTES` when it is longer.
 ///
 /// Unparseable lines are skipped rather than failing the read. A log file outlives the tools
 /// that wrote it. A reader that refuses the whole file over one odd line fails on exactly the
@@ -206,10 +207,13 @@ pub struct Session {
 ///
 /// [`std::io::Error`] if the file cannot be opened or read.
 pub fn read(path: &Path) -> std::io::Result<Vec<Line>> {
-    let file = super::open_for_reading(path)?;
-    let reader = std::io::BufReader::new(file.take(MAX_LOG_BYTES));
+    self::read_last(path, MAX_LOG_BYTES)
+}
+
+/// As [`read`], for the last `bytes` of the file.
+fn read_last(path: &Path, bytes: u64) -> std::io::Result<Vec<Line>> {
     let mut lines = Vec::new();
-    for line in reader.lines() {
+    for line in self::tail(path, bytes)?.lines() {
         // A log holds scriptlet output, which is whatever a package printed. Invalid UTF-8 is
         // a reason to skip a line, never to fail the read.
         let Ok(line) = line else { continue };
@@ -220,11 +224,25 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Line>> {
     Ok(lines)
 }
 
+/// The last `bytes` of the log at `path`, from the start of a line.
+///
+/// The window starts one byte early, so that the line that ends there is dropped, and not a
+/// whole line that starts exactly where the window does.
+fn tail(path: &Path, bytes: u64) -> std::io::Result<impl BufRead> {
+    let mut file = super::open_for_reading(path)?;
+    let start = file.metadata()?.len().saturating_sub(bytes);
+    file.seek(std::io::SeekFrom::Start(start.saturating_sub(1)))?;
+    let mut reader = std::io::BufReader::new(file.take(bytes.saturating_add(1)));
+    if start > 0 {
+        reader.skip_until(b'\n')?;
+    }
+    Ok(reader)
+}
+
 /// The last line of the log at `path` that starts a refresh of the repository databases
 /// ([`SYNCHRONIZING`]), whichever tool wrote it.
 ///
-/// Only the last `REFRESH_TAIL_BYTES` of the file are read. The line the window starts in is
-/// dropped, since the seek can land inside it. A line that is not UTF-8 is read lossily: it
+/// Only the last `REFRESH_TAIL_BYTES` of the file are read. A line that is not UTF-8 is read lossily: it
 /// cannot be the line this looks for, and it must not hide the lines after it.
 ///
 /// The line is written when a refresh starts, by every tool. It dates a refresh that was
@@ -235,17 +253,10 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Line>> {
 /// [`std::io::Error`] if the file cannot be opened or read. A missing file is an error too:
 /// the caller knows whether `LogFile` should exist.
 pub fn last_refresh(path: &Path) -> std::io::Result<Option<Line>> {
-    let mut file = super::open_for_reading(path)?;
-    let length = file.metadata()?.len();
-    let start = length.saturating_sub(REFRESH_TAIL_BYTES);
-    file.seek(std::io::SeekFrom::Start(start))?;
     let mut window = Vec::new();
-    file.take(REFRESH_TAIL_BYTES).read_to_end(&mut window)?;
-    let mut lines = window.split(|byte| *byte == b'\n');
-    if start > 0 {
-        lines.next();
-    }
-    Ok(lines
+    self::tail(path, REFRESH_TAIL_BYTES)?.read_to_end(&mut window)?;
+    Ok(window
+        .split(|byte| *byte == b'\n')
         .rev()
         .filter_map(|line| Line::parse(&String::from_utf8_lossy(line)))
         .find(|line| line.message == SYNCHRONIZING))
@@ -433,6 +444,27 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "[1970-01-01T00:00:00+0000] [PIKO-SCRIPTLET] creating a user\n"
         );
+    }
+
+    /// A log longer than the bound loses its oldest lines, never the last ones, and no whole
+    /// line inside the window.
+    #[test]
+    fn a_log_past_the_bound_is_read_from_its_end() {
+        let dir = temp();
+        let path = dir.path().join("pacman.log");
+        let line = |name| format!("[2026-12-09T18:38:09+0100] [PIKO] installed {name} (1-1)\n");
+        let text = [line("aaa"), line("bbb"), line("ccc")].concat();
+        std::fs::write(&path, &text).unwrap();
+        let names = |bytes: usize| -> Vec<String> {
+            let lines = read_last(&path, bytes as u64).unwrap();
+            lines.iter().map(|line| line.message[10..13].to_owned()).collect()
+        };
+
+        let each = line("aaa").len();
+        assert_eq!(names(text.len()), ["aaa", "bbb", "ccc"]);
+        assert_eq!(names(text.len() - 1), ["bbb", "ccc"]);
+        assert_eq!(names(2 * each), ["bbb", "ccc"], "a window on a line boundary lost a line");
+        assert_eq!(names(2 * each - 1), ["ccc"]);
     }
 
     /// A line break inside a message cannot start a line of its own.

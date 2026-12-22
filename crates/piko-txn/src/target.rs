@@ -103,8 +103,8 @@ fn looks_like_package_file(target: &str) -> bool {
 
 /// Whether `path` exists and is a regular file, following symlinks.
 ///
-/// A symlink to a package is a package. This matches how [`crate::source::CacheDirSource`]
-/// stats a cache entry, and how libalpm stats a file target.
+/// A symlink to a package is a package, as for libalpm's file targets: the user named the path.
+/// [`crate::source::CacheDirSource`] passes over a symlink instead, because nobody named it.
 fn is_regular_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }

@@ -9,9 +9,7 @@ use zbus::{Connection, DBusError, Message};
 
 /// The name of systemd on the session bus, and the interface prefix of its errors.
 const SYSTEMD: &str = "org.freedesktop.systemd1";
-/// The path of its manager object.
 const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
-/// The interface of its manager object.
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 /// The error of a file that does not exist.
 const FILE_NOT_FOUND: &str = "org.freedesktop.DBus.Error.FileNotFound";
@@ -50,12 +48,10 @@ pub(crate) async fn set(on: bool) -> Result<(), String> {
     write(&connect().await?, on).await.map_err(|error| error.to_string())
 }
 
-/// A connection to the session bus.
 async fn connect() -> Result<Connection, String> {
     Connection::session().await.map_err(|error| error.to_string())
 }
 
-/// Reads the state of the timer.
 async fn read(connection: &Connection) -> zbus::Result<State> {
     let answer = match call(connection, "GetUnitFileState", &CHECK_TIMER).await {
         Err(error) if is(&error, FILE_NOT_FOUND) => return Ok(State::Missing),
@@ -89,7 +85,6 @@ async fn write(connection: &Connection, on: bool) -> zbus::Result<()> {
     Ok(())
 }
 
-/// Calls `method` of systemd.
 async fn call<B>(connection: &Connection, method: &str, body: &B) -> zbus::Result<Message>
 where
     B: zbus::export::serde::Serialize + zbus::DynamicType,
@@ -97,7 +92,6 @@ where
     connection.call_method(Some(SYSTEMD), MANAGER_PATH, Some(MANAGER), method, body).await
 }
 
-/// Whether `error` is the D-Bus error `name`.
 fn is(error: &zbus::Error, name: &str) -> bool {
     match error {
         zbus::Error::MethodError(each, ..) => each.as_str() == name,

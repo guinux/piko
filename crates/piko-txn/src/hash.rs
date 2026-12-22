@@ -223,7 +223,7 @@ fn open_regular_at(
 }
 
 /// The refusal a file over the cap earns.
-fn too_large(name: &OsStr, max: u64) -> Error {
+pub(crate) fn too_large(name: &OsStr, max: u64) -> Error {
     Error::PackageLimitExceeded {
         path: Path::new(name).to_path_buf(),
         limit: crate::PackageLimit::BackupFileSize,

@@ -47,9 +47,8 @@ const ROOT: &str = "/";
 
 /// How many packages to check.
 ///
-/// The sample deliberately spreads across the size range instead of taking one end. The first
-/// cut of this test took the smallest packages and passed on 1056 paths. That sample was too
-/// small to catch a shared-directory bug, which is exactly the failure this test exists for.
+/// The sample spreads across the size range. The smallest packages alone do not reach a shared
+/// directory, which is the failure this test exists for.
 const SAMPLE: usize = 200;
 
 /// Installed packages whose exact version is sitting in the cache, smallest first.

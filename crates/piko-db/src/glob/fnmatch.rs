@@ -70,10 +70,14 @@ pub(super) struct Compiled {
     ascii: bool,
     /// The pattern, when it holds no `*`, `?`, `[` or `\`. It then matches only itself.
     literal: Option<Box<str>>,
+    /// The characters before the first metacharacter, which start every text the pattern matches.
+    ///
+    /// A hook tests each path of a transaction against its patterns, and almost none matches.
+    /// This refuses most of them before the whole text is read.
+    prefix: Box<str>,
 }
 
 impl Compiled {
-    /// Prepares `pattern`.
     pub(super) fn new(pattern: &str) -> Self {
         let pattern = until_nul(pattern);
         Self {
@@ -81,6 +85,7 @@ impl Compiled {
             narrow: pattern.bytes().map(u32::from).collect(),
             ascii: pattern.is_ascii(),
             literal: (!pattern.contains(['*', '?', '[', '\\'])).then(|| pattern.into()),
+            prefix: pattern.split(['*', '?', '[', '\\']).next().unwrap_or_default().into(),
         }
     }
 
@@ -109,6 +114,9 @@ impl Compiled {
                 .strip_prefix(&**literal)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('\0'));
         }
+        if !text.starts_with(&*self.prefix) {
+            return false;
+        }
         let text = until_nul(text);
         // With both strings in ASCII, the two versions read the same units and answer the same.
         // The byte version is the cheaper one to run.
@@ -131,7 +139,6 @@ trait Text {
     fn at(&self, n: usize) -> Option<u32>;
     /// Where the unit after the one at `n` starts.
     fn after(&self, n: usize) -> usize;
-    /// Where the text ends.
     fn end(&self) -> usize;
     /// Whether `unit` belongs to `class`: `iswctype` or `_ISCTYPE`.
     fn in_class(class: Class, unit: u32) -> bool;

@@ -26,11 +26,9 @@ use crate::solve::SolvableId;
 
 /// A candidate together with a sign: either "`x` is selected" or "`x` is not selected".
 ///
-/// Packed as `id << 1 | negated`. The shift cannot overflow:
-/// [`crate::Limits::solve_max_solvables`] bounds the candidate count far below `u32::MAX`,
-/// and [`crate::solve::Universe::build`] enforces it before minting any id. Bit operations
-/// fall outside what `clippy::arithmetic_side_effects` checks. This was verified against the
-/// lint before choosing this representation, the same way `SigLevel`'s bitmask was.
+/// Packed as `id << 1 | negated`. The shift cannot overflow: [`crate::Limits::solve_max_solvables`]
+/// bounds the candidate count far below `u32::MAX`, and [`crate::solve::Universe::build`] enforces
+/// it before minting any id.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Lit(u32);
 
@@ -135,20 +133,11 @@ pub(crate) enum ClauseKind {
         replaced: SolvableId,
     },
     /// The user asked for this candidate.
-    Target {
-        /// The requested package.
-        target: SolvableId,
-    },
+    Target { target: SolvableId },
     /// The candidate is installed and nothing in this transaction removes it.
-    Installed {
-        /// The installed package.
-        installed: SolvableId,
-    },
+    Installed { installed: SolvableId },
     /// The candidate is unavailable — filtered out by policy rather than by a dependency.
-    Excluded {
-        /// The package that cannot be selected.
-        excluded: SolvableId,
-    },
+    Excluded { excluded: SolvableId },
 }
 
 /// One clause's literals plus its provenance.
@@ -278,12 +267,24 @@ impl Problem {
     /// the scan is over a single element.
     #[must_use]
     pub fn without(&self, dropped: &[ClauseId]) -> Self {
+        self.filtered(|id, _| !dropped.contains(&id))
+    }
+
+    /// This problem without its [`ClauseKind::Installed`] clauses: nothing has to stay.
+    ///
+    /// Clause ids are not preserved, as for [`Self::without`].
+    #[must_use]
+    pub fn without_pins(&self) -> Self {
+        self.filtered(|_, kind| !matches!(kind, ClauseKind::Installed { .. }))
+    }
+
+    /// The clauses `keep` accepts, renumbered, over the same candidates.
+    fn filtered(&self, keep: impl Fn(ClauseId, ClauseKind) -> bool) -> Self {
         let mut subset = Self::new(self.solvables);
         for (id, clause) in self.iter() {
-            if dropped.contains(&id) {
-                continue;
+            if keep(id, clause.kind()) {
+                subset.add(clause.literals().iter().copied(), clause.kind());
             }
-            subset.add(clause.literals().iter().copied(), clause.kind());
         }
         subset
     }

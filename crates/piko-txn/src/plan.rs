@@ -20,6 +20,7 @@ use piko_db::solve::{Origin, Plan, SolvableId, Step as SolveStep, Universe};
 use piko_sig::Policy;
 
 use crate::ahead::{self, Candidate};
+use crate::parallel;
 use crate::source::{CacheDirSource, DownloadTarget, DownloadingSource, PackageSource, PlanSource};
 use crate::transaction::{Expected, Published, Rules, Validation, Verification};
 use crate::{Error, Result, Step};
@@ -350,18 +351,12 @@ fn expectations(universe: &Universe<'_>, built: &Plan) -> Result<HashMap<String,
     Ok(expectations)
 }
 
-/// What each incoming repository package's database publishes about its file, keyed by the
-/// cache file name its step installs.
-///
-/// [`TransactionPlan`] carries this, for `verify` and [`download_only`]. Each file is checked
-/// against its `%SHA256SUM%`, and against its `%PGPSIG%` rather than the `.sig` beside it, as
-/// `_alpm_pkg_validate_internal` does with the sync package (`be_package.c:279`). A package
-/// file named on the command line has no entry: it has no repository.
+/// What each incoming repository package's database publishes about its file, keyed by the cache
+/// file name its step installs. A package file named on the command line has no entry.
 ///
 /// # Errors
 ///
-/// As [`install_steps`]: [`Error::RepositoryPackageUnreadable`] if a candidate's `desc` cannot
-/// be read.
+/// [`Error::RepositoryPackageUnreadable`] if a candidate's `desc` cannot be read.
 fn published(universe: &Universe<'_>, built: &Plan) -> Result<HashMap<String, Published>> {
     let mut published = HashMap::new();
     for step in built.steps() {
@@ -507,9 +502,8 @@ fn file_name_of(universe: &Universe<'_>, id: SolvableId) -> Result<PackageFileNa
         return Ok(file.file_name().clone());
     }
     let Some(repo_package) = candidate.as_repository() else {
-        // `Plan::assemble` only emits `Install`/`Change` for a candidate that is not already
-        // the installed copy (`universe.rs`'s `incoming` filter). So this is unreachable unless
-        // that invariant broke. Refusing is the only safe answer either way.
+        // Unreachable: `Plan::assemble` emits `Install`/`Change` only for a candidate that is not
+        // the installed copy.
         return Err(Error::NoRepositoryCandidate { name: candidate.name().to_string() });
     };
     repo_package.desc().map(|desc| desc.file_name().clone()).map_err(|source| {
@@ -661,44 +655,47 @@ pub struct DownloadOnlyOutcome {
     pub validation: Validation,
 }
 
-/// Downloads every missing package `plan` installs into the cache, installing nothing.
+/// Downloads every missing package `plan` installs into the cache, installing nothing: pacman's
+/// `-Sw`. It takes no lock and writes no journal.
 ///
-/// This is pacman's `-Sw`.
+/// Each package is validated as [`crate::Transaction::verify`] validates it, under the same
+/// per-repository policy and against what its database publishes. A file that is refused is removed
+/// from the cache. libalpm does this too: `check_validity` (`sync.c:1275`) runs *before*
+/// `_alpm_sync_load` returns on `ALPM_TRANS_FLAG_DOWNLOADONLY` (`sync.c:1279`).
 ///
-/// Each [`PackageSource::locate`] call already downloads a miss and verifies nothing changed
-/// about a hit. So this is the same lookup a transaction's `verify` step would make. It skips
-/// the journal, the lock, and the `Transaction` that would follow it.
+/// A package is checked as it arrives, while the others are still downloaded. A refusal found that
+/// way waits for the downloads to end.
 ///
-/// The package is validated here too, through the same `validate_package`
-/// `Transaction::verify` uses, under the same per-repository policy and against the same
-/// `published` map. A file whose SHA-256 is not the published one, or whose signature is refused,
-/// is removed from the cache, as `Transaction::verify` removes it. libalpm does this:
-/// `check_validity` (`sync.c:1275`) runs *before* `_alpm_sync_load` returns on
-/// `ALPM_TRANS_FLAG_DOWNLOADONLY` (`sync.c:1279`), so `pacman -Sw` refuses a package it would
-/// refuse to install. Leaving the check out fills a cache with bytes nothing has vouched for.
-/// It also defers the complaint to an install that might happen on another day.
-///
-/// The one thing not transcribed is libalpm's *phase* order. It downloads every package and
-/// then validates them all. This function checks each one as it arrives, while the others are
-/// still downloaded, as `Transaction::verify` does. A refusal found that way waits for the
-/// downloads to end, and the first one in step order is returned. That is worth more than
-/// reproducing the order in which pacman reports the same refusal.
-///
-/// `on_outcome` is called once per package, in step order, immediately after it is located
-/// and checked, before the next one is attempted. This lets a caller report progress as it
-/// happens rather than only once every package has been handled. `cache` is asked *before*
-/// each lookup so a caller can tell the two cases apart. Asking after `prefetch` has filled
-/// the cache reports every hit as a download. Each run then looks like it re-fetched
-/// everything it already had.
+/// `on_outcome` is called once per package, in step order, as soon as it and every package before
+/// it are checked. `cache` is asked *before* each lookup, so that the outcome tells a hit from a
+/// download.
 ///
 /// # Errors
 ///
-/// Stops at the first package that cannot be located or fails validation, and returns that
-/// [`Error`]. Nothing after it in `plan` is attempted.
+/// The [`Error`] of the first package, in step order, that fails validation or cannot be located.
+/// `on_outcome` is not called for it, nor for a package after it.
 pub fn download_only(
     source: &dyn PackageSource,
     cache: &CacheDirSource,
     plan: &TransactionPlan,
+    on_outcome: impl FnMut(DownloadOnlyOutcome),
+) -> Result<()> {
+    self::download_only_with(source, cache, plan, &piko_net::Cancel::new(), on_outcome)
+}
+
+/// As [`download_only`], stopping when `cancel` is raised.
+///
+/// The flag is read before each check. The packages already in the cache need no download, so
+/// the flag that `source` reads does not stop their checks.
+///
+/// # Errors
+///
+/// As [`download_only`], and [`Error::Cancelled`] once `cancel` is raised.
+pub fn download_only_with(
+    source: &dyn PackageSource,
+    cache: &CacheDirSource,
+    plan: &TransactionPlan,
+    cancel: &piko_net::Cancel,
     mut on_outcome: impl FnMut(DownloadOnlyOutcome),
 ) -> Result<()> {
     let installs: Vec<PackageFileName> = plan
@@ -723,35 +720,57 @@ pub fn download_only(
     // Each package is checked as it arrives, and its refusal waits for its place in the order.
     let early = |index: usize| {
         if let Some(candidate) = candidates.get(index)
+            && !cancel.is_requested()
             && source.contains(candidate.package)
             && candidate.locate(source).is_ok()
         {
             let _ = candidate.validate(&rules);
         }
     };
-    let refused = ahead::during_prefetch(
-        source,
-        &installs,
-        crate::transaction::verify_threads(),
-        early,
-        |fetched| {
-            fetched?;
-            for (index, (candidate, was_cached)) in candidates.iter().zip(cached).enumerate() {
-                let size = candidate.locate(source)?.size();
-                let Some(Ok(validation)) = candidate.validate(&rules) else {
-                    return Ok(Some(index));
-                };
+    let threads = crate::transaction::verify_threads();
+    let checked = ahead::during_prefetch(source, &installs, threads, early, |fetched| {
+        fetched?;
+        // The first package that cannot be located stops this pass. Its error waits until the
+        // packages before it are checked, so that the failure of one of them comes first.
+        let located = candidates.iter().map(|candidate| candidate.locate(source));
+        let (located, missing) = match located.enumerate().find(|(_, found)| found.is_err()) {
+            Some((index, found)) => (index, found.err()),
+            None => (candidates.len(), None),
+        };
+
+        let mut reported = candidates.iter().zip(cached).take(located).peekable();
+        let report_checked = || {
+            while let Some((candidate, was_cached)) = reported.peek()
+                && let Some(Ok(validation)) = candidate.validation()
+                && let Some(location) = candidate.location()
+            {
                 on_outcome(DownloadOnlyOutcome {
                     package: candidate.package.clone(),
-                    was_cached,
-                    size,
+                    was_cached: *was_cached,
+                    size: location.size(),
                     validation: *validation,
                 });
+                reported.next();
             }
-            Ok::<_, Error>(None)
-        },
-    )?;
-    match refused.and_then(|index| candidates.into_iter().nth(index)) {
+        };
+        let indexes: Vec<usize> = (0..located).collect();
+        let check = |&index: &usize| {
+            if cancel.is_requested() {
+                return Err(None);
+            }
+            match candidates.get(index).and_then(|candidate| candidate.validate(&rules)) {
+                Some(Ok(_)) => Ok(()),
+                _ => Err(Some(index)),
+            }
+        };
+        match (parallel::map_ordered(&indexes, threads, check, report_checked), missing) {
+            (Err((_, Some(index))), _) => Ok(Some(index)),
+            (Err((_, None)), _) => Err(Error::Cancelled { completed: 0, total: installs.len() }),
+            (Ok(_), Some(error)) => Err(error),
+            (Ok(_), None) => Ok(None),
+        }
+    })?;
+    match checked.and_then(|index| candidates.into_iter().nth(index)) {
         Some(candidate) => Err(crate::transaction::refusal(source, candidate, None)),
         None => Ok(()),
     }
@@ -1202,6 +1221,49 @@ mod tests {
         for file_name in downloaded {
             assert!(outcomes.contains(&(file_name.clone(), false)), "{outcomes:?}");
         }
+    }
+
+    /// The packages are checked on several threads, and the answer is the one of a check in step
+    /// order: the packages before the first refused one are reported, in order, and none after it.
+    /// A raised flag stops the checks of packages that are all in the cache.
+    #[test]
+    fn download_only_stops_at_the_first_refused_package_and_at_a_cancel() {
+        let plan =
+            app_plan(&[core_config(piko_db::config::SigLevel::default())], &no_keyring()).unwrap();
+        let installs = installs(&plan);
+        let cache = tempfile::tempdir().unwrap();
+        let lookup = || CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+        // The fixture publishes the checksum of an empty file.
+        let fill = |refused: Option<usize>| {
+            for (index, name) in installs.iter().enumerate() {
+                let contents: &[u8] = if refused == Some(index) { b"other" } else { b"" };
+                std::fs::write(cache.path().join(name), contents).unwrap();
+            }
+        };
+        let run = |cancel: &piko_net::Cancel| {
+            let mut reported = Vec::new();
+            let result = download_only_with(&lookup(), &lookup(), &plan, cancel, |outcome| {
+                reported.push(outcome.package.to_string());
+            });
+            (reported, result)
+        };
+
+        let cancel = piko_net::Cancel::new();
+        for refused in 0..installs.len() {
+            fill(Some(refused));
+            let (reported, result) = run(&cancel);
+            assert!(matches!(result, Err(Error::ChecksumMismatch { .. })), "{result:?}");
+            assert_eq!(Some(&reported[..]), installs.get(..refused));
+        }
+        fill(None);
+        let (reported, result) = run(&cancel);
+        result.unwrap();
+        assert_eq!(reported, installs);
+
+        cancel.request();
+        let (reported, result) = run(&cancel);
+        assert!(matches!(result, Err(Error::Cancelled { .. })), "{result:?}");
+        assert!(reported.is_empty(), "{reported:?}");
     }
 
     /// A plan that asks for no check anywhere opens no keyring, so a missing one is no error.

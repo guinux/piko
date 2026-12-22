@@ -1,6 +1,7 @@
 //! The available updates: the installed packages compared with the newest database of each
 //! repository.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use piko_db::config::PacmanConfig;
@@ -64,7 +65,8 @@ impl Found {
     pub(crate) fn encode(&self) -> String {
         let mut text = format!("{}\n", self.checked_at);
         for (name, old, new) in &self.updates {
-            text.push_str(&format!("{name} {old} {new}\n"));
+            // Writing to a `String` cannot fail.
+            let _ = writeln!(text, "{name} {old} {new}");
         }
         text
     }
@@ -83,21 +85,19 @@ impl Found {
         Some(Self { updates, checked_at })
     }
 
-    /// How many updates are available.
     pub(crate) fn count(&self) -> u32 {
         u32::try_from(self.updates.len()).unwrap_or(u32::MAX)
     }
 }
 
-/// The directory of the local database that `conf` names.
+/// The database path that `conf` names, which holds the local database and the system's
+/// repository databases.
 ///
 /// # Errors
 ///
 /// The reason, in English, when `conf` cannot be read.
-pub(crate) fn local_dir(conf: &Path) -> Result<PathBuf, String> {
-    PacmanConfig::open(conf)
-        .map(|config| config.options.db_path.join(LOCAL_DIR))
-        .map_err(|error| error.to_string())
+pub(crate) fn db_path(conf: &Path) -> Result<PathBuf, String> {
+    PacmanConfig::open(conf).map(|config| config.options.db_path).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

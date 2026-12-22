@@ -8,8 +8,8 @@
 //! The selection lives on the main thread, as the widgets that show it do. A change is sent at
 //! once to each listener, which sets its widgets from [`marked`].
 
-use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::transaction::client::Request;
 
@@ -71,12 +71,10 @@ impl Selection {
         self.names.iter().map(String::as_str)
     }
 
-    /// How many packages are marked.
     pub(crate) fn len(&self) -> usize {
         self.names.len()
     }
 
-    /// Whether nothing is marked.
     pub(crate) fn is_empty(&self) -> bool {
         self.names.is_empty()
     }
@@ -148,13 +146,14 @@ impl Selection {
 type Listener = Box<dyn Fn(&Event) -> bool>;
 
 thread_local! {
-    /// The selection of the window.
     static SELECTION: RefCell<Selection> = RefCell::default();
-    /// The functions told of each change.
     static LISTENERS: RefCell<Vec<Listener>> = RefCell::default();
+    /// The changes that wait for the listeners, oldest first.
+    static PENDING: RefCell<VecDeque<Event>> = RefCell::default();
+    /// Whether [`send`] tells the listeners of a change now.
+    static SENDING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The kind of the mark of `name`, if it is marked.
 pub(crate) fn marked(name: &str) -> Option<Kind> {
     SELECTION.with_borrow(|selection| selection.marked(name))
 }
@@ -169,7 +168,6 @@ pub(crate) fn listen(listener: impl Fn(&Event) -> bool + 'static) {
     LISTENERS.with_borrow_mut(|listeners| listeners.push(Box::new(listener)));
 }
 
-/// Marks `name` with `kind`, or removes its mark if it has one.
 pub(crate) fn toggle(name: &str, kind: Kind) {
     let event = SELECTION.with_borrow_mut(|selection| selection.toggle(name, kind));
     send(&event);
@@ -188,14 +186,12 @@ pub(crate) fn replace(names: &[String], kind: Kind) {
     send(&Event::Changed);
 }
 
-/// Removes the mark of `name`.
 pub(crate) fn unmark(name: &str) {
     if SELECTION.with_borrow_mut(|selection| selection.unmark(name)) {
         send(&Event::Changed);
     }
 }
 
-/// Removes every mark.
 pub(crate) fn clear() {
     let had = SELECTION.with_borrow_mut(|selection| !std::mem::take(selection).is_empty());
     if had {
@@ -214,15 +210,23 @@ pub(crate) fn prune(installed: impl Fn(&str) -> bool) {
 /// Tells each listener of `event`.
 ///
 /// No borrow is held while a listener runs: a listener reads the selection, and the widgets it
-/// sets can change it again.
+/// sets can change it again. A change made while the listeners hear another one waits until each
+/// of them has heard that one, and then goes to each of them in turn.
 fn send(event: &Event) {
-    let mut listeners = LISTENERS.take();
-    listeners.retain(|listener| listener(event));
-    LISTENERS.with_borrow_mut(|added| {
-        // A listener may have added another one while it ran.
-        listeners.append(added);
-        *added = listeners;
-    });
+    PENDING.with_borrow_mut(|pending| pending.push_back(event.clone()));
+    if SENDING.replace(true) {
+        return;
+    }
+    while let Some(event) = PENDING.with_borrow_mut(VecDeque::pop_front) {
+        let mut listeners = LISTENERS.take();
+        listeners.retain(|listener| listener(&event));
+        LISTENERS.with_borrow_mut(|added| {
+            // A listener may have added another one while it ran.
+            listeners.append(added);
+            *added = listeners;
+        });
+    }
+    SENDING.set(false);
 }
 
 #[cfg(test)]
@@ -355,6 +359,30 @@ mod tests {
                 Event::Changed,
             ]
         );
+        clear();
+    }
+
+    /// A change a listener makes while it hears another one reaches every listener too, after
+    /// the change it heard.
+    #[test]
+    fn a_change_made_by_a_listener_reaches_every_listener() {
+        use std::rc::Rc;
+
+        listen(|event| {
+            if *event == Event::Changed && marked("bash").is_some() {
+                toggle("zsh", Kind::Install);
+            }
+            false
+        });
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let kept = Rc::clone(&heard);
+        listen(move |_| {
+            kept.borrow_mut().push(current().names().map(str::to_owned).collect::<Vec<_>>());
+            true
+        });
+        toggle("bash", Kind::Install);
+        let both = vec!["bash".to_owned(), "zsh".to_owned()];
+        assert_eq!(*heard.borrow(), [both.clone(), both]);
         clear();
     }
 }

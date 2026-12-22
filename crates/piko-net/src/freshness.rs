@@ -142,6 +142,19 @@ pub enum FreshnessNote {
         /// How far ahead of the local clock that is.
         ahead: Duration,
     },
+    /// A server asked for a newer database, because the one in place is older than the age
+    /// limit, offered one whose signature was refused or could not be checked.
+    ///
+    /// Nothing from it was installed, and no other server was asked after it. The database in
+    /// place stays, and the refresh keeps the outcome it already had: the probe was a search
+    /// for something better, not the refresh itself.
+    ProbeRefused {
+        /// The URL whose database was refused.
+        server: String,
+        /// Why, as [`crate::Error::SignatureRejected`] or [`crate::Error::SignatureUncheckable`]
+        /// says it.
+        reason: piko_i18n::Message,
+    },
     /// The database is dated further in the future than the tolerance allows.
     ///
     /// Either the local clock is behind or the publisher's is ahead. The database is kept.

@@ -1,13 +1,13 @@
 //! The messages of the command line, and the one catalog every message is rendered with.
 //!
-//! The catalog holds the library messages (`piko_i18n`) and the messages of
-//! `locales/*/cli.ftl`, in the language the environment selects ([`Language::from_env`]).
-//! `LC_ALL=C` selects English, so a script that reads piko's output can pin it.
+//! The catalog holds the library messages (`piko_i18n`) and the messages of `locales/*/cli.ftl`, in
+//! the language the environment selects ([`Language::from_env`]). `LC_ALL=C` selects English, so a
+//! script that reads piko's output can pin it.
 //!
 //! A call site names a message with [`tr!`], and the diagnostic macros [`print_error!`],
-//! [`print_warning!`] and [`print_note!`] add the keyword at the head of the line. Each value is
-//! escaped by the caller, as before: a template is piko's own text, and a value can come from a
-//! package or a mirror.
+//! [`print_warning!`] and [`print_note!`] add the keyword at the head of the line. The caller
+//! escapes each value: a template is piko's own text, and a value can come from a package or a
+//! mirror.
 //!
 //! Indentation and the `:: ` prefix of a question are layout, not language, so the code writes
 //! them. Fluent removes the spaces at the start and at the end of a value.
@@ -22,7 +22,6 @@ const SOURCES: &[(Language, &str)] = piko_i18n::translations!("cli.ftl");
 /// The `--help` text, in every language. See `crate::help`.
 pub const HELP: &[(Language, &str)] = piko_i18n::translations!("help.ftl");
 
-/// The catalog of this process, built on first use.
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 /// A catalog in `language`: the library messages, then this crate's.

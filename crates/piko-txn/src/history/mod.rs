@@ -1,42 +1,38 @@
 //! A durable record of what transactions did.
 //!
 //! The [journal](crate::journal) is deliberately short-lived. It exists so an *interrupted*
-//! transaction is detectable, and it is deleted the moment one finishes. Nothing else records
-//! that a transaction happened at all. A package removed last month leaves no trace, and
-//! `%INSTALLDATE%` answers only "when was what is here now put here".
+//! transaction is detectable, and it is deleted the moment one finishes. Nothing else records that
+//! a transaction happened at all. A package removed last month leaves no trace, and `%INSTALLDATE%`
+//! answers only "when was what is here now put here".
 //!
 //! This module writes two records, because they answer different questions.
 //!
 //! # `pacman.log`, the shared record
 //!
-//! The `LogFile` directive is parsed, and `piko conf` reports it. Without a consumer, a
-//! system driven by both tools has a hole in `/var/log/pacman.log` exactly where piko acts.
-//! `PacmanLog` fills it. It reproduces `_alpm_log_leader`'s format (`log.c`), so one file
-//! holds both tools' lines and existing readers keep working.
+//! Without it, a system driven by both tools has a hole in `/var/log/pacman.log` exactly where piko
+//! acts. `PacmanLog` reproduces `_alpm_log_leader`'s format (`log.c`), so one file holds both
+//! tools' lines and existing readers keep working.
 //!
-//! piko's lines are spelled `[PIKO]` where libalpm spells `[ALPM]`. Reading the file then
-//! always says which tool acted. The cost is real, and it is why this is a choice rather than
-//! an oversight. Third-party tooling that greps for `[ALPM]` will not see piko's
+//! piko's lines are spelled `[PIKO]` where libalpm spells `[ALPM]`, so the file always says which
+//! tool acted. The cost is that third-party tooling that greps for `[ALPM]` does not see piko's
 //! transactions.
 //!
 //! # `piko-history`, the detailed record
 //!
-//! `pacman.log`'s line format cannot carry what piko knows. That is the exact command line,
-//! the transaction's outcome as a value rather than a sentence, and the `.pacnew` files left.
-//! [`store`] appends one self-delimiting block per transaction to `<dbpath>/piko-history`,
-//! beside the journal and the lock.
+//! `pacman.log`'s line format cannot carry what piko knows. That is the exact command line, the
+//! transaction's outcome as a value rather than a sentence, and the `.pacnew` files left. [`store`]
+//! appends one self-delimiting block per transaction to `<dbpath>/piko-history`, beside the journal
+//! and the lock.
 //!
 //! # Neither one can fail a transaction
 //!
-//! Both sinks are best-effort. Problems come back as [`Problem`] values on [`crate::Report`]
-//! rather than as errors. Principle 7, "diagnostics are returned, never logged", applies to
-//! this module's own failures, even though its whole job is writing a log.
+//! Both sinks are best-effort. Problems come back as [`Problem`] values on [`crate::Report`] rather
+//! than as errors.
 //!
 //! For `pacman.log` this diverges from libalpm, which raises `ALPM_ERR_BADPERMS`. Refusing a
-//! transaction because `<root>/var/log/` does not exist would break bootstrapping a new root
-//! and buy nothing. For the store the reasoning differs but lands in the same place. Its
-//! block is appended *after* every step succeeded, so failing there would report a completed
-//! transaction as a failed one.
+//! transaction because `<root>/var/log/` does not exist would break bootstrapping a new root and
+//! buy nothing. The store's block is appended *after* every step succeeded, so failing there would
+//! report a completed transaction as a failed one.
 
 mod last_refresh;
 pub mod pacman_log;
@@ -51,14 +47,16 @@ use piko_db::EntryName;
 pub use self::last_refresh::{LastRefresh, last_recorded_refresh, last_refresh};
 use self::pacman_log::{CALLER, PacmanLog, SCRIPTLET_CALLER};
 pub use self::time_fmt::{LocalZone, now, parse as parse_timestamp, render as render_timestamp};
-use crate::progress::{Event, StepOutcome};
+use crate::{
+    RemovalProblem,
+    progress::{Event, StepOutcome},
+};
 
 /// What one finished step did, in libalpm's own vocabulary.
 ///
 /// The four install verbs are `add.c:641-655`'s, and the removal verb is `remove.c:722`'s.
 /// Which one applies is decided **here and nowhere else**, so the two sinks cannot come to
-/// different conclusions about the same step. `check_validity` is shared between
-/// `piko install -w` and `Transaction::verify` for the same reason.
+/// different conclusions about the same step.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
     /// Nothing of this name was installed before.
@@ -648,8 +646,8 @@ impl Recorder {
     /// them from extraction and removal. It writes the final `installed`/`removed` line after
     /// the database entry is updated (`add.c:641`).
     fn step(&mut self, step: &crate::Step, outcome: &StepOutcome<'_>) {
-        let (action, pacsaves) = match *outcome {
-            StepOutcome::Installed { entry, replaced, extraction, pacnews, pacsaves } => {
+        let (action, pacsaves, left) = match *outcome {
+            StepOutcome::Installed { entry, replaced, extraction, pacnews, pacsaves, left } => {
                 for directory in &extraction.directory_modes {
                     self.log(&format!(
                         "warning: directory permissions differ on {}, filesystem: {:o}  package: {:o}",
@@ -666,12 +664,12 @@ impl Recorder {
                     ));
                     self.entry.pacnew.push(path.clone());
                 }
-                (Action::installed(entry, replaced), pacsaves)
+                (Action::installed(entry, replaced), pacsaves, left)
             }
             // The step names what was removed, not the outcome. The entry is gone by the
             // time this fires, so the outcome carries only what the step left behind.
-            StepOutcome::Removed { pacsaves } => match step {
-                crate::Step::Remove { entry, .. } => (Action::removed(entry), pacsaves),
+            StepOutcome::Removed { pacsaves, left } => match step {
+                crate::Step::Remove { entry, .. } => (Action::removed(entry), pacsaves, left),
                 crate::Step::Install { .. } => return,
             },
         };
@@ -683,6 +681,17 @@ impl Recorder {
                 self.absolute(path).display()
             ));
             self.entry.pacsave.push(path.clone());
+        }
+        // libalpm's line, at libalpm's level (`remove.c:575`). Once the entry is gone, this is
+        // the only lasting record of the file.
+        for problem in left {
+            let (path, reason) = match problem {
+                RemovalProblem::Refused { path, reason } => (path, reason.clone()),
+                RemovalProblem::BeneathLink { path, link } => {
+                    (path, format!("{} is a symbolic link", self.absolute(link).display()))
+                }
+            };
+            self.log(&format!("error: cannot remove {} ({reason})", self.absolute(path).display()));
         }
 
         self.log(&action.log_message());

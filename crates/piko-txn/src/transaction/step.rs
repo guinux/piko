@@ -19,11 +19,14 @@ use alpm_types::PackageInstallReason;
 use piko_db::{EntryName, Limits};
 use piko_db_write::{DbLock, LocalDbWriter};
 
-use super::{BackupProblem, Doomed, Patterns, Prepared, Replacement, Report, ScriptletRun};
+use super::{
+    BackupProblem, Doomed, Patterns, Prepared, RemovalProblem, Replacement, Report, ScriptletRun,
+};
 use crate::{
-    error::Result,
+    Obstacle,
+    error::{Error, Result},
     exec::Runner,
-    extract::Ownership,
+    extract::{Ownership, apply::Held},
     hash::MAX_BACKUP_BYTES,
     history::now,
     install::{Extraction, Filesystems, Filters},
@@ -46,6 +49,9 @@ pub(super) struct InstallStep<'a> {
     pub(super) skip_remove: &'a BTreeSet<PathBuf>,
     /// `NoExtract`/`NoUpgrade`, obeyed by both the fake removal and the extraction.
     pub(super) patterns: &'a Patterns,
+    /// Whether each file of the old version stays until its new version takes its place. See
+    /// [`crate::restart::needed_to_start`].
+    pub(super) replace_in_place: bool,
     /// `None` when scriptlets are turned off.
     pub(super) runner: Option<&'a Runner>,
 }
@@ -71,42 +77,39 @@ pub(super) fn extract_step(
     let old_version = step.replaced_version();
     let is_upgrade = old_version.is_some();
 
-    if let (Some(runner), Some(script)) = (step.runner, step.package.script.as_deref()) {
-        // From the archive, before extraction (`add.c:495`). The version comes from the
-        // `.PKGINFO` that `verify` already parsed, so nothing is read twice.
-        step.run_scriptlet(
-            ScriptletCall {
-                runner,
-                script,
-                kind: scriptlet::Kind::before_install(is_upgrade),
-                version: &step.package.version.clone(),
-                old_version: old_version.as_deref(),
-            },
-            report,
-            progress,
-        );
-    }
+    // From the archive, before extraction (`add.c:495`). The version comes from the `.PKGINFO`
+    // that `verify` already parsed, so nothing is read twice.
+    let before = scriptlet::Kind::before_install(is_upgrade);
+    step.scriptlets(old_version.as_deref()).run(before, report, progress);
 
     // The fake remove transaction runs at exactly libalpm's point in the sequence
     // (`add.c:508`): after `pre_upgrade`, before a single byte is extracted. Both edges
     // matter. Run it earlier and the scriptlet faces a half-dismantled package. Run it later
     // and it deletes the files the extraction just wrote.
+    //
+    // libalpm unlinks every file here, the ones the new version also ships included. Until the
+    // extraction writes them again, `glibc` has no `ld-linux` and no `libc.so.6`: no program
+    // starts, and a system stopped there does not boot. Measured for `glibc` on btrfs: about
+    // 115 ms. So a package the system needs to start keeps those files, and each new one takes
+    // the place of the old one with a rename.
+    let mut left_to_replace = Vec::new();
     if let Some(old) = step.package.replaces.as_ref() {
-        let (_, pacsaves) = remove_files(
+        let removed = remove_files(
             step.root,
-            &mut report.backup_problems,
+            report,
             &Removal {
                 files: &old.files,
                 backups: &old.backups,
                 shared_directories: &old.shared_directories,
                 skip_remove: step.skip_remove,
-                replacement: Some(step.package.as_replacement()),
+                replacement: Some(step.package.as_replacement(step.replace_in_place)),
                 patterns: step.patterns,
                 // libalpm reads `ALPM_TRANS_FLAG_NOSAVE` here. `-S` has no way to set it.
                 no_save: false,
             },
         );
-        report.pacsaves.extend(pacsaves);
+        report.pacsaves.extend(removed.pacsaves);
+        left_to_replace = removed.left_to_replace;
     }
 
     // The configured policy and the two packages' own `%BACKUP%` declarations, turned into
@@ -127,7 +130,9 @@ pub(super) fn extract_step(
         &filters,
         step.ownership,
         &step.package.limits,
+        if step.replace_in_place { Held::together(step.root) } else { Held::one_by_one(step.root) },
     )?;
+    remove_unwritten(step.root, &left_to_replace, &extraction, &mut report.removal_problems);
 
     // The one place a `.pacnew` is collected. The recorder, the terminal and the transaction's
     // report all read this list rather than deriving it from the outcomes again.
@@ -203,74 +208,71 @@ pub(super) fn publish_step(
     }
     staged.commit()?;
 
-    if let (Some(runner), Some(script)) = (step.runner, step.package.script.as_deref()) {
-        // `add.c:667` runs this from the copy now in the database entry. piko runs the same
-        // bytes it just wrote there, so this is the same file without a second read.
-        step.run_scriptlet(
-            ScriptletCall {
-                runner,
-                script,
-                kind: scriptlet::Kind::after_install(is_upgrade),
-                version: &step.package.version.clone(),
-                old_version: old_version.as_deref(),
-            },
-            report,
-            progress,
-        );
-    }
+    // `add.c:667` runs this from the copy now in the database entry. piko runs the same bytes it
+    // just wrote there, so this is the same file without a second read.
+    let after = scriptlet::Kind::after_install(is_upgrade);
+    step.scriptlets(old_version.as_deref()).run(after, report, progress);
 
     Ok(())
 }
 
-/// One `.INSTALL` scriptlet function to run, gathered for the same reason [`InstallStep`] is.
-struct ScriptletCall<'a> {
-    runner: &'a Runner,
-    script: &'a [u8],
-    kind: scriptlet::Kind,
+/// The `.INSTALL` scriptlet of one step's package, and how its functions are called.
+struct Scriptlets<'a> {
+    /// `None` when scriptlets are turned off.
+    runner: Option<&'a Runner>,
+    root: &'a RootDir,
+    package: &'a str,
+    /// `None` when the package ships none.
+    script: Option<&'a [u8]>,
     version: &'a str,
+    /// The version this one replaces, for an upgrade.
     old_version: Option<&'a str>,
 }
 
-impl InstallStep<'_> {
+impl Scriptlets<'_> {
+    /// Runs one function, if the scriptlet declares it, recording the outcome and reporting it as
+    /// it happens.
+    fn run(&self, kind: scriptlet::Kind, report: &mut Report, progress: &mut dyn FnMut(Event<'_>)) {
+        let &Self { runner, root, package, script, version, old_version } = self;
+        let (Some(runner), Some(script)) = (runner, script) else { return };
+        if !scriptlet::declares(script, kind.as_str()) {
+            return;
+        }
+        progress(Event::ScriptletStarted { package, kind });
+        let Some(outcome) =
+            scriptlet::run(runner, root, script, kind, version, old_version, &mut |line| {
+                progress(Event::ScriptletOutputLine { package, kind, line });
+            })
+        else {
+            return;
+        };
+        progress(Event::ScriptletFinished { package, kind, outcome: &outcome });
+        report.scriptlets.push(ScriptletRun { package: package.to_owned(), kind, outcome });
+    }
+}
+
+impl<'a> InstallStep<'a> {
     /// The version this install replaces, if any.
     fn replaced_version(&self) -> Option<String> {
         self.package.replaces.as_ref().map(|old| old.entry.version().to_string())
     }
 
-    /// Runs one scriptlet function, recording the outcome and reporting it as it happens.
-    fn run_scriptlet(
-        &self,
-        call: ScriptletCall<'_>,
-        report: &mut Report,
-        progress: &mut dyn FnMut(Event<'_>),
-    ) {
-        let ScriptletCall { runner, script, kind, version, old_version } = call;
-        if !scriptlet::declares(script, kind.as_str()) {
-            return;
+    /// The scriptlet of the package this step installs. `old_version` is [`Self::replaced_version`].
+    fn scriptlets<'b>(&'b self, old_version: Option<&'b str>) -> Scriptlets<'b>
+    where
+        'a: 'b,
+    {
+        Scriptlets {
+            runner: self.runner,
+            root: self.root,
+            package: &self.package.name,
+            script: self.package.script.as_deref(),
+            version: &self.package.version,
+            old_version,
         }
-        progress(Event::ScriptletStarted { package: &self.package.name, kind });
-        let Some(outcome) =
-            scriptlet::run(runner, self.root, script, kind, version, old_version, &mut |line| {
-                progress(Event::ScriptletOutputLine { package: &self.package.name, kind, line });
-            })
-        else {
-            return;
-        };
-        progress(Event::ScriptletFinished { package: &self.package.name, kind, outcome: &outcome });
-        report.scriptlets.push(ScriptletRun { package: self.package.name.clone(), kind, outcome });
     }
 }
 
-/// Removes one installed package and its entry.
-///
-/// `skip_remove` names paths this same transaction has handed to another package. Deleting one
-/// would remove a file the new owner has just installed and still claims. See
-/// [`crate::conflict::Check::skip_remove`].
-///
-/// `pre_remove` runs before the first file goes, and `post_remove` runs after the entry is
-/// gone, matching `remove.c:711` and `:731`. Both read the scriptlet from the database entry,
-/// which is where the install put it. So `post_remove` is read *before* the entry is deleted.
-///
 /// Everything one removal step needs, mirroring [`InstallStep`].
 #[derive(Clone, Copy)]
 pub(super) struct RemoveStep<'a> {
@@ -291,6 +293,15 @@ pub(super) struct RemoveStep<'a> {
     pub(super) runner: Option<&'a Runner>,
 }
 
+/// Removes one installed package and its entry.
+///
+/// `skip_remove` names paths this same transaction has handed to another package. Deleting one
+/// would remove a file the new owner has just installed and still claims. See
+/// [`crate::conflict::Check::skip_remove`].
+///
+/// `pre_remove` runs before the first file goes, and `post_remove` runs after the entry is
+/// gone, matching `remove.c:711` and `:731`. Both read the scriptlet from the database entry,
+/// which is where the install put it. So `post_remove` is read *before* the entry is deleted.
 pub(super) fn remove_step(
     step: &RemoveStep<'_>,
     report: &mut Report,
@@ -299,34 +310,22 @@ pub(super) fn remove_step(
     let &RemoveStep { root, dbpath, lock, entry, doomed, no_save, skip_remove, patterns, runner } =
         step;
 
-    // Everything below was read at `verify`: that the entry exists, its `%FILES%`, its
-    // `%BACKUP%`, and its scriptlet. So this function opens no database. That is what stops a
-    // `-Rcs` of 35 packages from doing 35 full `readdir`s of the installed set.
-    let script = doomed.script.as_deref();
-    let version = entry.version().to_string();
-    let run_scriptlet =
-        |kind: scriptlet::Kind, report: &mut Report, progress: &mut dyn FnMut(Event<'_>)| {
-            let (Some(runner), Some(script)) = (runner, script) else { return };
-            if !scriptlet::declares(script, kind.as_str()) {
-                return;
-            }
-            let package = entry.name().to_string();
-            progress(Event::ScriptletStarted { package: &package, kind });
-            let Some(outcome) =
-                scriptlet::run(runner, root, script, kind, &version, None, &mut |line| {
-                    progress(Event::ScriptletOutputLine { package: &package, kind, line });
-                })
-            else {
-                return;
-            };
-            progress(Event::ScriptletFinished { package: &package, kind, outcome: &outcome });
-            report.scriptlets.push(ScriptletRun { package, kind, outcome });
-        };
-    run_scriptlet(scriptlet::Kind::PreRemove, report, progress);
-
-    let (touched, pacsaves) = remove_files(
+    // Everything below was read at `verify`, so this function opens no database. A `-Rcs` of 35
+    // packages would otherwise read the installed set 35 times.
+    let (package, version) = (entry.name().to_string(), entry.version().to_string());
+    let scriptlets = Scriptlets {
+        runner,
         root,
-        &mut report.backup_problems,
+        package: &package,
+        script: doomed.script.as_deref(),
+        version: &version,
+        old_version: None,
+    };
+    scriptlets.run(scriptlet::Kind::PreRemove, report, progress);
+
+    let removed = remove_files(
+        root,
+        report,
         &Removal {
             files: &doomed.installed.files,
             backups: &doomed.installed.backups,
@@ -341,8 +340,8 @@ pub(super) fn remove_step(
 
     let writer = LocalDbWriter::new(dbpath, lock, Limits::default())?;
     writer.remove_entry(entry)?;
-    run_scriptlet(scriptlet::Kind::PostRemove, report, progress);
-    Ok((touched, pacsaves))
+    scriptlets.run(scriptlet::Kind::PostRemove, report, progress);
+    Ok((removed.touched, removed.pacsaves))
 }
 
 /// One package's files, and the rules that decide what happens to each.
@@ -366,22 +365,27 @@ struct Removal<'a> {
     no_save: bool,
 }
 
-/// Applies one package's file removals, returning how many paths were touched and the
-/// `.pacsave` files created.
+/// What [`remove_files`] did with one package's files.
+#[derive(Debug, Default)]
+struct RemovedFiles {
+    /// How many files are gone: unlinked, or renamed to a `.pacsave`.
+    touched: usize,
+    /// The `.pacsave` files created.
+    pacsaves: Vec<PathBuf>,
+    /// The files left for the extraction that follows, which replaces each one.
+    left_to_replace: Vec<PathBuf>,
+}
+
+/// Applies one package's file removals.
 ///
 /// Every decision belongs to [`decide_removal`]. This function only asks the filesystem the
 /// questions that function's inputs are made of, then does what it says.
 ///
-/// Anything that stopped a backup file from being preserved lands on `problems`. A removal is
-/// never failed by one: the package is going away either way, and a file left in place is a
-/// warning about that file rather than a broken transaction.
-fn remove_files(
-    root: &RootDir,
-    problems: &mut Vec<BackupProblem>,
-    removal: &Removal<'_>,
-) -> (usize, Vec<PathBuf>) {
-    let mut touched = 0_usize;
-    let mut pacsaves = Vec::new();
+/// A file that stays on disk against the decision lands on `report`, as a [`BackupProblem`] or a
+/// [`RemovalProblem`]. A removal is never failed by one, as in libalpm: the package is going away
+/// either way. The entry goes too, so the report is the last thing that names the file.
+fn remove_files(root: &RootDir, report: &mut Report, removal: &Removal<'_>) -> RemovedFiles {
+    let mut removed = RemovedFiles::default();
 
     // Reverse order, so a directory is considered only after everything inside it.
     for path in removal.files.iter().rev() {
@@ -390,7 +394,19 @@ fn remove_files(
         // It asks everything else about the path without it (`remove.c:453`).
         let spelled = path.to_string_lossy();
         let trimmed = trim_trailing_slash(path);
-        let Ok(resolved) = root.resolve_parent(&trimmed) else { continue };
+        let listed_as_directory = crate::conflict::is_directory(&spelled);
+        // This mirrors `should_skip_file`'s first clause. A file the user told piko never to
+        // touch is not one a removal may delete either.
+        let no_upgrade = removal.patterns.preserves(&trimmed);
+        let resolved = match root.resolve_parent(&trimmed) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if !no_upgrade && !listed_as_directory {
+                    report.removal_problems.extend(out_of_reach(root, &trimmed, &error));
+                }
+                continue;
+            }
+        };
         let stripped = trimmed.to_string_lossy();
 
         // Asked of the directory the walk above opened, which the unlink below also uses. A
@@ -406,12 +422,12 @@ fn remove_files(
 
         let context = RemovalContext {
             existing,
-            // This mirrors `should_skip_file`'s first clause. A file the user told piko never
-            // to touch is not one a removal may delete either.
-            no_upgrade: removal.patterns.preserves(&trimmed),
+            listed_as_directory,
+            no_upgrade,
             in_skip_remove: removal.skip_remove.contains(&trimmed),
             replacement_keeps_it: removal.replacement.is_some_and(|new| new.keeps(&stripped)),
             replacement_ships_it: removal.replacement.is_some_and(|new| new.ships(&spelled)),
+            replace_in_place: removal.replacement.is_some_and(|new| new.in_place),
             old_backup_hash: recorded.as_deref(),
             local_hash: local_hash.as_deref(),
             no_save: removal.no_save,
@@ -420,17 +436,17 @@ fn remove_files(
 
         match decide_removal(&context) {
             RemovalDisposition::Unlink => {
-                let _ = rustix::fs::unlinkat(
-                    resolved.dir(),
-                    resolved.name(),
-                    rustix::fs::AtFlags::empty(),
-                );
-                touched = touched.saturating_add(1);
+                if unlink(&resolved, &trimmed, &mut report.removal_problems) {
+                    removed.touched = removed.touched.saturating_add(1);
+                }
             }
+            RemovalDisposition::LeaveToReplacement => removed.left_to_replace.push(trimmed),
             RemovalDisposition::SaveAsPacsave => {
-                if let Some(saved) = save_as_pacsave(&resolved, &trimmed, problems) {
-                    pacsaves.push(saved);
-                    touched = touched.saturating_add(1);
+                if let Some(saved) =
+                    save_as_pacsave(&resolved, &trimmed, &mut report.backup_problems)
+                {
+                    removed.pacsaves.push(saved);
+                    removed.touched = removed.touched.saturating_add(1);
                 }
             }
             RemovalDisposition::RemoveDirectoryIfEmpty => {
@@ -445,7 +461,71 @@ fn remove_files(
         }
     }
 
-    (touched, pacsaves)
+    removed
+}
+
+/// Deletes the file `resolved` names, and says whether it did. A refusal lands on `problems`.
+///
+/// A file that went away since it was examined is neither: nothing is left to report.
+fn unlink(resolved: &Resolved, path: &Path, problems: &mut Vec<RemovalProblem>) -> bool {
+    match rustix::fs::unlinkat(resolved.dir(), resolved.name(), rustix::fs::AtFlags::empty()) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::NOENT) => false,
+        Err(source) => {
+            problems.push(RemovalProblem::Refused {
+                path: path.to_path_buf(),
+                reason: std::io::Error::from(source).to_string(),
+            });
+            false
+        }
+    }
+}
+
+/// The problem to report for `path`, which `error` kept the removal from reaching, or `None`
+/// when nothing is there.
+///
+/// libalpm deletes such a file through the link (`remove.c:571`). piko follows no link on the
+/// way to a file it writes or deletes, because the link can lead to a file of another package.
+fn out_of_reach(root: &RootDir, path: &Path, error: &Error) -> Option<RemovalProblem> {
+    match error {
+        Error::PathEscapesRoot { component, reason: Obstacle::Symlink, .. } => {
+            root.exists_through_links(path).then(|| RemovalProblem::BeneathLink {
+                path: path.to_path_buf(),
+                link: component.clone(),
+            })
+        }
+        // A file in the place of a directory holds nothing.
+        Error::PathEscapesRoot { reason: Obstacle::NotADirectory, .. } => None,
+        Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => None,
+        error => {
+            Some(RemovalProblem::Refused { path: path.to_path_buf(), reason: error.to_string() })
+        }
+    }
+}
+
+/// Deletes each of `left`, the old files the extraction was to replace, that it did not write.
+///
+/// The new version ships each of them, but `NoExtract` or a skipped hard link can keep one from
+/// being written. The old copy would then stay on disk, owned by no package.
+fn remove_unwritten(
+    root: &RootDir,
+    left: &[PathBuf],
+    extraction: &Extraction,
+    problems: &mut Vec<RemovalProblem>,
+) {
+    if left.is_empty() {
+        return;
+    }
+    let owned: std::collections::HashSet<&Path> =
+        extraction.owned.iter().map(PathBuf::as_path).collect();
+    for path in left.iter().filter(|path| !owned.contains(path.as_path())) {
+        match root.resolve_parent(path) {
+            Ok(resolved) => {
+                unlink(&resolved, path, problems);
+            }
+            Err(error) => problems.extend(out_of_reach(root, path, &error)),
+        }
+    }
 }
 
 /// Largest number of directory entries read while looking for existing `.pacsave` files.

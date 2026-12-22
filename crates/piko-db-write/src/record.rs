@@ -2,25 +2,11 @@
 //!
 //! # Why not `alpm-db`'s types
 //!
-//! Principle 1 says to reuse the official crates for parsing, and the reader does exactly
-//! that. The writer cannot. The reason is measured, not assumed. Rendering all 1158 entries
-//! of the real local database through `alpm-db`'s `Display`, then comparing byte for byte
-//! against what pacman wrote, gives this result:
-//!
-//! | | `desc` | `files` |
-//! |---|---|---|
-//! | byte-identical | 1033 | 839 |
-//! | `%URL%` gained a trailing `/` | 105 | — |
-//! | `%REASON%`/`%GROUPS%` emitted in the opposite order | 20 | — |
-//! | list reordered (component-wise vs byte-wise sort) | — | 269 |
-//! | missing blank line after the last section | — | 48 |
-//! | **`%BACKUP%` entries dropped** | — | 2 (3 entries) |
-//!
-//! Only the middle rows are cosmetic. The last row is data loss. pacman records a backup
-//! entry with the literal hash `(null)` when it could not hash the file. `alpm-db` discards
-//! those entries at parse time. A package whose `etc/gdm/PostSession/Default` silently
-//! carried `%BACKUP%` gets overwritten on its next upgrade with no `.pacsave`. The loss
-//! happens in the *parser*, so no amount of fixing the emitter recovers it.
+//! They lose what pacman wrote: rendered through `alpm-db`'s `Display`, 125 `desc` and 319
+//! `files` of 1158 real entries differ from the original. Most differences are cosmetic, as a
+//! `%URL%` that gains a trailing `/`. One is data loss. pacman records a backup entry with the
+//! literal hash `(null)` when it could not hash the file, and `alpm-db` discards those entries
+//! at parse time. The next upgrade then overwrites the user's file with no `.pacsave`.
 //!
 //! The writer therefore keeps its own representation. It is deliberately dumb: a section
 //! keyword and its value lines, both preserved as written. Every bit of interpretation is a
@@ -73,11 +59,9 @@ pub enum RecordKind {
     Files,
 }
 
-/// `desc` section keywords in the order `_alpm_local_db_write` emits them
-/// (`be_local.c:997-1075`).
+/// `desc` section keywords in the order `_alpm_local_db_write` emits them (`be_local.c:997-1075`).
 ///
-/// `%REASON%` comes before `%GROUPS%` here. `alpm-db`'s `Display` has these the other way
-/// round, which accounts for 20 of the 1158 real entries.
+/// `%REASON%` comes before `%GROUPS%` here, where `alpm-db`'s `Display` has the reverse.
 const DESC_ORDER: &[&str] = &[
     "NAME",
     "VERSION",
@@ -154,7 +138,7 @@ impl Section {
 
 /// Why a `desc` or `files` file could not be represented for rewriting.
 ///
-/// Both variants mean the file is not in the shape `_alpm_local_db_write` produces. The
+/// Each variant means the file is not in the shape `_alpm_local_db_write` produces. The
 /// writer refuses rather than guessing. The alternative writes back a file that silently
 /// dropped whatever it did not understand. That is the exact failure this module exists to
 /// avoid.
@@ -175,9 +159,19 @@ pub enum RecordError {
     /// A rewrite would have to choose which one to keep. Either choice loses data.
     #[error("section %{keyword}% appears more than once, first again at line {line}")]
     DuplicateSection {
-        /// The repeated keyword.
+        /// The repeated keyword, truncated for display.
         keyword: String,
         /// The 1-based line number of the repeat.
+        line: usize,
+    },
+
+    /// A header or a blank line ends with a carriage return.
+    ///
+    /// libalpm reads such a line as a value, and a reader that splits on `\r\n` reads it as a
+    /// header or a blank line. So a rewrite could change where a section ends.
+    #[error("line {line} ends with a carriage return, so it has two readings")]
+    CarriageReturn {
+        /// The 1-based line number.
         line: usize,
     },
 
@@ -231,8 +225,7 @@ impl std::fmt::Display for Unrepresentable {
 /// A `desc` or `files` file, preserved well enough to write back unchanged.
 ///
 /// [`Record::parse`] followed by [`Record::render`] is the identity on every file
-/// `_alpm_local_db_write` can produce. This is verified byte for byte against all 1158
-/// entries of the real local database, for both file kinds.
+/// `_alpm_local_db_write` can produce.
 #[derive(Clone, Debug)]
 pub struct Record {
     kind: RecordKind,
@@ -251,6 +244,9 @@ impl Record {
     /// A blank line ends the current section. This matches the reader in `local_db_read`
     /// (`be_local.c:770`), which also treats a blank line as a terminator, not as a value.
     ///
+    /// Only a line feed ends a line, as in libalpm. A carriage return before it is part of the
+    /// value, and [`Self::render`] writes it back.
+    ///
     /// # Errors
     ///
     /// Returns [`RecordError`] if the text is not a plain concatenation of sections.
@@ -258,9 +254,15 @@ impl Record {
         let mut sections: Vec<Section> = Vec::new();
         let mut current: Option<Section> = None;
 
-        for (index, line) in text.lines().enumerate() {
+        for (index, line) in text.split('\n').enumerate() {
             // The line count bounds `index`, so this cannot overflow.
             let line_number = index.saturating_add(1);
+
+            if let Some(hidden) = line.strip_suffix('\r')
+                && (hidden.is_empty() || piko_db::meta::section::section_keyword(hidden).is_some())
+            {
+                return Err(RecordError::CarriageReturn { line: line_number });
+            }
 
             if let Some(keyword) = piko_db::meta::section::section_keyword(line) {
                 if let Some(section) = current.take() {
@@ -268,7 +270,7 @@ impl Record {
                 }
                 if sections.iter().any(|section| section.keyword == keyword) {
                     return Err(RecordError::DuplicateSection {
-                        keyword: keyword.to_owned(),
+                        keyword: piko_db::excerpt(keyword),
                         line: line_number,
                     });
                 }
@@ -413,7 +415,6 @@ impl Record {
     fn insertion_point(&self, keyword: &str) -> Option<usize> {
         let order = self.kind.order();
         let rank = |name: &str| order.iter().position(|entry| *entry == name);
-        // An unknown keyword has no place in the canonical order, so this appends it.
         let target = rank(keyword)?;
         self.sections
             .iter()
@@ -469,6 +470,29 @@ mod tests {
     fn round_trips_a_desc() {
         let record = Record::parse(RecordKind::Desc, DESC).unwrap();
         assert_eq!(record.render(), DESC);
+    }
+
+    /// `%DESC%` ends with a carriage return: a value libalpm keeps. The other lines of the file are
+    /// unchanged, and a rewrite of another section keeps it too.
+    #[test]
+    fn a_carriage_return_at_the_end_of_a_value_is_kept() {
+        let text = "%NAME%\nfoo\n\n%DESC%\nfrom Windows\r\n\n";
+        let mut record = Record::parse(RecordKind::Desc, text).unwrap();
+        assert_eq!(record.render(), text);
+
+        record.set("REASON", vec!["1".to_owned()]).unwrap();
+        assert!(record.render().contains("from Windows\r\n"));
+    }
+
+    #[test]
+    fn a_header_or_a_blank_line_with_a_carriage_return_is_refused() {
+        for (text, line) in [("%NAME%\r\nfoo\n\n", 1), ("%NAME%\nfoo\n\r\n", 3)] {
+            let error = Record::parse(RecordKind::Desc, text).unwrap_err();
+            assert!(
+                matches!(error, RecordError::CarriageReturn { line: at } if at == line),
+                "got {error:?}"
+            );
+        }
     }
 
     #[test]

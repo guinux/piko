@@ -1,22 +1,16 @@
 //! Reading a `.pkg.tar.*` archive, member by member.
 //!
-//! This reader follows the same three rules as `piko-db`'s repository-archive reader, for the
-//! same reasons.
+//! The format comes from the magic bytes, because a package's name is not a guarantee:
+//! [`piko_db::compression`] decodes gzip, zstd and xz only. The decoder caps nothing but zstd's
+//! window and xz's dictionary, so `tar::Archive` runs over a bounded reader. That reader trips a
+//! shared flag on overrun, which tells a bound violation apart from a corrupt archive after `tar`
+//! fails.
 //!
-//! 1. **Magic-byte sniffing, not extension detection.** A package is usually named
-//!    `.pkg.tar.zst`, but the name is not a guarantee. [`piko_db::compression`] reads the
-//!    bytes, and decodes gzip, zstd and xz only.
-//! 2. **Bounded decompression.** The decoder caps nothing but zstd's window and xz's
-//!    dictionary. A bounded reader
-//!    wraps it and trips a shared flag on overrun. This flag is what tells a bound violation
-//!    apart from a corrupt archive, after `tar` fails.
-//! 3. **`tar::Archive` driven directly**, over the bounded reader.
-//!
-//! A member must be a regular file, a directory, a symbolic link or a hard link. Any other
-//! type refuses the whole package: a device node, a FIFO, a contiguous or GNU sparse file, a
-//! pax global header, or a type byte `tar` does not name. The extraction writes those four
-//! kinds only, so a fifth would reach the disk as something the archive did not say it was.
-//! No Arch package carries one.
+//! A member must be a regular file, a directory, a symbolic link or a hard link. Any other type
+//! refuses the whole package: a device node, a FIFO, a contiguous or GNU sparse file, a pax global
+//! header, or a type byte `tar` does not name. The extraction writes those four kinds only, so a
+//! fifth would reach the disk as something the archive did not say it was. No Arch package carries
+//! one.
 //!
 //! A member's path, and a hard link's target, must also have one spelling:
 //! [`crate::rootfs::components`] refuses `.`, `..`, a repeated separator and a leading `/`. Every
@@ -459,7 +453,6 @@ fn unsupported_type(entry_type: tar::EntryType) -> Option<crate::MemberType> {
     })
 }
 
-/// Builds a [`Member`] from a tar header.
 fn describe<R: Read>(entry: &tar::Entry<'_, R>) -> std::io::Result<Member> {
     let header = entry.header();
     let path = entry.path()?.into_owned();

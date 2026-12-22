@@ -19,8 +19,7 @@
 //! finds the file and strips the suffix, where piko takes the entry and adds it. Two directions
 //! agreeing on a real system is a much stronger claim than either alone.
 //!
-//! The comparison runs **both ways**. A one-way diff reports a real divergence as a match,
-//! which is the failure mode a self-report in this repository has already had once.
+//! The comparison runs **both ways**: a one-way diff reports a real divergence as a match.
 
 #![expect(
     clippy::unwrap_used,

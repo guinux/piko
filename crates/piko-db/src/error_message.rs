@@ -7,11 +7,13 @@
 use piko_i18n::{Localize, Message};
 
 use crate::compression::Unsupported;
+use crate::config::{ConfigDiagnostic, PacmanConfig, Unregistered};
 use crate::error::{Error, IoAction};
 use crate::fs_util::Distrust;
 use crate::limits::Limit;
-use crate::local::SchemaVersionError;
-use crate::repo::RepoNameError;
+use crate::local::{Diagnostic, LocalDatabase, SchemaVersionError};
+use crate::printable;
+use crate::repo::{RepoDatabase, RepoDiagnostic, RepoNameError};
 
 impl Localize for Error {
     fn message(&self) -> Message {
@@ -57,6 +59,9 @@ impl Localize for Error {
             }
             Self::TooManySolvables { max } => {
                 Message::new("db-error-too-many-solvables").arg("max", *max)
+            }
+            Self::TooManyLookups { max } => {
+                Message::new("db-error-too-many-lookups").arg("max", max.to_string())
             }
             Self::TooManyClauses { max } => {
                 Message::new("db-error-too-many-clauses").arg("max", *max)
@@ -109,6 +114,9 @@ impl Localize for Error {
             }
             Self::RepoDescUnparsable { entry, .. } => {
                 Message::new("db-error-repo-desc-unparsable").arg("entry", entry.as_str())
+            }
+            Self::RepoFilesUnparsable { name, .. } => {
+                Message::new("db-error-repo-files-unparsable").arg("name", name.to_string())
             }
             Self::FilesMissingForPackage { name } => {
                 Message::new("db-error-files-missing").arg("name", name.to_string())
@@ -235,6 +243,140 @@ impl Localize for RepoNameError {
     }
 }
 
+impl Localize for Diagnostic {
+    fn message(&self) -> Message {
+        // `Debug` quotes a name read from the disk and escapes what a terminal must not
+        // receive, as `Display` does.
+        match self {
+            Self::NonUtf8Entry { name } => {
+                Message::new("db-diagnostic-non-utf8-entry").arg("name", format!("{name:?}"))
+            }
+            Self::InvalidEntryName { name, source } => {
+                Message::new("db-diagnostic-invalid-entry-name")
+                    .arg("name", format!("{name:?}"))
+                    .arg("reason", printable(&source.to_string()))
+            }
+            Self::SymlinkedEntry { name } => {
+                Message::new("db-diagnostic-symlinked-entry").arg("name", format!("{name:?}"))
+            }
+            Self::DuplicateEntry { name, kept, ignored } => {
+                Message::new("db-diagnostic-duplicate-entry")
+                    .arg("name", name.to_string())
+                    .arg("kept", printable(kept))
+                    .arg("ignored", printable(ignored))
+            }
+        }
+    }
+}
+
+impl Localize for RepoDiagnostic {
+    fn message(&self) -> Message {
+        match self {
+            Self::NonUtf8Path { path } => {
+                Message::new("db-diagnostic-non-utf8-member").arg("path", format!("{path:?}"))
+            }
+            Self::UnexpectedShape { path } => {
+                Message::new("db-diagnostic-unexpected-member").arg("path", format!("{path:?}"))
+            }
+            Self::InvalidEntryName { path, source } => {
+                Message::new("db-diagnostic-invalid-member-name")
+                    .arg("path", format!("{path:?}"))
+                    .arg("reason", printable(&source.to_string()))
+            }
+            Self::NotARegularFile { path } => {
+                Message::new("db-diagnostic-irregular-member").arg("path", format!("{path:?}"))
+            }
+            Self::DuplicateMember { path } => {
+                Message::new("db-diagnostic-duplicate-member").arg("path", format!("{path:?}"))
+            }
+            Self::InvalidDesc { entry, source } => Message::new("db-diagnostic-invalid-desc")
+                .arg("entry", printable(entry))
+                .arg("reason", printable(&source.to_string())),
+            Self::InvalidFiles { entry, source } => Message::new("db-diagnostic-invalid-files")
+                .arg("entry", printable(entry))
+                .arg("reason", printable(&source.to_string())),
+            Self::UnknownDescSection { entry, section } => {
+                Message::new("db-diagnostic-unknown-section")
+                    .arg("entry", printable(entry))
+                    .arg("section", printable(&section.keyword))
+                    .arg("line", section.line.to_string())
+            }
+            Self::DuplicatePackage { name, kept, ignored } => {
+                Message::new("db-diagnostic-duplicate-package")
+                    .arg("name", name.to_string())
+                    .arg("kept", printable(kept))
+                    .arg("ignored", printable(ignored))
+            }
+        }
+    }
+}
+
+impl Localize for ConfigDiagnostic {
+    fn message(&self) -> Message {
+        match self {
+            Self::UnknownDirective { path, line, section, key } => {
+                Message::new("db-config-unknown-directive")
+                    .arg("path", path.display().to_string())
+                    .arg("line", line.to_string())
+                    .arg("section", printable(section))
+                    .arg("key", printable(key))
+            }
+        }
+    }
+}
+
+impl Localize for Unregistered {
+    fn message(&self) -> Message {
+        Message::new(match self {
+            Self::Reserved => "db-unregistered-reserved",
+            Self::Duplicate => "db-unregistered-duplicate",
+        })
+    }
+}
+
+/// The message that counts the problems a bound left out, after the ones shown.
+fn not_shown(dropped: usize) -> Option<Message> {
+    (dropped > 0).then(|| Message::new("db-problems-not-shown").arg("count", dropped))
+}
+
+impl PacmanConfig {
+    /// What a frontend warns about once this configuration is read: each directive it did not
+    /// recognize, and each repository section it does not use, with the reason. pacman reports
+    /// both and goes on (`conf.c`, `alpm_register_syncdb`).
+    #[must_use]
+    pub fn diagnostic_messages(&self) -> Vec<Message> {
+        let mut messages: Vec<Message> = self.diagnostics().iter().map(Localize::message).collect();
+        messages.extend(self.unregistered_repositories().map(|(repository, refusal)| {
+            Message::new("db-repository-unused")
+                .arg("name", repository.name.to_string())
+                .arg("reason", refusal.message())
+        }));
+        messages
+    }
+}
+
+impl LocalDatabase {
+    /// [`Self::diagnostics`] as messages, then one that counts
+    /// [`Self::diagnostics_dropped`], if the bound left any out.
+    #[must_use]
+    pub fn diagnostic_messages(&self) -> Vec<Message> {
+        let mut messages: Vec<Message> = self.diagnostics().iter().map(Localize::message).collect();
+        messages.extend(not_shown(self.diagnostics_dropped()));
+        messages
+    }
+}
+
+impl RepoDatabase {
+    /// [`Self::diagnostics`] as messages, then one that counts
+    /// [`Self::diagnostics_dropped`], if the bound left any out.
+    #[must_use]
+    pub fn diagnostic_messages(&self) -> Vec<Message> {
+        let mut messages: Vec<Message> = self.diagnostics().iter().map(Localize::message).collect();
+        messages.extend(not_shown(self.diagnostics_dropped()));
+        messages
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
@@ -303,6 +445,7 @@ mod tests {
             Error::TooManyPaths { path: path(), max: 3 },
             Error::TooManyEntryPaths { path: path(), entry: "foo-1-1".to_owned(), max: 3 },
             Error::TooManySolvables { max: 3 },
+            Error::TooManyLookups { max: 3 },
             Error::TooManyClauses { max: 3 },
             Error::SolveBudgetExhausted { max: 3 },
             Error::SolveInconsistent { clause: 12_345 },
@@ -331,6 +474,10 @@ mod tests {
             Error::UnsupportedCompression { path: path(), format: Unsupported::Bzip2 },
             Error::FilesUnavailable { repo: RepoName::parse("core").unwrap() },
             Error::RepoDescUnparsable { entry: "foo-1-1".to_owned(), source: desc_field() },
+            Error::RepoFilesUnparsable {
+                name: name(),
+                source: Box::new(FilesError::StrayLine { line: 2 }),
+            },
             Error::FilesMissingForPackage { name: name() },
             Error::FilesVersionSkew {
                 name: name(),
@@ -376,6 +523,7 @@ mod tests {
                 | Error::TooManyPaths { .. }
                 | Error::TooManyEntryPaths { .. }
                 | Error::TooManySolvables { .. }
+                | Error::TooManyLookups { .. }
                 | Error::TooManyClauses { .. }
                 | Error::SolveBudgetExhausted { .. }
                 | Error::SolveInconsistent { .. }
@@ -393,6 +541,7 @@ mod tests {
                 | Error::UnsupportedCompression { .. }
                 | Error::FilesUnavailable { .. }
                 | Error::RepoDescUnparsable { .. }
+                | Error::RepoFilesUnparsable { .. }
                 | Error::FilesMissingForPackage { .. }
                 | Error::FilesVersionSkew { .. }
                 | Error::ForeignPackage { .. }
@@ -444,6 +593,62 @@ mod tests {
         all.extend(formats.iter().map(|each| (each.to_string(), each.message())));
         all.extend(names.iter().map(|each| (each.to_string(), each.message())));
         all.extend(every_error().iter().map(|each| (each.to_string(), each.message())));
+        all.extend(every_diagnostic());
+        all
+    }
+
+    /// One value of every diagnostic of a read that goes on, each with its `Display`.
+    fn every_diagnostic() -> Vec<(String, Message)> {
+        let local = [
+            Diagnostic::NonUtf8Entry { name: std::ffi::OsString::from("foo\u{1b}") },
+            Diagnostic::InvalidEntryName {
+                name: "foo".to_owned(),
+                source: crate::EntryNameError::EmptyName,
+            },
+            Diagnostic::SymlinkedEntry { name: "foo-1-1".to_owned() },
+            Diagnostic::DuplicateEntry {
+                name: name(),
+                kept: "foo-1-1".to_owned(),
+                ignored: "foo-2-1".to_owned(),
+            },
+        ];
+        let repo = [
+            RepoDiagnostic::NonUtf8Path { path: "a".to_owned() },
+            RepoDiagnostic::UnexpectedShape { path: "b".to_owned() },
+            RepoDiagnostic::InvalidEntryName {
+                path: "c".to_owned(),
+                source: crate::EntryNameError::TooFewSeparators,
+            },
+            RepoDiagnostic::NotARegularFile { path: "d".to_owned() },
+            RepoDiagnostic::DuplicateMember { path: "e".to_owned() },
+            RepoDiagnostic::InvalidDesc { entry: "foo-1-1".to_owned(), source: *desc_field() },
+            RepoDiagnostic::InvalidFiles {
+                entry: "foo-1-1".to_owned(),
+                source: FilesError::StrayLine { line: 2 },
+            },
+            RepoDiagnostic::UnknownDescSection {
+                entry: "foo-1-1".to_owned(),
+                section: crate::desc_compat::UnknownSection { keyword: "X".to_owned(), line: 7 },
+            },
+            RepoDiagnostic::DuplicatePackage {
+                name: name(),
+                kept: "foo-1-1".to_owned(),
+                ignored: "foo-2-1".to_owned(),
+            },
+        ];
+        let config = ConfigDiagnostic::UnknownDirective {
+            path: PathBuf::from("/etc/pacman.conf"),
+            line: 12,
+            section: "options".to_owned(),
+            key: "Colour".to_owned(),
+        };
+        let mut all: Vec<(String, Message)> =
+            local.iter().map(|each| (each.to_string(), each.message())).collect();
+        all.extend(repo.iter().map(|each| (each.to_string(), each.message())));
+        all.push((config.to_string(), config.message()));
+        for refusal in [Unregistered::Reserved, Unregistered::Duplicate] {
+            all.push((refusal.to_string(), refusal.message()));
+        }
         all
     }
 

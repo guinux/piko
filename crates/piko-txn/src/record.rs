@@ -27,9 +27,8 @@ pub struct InstallFacts {
     pub reason: PackageInstallReason,
     /// How the package file was verified.
     ///
-    /// Empty means the section is omitted. piko does not yet verify anything here. A caller
-    /// that has not checked a signature should pass [`PackageValidation::None`] rather than
-    /// claim a stronger one. The field records what was actually done.
+    /// Empty means the section is omitted. The caller states what it checked, and this module
+    /// checks nothing. A caller that checked nothing passes [`PackageValidation::None`].
     pub validation: Vec<PackageValidation>,
 }
 
@@ -127,7 +126,7 @@ fn files_record(paths: Vec<String>, backups: Vec<String>) -> Result<Record, Reco
 /// The format has no escaping, so a value holding a line break, or reading as a `%KEYWORD%`
 /// header, would change what the rest of the entry says. A package could then choose its own
 /// install reason, or claim a file it never shipped, which a later removal deletes. `desc` and
-/// `files` refuse such a value, but `install_step` builds them after the extraction. This asks
+/// `files` refuse such a value, but a step builds them after its extraction. This asks
 /// the same question at `verify`, from what the archive read already gave: the `.PKGINFO`,
 /// every member path, and every declared backup.
 ///
@@ -159,7 +158,6 @@ fn not_empty(shown: &Shown) -> Vec<String> {
     shown.values.iter().filter(|value| !value.is_empty()).cloned().collect()
 }
 
-/// Renders a list of values as the strings a section holds.
 fn strings<T: ToString>(values: &[T]) -> Vec<String> {
     values.iter().map(ToString::to_string).collect()
 }
@@ -234,8 +232,8 @@ depend = bar
         assert_eq!(record.get("INSTALLDATE").unwrap(), ["1733737243".to_owned()]);
     }
 
-    /// The substitute [`crate::pkginfo::parse`] makes must never reach the database. pacman
-    /// writes what the package file says, and so does this.
+    /// makepkg's placeholder packager is not a valid one, and is still written as it stands, as
+    /// pacman writes it.
     #[test]
     fn the_packager_written_is_the_one_the_package_file_carries() {
         let raw = PKGINFO.replace(

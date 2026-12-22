@@ -6,9 +6,17 @@
 //!
 //! A reason a server, the download helper or GnuPG wrote stays English. It is quoted as it is.
 
+use std::time::Duration;
+
+use piko_db::repo::freshness::{Comparison, Publication, Tier};
 use piko_i18n::{Arg, Localize, Message};
 
-use crate::error::{Error, IoAction, Uncheckable};
+use crate::{
+    error::{Error, IoAction, Uncheckable},
+    freshness::{FreshnessNote, Refreshed},
+    progress::Event,
+    refresh::Outcome,
+};
 
 impl Localize for Error {
     fn message(&self) -> Message {
@@ -55,6 +63,9 @@ impl Localize for Error {
                     .arg("file", file.as_str())
                     .arg("reason", reason.message())
             }
+            Self::Request { url, reason } => Message::new("net-error-request")
+                .arg("url", url.as_str())
+                .arg("reason", reason.as_str()),
             Self::Io { path, action, .. } => {
                 let id = match action {
                     IoAction::Download => "net-error-io-download",
@@ -89,7 +100,152 @@ impl Localize for Uncheckable {
     }
 }
 
+impl FreshnessNote {
+    /// Whether this note is a warning: it may come from a mirror that holds back updates, or it
+    /// leaves the system on an old database.
+    ///
+    /// The other notes name a mirror that is merely behind. The refresh already tried the next
+    /// server, so a frontend shows them as information.
+    #[must_use]
+    pub fn is_warning(&self) -> bool {
+        match self {
+            Self::Behind { .. } => false,
+            Self::RefusedOlder { candidate, comparison, .. } => {
+                matches!(comparison, Comparison::LostAuthentication)
+                    || candidate.is_some_and(|candidate| candidate.tier == Tier::Authenticated)
+            }
+            Self::AcceptedOlder { .. }
+            | Self::Stale { .. }
+            | Self::FutureBaselineIgnored { .. }
+            | Self::ProbeRefused { .. }
+            | Self::FromTheFuture { .. } => true,
+        }
+    }
+
+    /// The message of this note about `file`, for a frontend that renders a note from its
+    /// message, as a service sends it to a client.
+    ///
+    /// `date` writes a time, in seconds since the Unix epoch, in the zone and the form of the
+    /// frontend: the catalog has no rule for a date. The message names no option of a
+    /// command, so a frontend with no command line shows it as it is.
+    #[must_use]
+    pub fn message(&self, file: &str, date: &dyn Fn(u64) -> String) -> Message {
+        match self {
+            Self::Behind { server, last_modified } => Message::new("net-note-behind")
+                .arg("file", file)
+                .arg("server", server.as_str())
+                .arg("date", date(*last_modified)),
+            Self::RefusedOlder { server, candidate, installed, comparison } => {
+                let id = if matches!(comparison, Comparison::LostAuthentication) {
+                    "net-note-lost-signature"
+                } else if candidate.is_some_and(|candidate| candidate.tier == Tier::Authenticated) {
+                    "net-note-refused-older"
+                } else {
+                    "net-note-older"
+                };
+                Message::new(id)
+                    .arg("file", file)
+                    .arg("server", server.as_str())
+                    .arg("candidate", publication(*candidate, date))
+                    .arg("installed", publication(*installed, date))
+            }
+            Self::AcceptedOlder { server, candidate, replaced } => {
+                Message::new("net-note-accepted-older")
+                    .arg("file", file)
+                    .arg("server", server.as_str())
+                    .arg("candidate", publication(*candidate, date))
+                    .arg("replaced", publication(*replaced, date))
+            }
+            Self::Stale { publication: published, age: old, max_age, probed } => {
+                let checked = match probed {
+                    0 => Message::new("net-no-other-server"),
+                    many => Message::new("net-other-servers").arg("count", *many),
+                };
+                Message::new("net-note-stale")
+                    .arg("file", file)
+                    .arg("age", age(*old))
+                    .arg("publication", publication(Some(*published), date))
+                    .arg("checked", checked)
+                    .arg("limit", age(*max_age))
+            }
+            Self::FutureBaselineIgnored { installed, ahead } => {
+                Message::new("net-note-future-baseline")
+                    .arg("file", file)
+                    .arg("ahead", age(*ahead))
+                    .arg("publication", publication(Some(*installed), date))
+            }
+            Self::ProbeRefused { server, reason } => Message::new("net-note-probe-refused")
+                .arg("file", file)
+                .arg("server", server.as_str())
+                .arg("reason", reason.clone()),
+            Self::FromTheFuture { publication: published, ahead } => {
+                Message::new("net-note-future")
+                    .arg("file", file)
+                    .arg("ahead", age(*ahead))
+                    .arg("publication", publication(Some(*published), date))
+            }
+        }
+    }
+}
+
+impl Event {
+    /// What a person must read about this event: a host this run stops asking, as libalpm warns
+    /// (`dload.c:201`). `None` for an event that only reports progress.
+    #[must_use]
+    pub fn notice(&self) -> Option<Message> {
+        match self {
+            Self::HostSkipped { host } => {
+                Some(Message::new("net-host-skipped").arg("host", host.as_str()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Refreshed {
+    /// The conclusion of a refresh that kept the database in place: no server had one as new.
+    /// It comes after [`Self::notes`], which name each server that was passed over and why.
+    ///
+    /// `None` for any other outcome. `date` writes a time as [`FreshnessNote::message`] says.
+    #[must_use]
+    pub fn kept_message(&self, file: &str, date: &dyn Fn(u64) -> String) -> Option<Message> {
+        (self.outcome == Outcome::Kept).then(|| {
+            Message::new("net-note-kept")
+                .arg("file", file)
+                .arg("installed", publication(self.publication, date))
+        })
+    }
+}
+
+/// When a database was published, and whether a signature vouches for the date.
+fn publication(publication: Option<Publication>, date: &dyn Fn(u64) -> String) -> Message {
+    match publication {
+        Some(Publication { at, tier: Tier::Authenticated }) => {
+            Message::new("net-publication-signed").arg("date", date(at))
+        }
+        Some(Publication { at, tier: Tier::Unauthenticated }) => {
+            Message::new("net-publication-published").arg("date", date(at))
+        }
+        None => Message::new("net-publication-undated"),
+    }
+}
+
+/// A duration, in the largest whole unit that fits: days, then hours, then minutes.
+fn age(age: Duration) -> Message {
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+    let seconds = age.as_secs();
+    if seconds >= DAY {
+        Message::new("net-age-days").arg("count", seconds / DAY)
+    } else if seconds >= HOUR {
+        Message::new("net-age-hours").arg("count", seconds / HOUR)
+    } else {
+        Message::new("net-age-minutes").arg("count", seconds / 60)
+    }
+}
+
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use std::path::PathBuf;
 
@@ -168,6 +324,10 @@ mod tests {
             })),
             Error::Cancelled,
             Error::Sandbox { reason: "no user".to_owned() },
+            Error::Request {
+                url: "https://a.example/core.db".to_owned(),
+                reason: "unexpected HTTP status 404".to_owned(),
+            },
         ];
         // A match with no wildcard arm: a new variant fails to compile here until it has a
         // sample above.
@@ -183,6 +343,7 @@ mod tests {
                 | Error::EmptyDownload { .. }
                 | Error::SignatureRejected { .. }
                 | Error::SignatureUncheckable { .. }
+                | Error::Request { .. }
                 | Error::Io { .. }
                 | Error::Install(_)
                 | Error::Cancelled
@@ -209,5 +370,123 @@ mod tests {
                 assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
             }
         }
+    }
+
+    /// A note with a message renders in every language, and names its server and its reason.
+    #[test]
+    fn a_refused_probe_renders_in_every_language() {
+        let reason = uncheckable(Uncheckable::NoKeyring).message();
+        let note = FreshnessNote::ProbeRefused {
+            server: "https://b.example/core.db".to_owned(),
+            reason: reason.clone(),
+        };
+        let message = note.message("core.db", &|at| at.to_string());
+        for language in Language::ALL {
+            let catalog = Catalog::new(*language, Placeables::Plain);
+            let rendered = catalog.try_format(&message).unwrap();
+            assert!(rendered.contains("https://b.example/core.db"), "{language:?}: {rendered}");
+            assert!(
+                rendered.contains(&catalog.try_format(&reason).unwrap()),
+                "{language:?}: {rendered}"
+            );
+        }
+    }
+
+    fn published(at: u64, tier: Tier) -> Option<Publication> {
+        Some(Publication { at, tier })
+    }
+
+    /// One note of every kind, and whether it is a warning.
+    fn every_note() -> Vec<(FreshnessNote, bool)> {
+        let server = || "https://b.example/core.db".to_owned();
+        let day = Duration::from_secs(86_400);
+        vec![
+            (FreshnessNote::Behind { server: server(), last_modified: 1 }, false),
+            (
+                FreshnessNote::RefusedOlder {
+                    server: server(),
+                    candidate: published(1, Tier::Unauthenticated),
+                    installed: published(2, Tier::Unauthenticated),
+                    comparison: Comparison::Older,
+                },
+                false,
+            ),
+            (
+                FreshnessNote::RefusedOlder {
+                    server: server(),
+                    candidate: published(1, Tier::Authenticated),
+                    installed: published(2, Tier::Authenticated),
+                    comparison: Comparison::Older,
+                },
+                true,
+            ),
+            (
+                FreshnessNote::RefusedOlder {
+                    server: server(),
+                    candidate: None,
+                    installed: published(2, Tier::Authenticated),
+                    comparison: Comparison::LostAuthentication,
+                },
+                true,
+            ),
+            (
+                FreshnessNote::AcceptedOlder {
+                    server: server(),
+                    candidate: published(1, Tier::Unauthenticated),
+                    replaced: None,
+                },
+                true,
+            ),
+            (
+                FreshnessNote::Stale {
+                    publication: Publication { at: 1, tier: Tier::Unauthenticated },
+                    age: day.saturating_mul(9),
+                    max_age: day.saturating_mul(7),
+                    probed: 2,
+                },
+                true,
+            ),
+            (
+                FreshnessNote::FutureBaselineIgnored {
+                    installed: Publication { at: 3, tier: Tier::Unauthenticated },
+                    ahead: Duration::from_secs(7_200),
+                },
+                true,
+            ),
+            (
+                FreshnessNote::ProbeRefused {
+                    server: server(),
+                    reason: uncheckable(Uncheckable::NoKeyring).message(),
+                },
+                true,
+            ),
+            (
+                FreshnessNote::FromTheFuture {
+                    publication: Publication { at: 3, tier: Tier::Authenticated },
+                    ahead: Duration::from_secs(120),
+                },
+                true,
+            ),
+        ]
+    }
+
+    /// Every note renders in every language with the date the frontend wrote, and the notes of a
+    /// mirror that is merely behind are not warnings.
+    #[test]
+    fn every_note_renders_in_every_language() {
+        let date = |at: u64| format!("<date {at}>");
+        for (note, warning) in every_note() {
+            assert_eq!(note.is_warning(), warning, "{note:?}");
+            let message = note.message("core.db", &date);
+            for language in Language::ALL {
+                let catalog = Catalog::new(*language, Placeables::Plain);
+                let rendered = catalog.try_format(&message).unwrap();
+                assert!(rendered.contains("core.db"), "{language:?}: {rendered}");
+            }
+        }
+        let behind = FreshnessNote::Behind { server: "s".to_owned(), last_modified: 5 };
+        let english = Catalog::new(Language::English, Placeables::Plain);
+        let rendered = english.try_format(&behind.message("core.db", &date)).unwrap();
+        assert!(rendered.contains("<date 5>"), "{rendered}");
     }
 }

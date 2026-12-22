@@ -1,11 +1,4 @@
 //! The subcommands that can change a system: `install`, `remove` and `report`.
-//!
-//! # `--root`
-//!
-//! With no `--root`, the effective root falls back to `RootDir` from the parsed pacman.conf.
-//! See `crate::context::resolve_root_dir`, the same resolution `piko check` uses.
-//! `--root /` (or an omitted `--root` whose `pacman.conf` names `/`) targets the running
-//! system.
 
 use std::{
     path::{Path, PathBuf},
@@ -39,8 +32,13 @@ use crate::output::{emit, report as report_error};
 /// command the user asked for still runs. See [`piko_txn::history`].
 pub fn note(recording: &piko_txn::history::Recording, message: &str) {
     if let Err(problem) = piko_txn::history::note(recording, message) {
-        crate::output::warn(problem);
+        crate::output::warn(crate::i18n::localized(&problem));
     }
+}
+
+/// Writes the `Running '<command line>'` line pacman's frontend logs when a command starts.
+pub fn note_running(recording: &piko_txn::history::Recording) {
+    note(recording, &format!("Running '{}'", recording.command.as_deref().unwrap_or("piko")));
 }
 
 /// The install-side options the user chose for this run, gathered so the entry point keeps a
@@ -93,26 +91,12 @@ pub struct SideEffects {
     pub recording: piko_txn::history::Recording,
 }
 
-/// Installs packages by name, resolving dependencies through the configured repositories.
-///
-/// With `options.sysupgrade` set, this also runs `piko update`'s full-system upgrade.
-///
-/// Targets are resolved exactly as `piko plan` resolves them: a literal name or dependency
-/// string first, a `%GROUPS%` member expansion second. The whole transitive closure of
-/// dependencies, conflicts, and replacements is planned through the same solver before anything
-/// is committed. What that plan reports is what `run` applies. `piko install foo` is `piko
-/// plan foo` turned into a transaction. `piko remove` stands in the same relationship to
-/// `piko plan -R` (see [`crate::cmd::removal`]), and `piko update` to `piko plan -u`.
+/// Installs packages, as `piko plan` plans them. With `options.sysupgrade` set, this also runs
+/// `piko update`'s full-system upgrade.
 ///
 /// A target that names a package **file**, as a path or a URL, is `pacman -U`. It is read before
-/// the plan is solved. It joins the universe as a candidate the repositories do not carry, and
-/// wins over any repository package of the same name. Its dependencies are still resolved from
-/// the repositories, exactly as pacman's `-U` hands off to `_alpm_sync_prepare`. See
-/// [`piko_txn::classify`] for how a target is told apart from a name.
-///
-/// A package already in a cache directory is used as-is. A missing one is downloaded from its
-/// own repository's configured servers before installing. See
-/// [`piko_txn::TransactionPlan::source`].
+/// the plan is solved, joins the universe as a candidate, and wins over any repository package of
+/// the same name. See [`piko_txn::classify`] for how a target is told apart from a name.
 pub fn install(
     root: &Path,
     dbpath: &Path,
@@ -187,9 +171,6 @@ pub fn install(
         }
     };
     let (universe, built) = (&prepared.universe, &prepared.plan.plan);
-    // `piko update` decides something about every installed package, so it is the command
-    // that reports a dependency broken before it ran. `piko install foo` was asked about
-    // `foo`.
     let reach = if options.sysupgrade.is_some() {
         crate::cmd::plan::Reach::WholeSystem
     } else {
@@ -236,22 +217,23 @@ pub fn install(
         return ExitCode::SUCCESS;
     }
 
-    // Only from here on can *this* step reach the network. See `crate::signal` for why a handler
-    // is not installed earlier than it has to be. An earlier one would make Ctrl+C at the prompt
-    // above require two presses. `pre_cancel` carries whatever registration an earlier step
-    // made, a pre-refresh or a package URL fetch. So this does not install a second one, which
-    // would answer every signal twice.
+    // Only from here on can *this* step reach the network. A handler installed earlier would make
+    // Ctrl+C at the prompt above require two presses. `pre_cancel` carries an earlier step's
+    // registration, so that no signal is answered twice.
     let cancel = match pre_cancel {
         Some(handoff) => handoff.cancel,
-        None => crate::signal::install_cancel_handler().0,
+        None => match crate::signal::install_cancel_handler() {
+            Ok((cancel, _mode)) => cancel,
+            Err(error) => {
+                report_error(&error);
+                return ExitCode::FAILURE;
+            }
+        },
     };
     // A second handle on the same flag. `DownloadingSource` takes the one above, and reads
     // it while a download runs. `run` reads this one once, after every download is over.
     let cancel_flag = cancel.clone();
 
-    // The steps, and what each incoming package must be: the fields its `.PKGINFO` repeats
-    // from the plan, a repository package's `%SHA256SUM%` and `%PGPSIG%`, where it is
-    // downloaded from, the signature policy it is held to, and the keyring that checks it.
     // Built after the prompt, because it can open the keyring.
     let plan = match prepared.transaction(&settings) {
         Ok(plan) => plan,
@@ -286,7 +268,7 @@ pub fn install(
         patterns: settings.patterns,
         recording: options.side_effects.recording.clone(),
         check_space: settings.check_space,
-        cancel: Some(cancel_flag),
+        cancel: Some(cancel_flag.clone()),
         report_pending: !options.download_only,
         problems_shown: loaded
             .files
@@ -299,6 +281,7 @@ pub fn install(
             &source,
             &cache,
             &plan,
+            &cancel_flag,
             Progress { steplist: &steplist, download: rig.row, download_head: rig.head },
             out,
         );
@@ -353,6 +336,11 @@ impl<W: std::io::Write> InstallQuestions for Prompts<'_, W> {
         if !notes.ignored_upgrades.is_empty() {
             self.steplist.suspend(|| {
                 crate::cmd::plan::print_ignored_upgrades(universe, notes.ignored_upgrades);
+            });
+        }
+        if !notes.blocked_replacements.is_empty() {
+            self.steplist.suspend(|| {
+                crate::cmd::plan::print_blocked_replacements(universe, notes.blocked_replacements);
             });
         }
     }
@@ -428,7 +416,10 @@ fn prepare_file_targets(
     // `piko install ./foo.pkg.tar.zst` reads a local file and installs no handler here. So
     // Ctrl+C at its prompt still kills the process by the OS's default disposition.
     if kinds.iter().any(|kind| matches!(kind, TargetKind::Url(_))) && pre_cancel.is_none() {
-        let (cancel, mode) = crate::signal::install_cancel_handler();
+        let (cancel, mode) = crate::signal::install_cancel_handler().map_err(|error| {
+            report_error(&error);
+            ExitCode::FAILURE
+        })?;
         *pre_cancel = Some(crate::signal::Handoff { cancel, mode });
     }
 
@@ -483,7 +474,7 @@ pub(crate) fn report_file_problems(loaded: &piko_txn::file_target::Targets) {
 /// [`crate::output::warn`] escapes them.
 fn report_package_problems(package: &str, problems: &[piko_txn::pkginfo::Problem]) {
     for problem in problems {
-        crate::output::warn(format!("{package}: {problem}"));
+        crate::output::warn(crate::i18n::render(&problem.message_for(package)));
     }
 }
 
@@ -537,18 +528,13 @@ fn warn_about_ambiguous_targets(classified: &[TargetKind], catalog: &Catalog<'_>
 /// Written through `StepList::suspend`. The download rows are already live by the time this
 /// runs, and a bare `eprintln!` would be overdrawn mid-line.
 fn report_download_dir(steplist: &crate::progress::StepList, dir: &piko_txn::DownloadDir) {
-    if dir.rejected().is_empty() && !dir.created() {
+    let notices = dir.notices();
+    if notices.is_empty() {
         return;
     }
     steplist.suspend(|| {
-        for rejected in dir.rejected() {
-            crate::output::warn(rejected);
-        }
-        if dir.created() {
-            crate::i18n::print_warning!(
-                "txn-creating-cache",
-                path = dir.path().display().to_string()
-            );
+        for notice in &notices {
+            crate::output::warn(crate::i18n::render(notice));
         }
     });
 }
@@ -569,30 +555,21 @@ fn report_space_problems(
     }
     steplist.suspend(|| {
         for problem in problems {
-            crate::output::warn(problem);
+            crate::output::warn(crate::i18n::localized(problem));
         }
     });
 }
 
-/// Downloads every missing package `plan` installs into the cache, installing nothing.
+/// Downloads every missing package `plan` installs into the cache, installing nothing: a CLI
+/// wrapper around [`piko_txn::download_only_with`].
 ///
-/// A thin CLI wrapper around [`piko_txn::download_only`]. See there for what it does and why.
-/// This drives the live step list. It reports any [`piko_txn::Error`] the call stops on.
-///
-/// It prints nothing per package. `-w` shows the two rows an install shows for the same work:
-/// "Downloading packages" and "Verifying signatures". The cache holds the result.
-///
-/// The rows come from [`crate::progress::VerifyDriver`], not from a second display. That driver
-/// also renders an install's `verify_with_progress`. Each outcome is one package located and
-/// signature-checked. [`piko_txn::progress::VerifyEvent::SignatureChecked`] reports exactly
-/// that, so both paths render this phase the same way.
-///
-/// This counts `total` itself, because an outcome carries no index. It is the plan's install
-/// count, the same total `Transaction::verify_with_progress` computes.
+/// It prints nothing per package. It shows the two rows an install shows for the same work, through
+/// the same [`crate::progress::VerifyDriver`].
 fn download_only(
     source: &dyn PackageSource,
     cache: &CacheDirSource,
     plan: &TransactionPlan,
+    cancel: &piko_net::Cancel,
     progress: Progress<'_>,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
@@ -604,7 +581,7 @@ fn download_only(
         progress.download_head,
     );
     let mut checked = 0_usize;
-    let result = piko_txn::download_only(source, cache, plan, |_outcome| {
+    let result = piko_txn::download_only_with(source, cache, plan, cancel, |_outcome| {
         checked = checked.saturating_add(1);
         driver.handle(piko_txn::progress::VerifyEvent::SignatureChecked { index: checked, total });
     });
@@ -719,7 +696,17 @@ pub fn remove(
     // signal stops the removal between two steps. At its default action, a hangup from a closed
     // terminal would end the process in the middle of a package, and leave `db.lck` behind.
     // Nothing is installed for a plan with no step, which commits nothing.
-    let cancel = (!plan.steps().is_empty()).then(|| crate::signal::install_cancel_handler().0);
+    let cancel = if plan.steps().is_empty() {
+        None
+    } else {
+        match crate::signal::install_cancel_handler() {
+            Ok((cancel, _mode)) => Some(cancel),
+            Err(error) => {
+                report_error(&error);
+                return ExitCode::FAILURE;
+            }
+        }
+    };
 
     // `--overwrite` is install-side: a removal writes no file. A removal plan checks no
     // signature, because it installs no package. Scriptlets and hooks are not install-side.
@@ -782,8 +769,7 @@ fn confirmed_removal(
         }
     };
 
-    // Before the outcome either way. A refusal names packages the user may never have typed, and
-    // the pattern that pulled them in is what explains the list.
+    // Before the outcome either way: a refusal can name packages the user never typed.
     crate::cmd::plan::print_expansions(&prepared.expansions);
     let removable = match prepared.outcome {
         Ok(removable) => removable,
@@ -800,10 +786,7 @@ fn confirmed_removal(
         );
     }
 
-    // Before the step list is printed, matching `pacman_remove`'s own order. Otherwise the
-    // guard's warnings would be buried under a plan the user is about to be refused. pacman's
-    // guard sits above everything the flags select, so `-Rdd` is no more exempt from it than
-    // `-Rcs` is.
+    // Before the step list is printed, and whatever the flags select: see `hold_allows`.
     if !crate::cmd::removal::hold_allows(&removable.held, options.noconfirm, out) {
         return Err(ExitCode::FAILURE);
     }
@@ -845,7 +828,6 @@ fn confirmed_removal(
     Ok(removable.transaction)
 }
 
-/// Reports why a transaction could not be planned at all.
 pub(crate) fn report_prepare_failure(failure: &PrepareFailure) {
     match failure {
         PrepareFailure::Universe(error) => report_error(error),
@@ -856,7 +838,6 @@ pub(crate) fn report_prepare_failure(failure: &PrepareFailure) {
     }
 }
 
-/// Reports why a planned removal cannot go ahead.
 pub(crate) fn report_removal_refusal(refusal: &RemovalRefusal) {
     match refusal {
         RemovalRefusal::Planned(failure) => crate::cmd::removal::report(failure),
@@ -883,7 +864,6 @@ pub(crate) fn report_removal_refusal(refusal: &RemovalRefusal) {
 struct RunSettings {
     /// Which paths are released from file-conflict detection.
     overwrite: Overwrite,
-    /// Whether `.INSTALL` scriptlets run.
     scriptlets: bool,
     /// The `HookDir`s the hooks to run before and after are read from.
     ///
@@ -892,7 +872,6 @@ struct RunSettings {
     hook_dirs: Vec<PathBuf>,
     /// `NoExtract`/`NoUpgrade`, obeyed by extraction, by removal, and by the hook triggers.
     patterns: piko_txn::Patterns,
-    /// Where the transaction records what it does.
     recording: piko_txn::history::Recording,
     /// `pacman.conf`'s `CheckSpace`. Always `false` for a removal: a removal only frees space,
     /// and libalpm runs no check for one either.
@@ -995,11 +974,14 @@ fn run(
             (ExitCode::FAILURE, None)
         }
         Err(stopped) => {
+            // The steps that ran are not run again, so what they left is said now. The error
+            // comes last, where the user looks for it.
+            report_side_effects(&stopped.report);
             report_error(&stopped.error);
             if let Some(note) = stop_note(&stopped.error, stopped.left) {
                 eprintln!("{note}");
             }
-            (ExitCode::FAILURE, None)
+            (ExitCode::FAILURE, Some(stopped.report))
         }
     };
     // libalpm warns too, and still returns the command's own result (`handle.c:171`).
@@ -1007,8 +989,7 @@ fn run(
         let path = dbpath.join(piko_db_write::LOCK_FILE);
         crate::output::warn(crate::cmd::lock_warning(&path, &error));
     }
-    // What is on disk is already final: the `PostTransaction` hooks ran inside the commit, and
-    // this reads only the report.
+    // What is on disk is already final, and this reads only the report.
     if let Some(report) = report.filter(|_| settings.report_pending) {
         crate::cmd::merge::report_pending(root, &report, out);
         report_restart(&report, out);
@@ -1144,11 +1125,8 @@ fn stop_note(error: &piko_txn::Error, left: Left) -> Option<String> {
 /// Either way the user is sent to `piko report`, which prints what that run did.
 fn report_refusal(error: &piko_txn::Error, root: &Path) {
     report_error(error);
-    if matches!(
-        error,
-        piko_txn::Error::UnfinishedTransaction { .. } | piko_txn::Error::JournalUnreadable { .. }
-    ) {
-        eprintln!("{}", crate::i18n::tr!("txn-previous-unfinished"));
+    for remedy in error.remedies() {
+        eprintln!("{}", crate::i18n::render(&remedy));
     }
     if let piko_txn::Error::FileConflicts { conflicts } = error
         && let Some(options) = overwrite_options(conflicts, root)
@@ -1189,72 +1167,26 @@ fn overwrite_options(
 }
 
 /// Prints what the scriptlets and hooks did that could not have been known until the whole
-/// transaction finished.
+/// transaction finished: each scriptlet that failed, then [`piko_txn::Report::warnings`].
 ///
 /// Their output text itself is not here. `CommitDriver` already streamed it live, line by
 /// line, through [`piko_txn::progress::Event`] as each scriptlet/hook ran (see
-/// `crate::progress`). This function only covers what settles once the final
-/// [`piko_txn::Report`] is in hand. That is truncation, failure, a hook file that did not parse,
-/// or a hook skipped for an unsatisfied `Depends`.
+/// `crate::progress`).
 ///
 /// Failures are printed but do not change the exit code, because they do not change the outcome.
 /// libalpm discards a scriptlet's status entirely. And a hook only stops a transaction through
 /// `AbortOnFail`, which arrives as an error rather than through here.
 fn report_side_effects(report: &piko_txn::Report) {
-    for run in &report.scriptlets {
-        if run.outcome.truncated {
-            crate::i18n::print_warning!(
-                "txn-scriptlet-truncated",
-                package = run.package.to_string()
-            );
-        }
-        if !run.outcome.succeeded() {
-            crate::i18n::print_warning!(
-                "txn-scriptlet-failed",
-                package = run.package.to_string(),
-                kind = run.kind.as_str(),
-                outcome = run.outcome.describe().to_string()
-            );
-        }
+    for run in report.scriptlets.iter().filter(|run| !run.outcome.succeeded()) {
+        crate::i18n::print_warning!(
+            "txn-scriptlet-failed",
+            package = run.package.to_string(),
+            kind = run.kind.as_str(),
+            outcome = run.outcome.describe().to_string()
+        );
     }
-
-    // A broken hook file is a warning, not an error, matching libalpm for the
-    // `PostTransaction` case. It diverges for `PreTransaction`, where libalpm refuses the whole
-    // run (`hook.c:625`). A file that did not parse has no `When`, so there is no phase to
-    // attribute it to. piko reports and continues either way.
-    //
-    // Printed after the run, not before it, because the hook files are read once per phase
-    // inside the transaction. That is the same reason every other hook diagnostic here is late.
-    for problem in &report.hook_problems {
-        crate::output::warn(problem);
-    }
-
-    // Neither record can fail a transaction, so a problem with one arrives here rather than
-    // as an error. See `piko_txn::history`.
-    for problem in &report.history_problems {
-        crate::output::warn(problem);
-    }
-
-    // A backup file that could not be preserved is a warning about that file. The package it
-    // belonged to is gone either way, so failing the transaction over it would report a
-    // completed removal as a broken one.
-    for problem in &report.backup_problems {
-        crate::output::warn(problem);
-    }
-
-    // One place decides what a hook's failure is called. So this warning and the `AbortOnFail`
-    // refusal name the same cause the same way.
-    for run in &report.hooks {
-        if run.outcome.as_ref().is_some_and(|outcome| outcome.truncated) {
-            crate::i18n::print_warning!("txn-hook-truncated", hook = run.name.to_string());
-        }
-        if !run.succeeded() {
-            crate::i18n::print_warning!(
-                "txn-hook-failed",
-                hook = run.name.to_string(),
-                reason = run.failure_reason().to_string()
-            );
-        }
+    for warning in report.warnings() {
+        crate::output::warn(crate::i18n::render(&warning));
     }
 }
 
@@ -1266,8 +1198,13 @@ fn report_side_effects(report: &piko_txn::Report) {
 /// [`journal::Record::recovery`]. This function only spells it as command lines.
 ///
 /// `flags` holds the `--config` and the `--dbpath` the user gave. The commands repeat them, so
-/// they act on the database this report read.
-pub fn report(dbpath: &Path, flags: GlobalFlags<'_>, out: &mut impl std::io::Write) -> ExitCode {
+/// they act on the database this report read. `hook_dirs` is the configured `HookDir` list.
+pub fn report(
+    dbpath: &Path,
+    flags: GlobalFlags<'_>,
+    hook_dirs: &[PathBuf],
+    out: &mut impl std::io::Write,
+) -> ExitCode {
     // `join` normalizes a `dbpath` the caller spelled with a trailing separator, which a
     // formatted "{dbpath}/piko-journal" would print as a doubled slash.
     let journal_path = dbpath.join(journal::JOURNAL_FILE);
@@ -1354,6 +1291,7 @@ pub fn report(dbpath: &Path, flags: GlobalFlags<'_>, out: &mut impl std::io::Wri
                         crate::i18n::tr!("report-remove", package = entry.to_string())
                     );
                 }
+                Intent::Unreadable { line } => emit!(out, "  {}", piko_db::printable(line)),
             }
         }
     }
@@ -1377,23 +1315,32 @@ pub fn report(dbpath: &Path, flags: GlobalFlags<'_>, out: &mut impl std::io::Wri
         }
     };
     let recovery = record.recovery(&local);
+    let missed =
+        record.missed_hooks(&local, &piko_txn::hook::directories(&record.root, hook_dirs, &[]));
 
     for line in leftovers.lock_note() {
         emit!(out, "{line}");
     }
     emit!(out, "{}", crate::i18n::tr!("report-finish"));
-    for command in recovery_commands(&recovery, &record.root, flags, &leftovers) {
+    for command in recovery_commands(&recovery, &missed.packages, &record.root, flags, &leftovers) {
         emit!(out, "  {command}");
     }
     if !recovery.interrupted.is_empty() {
         emit!(out, "");
         emit!(out, "{}", crate::i18n::tr!("report-cut-installs"));
     }
+    if !missed.hooks.is_empty() {
+        emit!(out, "");
+        emit!(out, "{}", crate::i18n::tr!("report-missed-hooks"));
+        for hook in &missed.hooks {
+            emit!(out, "  {}", piko_db::printable(hook));
+        }
+    }
     if !recovery.unreadable.is_empty() {
         emit!(out, "");
         emit!(out, "{}", crate::i18n::tr!("report-unreadable-steps"));
         for step in &recovery.unreadable {
-            emit!(out, "  {step}");
+            emit!(out, "  {}", piko_db::printable(step));
         }
     }
     ExitCode::SUCCESS
@@ -1461,10 +1408,12 @@ impl Leftovers {
 /// The lock and the journal go first, because piko refuses every transaction while either is
 /// there. Then the
 /// cut installs, apart from the others so that `--overwrite` covers nothing else. Then the
-/// removals, then the installs. The cut and the other installs each take one command per
-/// install reason.
+/// removals, then the installs. `for_hooks` comes last: the packages to install again so that the
+/// hooks the transaction did not reach run over a finished system. Each list of installs takes
+/// one command per install reason.
 fn recovery_commands(
     recovery: &journal::Recovery,
+    for_hooks: &[journal::Reinstall],
     root: &Path,
     flags: GlobalFlags<'_>,
     leftovers: &Leftovers,
@@ -1483,41 +1432,35 @@ fn recovery_commands(
     } else {
         format!(" --root {}", shell_word(&root.to_string_lossy()))
     };
-    let names = |targets: &[&journal::Reinstall]| {
-        targets.iter().map(|target| target.name.to_string()).collect::<Vec<_>>().join(" ")
+    // Dependencies first, so each explicit package finds what it needs already there.
+    let installs = |targets: &[journal::Reinstall], overwrite: &str| {
+        [Some(PackageInstallReason::Depend), Some(PackageInstallReason::Explicit), None]
+            .into_iter()
+            .filter_map(|reason| {
+                let names: Vec<String> = targets
+                    .iter()
+                    .filter(|target| target.reason == reason)
+                    .map(|target| target.name.to_string())
+                    .collect();
+                (!names.is_empty()).then(|| {
+                    format!(
+                        "{piko} install{root_flag}{}{overwrite} {}",
+                        reason_flag(reason),
+                        names.join(" ")
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
     };
 
     let mut commands = leftovers.commands();
-    for reason in [Some(PackageInstallReason::Depend), Some(PackageInstallReason::Explicit), None] {
-        let targets = recovery
-            .interrupted
-            .iter()
-            .filter(|target| target.reason == reason)
-            .collect::<Vec<_>>();
-        if !targets.is_empty() {
-            commands.push(format!(
-                "{piko} install{root_flag}{} --overwrite '*' {}",
-                reason_flag(reason),
-                names(&targets)
-            ));
-        }
-    }
+    commands.extend(installs(&recovery.interrupted, " --overwrite '*'"));
     if !recovery.remove.is_empty() {
         let names = recovery.remove.iter().map(ToString::to_string).collect::<Vec<_>>();
         commands.push(format!("{piko} remove{root_flag} --nodeps {}", names.join(" ")));
     }
-    // Dependencies first, so each explicit package finds what it needs already there.
-    for reason in [Some(PackageInstallReason::Depend), Some(PackageInstallReason::Explicit), None] {
-        let targets =
-            recovery.install.iter().filter(|target| target.reason == reason).collect::<Vec<_>>();
-        if !targets.is_empty() {
-            commands.push(format!(
-                "{piko} install{root_flag}{} {}",
-                reason_flag(reason),
-                names(&targets)
-            ));
-        }
-    }
+    commands.extend(installs(&recovery.install, ""));
+    commands.extend(installs(for_hooks, ""));
     commands
 }
 
@@ -1621,7 +1564,7 @@ mod tests {
 
     /// The journal goes first, since piko refuses every transaction while it is there. The cut
     /// installs are apart, so `--overwrite` covers nothing else. Dependencies install before
-    /// explicit packages.
+    /// explicit packages. The packages installed again for their hooks come last.
     #[test]
     fn the_commands_run_in_the_order_that_finishes_the_transaction() {
         let recovery = Recovery {
@@ -1641,6 +1584,10 @@ mod tests {
 
         let commands = recovery_commands(
             &recovery,
+            &[
+                reinstall("linux", Some(PackageInstallReason::Explicit)),
+                reinstall("libinfo", Some(PackageInstallReason::Depend)),
+            ],
             Path::new("/"),
             GlobalFlags::default(),
             &journal_only(JOURNAL),
@@ -1655,6 +1602,8 @@ mod tests {
                 "piko install --asdeps libbar",
                 "piko install --asexplicit bar",
                 "piko install baz",
+                "piko install --asdeps libinfo",
+                "piko install --asexplicit linux",
             ]
         );
     }
@@ -1666,6 +1615,7 @@ mod tests {
 
         let commands = recovery_commands(
             &recovery,
+            &[],
             Path::new("/mnt/new root"),
             GlobalFlags {
                 config: Some(Path::new("/mnt/pacman.conf")),
@@ -1688,6 +1638,7 @@ mod tests {
     fn an_empty_recovery_only_removes_the_journal() {
         let commands = recovery_commands(
             &Recovery::default(),
+            &[],
             Path::new("/"),
             GlobalFlags::default(),
             &journal_only(JOURNAL),
@@ -1713,7 +1664,7 @@ mod tests {
         let leftovers = Leftovers::find(db.path(), &journal);
         let recovery = Recovery { remove: vec!["old".parse().unwrap()], ..Recovery::default() };
         let commands =
-            recovery_commands(&recovery, Path::new("/"), GlobalFlags::default(), &leftovers);
+            recovery_commands(&recovery, &[], Path::new("/"), GlobalFlags::default(), &leftovers);
         assert_eq!(
             commands,
             [

@@ -40,7 +40,6 @@ const DETAILS: &str = "details";
 pub(crate) struct SidePane {
     /// The widgets, and what they show.
     layout: Layout,
-    /// The details.
     details: Controller<Details>,
 }
 
@@ -155,9 +154,7 @@ struct Layout {
     paned: gtk::Paned,
     /// The page that holds the details when they show alone.
     alone: gtk::Box,
-    /// The details.
     details: gtk::Box,
-    /// Whether the details show.
     shown: Rc<Cell<bool>>,
     /// The width of the list beside the details, as the user left it.
     width: Rc<Cell<i32>>,
@@ -229,7 +226,6 @@ impl Layout {
         }
     }
 
-    /// Whether the list and the details show one at a time.
     fn is_narrow(&self) -> bool {
         self.bin.current_breakpoint().is_some()
     }
@@ -260,7 +256,6 @@ impl Layout {
         self.stack.set_visible_child_full(page, gtk::StackTransitionType::None);
     }
 
-    /// Shows the details.
     fn show(&self) {
         if self.shown.replace(true) {
             return;
@@ -273,7 +268,6 @@ impl Layout {
         }
     }
 
-    /// Hides the details.
     fn hide(&self) {
         if !self.shown.get() {
             return;

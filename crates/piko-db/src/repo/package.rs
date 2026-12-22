@@ -99,24 +99,10 @@ impl FilesSource {
             &self.limits,
             |item| {
                 let ArchiveItem::Files { entry, text } = item else { return Ok(()) };
-                // A member that fails to parse here is dropped, not fatal to the whole load.
-                // One malformed `files` entry must not make every other package's file list
-                // unreachable. It surfaces later as `Error::FilesMissingForPackage` for that
-                // one package specifically.
-                if let Ok(parsed) = crate::meta::files::parse_repo(&text) {
-                    // A same-archive duplicate keeps the first entry. There is nowhere to
-                    // report it from here, for the same reason `on_skip` below discards its
-                    // diagnostics. `RepoDatabase::diagnostics()` was finalised at open time.
-                    arena.insert(
-                        archive_path,
-                        entry.name().clone(),
-                        entry.version().clone(),
-                        &parsed,
-                        self.limits.repo_inflated_bytes,
-                        self.limits.repo_max_paths,
-                    )?;
-                }
-                Ok(())
+                // A same-archive duplicate keeps the first entry. There is nowhere to
+                // report it from here, for the same reason `on_skip` below discards its
+                // diagnostics. `RepoDatabase::diagnostics()` was finalised at open time.
+                self.add_list(&mut arena, archive_path, &entry, &text)
             },
             |_skip| {
                 // Diagnostics from a lazily-loaded `.files` archive are not collected. By the
@@ -128,6 +114,35 @@ impl FilesSource {
         )?;
 
         Ok(arena)
+    }
+
+    /// Adds the `files` member `text` of `entry` to `arena`.
+    ///
+    /// A member that does not parse is recorded with its cause, not fatal to the whole load. One
+    /// malformed `files` entry must not make every other package's file list unreachable. It
+    /// surfaces as [`Error::RepoFilesUnparsable`] for that one package.
+    fn add_list(
+        &self,
+        arena: &mut FilesArena,
+        archive_path: &Path,
+        entry: &EntryName,
+        text: &str,
+    ) -> crate::error::Result<()> {
+        let (name, version) = (entry.name().clone(), entry.version().clone());
+        match crate::meta::files::parse_repo(text) {
+            Ok(parsed) => arena.insert(
+                archive_path,
+                name,
+                version,
+                &parsed,
+                self.limits.repo_inflated_bytes,
+                self.limits.repo_max_paths,
+            ),
+            Err(source) => {
+                arena.insert_malformed(name, version, source);
+                Ok(())
+            }
+        }
     }
 
     /// Returns the file list for each of `packages`, touching as little of the `.files`
@@ -177,19 +192,7 @@ impl FilesSource {
         let mut arena = FilesArena::new();
         let walk_result = run_check(self.check.as_ref(), archive_path).and_then(|_| {
             archive::walk_matching(archive_path, &self.limits, &wanted, |entry, text| {
-                // As in `load`, a member that fails to parse here is dropped, not fatal. It
-                // surfaces as `Error::FilesMissingForPackage` for that one package.
-                if let Ok(parsed) = crate::meta::files::parse_repo(&text) {
-                    arena.insert(
-                        archive_path,
-                        entry.name().clone(),
-                        entry.version().clone(),
-                        &parsed,
-                        self.limits.repo_inflated_bytes,
-                        self.limits.repo_max_paths,
-                    )?;
-                }
-                Ok(())
+                self.add_list(&mut arena, archive_path, &entry, &text)
             })
         });
 
@@ -336,6 +339,11 @@ impl RepoPackage {
             .map(|depends| &**depends)
     }
 
+    /// `%DESC%`, read from the retained text. Forces no load. Empty when the section is unusable.
+    pub(crate) fn description(&self) -> &str {
+        crate::meta::desc::description(&self.raw)
+    }
+
     /// `%PROVIDES%`.
     ///
     /// Free: parsed at open, forces no load.
@@ -434,15 +442,13 @@ impl RepoPackage {
     ///
     /// # Errors
     ///
-    /// - [`Error::FilesUnavailable`] if this database was opened as `<repo>.db` with no
-    ///   sibling `<repo>.files`.
-    /// - [`Error::FilesMissingForPackage`] if the `.files` archive has no entry for this
-    ///   package at all.
-    /// - [`Error::FilesVersionSkew`] if the `.files` archive has this package at a
-    ///   **different version** than this database. pacman refreshes `<repo>.db` and
-    ///   `<repo>.files` independently, with `-Sy` versus `-Fy`, and they routinely disagree.
-    ///   Measured at 12 of `core`'s 296 packages on the machine this was developed against.
-    ///   Serving the wrong build's paths silently would be worse than refusing outright.
+    /// - [`Error::FilesUnavailable`] if this database was opened as `<repo>.db` with no sibling
+    ///   `<repo>.files`.
+    /// - [`Error::FilesMissingForPackage`] if the `.files` archive has no entry for this package at
+    ///   all.
+    /// - [`Error::RepoFilesUnparsable`] if its entry there does not parse.
+    /// - [`Error::FilesVersionSkew`] if the `.files` archive has this package at a **different
+    ///   version** than this database.
     pub fn file_list(&self) -> std::result::Result<PathIter<'_>, SharedError> {
         let arena = self.files.arena()?;
         arena.file_list(self.name(), self.version()).map_err(SharedError::new)
@@ -607,9 +613,8 @@ mod tests {
             [PathBuf::from("usr/"), PathBuf::from("usr/bin/"), PathBuf::from("usr/bin/foo")]
         );
 
-        // A batch lookup must never populate the shared, whole-database cache. It may have
-        // covered only part of the archive. A later request for `bar` must still trigger its own
-        // load, rather than see a false `FilesMissingForPackage` from a partial arena.
+        // A batch lookup can cover only part of the archive. Cached, that part would give `bar` a
+        // false `FilesMissingForPackage`.
         assert!(!foo.is_files_loaded(), "a targeted walk must not mark the shared arena loaded");
     }
 

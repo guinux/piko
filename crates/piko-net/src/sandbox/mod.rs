@@ -1,4 +1,43 @@
 //! The download sandbox: every request to a mirror runs in a confined helper process.
+//!
+//! A mirror is untrusted until its signature is checked, and the code that reads what it sends
+//! — DNS, TLS, HTTP — runs before that check. A defect there would otherwise run the mirror's
+//! code as root. libalpm answers this with `DownloadUser` and the `sandbox*.c` files. piko answers
+//! it the same way, with one difference in shape.
+//!
+//! # The helper transfers bytes and writes no file
+//!
+//! libalpm's sandboxed child writes each download into a temporary directory that the download
+//! user owns. The parent then takes the file. A child that a mirror took over can leave a
+//! process behind that keeps the file open, and change it after the parent checked it.
+//!
+//! Here the helper makes one request and writes the answer to its stdout, in the frames that
+//! `protocol` defines. The parent keeps everything else: the size bound, the atomic write,
+//! the `Last-Modified` checks, and the signature check. So the helper needs no write access
+//! anywhere, and no file the parent checks was ever open for writing in the helper.
+//!
+//! # One helper per request
+//!
+//! A database, its `.sig`, and each package are separate requests, so separate processes. A
+//! mirror that took over one helper cannot touch another file's transfer.
+//!
+//! # Starting the helper without `unsafe`
+//!
+//! `fork` is `unsafe`, and the workspace forbids `unsafe_code`. So piko starts itself again, with
+//! `HELPER_ARG`. The executable path is `/proc/self/exe` rather than [`std::env::current_exe`]
+//! for two reasons. The magic link still works after the binary is replaced on disk. And it needs
+//! no search permission on the directories above the binary, which the download user may not have.
+//!
+//! The user switch is `std`'s own `CommandExt::uid`/`gid`, which drop the supplementary groups
+//! first. The helper then confines itself before it reads anything: see `confine`.
+//!
+//! # Never root
+//!
+//! libalpm confines nothing without `DownloadUser`. A helper left as root would keep every
+//! capability, and the owner's access to every file, which no Landlock or system call rule takes
+//! back: it could read the keyring's secret keys, or change the firewall through the netlink
+//! socket its resolver needs. So under root the helper always switches to another user, and never
+//! to one whose user ID is 0.
 
 mod confine;
 pub use confine::Confined;
@@ -79,52 +118,15 @@ const PASSED_ENVIRONMENT: &[&str] = &[
 const PROXY_VARIABLES: &[&str] =
     &["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
 
-/// How downloads are confined, from `pacman.conf`.
+/// How downloads are confined, from `pacman.conf`. The module documentation says what the helper
+/// process can do.
 ///
 /// Build it with [`Sandbox::from_options`] and give it to
-/// [`Refresher::with_sandbox`](crate::Refresher::with_sandbox).
-///
-/// A mirror is untrusted until its signature is checked, and the code that reads what it sends
-/// — DNS, TLS, HTTP — runs before that check. A defect there would otherwise run the mirror's
-/// code as root. libalpm answers this with `DownloadUser` and the `sandbox*.c` files. piko answers
-/// it the same way, with one difference in shape.
-///
-/// # The helper transfers bytes and writes no file
-///
-/// libalpm's sandboxed child writes each download into a temporary directory that the download
-/// user owns. The parent then takes the file. A child that a mirror took over can leave a
-/// process behind that keeps the file open, and change it after the parent checked it.
-///
-/// Here the helper makes one request and writes the answer to its stdout, in the frames that
-/// `protocol` defines. The parent keeps everything else: the size bound, the atomic write,
-/// the `Last-Modified` checks, and the signature check. So the helper needs no write access
-/// anywhere, and no file the parent checks was ever open for writing in the helper.
-///
-/// # One helper per request
-///
-/// A database, its `.sig`, and each package are separate requests, so separate processes. A
-/// mirror that took over one helper cannot touch another file's transfer.
-///
-/// # Starting the helper without `unsafe`
-///
-/// `fork` is `unsafe`, and the workspace forbids `unsafe_code`. So piko starts itself again, as
-/// `piko_txn::exec` does for scriptlets, through `/proc/self/exe` with `HELPER_ARG`. A program
-/// that uses this crate must call [`run_helper_if_requested`] first thing in `main`. The
-/// executable path is `/proc/self/exe` rather than [`std::env::current_exe`] for two reasons.
-/// The magic link still works after the binary is replaced on disk. And it needs no search
-/// permission on the directories above the binary, which the download user may not have.
-///
-/// The user switch is `std`'s own `CommandExt::uid`/`gid`, which drop the supplementary groups
-/// first. The helper then confines itself before it reads anything: see `confine`.
-///
-/// # Never root
+/// [`Refresher::with_sandbox`](crate::Refresher::with_sandbox). A program that uses it must call
+/// [`run_helper_if_requested`] first thing in `main`.
 ///
 /// Under root, the helper always switches to another user: `DownloadUser` when it is set, and
-/// `FALLBACK_USER`, `nobody`, otherwise. A `DownloadUser` whose user ID is 0 is refused, since switching
-/// to it keeps every capability. libalpm confines nothing without `DownloadUser`. A helper left
-/// as root would keep every capability, and the owner's access to every file, which no
-/// Landlock or system call rule takes back: it could read the keyring's secret keys, or change
-/// the firewall through the netlink socket its resolver needs.
+/// [`FALLBACK_USER`] otherwise. A `DownloadUser` whose user ID is 0 is refused.
 #[derive(Clone, Debug)]
 pub struct Sandbox {
     enabled: Option<Enabled>,
@@ -219,11 +221,7 @@ impl Default for Sandbox {
     }
 }
 
-/// The timeouts a request runs under.
-///
-/// None of them bounds the whole transfer. A package of several gigabytes on a slow link takes
-/// as long as it takes, and a bound on the total would refuse it on every server. What is
-/// bounded is each wait: for a connection, for the response to begin, and for the next bytes.
+/// The timeouts a request runs under. Each one bounds a wait, and none bounds the whole transfer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeouts {
     /// How long a name lookup may take, and then how long a connection may take to establish.
@@ -320,7 +318,9 @@ impl Enabled {
         })?;
 
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
-        let guard = Guard::new(child, timeouts, cancel);
+        let guard = Guard::new(child, timeouts, cancel).map_err(|error| {
+            Failure::Sandbox(format!("could not watch the download helper: {error}"))
+        })?;
         let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(Failure::Sandbox("the download helper has no pipes".to_owned()));
         };
@@ -500,7 +500,13 @@ struct Guard {
 }
 
 impl Guard {
-    fn new(child: Child, timeouts: Timeouts, cancel: &Cancel) -> Self {
+    /// Starts the watchdog of `child`.
+    ///
+    /// # Errors
+    ///
+    /// When the system refuses the watchdog's thread. `child` is then killed: without a watchdog,
+    /// nothing would end a helper that stays silent, and a cancellation would not stop it.
+    fn new(child: Child, timeouts: Timeouts, cancel: &Cancel) -> std::io::Result<Self> {
         let child = Arc::new(Mutex::new(child));
         let timed_out = Arc::new(AtomicBool::new(false));
         let activity = Arc::new(Activity::new());
@@ -509,7 +515,9 @@ impl Guard {
         let flag = Arc::clone(&timed_out);
         let heard = Arc::clone(&activity);
         let cancel = cancel.clone();
-        std::thread::spawn(move || {
+        // Built before the thread, so that its `Drop` ends the helper when no thread starts.
+        let guard = Self { child, stop: Some(stop), timed_out, activity };
+        std::thread::Builder::new().spawn(move || {
             loop {
                 match stopped.recv_timeout(WATCHDOG_TICK) {
                     Err(RecvTimeoutError::Timeout) => {}
@@ -525,8 +533,8 @@ impl Guard {
                     return;
                 }
             }
-        });
-        Self { child, stop: Some(stop), timed_out, activity }
+        })?;
+        Ok(guard)
     }
 
     /// The message for a read that failed, naming a timeout when the watchdog caused it.
@@ -594,7 +602,7 @@ fn helper_main() -> ExitCode {
 
     // Before anything is read. Landlock checks a file when it is opened, so a descriptor
     // inherited open would carry its rights past every restriction below.
-    if let Err(message) = no_inherited_descriptors() {
+    if let Err(message) = close_inherited_descriptors() {
         return setup(&mut writer, &message);
     }
     let request = match Request::decode(std::io::stdin().lock()) {
@@ -639,50 +647,49 @@ fn helper_main() -> ExitCode {
     }
 }
 
-/// Refuses a descriptor above the three standard ones.
+/// Closes every descriptor above the three standard ones.
 ///
-/// The parent opens every file with `O_CLOEXEC`, so only a descriptor the parent itself
-/// inherited, from whatever started it, can reach the helper. Nothing here can close one:
-/// that needs `unsafe`. So the helper refuses to run, and names it.
-fn no_inherited_descriptors() -> Result<(), String> {
+/// piko opens every file with `O_CLOEXEC`, but two kinds of descriptor still reach the helper. One
+/// is what the parent inherited from whatever started it. The other is a pipe of gpgme. gpgme
+/// creates the pipes of `gpg` without the flag, and closes them once `gpg` runs. A package is
+/// checked while others are downloaded, so a helper can start between the two.
+///
+/// The helper has opened nothing yet, so no descriptor it closes here belongs to other code.
+fn close_inherited_descriptors() -> Result<(), String> {
     let fail = |error: std::io::Error| format!("could not list the open descriptors: {error}");
-    // The listing's own descriptor appears in it, pointing at this directory. `/proc/self`
-    // names this process as the mounted `/proc` sees it, which is not `getpid`'s answer in a
-    // PID namespace that kept the host's `/proc`: `unshare --fork --pid` without `--mount-proc`,
-    // as `pacstrap` starts pacman.
-    let own = std::path::Path::new("/proc")
-        .join(std::fs::read_link("/proc/self").map_err(fail)?)
-        .join("fd");
     let mut inherited = Vec::new();
     for entry in std::fs::read_dir("/proc/self/fd").map_err(fail)? {
-        let entry = entry.map_err(fail)?;
-        let name = entry.file_name();
-        let Some(number) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
-            continue;
-        };
-        if number <= 2 {
-            continue;
-        }
-        let target = std::fs::read_link(entry.path()).unwrap_or_default();
-        if target == own {
-            continue;
-        }
-        inherited.push(format!("{number} ({})", target.display()));
+        let name = entry.map_err(fail)?.file_name();
+        let number = name.to_str().and_then(|name| name.parse::<i32>().ok());
+        inherited.extend(number.filter(|number| *number > 2));
     }
-    if inherited.is_empty() {
-        return Ok(());
+    for descriptor in inherited {
+        // The listing's own descriptor is in the list and is closed by now, so one call fails with
+        // `EBADF`. Linux releases the descriptor whatever other error it returns.
+        let _ = nix::unistd::close(descriptor);
     }
-    Err(format!(
-        "the download helper inherited open descriptors: {}. Whatever started piko left them \
-         open.",
-        inherited.join(", ")
-    ))
+    Ok(())
 }
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use super::*;
+
+    /// A helper that nothing can watch is killed and reaped, and the request fails.
+    #[test]
+    fn a_refused_watchdog_ends_the_helper() {
+        if !crate::refused_threads::active("sandbox::tests::a_refused_watchdog_ends_the_helper") {
+            return;
+        }
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = rustix::process::Pid::from_child(&child);
+        let second = Duration::from_secs(1);
+        let timeouts = Timeouts { connect: second, response: second, stall: None };
+        assert!(Guard::new(child, timeouts, &Cancel::new()).is_err());
+        let alive = rustix::process::test_kill_process(pid);
+        assert_eq!(alive, Err(rustix::io::Errno::SRCH));
+    }
 
     #[test]
     fn a_url_names_its_port_or_its_default() {

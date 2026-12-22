@@ -31,8 +31,7 @@ pub(crate) fn said(reason: &str) -> String {
 /// The filesystem operation that failed.
 ///
 /// This mirrors `piko_db::IoAction`, and is separate for the same reason the error type is.
-/// The verbs a commit engine needs are not the verbs a reader needs, and will diverge further
-/// once extraction lands.
+/// The verbs a commit engine needs are not the verbs a reader needs.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum IoAction {
@@ -452,15 +451,13 @@ pub enum Error {
 
     /// An installed entry this transaction needs cannot be read.
     ///
-    /// This is kept distinct from [`Error::Io`] because the failure is not the filesystem's.
-    /// The entry is there and readable, and its *contents* do not parse.
+    /// This is kept distinct from [`Error::Io`] because the failure is not the filesystem's. The
+    /// entry is there and readable, and its *contents* do not parse.
     ///
-    /// Removal must fail loudly here rather than proceeding on what it managed to read. A
-    /// package's `files` is the only record of what it owns. With an unreadable one, the
-    /// removal would delete nothing, report success, and drop the database entry. That
-    /// orphans every file the package installed, with nothing left to say who owned them.
-    /// That is
-    /// principle 3 ("cached failures, not cached emptiness") applied where it matters most.
+    /// Removal must fail here rather than proceed on what it managed to read. A package's `files`
+    /// is the only record of what it owns. With an unreadable one, the removal would delete
+    /// nothing, report success, and drop the database entry. Every file the package installed would
+    /// stay, with nothing left to say who owned it.
     #[error("the installed entry {entry} cannot be read: {}", said(reason))]
     UnreadableEntry {
         /// The entry directory name, `<name>-<version>`.
@@ -540,6 +537,33 @@ pub enum Error {
         record: Box<Error>,
     },
 
+    /// A merged file could not be written over the configuration file, and the file's own
+    /// contents could not be put back.
+    ///
+    /// `path` now holds a part of either one. `copy` holds the merged file, whole.
+    #[error("{} is damaged: {error}; the merged file is whole in {}", shown(path), shown(copy))]
+    MergeCutShort {
+        /// The configuration file, relative to the root.
+        path: PathBuf,
+        /// The file that holds the merged contents, relative to the root.
+        copy: PathBuf,
+        /// Why the write failed.
+        error: Box<Error>,
+    },
+
+    /// The transaction stopped before its first step, and its journal could not be removed.
+    ///
+    /// Nothing changed. But the journal refuses the next transaction until it is removed, so
+    /// both causes are kept: `error` says why the transaction stopped, and `journal` names the
+    /// file that is left.
+    #[error("{error}; nothing changed, but the journal is still there: {journal}")]
+    JournalNotRemoved {
+        /// Why the transaction stopped.
+        error: Box<Error>,
+        /// Why the journal could not be removed.
+        journal: Box<Error>,
+    },
+
     /// A package's signature does not satisfy the configured `SigLevel`.
     ///
     /// The package is intact as far as piko knows. What failed is the *policy*. This is
@@ -599,23 +623,9 @@ pub enum Error {
 
     /// The local database could not be opened.
     ///
-    /// This is boxed, and that is not incidental. `piko_db::Error` is 104 bytes against this
-    /// enum's 112, both measured. Nesting it inline would make every other variant pay for
-    /// this one. A box costs one pointer and keeps the error whole and typed.
-    /// Stringifying with `to_string()` would flatten it into an `Error::Io` carrying an
-    /// opaque string. A caller wanting to know *which* `piko_db` failure it was could not
-    /// recover that at any depth.
-    ///
-    /// This uses `Box` rather than the `Arc` [`Error::RepositoryPackageUnreadable`] uses. That
-    /// one comes out of a `piko_db` lazy loader, which caches its failure behind an `Arc` and
-    /// hands out clones. This one is raised fresh by `LocalDatabase::open` and shared with
-    /// nobody.
-    ///
-    /// **The pointer is visible in the chain.** `#[source]` on a `Box<T>` yields the box, not
-    /// its contents. A caller walking [`std::error::Error::source`] downcasts to
-    /// `Box<piko_db::Error>` rather than to `piko_db::Error`. That is the same shape
-    /// [`Error::RepositoryPackageUnreadable`] already has with its `Arc`, and the price of not
-    /// growing the enum. `Display` is unaffected, so nothing a user reads changes.
+    /// Boxed, so that the other variants do not pay for the size of `piko_db::Error`.
+    /// [`std::error::Error::source`] yields the box, so a caller that wants the cause downcasts to
+    /// `Box<piko_db::Error>`.
     #[error("the local database at {} cannot be opened", shown(path))]
     LocalDatabaseUnreadable {
         /// The `<dbpath>/local` directory that could not be opened.
@@ -873,7 +883,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// Builds an [`Error::Io`] for `path`.
     pub(crate) fn io(path: impl Into<PathBuf>, action: IoAction, source: std::io::Error) -> Self {
         Self::Io { path: path.into(), action, source }
     }
@@ -888,8 +897,8 @@ impl Error {
 mod tests {
     use super::*;
 
-    /// The commit engine will hand errors between threads once extraction is parallel. A
-    /// bound that is not asserted is a bound that quietly disappears.
+    /// The checks of `verify` send errors between threads, and a frontend can keep one in a
+    /// shared state. A bound that is not asserted is a bound that quietly disappears.
     #[test]
     fn error_is_send_sync_static() {
         const fn assert_send_sync<T: Send + Sync + 'static>() {}

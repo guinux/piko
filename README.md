@@ -17,10 +17,9 @@ The project contains:
 
 ## Why piko
 
-The ALPM [specifications](https://alpm.archlinux.page/) now have an official definition and a Rust
-implementation. piko uses them to take advantage of a modern programming language and its ecosystem.
+The ALPM [specifications](https://alpm.archlinux.page/) have an official definition and a Rust
+implementation. piko builds on them, and aims to be **secure**, **robust** and **simple**:
 
-piko follows these principles:
 - **Memory-safe code.** The workspace forbids unsafe Rust everywhere.
 - **Bounded reads.** Every file piko reads has a size limit. A corrupt or hostile
   database, archive, or compressed file cannot exhaust memory.
@@ -35,8 +34,6 @@ piko follows these principles:
   file changes. `piko report` reports an unfinished transaction, and prints the commands that
   finish it.
 
-Overall the aim is to make piko **secure**, **robust** and **simple**.
-
 ## Main commands
 
 Read databases. None of these write anything:
@@ -48,8 +45,8 @@ Read databases. None of these write anything:
 | `piko owns <paths>...` | | Name the installed package that owns a file, like `pacman -Qo`. |
 | `piko info <packages>... [-i\|--repo <name>]` | `if` | Show one or more packages' metadata, from the installed database or a repository. |
 | `piko search <terms>... [-i\|--repos\|--repo <name>]` | `se` | Search installed packages, repositories, or both together. A term can be a glob pattern. |
-| `piko check [packages]...` | | Check that installed files still match the package's `ALPM-MTREE` data. |
-| `piko check-updates` | `cu` | List packages with a pending upgrade, like `checkupdates`: it refreshes copies of the databases in your cache directory, never those of the system, and needs no root. `--norefresh` downloads nothing, like `pacman -Qu`. |
+| `piko check [packages]...` | | Check that each entry agrees with its `desc`, and that installed files match their `ALPM-MTREE` data. |
+| `piko check-updates` | `cu` | List pending upgrades, like `checkupdates`. It refreshes copies of the databases in your cache directory, never those of the system, and needs no root. `--norefresh` downloads nothing. |
 | `piko why <package>` | | Show the shortest dependency chain that keeps a package installed. |
 | `piko resolve <dependency>` | | Print the repository package(s) that satisfy a dependency string. |
 | `piko conf [directive]` | | Parse and print the effective `pacman.conf`, or one directive's value. |
@@ -93,8 +90,8 @@ install one of them alone.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the build and lint workflow. Report a security
-issue through [SECURITY.md](SECURITY.md), not a public issue.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report a security issue through
+[SECURITY.md](SECURITY.md), not a public issue.
 
 ## License
 

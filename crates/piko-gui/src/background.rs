@@ -42,12 +42,10 @@ const HIDE: &str = "hide";
 pub(crate) struct Unattended(Rc<Cell<bool>>);
 
 impl Unattended {
-    /// Records that a transaction now runs on its own.
     pub(crate) fn start(&self) {
         self.0.set(true);
     }
 
-    /// Whether a transaction runs on its own.
     fn get(&self) -> bool {
         self.0.get()
     }
@@ -64,7 +62,6 @@ enum After {
     NotifyAndClose,
 }
 
-/// What the window does when a transaction ends, from whether it shows and is active.
 const fn after_end(visible: bool, active: bool) -> After {
     if !visible {
         After::NotifyAndClose

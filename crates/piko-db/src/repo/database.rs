@@ -89,19 +89,14 @@ pub enum RepoDiagnostic {
     InvalidDesc {
         /// The entry directory name of the dropped package.
         entry: String,
-        /// The underlying parse failure.
-        ///
-        /// The full `desc` is read on first access to [`super::RepoPackage::desc`]. So the only
-        /// `desc` failure that can drop a package at open time is one in a field read eagerly. A
-        /// failure in a deferred section surfaces as [`Error::RepoDescUnparsable`] on access
-        /// instead.
+        /// The parse failure of a field read at open time. A deferred field fails on access
+        /// instead, with [`Error::RepoDescUnparsable`].
         source: crate::eager::DescFieldError,
     },
     /// A `files` member could not be parsed.
     ///
     /// The package itself is **not** dropped — its `desc` may still be valid. Its file list becomes
-    /// permanently unavailable instead, surfaced as [`Error::FilesMissingForPackage`] when asked
-    /// for.
+    /// permanently unavailable instead, surfaced as [`Error::RepoFilesUnparsable`] when asked for.
     InvalidFiles {
         /// The entry directory name whose `files` member failed to parse.
         entry: String,
@@ -378,11 +373,8 @@ impl RepoDatabase {
             return Err(Error::io(db_path, IoAction::Open, db_error));
         }
 
-        // `.db` itself does not exist. Some repositories publish only the combined `.files`
-        // archive, so try that before giving up. If `.files` is missing too, report the `.db`
-        // error rather than this one. `.db` is the name every caller actually asked for.
-        // `.files` is an internal fallback the caller never requested. Blaming it makes a plain
-        // "no such repository" read as if piko needed a file list just to search.
+        // Some repositories publish only the combined `.files` archive. If that is missing too, the
+        // error names `.db`, the name the caller asked for.
         let files_path = dir.join(format!("{repo}.files"));
         match std::fs::metadata(&files_path) {
             Ok(_) => Ok(files_path),
@@ -595,7 +587,8 @@ impl RepoDatabase {
     ///
     /// The result preserves `packages`' order, including repeats, if `packages` names the same one
     /// twice. Each package's own entry can independently be [`Error::FilesUnavailable`],
-    /// [`Error::FilesMissingForPackage`] or [`Error::FilesVersionSkew`]. Those are the same errors
+    /// [`Error::FilesMissingForPackage`], [`Error::RepoFilesUnparsable`] or
+    /// [`Error::FilesVersionSkew`]. Those are the same errors
     /// [`RepoPackage::file_list`] returns, for the same reasons. It can also be
     /// [`Error::ForeignPackage`]. That means the package passed in was not produced by *this*
     /// database, and so does not share its `.files` archive at all.
@@ -604,12 +597,8 @@ impl RepoDatabase {
         &self,
         packages: impl IntoIterator<Item = &'a RepoPackage>,
     ) -> Vec<FileListEntry> {
-        // Every `RepoPackage` this database produced shares the identical `Arc` below. It is
-        // built once in `build` and cloned into each one. A package that does not share it came
-        // from a different `RepoDatabase`, or a different `open` of the same archive. It must
-        // never be resolved against this one's arena. Doing so would silently cross two
-        // repositories' file lists. That is the same class of mistake the `.db`/`.files`
-        // version-skew check catches one layer down, before any archive is even touched.
+        // Every `RepoPackage` of this database shares the `Arc` below. A package that does not came
+        // from another database, or from another `open` of this archive.
         let (ours, foreign): (Vec<_>, Vec<_>) = packages
             .into_iter()
             .enumerate()
@@ -636,14 +625,7 @@ impl RepoDatabase {
 
     /// Searches for packages matching every one of `terms`, ranked by relevance.
     ///
-    /// A package must match **all** of `terms` (AND, not OR) to be included at all. Searching
-    /// `["firefox", "browser"]` only returns packages that independently satisfy both. See
-    /// [`crate::search::MatchKind`] for the ways a single term can match, and
-    /// [`crate::search::Relevance`] for how two matches of one tier compare. Comparisons are
-    /// case-insensitive. Blank terms are dropped; if nothing is left after that, nothing matches.
-    /// Each package appears at most once, scored by the single highest
-    /// [`crate::search::Relevance`] any one of its terms achieved. Results are sorted
-    /// most-relevant-first, then by name to break ties deterministically.
+    /// The terms match and the results are sorted as in [`crate::local::LocalDatabase::search`].
     #[must_use]
     pub fn search<'q>(&self, terms: impl IntoIterator<Item = &'q str>) -> Vec<SearchHit<'_>> {
         search::search(&self.packages, terms)
@@ -700,9 +682,8 @@ fn handle_item(
             }
 
             // Only the fields every package needs are converted here. The rest stay as text
-            // and are parsed on first access to `RepoPackage::desc`. That split accounts for
-            // 67% of this open's cost on a real repository. See `super::eager` for the
-            // measurement, and for why deferring *everything* would not have worked.
+            // and are parsed on first access to `RepoPackage::desc`. See `RepoPackage` for the
+            // cost of the conversion, and for why these fields are not deferred too.
             match super::eager::parse(&text, relations) {
                 Ok((eager, unknown)) => {
                     let mut diagnostics = diagnostics.borrow_mut();
@@ -746,6 +727,11 @@ fn handle_item(
                     )?;
                 }
                 Err(source) => {
+                    arena.insert_malformed(
+                        entry.name().clone(),
+                        entry.version().clone(),
+                        source.clone(),
+                    );
                     diagnostics.borrow_mut().push(|| RepoDiagnostic::InvalidFiles {
                         entry: entry.as_str().to_owned(),
                         source,
@@ -770,12 +756,7 @@ fn sibling_files_path(path: &Path) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-/// Derives a repository name from an archive path's file name.
-///
-/// Every real repository archive is named exactly `<repo>.db` or `<repo>.files`. This was confirmed
-/// against `/var/lib/pacman/sync` on the machine this was developed against. There the files are
-/// plain names with no further suffix, compression included. It is therefore how
-/// [`RepoDatabase::open`] learns the repository name without a redundant parameter, since the
+/// Derives a repository name from an archive path's file name, `<repo>.db` or `<repo>.files`. The
 /// archive's own contents carry no such name.
 fn repo_name_from_path(path: &Path) -> Result<RepoName> {
     let file_name = path
@@ -953,10 +934,8 @@ mod tests {
         assert_eq!(db.diagnostics_dropped(), 0);
     }
 
-    /// A configured repository name can match neither archive, through a typo or a repository that
-    /// was never synced. The error must then name `<repo>.db`, the name the caller actually asked
-    /// for. `<repo>.files` is only ever tried as an internal fallback. Naming it instead would make
-    /// a missing repository look like a file-list-specific failure.
+    /// A repository with neither archive is reported under `<repo>.db`, the name the caller asked
+    /// for.
     #[test]
     fn a_wholly_absent_repository_is_blamed_on_db_not_files() {
         let fixture = RepoFixture::new();

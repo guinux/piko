@@ -1,8 +1,7 @@
 //! `<dbpath>/piko-history`: the detailed record, in piko's own format.
 //!
-//! It sits beside `piko-journal` and `db.lck` rather than inside `local/`, for the reason the
-//! journal gives for the same choice: the local database scan enumerates directories, so a
-//! stray file next to them is skipped with no special case.
+//! It sits beside `piko-journal` and `db.lck` rather than inside `local/`, for the reason
+//! [`crate::journal::JOURNAL_FILE`] gives.
 //!
 //! # Format
 //!
@@ -124,13 +123,9 @@ pub fn render(entry: &Entry, zone: LocalZone) -> String {
 
 /// Reads the last `limit` transactions, newest last.
 ///
-/// Reads at most `tail_bytes` from the end of the file. It then drops the partial line the
-/// seek landed in, and everything before the first `txn` line found. That is what makes an
-/// arbitrary seek into the middle of a block safe. `limit` bounds what is returned and
-/// `tail_bytes` bounds what is read; neither depends on the file's total size.
-///
-/// Every *whole* block inside the window is returned. The block the seek landed inside is the
-/// only one lost. It is the only one whose `txn` header the window does not carry.
+/// Reads at most `tail_bytes` from the end of the file, so the cost does not depend on the file's
+/// total size. Every *whole* block inside that window is returned. A block whose `txn` header is
+/// outside it is dropped.
 ///
 /// A missing file is an empty history, not an error: nothing has been recorded yet.
 ///

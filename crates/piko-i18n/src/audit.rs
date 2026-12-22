@@ -121,13 +121,11 @@ pub fn variables(source: &str) -> BTreeMap<String, BTreeSet<String>> {
     read(source).0
 }
 
-/// The message calls of the Rust text `source`: each call `name!(` of one of `macros` whose
-/// first argument is a string literal, with the names of its `name = value` arguments.
+/// The message calls of the Rust text `source`: each call `name!(` of one of `macros` whose first
+/// argument is a string literal, with the names of its `name = value` arguments.
 ///
-/// A frontend compares these with [`variables`]. A call that names a message the catalog does
-/// not hold, or passes other variables than the message uses, then fails a test. The scan reads
-/// text, not a syntax tree: it skips string literals and nested brackets, and a call written in
-/// a comment counts as a call.
+/// A frontend's test compares these with [`variables`]. The scan reads text, not a syntax tree: it
+/// skips string literals and nested brackets, and a call written in a comment counts as a call.
 #[must_use]
 pub fn calls(source: &str, macros: &[&str]) -> Vec<(String, BTreeSet<String>)> {
     let mut found = Vec::new();

@@ -10,6 +10,7 @@ use super::desc::KNOWN_SECTIONS;
 use crate::{
     desc_compat::UnknownSection,
     eager::{self, DescFieldError, RelationBudget, ScanError},
+    printable::quoted,
 };
 
 /// The `desc` sections parsed for every package at open time.
@@ -32,22 +33,18 @@ impl EagerFields {
         &self.relations.depends_text
     }
 
-    /// `%PROVIDES%`.
     pub(crate) fn provides(&self) -> &[RelationOrSoname] {
         &self.relations.provides
     }
 
-    /// `%CONFLICTS%`.
     pub(crate) fn conflicts(&self) -> &[PackageRelation] {
         &self.relations.conflicts
     }
 
-    /// `%REPLACES%`.
     pub(crate) fn replaces(&self) -> &[PackageRelation] {
         &self.relations.replaces
     }
 
-    /// `%GROUPS%`.
     pub(crate) fn groups(&self) -> &[Group] {
         &self.relations.groups
     }
@@ -82,8 +79,7 @@ pub(crate) fn parse(
             }
         }
         if !KNOWN_SECTIONS.contains(&section.keyword) {
-            unknown
-                .push(UnknownSection { keyword: section.keyword.to_owned(), line: section.line });
+            unknown.push(UnknownSection { keyword: quoted(section.keyword), line: section.line });
         }
         Ok(())
     })?;

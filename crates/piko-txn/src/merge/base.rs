@@ -477,9 +477,9 @@ mod tests {
         assert_eq!(base(&[dir.path().to_path_buf()], "foo", "2.0.0-1"), None);
     }
 
-    /// An ancestor is never signature-checked, and its bytes reach the merged file. So a build
-    /// another user could have planted is passed over: in a directory others can write, or as a
-    /// file others can write.
+    /// The bytes of an ancestor reach the merged file. So a build another user could have planted
+    /// is passed over, even when no signature is checked: in a directory others can write, or as
+    /// a file others can write.
     #[test]
     fn an_ancestor_another_user_could_change_is_passed_over() {
         use std::os::unix::fs::PermissionsExt as _;

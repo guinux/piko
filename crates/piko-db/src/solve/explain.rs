@@ -101,13 +101,9 @@ pub enum Fact {
     },
     /// A `%DEPENDS%` entry nothing satisfies, although a package of that name exists.
     ///
-    /// Accompanies a [`Fact::Requires`], for the reason [`Fact::Ignored`] does: the
-    /// requirement is the clause in the core, and this says why nothing answers it. Without
-    /// it a version dead-end reads as "no such package", which sends the reader looking for
-    /// a typo rather than at the version they asked for.
-    ///
-    /// Mutually exclusive with [`Fact::Ignored`] on one relation. When a candidate was set
-    /// aside, that is the answer, and a second line about versions only competes with it.
+    /// Accompanies a [`Fact::Requires`], as [`Fact::Ignored`] does, so that a version dead-end does
+    /// not read as "no such package". Mutually exclusive with [`Fact::Ignored`] on one relation: a
+    /// candidate that was set aside is the answer.
     NoVersion {
         /// The `%DEPENDS%` entry nothing satisfies.
         relation: String,
@@ -298,14 +294,8 @@ impl Localize for Shape {
 }
 
 impl Shape {
-    /// Reads the shape off an ordered fact listing.
-    ///
-    /// The tests run most specific first, because several hold at once on a real core. An
-    /// ignored candidate names a `pacman.conf` line to change and beats everything. An
-    /// answered provider question names a choice the caller made. A conflict names two
-    /// packages. A version dead-end names one. A removal is left last, because the facts that
-    /// make it up — something excluded, something held in place — also appear under every
-    /// shape above.
+    /// Reads the shape off an ordered fact listing, most specific first. The module documentation
+    /// gives the order and its reason.
     fn of(facts: &[Fact]) -> Self {
         for fact in facts {
             if let Fact::Ignored { relation, .. } = fact {

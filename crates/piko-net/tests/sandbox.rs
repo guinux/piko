@@ -25,12 +25,11 @@
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
     reason = "a failing assertion in a test should abort it loudly"
 )]
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read as _, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     process::{Command, ExitCode},
@@ -62,7 +61,7 @@ fn main() -> ExitCode {
         ("a_package_arrives_byte_for_byte_through_the_helper", arrives_byte_for_byte),
         ("a_package_resumes_byte_for_byte_through_the_helper", resumes_byte_for_byte),
         ("a_failing_server_falls_through_to_the_next", failing_server_falls_through),
-        ("the_helper_refuses_an_inherited_descriptor", refuses_an_inherited_descriptor),
+        ("the_helper_closes_an_inherited_descriptor", closes_an_inherited_descriptor),
         ("the_helper_runs_in_a_pid_namespace_under_the_hosts_proc", runs_in_a_pid_namespace),
         ("a_missing_signature_is_absent_through_the_helper", missing_signature_is_absent),
         ("a_cancellation_stops_a_helper_waiting_on_a_silent_server", cancellation_stops_helper),
@@ -372,29 +371,39 @@ fn resumes_byte_for_byte() {
     drop(server.join());
 }
 
-/// A descriptor the parent inherited without `O_CLOEXEC` reaches the helper, and Landlock does
-/// not look at a file already open. The helper refuses to run, names it, and no server is
-/// tried: every one would meet the same helper.
-fn refuses_an_inherited_descriptor() {
+/// A descriptor without `O_CLOEXEC` reaches the helper, and Landlock does not look at a file already
+/// open. The helper closes it before its request. So when the server has the request and this
+/// process closes its own copies, nobody holds the pipe open, and its reader is at the end.
+fn closes_an_inherited_descriptor() {
     let dir = tempfile::tempdir().unwrap();
-    let file = std::fs::File::create(dir.path().join("inherited")).unwrap();
-    // `dup` clears `FD_CLOEXEC`, the way a descriptor from whatever started piko arrives.
-    let inherited = rustix::io::dup(&file).unwrap();
-    let (url, _server) = serve(vec![ok_response(b"never sent")]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    // `dup` clears `FD_CLOEXEC`. gpgme's pipes, and what started piko, leave it clear too.
+    let inherited = rustix::io::dup(&writer).unwrap();
+    drop(writer);
+    rustix::io::ioctl_fionbio(&reader, true).unwrap();
 
-    let error = fetch(&sandboxed(), dir.path(), &[url], unsigned(), &Cancel::new()).unwrap_err();
-    drop(inherited);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+        drop(inherited);
+        let at_end = reader.read(&mut [0; 1]);
+        connection::write_closing(&mut stream, &ok_response(b"body"));
+        at_end
+    });
 
-    let Error::Sandbox { reason } = &error else { panic!("{error:?}") };
-    assert!(reason.contains("inherited open descriptors"), "{reason}");
-    assert!(reason.contains("inherited)"), "the descriptor is not named: {reason}");
-    assert!(!dir.path().join(NAME).exists());
+    let path = fetch(&sandboxed(), dir.path(), &[url], unsigned(), &Cancel::new()).unwrap();
+
+    assert_eq!(std::fs::read(path).unwrap(), b"body");
+    let at_end = server.join().unwrap();
+    assert!(matches!(at_end, Ok(0)), "the helper holds the pipe: {at_end:?}");
 }
 
 /// `unshare --fork --pid` without `--mount-proc`, as `pacstrap` and `pikostrap` start pacman and
 /// piko, leaves `/proc` the host's. There `/proc/self` names the host's process id, while
-/// `getpid` returns the namespace's. The descriptor that lists `/proc/self/fd` is the helper's
-/// own, and not one it inherited. The helper must still recognize it as its own.
+/// `getpid` returns the namespace's. The helper must still find its own descriptors there.
 ///
 /// This runs the byte-for-byte test again inside such a namespace. A user namespace makes it
 /// work without root, and maps no user, so the helper does not see itself as root.

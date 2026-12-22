@@ -1,26 +1,11 @@
 //! The graphical frontend of piko, built with Relm4 over GTK 4 and libadwaita.
 //!
 //! This process runs as an ordinary user. It reads the package databases itself, and asks
-//! `piko-daemon` over D-Bus for each change to the system. It decides nothing about packages:
-//! it shows the values the library crates and the service already decided.
+//! `piko-daemon` over D-Bus for each change to the system. It decides nothing about packages: it
+//! shows the values the library crates and the service already decided.
 //!
-//! # What this version does
-//!
-//! It opens the main window: a sidebar with the home screen, the core screens (updates, search,
-//! installed packages, groups) and the system screens (repositories, history, `.pacnew` files,
-//! keys). The home screen says whether the system is up to date and what waits for the user.
-//! The others show the available updates, a search of the installed and repository packages,
-//! the installed packages, the packages of each repository, the transaction history, and the
-//! details of a package. It runs each transaction through the service, compares and resolves
-//! the `.pacnew` files, and lists the keys of the keyring. The user marks packages in the lists
-//! and the details, and one transaction installs or removes them together. The window follows
-//! the color scheme of the desktop, and its text follows the language of the session. Keyboard
-//! shortcuts start the search, the refresh, the file dialog, the transaction of the selection
-//! and each screen.
-//! The preferences turn the automatic check of `piko-updates` on or off.
-//! Closing the window while a transaction runs asks first, and only hides it: the transaction
-//! ends in the background, and a notification says how it ended. A notification also says it
-//! when the window is not the active one.
+//! A transaction does not end with the window. Closing the window while one runs asks first, and
+//! only hides it: the transaction ends in the background, and a notification says how it ended.
 
 mod accessible;
 mod background;
@@ -39,13 +24,15 @@ mod states;
 mod system;
 mod transaction;
 mod update_check;
+mod widgets;
 mod window;
 
 /// The application ID: the name the desktop knows this program by, and the name it owns on
 /// the session bus. The service owns `org.manjaro.Piko1` on the system bus, so the two never
 /// meet. The desktop file and the icon in `data/` have this name, so the desktop finds the
-/// file of the window.
-pub(crate) const APPLICATION_ID: &str = "org.manjaro.Piko";
+/// file of the window. `piko-updates` starts the application and sends notifications in its name,
+/// so the name is part of the interface the two share.
+pub(crate) const APPLICATION_ID: &str = piko_dbus::updates::FRONTEND;
 
 /// Where the icons the frontend carries are, in its resources.
 const ICONS: &str = "/org/manjaro/Piko/icons";

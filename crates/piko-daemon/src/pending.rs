@@ -44,7 +44,6 @@ impl System {
         Ok(Self { root, root_dir, local, settings })
     }
 
-    /// Scans for the pending files.
     fn scan(&self) -> merge::Scan {
         merge::scan(&self.root_dir, &self.local, &ScanLimits::default())
     }
@@ -81,14 +80,14 @@ fn entry(root: &Path, pending: &Pending) -> PendingEntry {
         Verdict::Differs => verdict::DIFFERS,
         Verdict::Unreadable => verdict::UNREADABLE,
     };
-    (
-        root.join(&pending.pacfile).to_string_lossy().into_owned(),
-        root.join(&pending.target).to_string_lossy().into_owned(),
-        pending.kind.label(),
-        pending.package.to_string(),
-        pending.installed_version.to_string(),
-        verdict.to_owned(),
-    )
+    PendingEntry {
+        pacfile: root.join(&pending.pacfile).to_string_lossy().into_owned(),
+        target: root.join(&pending.target).to_string_lossy().into_owned(),
+        kind: pending.kind.label(),
+        package: pending.package.to_string(),
+        version: pending.installed_version.to_string(),
+        verdict: verdict.to_owned(),
+    }
 }
 
 /// The two files of `pacfile`, and the base of a three-way merge when one is cached.

@@ -35,6 +35,8 @@ pub enum Operation {
     ListKeys,
     /// Signing a key locally with the master key.
     LocallySign,
+    /// Looking up one key of the keyring.
+    LookUpKey,
     /// Opening a configuration file of the keyring.
     OpenConfFile,
     /// Opening the keyring.
@@ -86,6 +88,7 @@ impl std::fmt::Display for Operation {
             Self::Import => "import",
             Self::ListKeys => "list keys in",
             Self::LocallySign => "locally sign",
+            Self::LookUpKey => "look up a key in",
             Self::OpenConfFile => "open a keyring configuration file",
             Self::OpenKeyring => "open the keyring",
             Self::Read => "read",
@@ -151,11 +154,21 @@ pub enum Error {
         keyid: String,
     },
 
+    /// An operation named a key by an identifier that more than one key matches.
+    #[error(
+        "more than one key in the keyring at {} matches {keyid}; name the key by its fingerprint",
+        home.display()
+    )]
+    KeyAmbiguous {
+        /// The keyring directory that was searched.
+        home: PathBuf,
+        /// The key identifier that names no single key.
+        keyid: String,
+    },
+
     /// A delete would also have deleted a secret key, and the caller did not allow that.
     ///
-    /// The message names the flag, not the GPGME failure. [`Error::NoMasterKey`] names
-    /// `piko key init` for the same reason: the caller's next step is the useful part. GPGME
-    /// reports `GPG_ERR_CONFLICT` here, which says nothing about that next step.
+    /// The message names the flag that allows it, where GPGME reports a bare `GPG_ERR_CONFLICT`.
     #[error(
         "the key {keyid} in the keyring at {} has a secret key; pass --secret to delete it too",
         home.display()
@@ -165,6 +178,13 @@ pub enum Error {
         home: PathBuf,
         /// The key that was not deleted.
         keyid: String,
+    },
+
+    /// `populate` got a path in place of the name of a keyring.
+    #[error("the keyring name {name} holds a slash; give a name such as archlinux, not a path")]
+    KeyringName {
+        /// The name that was given.
+        name: String,
     },
 
     /// A `populate` source file (`<name>.gpg`, `-trusted`, or `-revoked`) could not be used.

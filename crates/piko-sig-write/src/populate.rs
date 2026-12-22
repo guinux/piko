@@ -52,7 +52,57 @@ pub struct SkippedLine {
     /// The line number, counting from 1.
     pub line: usize,
     /// Why `populate` skipped the line.
-    pub reason: String,
+    pub reason: SkipReason,
+}
+
+/// Why [`KeyringAdmin::populate`] skipped a line of a side file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// The keyring does not hold the key.
+    NotInKeyring {
+        /// The fingerprint the line names.
+        fingerprint: String,
+    },
+    /// `<name>-trusted` names a key that is disabled.
+    Disabled {
+        /// The fingerprint the line names.
+        fingerprint: String,
+    },
+    /// The line has no fingerprint.
+    MissingFingerprint,
+    /// The line names a key by something other than hex digits.
+    NotHexadecimal,
+    /// The hex digits are not a full fingerprint.
+    NotFullFingerprint,
+    /// A `<name>-trusted` line has no trust level.
+    MissingTrustLevel,
+    /// The trust level is not a number.
+    TrustLevelNotANumber,
+    /// The trust level is not one of the levels GnuPG has.
+    TrustLevelOutOfRange,
+    /// GnuPG's trust menu cannot assign the trust level.
+    UnassignableTrustLevel,
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotInKeyring { fingerprint } => {
+                return write!(f, "{fingerprint} is not in the keyring");
+            }
+            Self::Disabled { fingerprint } => return write!(f, "{fingerprint} is disabled"),
+            Self::MissingFingerprint => "missing fingerprint field",
+            Self::NotHexadecimal => "not a hex fingerprint",
+            Self::NotFullFingerprint => "not a full fingerprint (40 or 64 hex digits)",
+            Self::MissingTrustLevel => "missing trust-level field",
+            Self::TrustLevelNotANumber => "trust level is not a number",
+            Self::TrustLevelOutOfRange => "trust level out of range 1..=6",
+            Self::UnassignableTrustLevel => {
+                "trust level 1 or 2 cannot be assigned through GnuPG's trust menu"
+            }
+        })
+    }
 }
 
 /// A summary of one [`KeyringAdmin::populate`] call.
@@ -67,13 +117,14 @@ pub struct PopulateSummary {
     /// already carries the level the file names does not count, as
     /// [`KeyringAdmin::set_owner_trust`] explains.
     pub trust_set: usize,
-    /// How many fingerprints from `<name>-revoked` were newly disabled.
+    /// How many fingerprints from `<name>-revoked` this call changed: a key it disabled, or a
+    /// disabled key whose ownertrust it removed. See [`KeyringAdmin::disable`].
     pub disabled: usize,
     /// Every line `populate` could not act on, in the order it read them.
     ///
-    /// A line lands here for one of two reasons. It does not parse, or it names a fingerprint
-    /// the keyring does not hold. Nothing else lands here: a GnuPG failure is an error, not a
-    /// skipped line. See [`KeyringAdmin::populate`].
+    /// A line lands here for one of three reasons. It does not parse, it names a fingerprint the
+    /// keyring does not hold, or `<name>-trusted` names a disabled key. Nothing else lands here: a
+    /// GnuPG failure is an error, not a skipped line. See [`KeyringAdmin::populate`].
     pub skipped: Vec<SkippedLine>,
 }
 
@@ -81,11 +132,14 @@ impl KeyringAdmin {
     /// Imports `<keyrings_dir>/<name>.gpg`, then disables every fingerprint `<name>-revoked`
     /// lists, then locally signs and trusts every fingerprint `<name>-trusted` lists.
     ///
-    /// Revocations come first. The final state is the same in either order, since signing a
-    /// key does not re-enable it. But an error stops the call where it happens, and a call
-    /// that stops half-way must leave the keyring no more trusting than before: a key the
-    /// vendor revoked stays enabled only if the call never reached it, and then no key was
-    /// newly trusted either. `pacman-key --populate` runs the two in the other order.
+    /// Revocations come first. An error stops the call where it happens, and a call that stops
+    /// half-way must leave the keyring no more trusting than before: a key the vendor revoked
+    /// stays enabled only if the call never reached it, and then no key was newly trusted either.
+    /// `pacman-key --populate` runs the two in the other order.
+    ///
+    /// A disabled key is never signed or trusted, whoever disabled it: its `<name>-trusted` line is
+    /// a [`SkippedLine`]. So a key both files name stays without trust, and so does one the user
+    /// disabled.
     ///
     /// Either side file being absent is not an error. Plenty of real keyrings ship no
     /// revocations.
@@ -99,10 +153,12 @@ impl KeyringAdmin {
     /// package. So `keyrings_dir` must pass `fs_util::ensure_trusted_directory`, and each file
     /// must be owned by root or the effective user, with no group or other write bit. A file
     /// may be a symbolic link. The file it leads to is tested, through the descriptor that
-    /// reads it. A trust list is bounded by `Limits::keyring_list_bytes`.
+    /// reads it. A trust list is bounded by `Limits::keyring_list_bytes`. `name` cannot hold a
+    /// slash: it would lead to a directory this call does not test.
     ///
     /// # Errors
     ///
+    /// [`Error::KeyringName`] if `name` holds a slash.
     /// [`Error::PopulateFile`] if `keyrings_dir` or one of the three files fails the tests
     /// above, if `<name>.gpg` itself is missing or unreadable, or if a trust list is too large.
     /// [`Error::NoMasterKey`] if [`KeyringAdmin::init`] was never run. That is checked up
@@ -110,13 +166,14 @@ impl KeyringAdmin {
     /// half-trusted keyring. Any other [`Error`] a keyring operation raises, per the rule
     /// above.
     pub fn populate(&self, keyrings_dir: &Path, name: &str) -> Result<PopulateSummary> {
+        if name.contains('/') {
+            return Err(Error::KeyringName { name: name.to_owned() });
+        }
         piko_db::fs_util::ensure_trusted_directory(keyrings_dir)
             .map_err(|source| populate_file(keyrings_dir, &source))?;
         let gpg_path = keyrings_dir.join(format!("{name}.gpg"));
         let gpg_file = open_trusted_keyring(&gpg_path)?;
-        // Resolved up front and discarded. This proves a master key exists before anything
-        // is imported. It matches `lsign`'s own check, but fails before the import step
-        // rather than partway through the trusted-file loop.
+        // Checked before the import, so that a missing master key leaves the keyring unchanged.
         self.require_master_key()?;
 
         let mut summary = PopulateSummary {
@@ -128,7 +185,7 @@ impl KeyringAdmin {
         if let Some(contents) = read_side_file(&revoked_path)? {
             for (index, line) in contents.lines().enumerate() {
                 let line_number = index.saturating_add(1);
-                let mut skip = |reason: String| {
+                let mut skip = |reason: SkipReason| {
                     summary.skipped.push(SkippedLine {
                         file: SideFile::Revoked,
                         line: line_number,
@@ -137,13 +194,15 @@ impl KeyringAdmin {
                 };
                 match parse_revoked_line(line) {
                     Ok(None) => {}
-                    Err(reason) => skip(reason.to_owned()),
+                    Err(reason) => skip(reason),
                     Ok(Some(fingerprint)) => match self.disable(&fingerprint) {
                         Ok(disabled) => {
                             summary.disabled =
                                 summary.disabled.saturating_add(usize::from(disabled));
                         }
-                        Err(Error::KeyNotFound { .. }) => skip(not_in_keyring(&fingerprint)),
+                        Err(Error::KeyNotFound { .. }) => {
+                            skip(SkipReason::NotInKeyring { fingerprint })
+                        }
                         Err(other) => return Err(other),
                     },
                 }
@@ -154,7 +213,7 @@ impl KeyringAdmin {
         if let Some(contents) = read_side_file(&trusted_path)? {
             for (index, line) in contents.lines().enumerate() {
                 let line_number = index.saturating_add(1);
-                let mut skip = |reason: String| {
+                let mut skip = |reason: SkipReason| {
                     summary.skipped.push(SkippedLine {
                         file: SideFile::Trusted,
                         line: line_number,
@@ -163,14 +222,19 @@ impl KeyringAdmin {
                 };
                 match parse_trusted_line(line) {
                     Ok(None) => {}
-                    Err(reason) => skip(reason.to_owned()),
+                    Err(reason) => skip(reason),
                     Ok(Some(entry)) => match self.populate_trusted_entry(&entry)? {
-                        Some((lsigned, trust_set)) => {
+                        TrustedEntry::Applied { lsigned, trust_set } => {
                             summary.lsigned = summary.lsigned.saturating_add(usize::from(lsigned));
                             summary.trust_set =
                                 summary.trust_set.saturating_add(usize::from(trust_set));
                         }
-                        None => skip(not_in_keyring(&entry.fingerprint)),
+                        TrustedEntry::Absent => {
+                            skip(SkipReason::NotInKeyring { fingerprint: entry.fingerprint });
+                        }
+                        TrustedEntry::Disabled => {
+                            skip(SkipReason::Disabled { fingerprint: entry.fingerprint });
+                        }
                     },
                 }
             }
@@ -179,42 +243,39 @@ impl KeyringAdmin {
         Ok(summary)
     }
 
-    /// Locally signs and trusts one `-trusted` entry. `Ok(None)` means the keyring does not hold
-    /// that fingerprint, which the caller records as a [`SkippedLine`].
-    ///
-    /// This mirrors how the `-revoked` loop reads [`Self::disable`]. Both turn
-    /// [`Error::KeyNotFound`] into a skipped line, and pass every other error to the caller. A
-    /// broken GnuPG must not read as a list of skipped lines and an exit code of `0`.
+    /// Locally signs and trusts one `-trusted` entry, unless its key is disabled.
     ///
     /// # Errors
     ///
-    /// Any [`Error`] other than [`Error::KeyNotFound`], from [`Self::lsign`] or
-    /// [`Self::set_owner_trust`].
-    fn populate_trusted_entry(&self, entry: &TrustedLine) -> Result<Option<(bool, bool)>> {
-        let lsigned = match self.lsign(&entry.fingerprint) {
-            Ok(lsigned) => lsigned,
-            Err(Error::KeyNotFound { .. }) => return Ok(None),
+    /// Any [`Error`] other than [`Error::KeyNotFound`], which gives [`TrustedEntry::Absent`].
+    fn populate_trusted_entry(&self, entry: &TrustedLine) -> Result<TrustedEntry> {
+        match self.is_disabled(&entry.fingerprint) {
+            Ok(false) => {}
+            Ok(true) => return Ok(TrustedEntry::Disabled),
+            Err(Error::KeyNotFound { .. }) => return Ok(TrustedEntry::Absent),
             Err(other) => return Err(other),
-        };
+        }
+        let lsigned = self.lsign(&entry.fingerprint)?;
         let trust_set = self.set_owner_trust(&entry.fingerprint, entry.level)?;
-        Ok(Some((lsigned, trust_set)))
+        Ok(TrustedEntry::Applied { lsigned, trust_set })
     }
 
-    /// Checks a master key exists, discarding it. This is [`Self::master_key`] under a name
-    /// that reads plainly at the one call site not needing the key itself.
     fn require_master_key(&self) -> Result<()> {
         let mut context = self.context()?;
         self.master_key(&mut context).map(drop)
     }
 }
 
-/// The skip reason both loops record for a fingerprint the keyring does not hold. One function,
-/// so the two loops cannot word the same case differently.
-fn not_in_keyring(fingerprint: &str) -> String {
-    format!("{fingerprint} is not in the keyring")
+/// What [`KeyringAdmin::populate`] did with one `-trusted` entry.
+enum TrustedEntry {
+    /// The key is signed and trusted. Each field says whether this call made the change.
+    Applied { lsigned: bool, trust_set: bool },
+    /// The keyring does not hold the key.
+    Absent,
+    /// The key is disabled, so nothing was done.
+    Disabled,
 }
 
-/// The [`Error::PopulateFile`] for `path`, from a `piko_db` failure.
 fn populate_file(path: &Path, source: &piko_db::Error) -> Error {
     Error::PopulateFile { path: path.to_path_buf(), reason: source.to_string() }
 }
@@ -241,15 +302,13 @@ fn open_trusted_keyring(path: &Path) -> Result<std::fs::File> {
 /// Reads an optional `-trusted` or `-revoked` side file. `None` means the file does not exist,
 /// which is not an error. Many real keyrings ship no revocations.
 ///
-/// Only `NotFound` counts as absent. This function reports every other failure. An unreadable
-/// `-trusted` file otherwise looks like an absent one. The keyring then trusts no key, and no
-/// package can verify against it, yet piko reports success. Design principle 3 rules out that
-/// "cached emptiness".
-///
-/// # Errors
+/// Only `NotFound` counts as absent. An unreadable `-trusted` file read as an absent one would
+/// leave a keyring that trusts no key, while piko reports success.
 ///
 /// The read follows a symbolic link, refuses a file another user could change, and refuses one
 /// larger than `Limits::keyring_list_bytes`. The caller tests the directory once.
+///
+/// # Errors
 ///
 /// [`Error::PopulateFile`] for any failure other than the file not existing.
 pub(crate) fn read_side_file(path: &Path) -> Result<Option<String>> {
@@ -283,15 +342,15 @@ struct TrustedLine {
 /// `gpg --import-ownertrust` refuses anything shorter. A short key ID is 8 or 16 digits, and a
 /// key colliding with an 8-digit one can be generated in seconds. If the vendor's key were
 /// ever absent from `<name>.gpg` and such a key present, a short ID would sign and trust it.
-fn parse_key_reference(line: &str) -> std::result::Result<&str, &'static str> {
+fn parse_key_reference(line: &str) -> std::result::Result<&str, SkipReason> {
     if line.is_empty() {
-        return Err("missing fingerprint field");
+        return Err(SkipReason::MissingFingerprint);
     }
     if !line.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("not a hex fingerprint");
+        return Err(SkipReason::NotHexadecimal);
     }
     if !matches!(line.len(), 40 | 64) {
-        return Err("not a full fingerprint (40 or 64 hex digits)");
+        return Err(SkipReason::NotFullFingerprint);
     }
     Ok(line)
 }
@@ -302,20 +361,20 @@ fn parse_key_reference(line: &str) -> std::result::Result<&str, &'static str> {
 ///
 /// `Ok(None)` for a blank or comment line. `Err` for a line that is neither blank, a comment,
 /// nor a well-formed entry, and for a well-formed entry whose level piko cannot assign.
-fn parse_trusted_line(line: &str) -> std::result::Result<Option<TrustedLine>, &'static str> {
+fn parse_trusted_line(line: &str) -> std::result::Result<Option<TrustedLine>, SkipReason> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return Ok(None);
     }
     let mut fields = line.split(':');
     let fingerprint = parse_key_reference(fields.next().unwrap_or_default())?;
-    let level = fields.next().ok_or("missing trust-level field")?;
-    let level: u8 = level.parse().map_err(|_| "trust level is not a number")?;
-    let level = OwnerTrust::from_file_code(level).ok_or("trust level out of range 1..=6")?;
+    let level = fields.next().ok_or(SkipReason::MissingTrustLevel)?;
+    let level: u8 = level.parse().map_err(|_| SkipReason::TrustLevelNotANumber)?;
+    let level = OwnerTrust::from_file_code(level).ok_or(SkipReason::TrustLevelOutOfRange)?;
     // Rejected here, before the line reaches `lsign`. `set_owner_trust` cannot assign either
     // level, and a line that fails there has already signed its key and stopped the call.
     if matches!(level, OwnerTrust::Unknown | OwnerTrust::Undefined) {
-        return Err("trust level 1 or 2 cannot be assigned through GnuPG's trust menu");
+        return Err(SkipReason::UnassignableTrustLevel);
     }
     Ok(Some(TrustedLine { fingerprint: fingerprint.to_owned(), level }))
 }
@@ -328,7 +387,7 @@ pub(crate) fn trusted_fingerprint(line: &str) -> Option<String> {
 
 /// Parses one line of a `-revoked` file: a bare fingerprint per line, `#`-comments and blank
 /// lines allowed.
-fn parse_revoked_line(line: &str) -> std::result::Result<Option<String>, &'static str> {
+fn parse_revoked_line(line: &str) -> std::result::Result<Option<String>, SkipReason> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return Ok(None);
@@ -428,7 +487,7 @@ mod tests {
             vec![SkippedLine {
                 file: SideFile::Revoked,
                 line: 1,
-                reason: not_in_keyring(&"0".repeat(40)),
+                reason: SkipReason::NotInKeyring { fingerprint: "0".repeat(40) },
             }],
         );
 
@@ -459,12 +518,12 @@ mod tests {
                 SkippedLine {
                     file: SideFile::Revoked,
                     line: 1,
-                    reason: "not a hex fingerprint".to_owned(),
+                    reason: SkipReason::NotHexadecimal,
                 },
                 SkippedLine {
                     file: SideFile::Trusted,
                     line: 1,
-                    reason: "not a hex fingerprint".to_owned(),
+                    reason: SkipReason::NotHexadecimal,
                 },
             ],
         );
@@ -489,7 +548,11 @@ mod tests {
             vec![SideFile::Revoked, SideFile::Trusted],
         );
         for entry in &summary.skipped {
-            assert_eq!(entry.reason, not_in_keyring(&absent), "{entry:?}");
+            assert_eq!(
+                entry.reason,
+                SkipReason::NotInKeyring { fingerprint: absent.clone() },
+                "{entry:?}"
+            );
         }
     }
 
@@ -510,6 +573,25 @@ mod tests {
         let err = admin.populate(keyrings_dir.path(), "vendor").unwrap_err();
         assert!(matches!(err, Error::PopulateFile { .. }), "{err:?}");
         assert!(err.to_string().contains("writable by its group or others"), "{err}");
+    }
+
+    /// A keyring is a name in `keyrings_dir`, whose trust is tested. A name with a slash reads
+    /// another directory, which nothing tested.
+    #[test]
+    fn populate_refuses_a_name_that_is_a_path() {
+        let Some((admin, untrusted, _)) = populate_fixture("vendor") else { return };
+        std::fs::set_permissions(untrusted.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let keyrings_dir = tempfile::tempdir().unwrap();
+        let elsewhere = untrusted.path().file_name().unwrap().to_str().unwrap();
+
+        for name in [
+            format!("../{elsewhere}/vendor"),
+            untrusted.path().join("vendor").to_str().unwrap().to_owned(),
+        ] {
+            let error = admin.populate(keyrings_dir.path(), &name).unwrap_err();
+            assert!(matches!(error, Error::KeyringName { .. }), "{name}: {error:?}");
+        }
+        assert_eq!(admin.list_keys().unwrap().len(), 1, "nothing is imported");
     }
 
     #[test]
@@ -596,10 +678,8 @@ mod tests {
         assert!(parse_trusted_line(":4:").is_err());
     }
 
-    /// A `-trusted` fingerprint reaches GPGME's `get_key`, which resolves a pattern. A pattern
-    /// matches a user ID substring too. Both side files must therefore accept hex only. One
-    /// such line would otherwise locally sign and trust whichever key matches. See
-    /// [`parse_key_reference`].
+    /// A user ID in place of a fingerprint would locally sign and trust whichever key matches it.
+    /// See [`parse_key_reference`].
     #[test]
     fn refuses_a_trusted_line_naming_a_user_id_instead_of_a_fingerprint() {
         assert!(parse_trusted_line("vendor@example.invalid:6:").is_err());
@@ -661,6 +741,30 @@ mod tests {
         assert_eq!(summary.disabled, 1, "the revocation must still apply");
         assert_eq!(summary.skipped.len(), 1, "{:?}", summary.skipped);
         assert_eq!(summary.skipped.first().map(|entry| entry.file), Some(SideFile::Trusted));
+    }
+
+    /// The `-revoked` list wins over the `-trusted` one, on each call: a key both name is disabled,
+    /// and never signed or trusted.
+    #[test]
+    fn a_key_both_lists_name_is_never_trusted() {
+        let Some((admin, keyrings_dir, fingerprint)) = populate_fixture("both") else { return };
+        std::fs::write(keyrings_dir.path().join("both-revoked"), format!("{fingerprint}\n"))
+            .unwrap();
+
+        for (call, disabled) in [("first", 1), ("second", 0)] {
+            let summary = admin.populate(keyrings_dir.path(), "both").unwrap();
+            assert_eq!(summary.disabled, disabled, "{call}");
+            assert_eq!((summary.lsigned, summary.trust_set), (0, 0), "{call}");
+            assert_eq!(
+                summary.skipped,
+                [SkippedLine {
+                    file: SideFile::Trusted,
+                    line: 1,
+                    reason: SkipReason::Disabled { fingerprint: fingerprint.clone() },
+                }],
+                "{call}"
+            );
+        }
     }
 
     #[test]

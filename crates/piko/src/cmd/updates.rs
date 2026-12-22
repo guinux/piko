@@ -12,9 +12,123 @@ use piko_net::{Cancel, FreshnessPolicy};
 use piko_txn::history::LocalZone;
 use piko_txn::session::{CheckFailure, UpdateCheck};
 
+use piko_db::resolve::IgnoreList;
+
 use crate::cli::{Cli, DEFAULT_CONFIG_PATH};
-use crate::cmd::refresh;
+use crate::cmd::{freshness, refresh};
+use crate::context::{
+    ConfigCache, ignore_lists, open_all_repos, open_local_db, open_newest_repos, open_repo_db,
+    require_pacman_config, resolve_dbpath, resolve_log_file,
+};
+use crate::error::Error;
 use crate::output::{describe, report};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options<'a> {
+    /// The archives to read instead of the configured repositories.
+    pub archives: &'a [PathBuf],
+    /// `--norefresh`: compare with what is on disk, and download nothing.
+    pub norefresh: bool,
+    /// `--quiet`: one name per line, and no download rows.
+    pub quiet: bool,
+    /// `--max-age`, in days.
+    pub max_age: u64,
+    pub zone: LocalZone,
+}
+
+/// Runs `piko check-updates`: finds the available versions where [`source`] says, then lists
+/// the installed packages that have a newer one.
+///
+/// Every source but named archives needs `pacman.conf`, so it is read before anything else is
+/// opened. A configuration that cannot be read then fails the command at once, rather than after
+/// the local database opened on a fallback path.
+///
+/// # Errors
+///
+/// [`Error`] when the configuration, the local database or a named archive cannot be read.
+pub fn run(
+    cli: &Cli,
+    config: &ConfigCache,
+    options: Options<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<ExitCode, Error> {
+    let Options { archives, norefresh, quiet, max_age, zone } = options;
+    let source = source(cli, archives, norefresh);
+    if source != Source::Archives {
+        require_pacman_config(cli, config)?;
+    }
+    let local = open_local_db(cli, config)?;
+    // Archives the user names are not the ones a refresh keeps, so no refresh dates them.
+    let mut refreshed = None;
+    let mut complete = true;
+    let mut copies = Vec::new();
+    let repos = match source {
+        Source::Archives => {
+            let mut repos = Vec::with_capacity(archives.len());
+            for path in archives {
+                repos.push(open_repo_db(path)?);
+            }
+            repos
+        }
+        Source::Databases => {
+            refreshed = piko_txn::history::last_refresh(
+                &resolve_log_file(cli, config),
+                &resolve_dbpath(cli, config),
+            );
+            open_all_repos(cli, config)?.into_iter().map(|(_, db)| db).collect()
+        }
+        Source::Copies { refresh } => {
+            let parsed = require_pacman_config(cli, config)?;
+            let mut check = UpdateCheck::of_user();
+            if refresh {
+                let (cancel, _mode) = crate::signal::install_cancel_handler()?;
+                let policy = freshness::policy(false, max_age);
+                complete = match download(parsed, check.as_ref(), policy, quiet, &cancel, zone) {
+                    Ok(complete) => complete,
+                    Err(code) => return Ok(code),
+                };
+            } else {
+                check = readable(check);
+                let log_file = resolve_log_file(cli, config);
+                let dbpath = resolve_dbpath(cli, config);
+                refreshed = match &check {
+                    Some(check) => check.last_refresh(&log_file, &dbpath),
+                    None => piko_txn::history::last_refresh(&log_file, &dbpath),
+                };
+            }
+            let opened = open_newest_repos(cli, config, check.as_ref())?;
+            copies = opened.copies;
+            opened.databases
+        }
+    };
+    // The refresh already judged the age of each database, and named each repository it could
+    // not check.
+    if source != (Source::Copies { refresh: true }) {
+        // A frozen database makes this command answer "no updates" and nothing else. That is
+        // exactly the harm an old database does, so it is said on stderr.
+        freshness::report_stale_repos(repos.iter(), max_age, zone);
+        if let Some(refreshed) = &refreshed {
+            freshness::report_unchecked(refreshed);
+        }
+    }
+    let mut provenance = Vec::new();
+    if let Some(refreshed) = &refreshed {
+        let now = std::time::SystemTime::now();
+        provenance.push(freshness::render_last_refresh(refreshed, now, zone));
+    }
+    // After a download, a newer copy is the expected case, and says nothing.
+    if source == (Source::Copies { refresh: false }) && !copies.is_empty() {
+        provenance.push(crate::i18n::tr!(
+            "updates-copies-used",
+            count = copies.len(),
+            names = copies.join(", ")
+        ));
+    }
+    let (ignore_pkg, ignore_group) = ignore_lists(cli, config);
+    let ignores = IgnoreList::new(&ignore_pkg, &ignore_group);
+    let code = crate::cmd::sync::check_updates(&local, &repos, &ignores, quiet, &provenance, out);
+    Ok(if complete { code } else { ExitCode::FAILURE })
+}
 
 /// Where `check-updates` reads the available versions from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,7 +212,6 @@ pub fn readable(check: Option<UpdateCheck>) -> Option<UpdateCheck> {
     }
 }
 
-/// Prints why the download of the copies did not start.
 fn report_failure(failure: &CheckFailure) {
     match failure {
         CheckFailure::Running => crate::i18n::print_error!("updates-check-running"),

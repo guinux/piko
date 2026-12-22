@@ -26,13 +26,11 @@ const ITEMS: [i32; 3] = [SHOW, CHECK, HIDE];
 /// The revision of the layout, which never changes.
 const REVISION: u32 = 1;
 
-/// The properties of an item, by name.
 type Properties = HashMap<&'static str, OwnedVariant>;
 
 /// A node of the layout: its identifier, its properties and its children.
 type Layout = (i32, Properties, Vec<OwnedVariant>);
 
-/// The menu object.
 pub(crate) struct Menu {
     events: Sender<Event>,
 }
@@ -91,7 +89,6 @@ fn layout(parent: i32, depth: i32, names: &[String]) -> Option<Layout> {
     Some((parent, own, children))
 }
 
-/// The error for an item that does not exist.
 fn unknown(id: i32) -> zbus::fdo::Error {
     zbus::fdo::Error::InvalidArgs(format!("the menu has no item {id}"))
 }
@@ -206,6 +203,17 @@ mod tests {
         assert!(layout(9, -1, &[]).is_none());
         assert_eq!(label(&properties(SHOW, &[]).unwrap()), "Show the updates");
         assert!(properties(SHOW, &["enabled".to_owned()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_first_item_of_the_menu_does_what_a_click_does() {
+        let (_, _, children) = layout(ROOT, -1, &[]).unwrap();
+        let first: Structure<'_> =
+            children.first().unwrap().try_clone().unwrap().try_into().unwrap();
+        let id: i32 = first.fields().first().unwrap().try_clone().unwrap().try_into().unwrap();
+        let (events, received) = mpsc::channel();
+        assert!(Menu::new(events).act(id, "clicked"));
+        assert!(matches!(received.try_recv(), Ok(Event::Open(None))));
     }
 
     #[test]

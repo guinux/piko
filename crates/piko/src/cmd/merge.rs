@@ -47,7 +47,6 @@ pub enum Selection {
     Typed(Vec<String>),
 }
 
-/// What `piko merge` was asked to do.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Print the pending files and change nothing.
@@ -58,7 +57,6 @@ pub struct Options {
     pub mergeprog: Option<String>,
     /// Show a three-way difference rather than a two-way one, when an ancestor is available.
     pub threeway: bool,
-    /// Which pending files to cover.
     pub selection: Selection,
     /// The global `SigLevel` a cached build must satisfy to serve as a merge base, and the
     /// keyring it is checked against. `None` when the configuration cannot be read: every
@@ -228,7 +226,6 @@ enum Decided {
     Done,
     /// Move on, but the run ends in failure.
     Failed,
-    /// Stop asking.
     Quit,
 }
 
@@ -904,7 +901,6 @@ fn configured(flag: Option<&str>, variable: &str, default: &str) -> Result<Vec<O
     })
 }
 
-/// Whether `entry` is in the run's selection.
 fn covered(entry: &Pending, root: &Path, selection: &Selection) -> bool {
     match selection {
         Selection::All => true,

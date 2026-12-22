@@ -424,6 +424,12 @@ impl LocalPackage {
         self.desc.is_loaded()
     }
 
+    /// Whether the eager tier of the `desc` file has already been read.
+    #[cfg(test)]
+    pub(crate) fn is_eager_loaded(&self) -> bool {
+        self.eager.is_loaded()
+    }
+
     /// Whether the `files` file has already been read.
     #[must_use]
     pub fn is_files_loaded(&self) -> bool {
@@ -496,14 +502,10 @@ impl LocalPackage {
             self.limits.get(Limit::Desc),
         )?;
 
-        // `%REASON%` is absent for an explicitly installed package. That is exactly what
-        // libalpm writes (`if(info->reason)` at `be_local.c:1029`). So the default is not a
-        // fallback for a malformed file. A malformed value is still an error.
+        // libalpm writes no `%REASON%` for an explicitly installed package (`be_local.c:1029`).
         let mut install_reason = PackageInstallReason::Explicit;
         let mut installed_size = 0;
-        // No relation budget. A local `desc` is read uncompressed and capped by
-        // `Limits::desc_bytes`, so its text bounds what its parse builds. A repository archive
-        // needs the budget because compression breaks that ratio.
+        // No relation budget: `Limits::desc_bytes` bounds this text. See `crate::eager::scan`.
         let relations = crate::eager::scan(&text, crate::eager::Depends::Eager, None, |section| {
             for line in section.values() {
                 match section.keyword.as_bytes() {
@@ -512,10 +514,9 @@ impl LocalPackage {
                             0 => PackageInstallReason::Explicit,
                             1 => PackageInstallReason::Depend,
                             _ => {
-                                return Err(crate::eager::DescFieldError::InvalidSize {
-                                    section: "REASON",
-                                    value: line.to_owned(),
-                                });
+                                return Err(crate::eager::DescFieldError::invalid_size(
+                                    "REASON", line,
+                                ));
                             }
                         };
                     }
@@ -555,21 +556,27 @@ impl LocalPackage {
     /// `alpm-mtree`'s own `from_file` would inflate gzip internally with no limit. A
     /// compression bomb planted in the database would then be an unbounded allocation. piko
     /// therefore inflates the data itself and only ever hands the parser a plain string.
+    ///
+    /// Only a file that is not there is `None`. Every other failure to open it is an error, so a
+    /// package whose `mtree` cannot be read never looks like one that has none.
     fn read_mtree(&self) -> Result<Option<Mtree>> {
         use std::str::FromStr as _;
 
         let path = fs_util::join(&self.dir, MTREE_FILE);
-        if !fs_util::exists_beneath(&self.root, &self.dir, MTREE_FILE) {
-            return Ok(None);
-        }
-
-        let raw = fs_util::read_capped_beneath(
+        let read = fs_util::read_capped_beneath(
             &self.root,
             &self.dir,
             MTREE_FILE,
             Limit::MtreeCompressed,
             self.limits.get(Limit::MtreeCompressed),
-        )?;
+        );
+        let raw = match read {
+            Ok(raw) => raw,
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
 
         let text = if raw.get(..2) == Some(GZIP_MAGIC.as_slice()) {
             self.inflate(&path, &raw)?

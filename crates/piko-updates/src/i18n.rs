@@ -10,10 +10,8 @@ use piko_i18n::{Catalog, Language, Message, Placeables};
 /// The messages of this crate, in every language.
 const SOURCES: &[(Language, &str)] = piko_i18n::translations!("updates.ftl");
 
-/// The catalog of this process, built on first use.
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
-/// A catalog in `language`.
 fn build(language: Language) -> Catalog {
     SOURCES.iter().fold(Catalog::new(language, Placeables::Plain), |catalog, (each, source)| {
         catalog.with(*each, source)

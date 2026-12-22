@@ -1,16 +1,15 @@
 //! The indexed candidate set a plan is solved against.
 //!
 //! A [`Universe`] interns every package that could take part in a transaction behind a dense
-//! [`SolvableId`]. That is each installed package, and each package in each configured
-//! repository. It builds the indexes dependency solving actually queries:
+//! [`SolvableId`]. That is each installed package, and each package in each configured repository.
+//! It builds the indexes dependency solving actually queries:
 //!
-//! - **by name**, for `_alpm_depcmp_literal` and for the "at most one package per name"
-//!   constraint;
+//! - **by name**, for `_alpm_depcmp_literal` and for the "at most one package per name" constraint;
 //! - **by `%PROVIDES%`**. It is keyed by name for every **alpm-sonamev1** form and for a named
 //!   relation, and by the whole rendered value for **alpm-sonamev2**. The key is only a hash
-//!   bucket, and [`crate::depcmp::provides_satisfies`] still decides. But the key must be no
-//!   finer than what matching compares. That is why the named and soname grammars share one
-//!   index instead of getting one each;
+//!   bucket, and [`crate::depcmp::provides_satisfies`] still decides. But the key must be no finer
+//!   than what matching compares. That is why the named and soname grammars share one index instead
+//!   of getting one each;
 //! - **by `%CONFLICTS%` target**, because `_alpm_outerconflicts` (`conflict.c`) checks both
 //!   directions. A package already installed may declare the conflict against an incoming one
 //!   rather than the other way round;
@@ -20,20 +19,15 @@
 //! # Why the installed set is read eagerly
 //!
 //! [`crate::local::LocalPackage::desc`] is lazy, so building this index forces every installed
-//! package's `desc`. That is 1157 file reads on the machine this was developed against, which
-//! `piko list` never performs. The cost was measured before being accepted: about **85 ms**. The
-//! same run already spends **671 ms** opening `core` and `extra`. Expanding the
-//! installed side lazily, as a cone around the targets, would save at most that 12%. It would
-//! also make every accessor here fallible, and every solver step able to fail on I/O. The
-//! measurement did not justify that complexity.
+//! package's `desc`: 85 ms for 1157 packages, beside the 671 ms of opening `core` and `extra`. A
+//! lazy cone around the targets would save at most that, and would make every accessor here
+//! fallible and every solver step able to fail on I/O.
 //!
 //! An installed package whose `desc` cannot be read is therefore a hard
-//! [`Error::PlanLocalDescUnreadable`], not a diagnostic. This is the one place where piko is
-//! *stricter* than the rest of the crate. Elsewhere a broken entry costs you only that entry.
-//! But a transaction planned against an installed set that is only partly readable is a
-//! transaction planned against the wrong system. An unreadable entry is indistinguishable from
-//! an absent one. And that is so at exactly the moment the difference decides whether a package
-//! is installed, upgraded, or left alone.
+//! [`Error::PlanLocalDescUnreadable`], not a diagnostic. Elsewhere a broken entry costs only that
+//! entry. But a transaction planned against an installed set that is only partly readable is
+//! planned against the wrong system: an unreadable entry is indistinguishable from an absent one,
+//! when that difference decides whether a package is installed, upgraded, or left alone.
 
 use std::collections::{HashMap, HashSet};
 
@@ -184,14 +178,10 @@ impl<'a> Solvable<'a> {
 
     /// `%DEPENDS%` for an **installed** candidate, infallibly.
     ///
-    /// `None` for a repository candidate, whose `%DEPENDS%` is deferred and may fail to
-    /// convert. Use [`Self::depends`] for those.
+    /// `None` for a repository candidate, whose `%DEPENDS%` is deferred and may fail to convert.
+    /// Use [`Self::depends`] for those.
     ///
-    /// This exists so a walk that only ever visits installed packages says so in its types. It
-    /// then handles no error it cannot produce. Three walks do this: `solve::why`'s
-    /// dependent index, and both dependency walks in
-    /// `recurse_unneeded`. Their inputs are a removal plan,
-    /// so they are installed by construction.
+    /// A walk that only ever visits installed packages then handles no error it cannot produce.
     #[must_use]
     pub const fn installed_depends(&self) -> Option<&'a [RelationOrSoname]> {
         match self.source {
@@ -355,7 +345,7 @@ enum Source<'a> {
 /// The candidate is *not* a [`Solvable`]: it was never interned, so nothing can select it and
 /// no [`SolvableId`] names it. It is kept only so a caller can say what was passed over.
 /// libalpm warns at the moment it skips one; piko has no logger, so the fact travels as data
-/// instead (principle 7).
+/// instead.
 #[derive(Clone, Debug)]
 pub struct IgnoredCandidate<'a> {
     package: &'a RepoPackage,
@@ -477,12 +467,9 @@ pub struct Universe<'a> {
     by_name: HashMap<&'a str, Vec<SolvableId>>,
     /// `%PROVIDES%` entries, keyed by [`Universe::provides_key`].
     ///
-    /// One index rather than one per grammar. A dependency written `libsharpyuv.so` and a provide
-    /// written `libsharpyuv.so=0-64` are both **alpm-sonamev1**, but different variants of it.
-    /// libalpm has no soname concept at all: it compares plain name/version strings, and it
-    /// matches them. Any key finer than the name misses exactly the pairs the index exists to
-    /// find. The key is only a hash bucket; [`crate::depcmp::provides_satisfies`] still decides.
-    provides: HashMap<Box<str>, Vec<SolvableId>>,
+    /// Each entry holds the position of its `%PROVIDES%` line too. A lookup then compares that line
+    /// only, and not every line of a package that provides thousands of names.
+    provides: HashMap<Box<str>, Vec<(SolvableId, usize)>>,
     /// `%GROUPS%` membership, for a target that names a group rather than a package.
     groups: HashMap<&'a str, Vec<SolvableId>>,
     /// `%REPLACES%` entries, keyed by the name being replaced.
@@ -608,8 +595,8 @@ impl<'a> Universe<'a> {
 
             self.by_name.entry(solvable.name().as_ref()).or_default().push(id);
 
-            for provided in solvable.provides() {
-                self.provides.entry(Self::provides_key(provided)).or_default().push(id);
+            for (line, provided) in solvable.provides().iter().enumerate() {
+                self.provides.entry(Self::provides_key(provided)).or_default().push((id, line));
             }
 
             // Installed and repository members share one bucket, and the two accessors filter
@@ -759,10 +746,9 @@ impl<'a> Universe<'a> {
 
     /// The `IgnorePkg`/`IgnoreGroup` lists this universe was built with.
     ///
-    /// Needed because only the repository side of `check_literal`'s test
-    /// (`alpm_pkg_should_ignore(spkg) || alpm_pkg_should_ignore(lpkg)`) can be applied while
-    /// interning. An installed package is always interned, because `IgnorePkg` means "do not
-    /// upgrade it", not "pretend it is not there". So the installed half is asked here instead.
+    /// Interning applies only the repository half of `check_literal`'s test
+    /// (`alpm_pkg_should_ignore(spkg) || alpm_pkg_should_ignore(lpkg)`), because an installed
+    /// package is always interned. The installed half is asked here.
     #[must_use]
     pub const fn ignores(&self) -> &'a IgnoreList {
         self.ignores
@@ -796,6 +782,54 @@ impl<'a> Universe<'a> {
     /// backtracking.
     #[must_use]
     pub fn satisfiers(&self, dep: &RelationOrSoname) -> Vec<SolvableId> {
+        self.select_satisfiers(dep, self.providers(dep))
+    }
+
+    /// [`Self::satisfiers`], after it charges `budget` for the packages it looks up.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooManyLookups`] if `budget` runs out. Nothing is looked up then.
+    pub(crate) fn satisfiers_within(
+        &self,
+        dep: &RelationOrSoname,
+        budget: &mut LookupBudget,
+    ) -> Result<Vec<SolvableId>> {
+        let providers = self.providers(dep);
+        let named = crate::depcmp::dep_name(dep)
+            .map_or(0, |name| self.candidates_named(name.as_ref()).len());
+        budget.charge(named.saturating_add(providers.len()))?;
+        Ok(self.select_satisfiers(dep, providers))
+    }
+
+    /// The `%PROVIDES%` entries filed under the key of `dep`.
+    ///
+    /// The key is the one the entries were filed under. A v1 relation keys by its name, which is
+    /// borrowed and costs nothing. Only **alpm-sonamev2**, which is matched whole, needs the
+    /// rendered string.
+    fn providers(&self, dep: &RelationOrSoname) -> &[(SolvableId, usize)] {
+        match crate::depcmp::v1_name(dep) {
+            Some(name) => self.provides.get(name),
+            None => self.provides.get(dep.to_string().as_str()),
+        }
+        .map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the `%PROVIDES%` line an index entry names passes `test`.
+    fn line_passes(
+        &self,
+        (id, line): (SolvableId, usize),
+        test: impl FnOnce(&RelationOrSoname) -> bool,
+    ) -> bool {
+        self.get(id).and_then(|solvable| solvable.provides().get(line)).is_some_and(test)
+    }
+
+    /// [`Self::satisfiers`], from the `%PROVIDES%` entries filed under the key of `dep`.
+    fn select_satisfiers(
+        &self,
+        dep: &RelationOrSoname,
+        providers: &[(SolvableId, usize)],
+    ) -> Vec<SolvableId> {
         let mut found = Vec::new();
 
         if let RelationOrSoname::Relation(relation) = dep {
@@ -808,19 +842,6 @@ impl<'a> Universe<'a> {
             }
         }
 
-        // Looked up by the same key the entries were filed under. A v1 relation keys by its
-        // name, which is borrowed and costs nothing. Only **alpm-sonamev2**, which is matched
-        // whole, needs the rendered string.
-        let rendered;
-        let key: &str = match crate::depcmp::v1_name(dep) {
-            Some(name) => name,
-            None => {
-                rendered = dep.to_string();
-                &rendered
-            }
-        };
-        let providers = self.provides.get(key).map_or(&[][..], Vec::as_slice);
-
         // Installed providers first (`deps.c:709`), then the rest, each already in
         // repository-then-scan order because the index was filled in interning order.
         //
@@ -829,7 +850,7 @@ impl<'a> Universe<'a> {
         // provider of one name as for the first: a repository chooses how many there are.
         let mut seen: HashSet<SolvableId> = found.iter().copied().collect();
         for installed_pass in [true, false] {
-            for id in providers {
+            for (id, line) in providers {
                 let Some(solvable) = self.get(*id) else { continue };
                 if solvable.is_installed() != installed_pass || seen.contains(id) {
                     continue;
@@ -840,11 +861,7 @@ impl<'a> Universe<'a> {
                 if depcmp::dep_name(dep).is_some_and(|name| solvable.name() == name) {
                     continue;
                 }
-                if solvable
-                    .provides()
-                    .iter()
-                    .any(|provided| depcmp::provides_satisfies(provided, dep))
-                {
+                if self.line_passes((*id, *line), |each| depcmp::provides_satisfies(each, dep)) {
                     found.push(*id);
                     seen.insert(*id);
                 }
@@ -856,23 +873,35 @@ impl<'a> Universe<'a> {
 
     /// Every candidate for which [`Solvable::satisfies`] holds on `dep`, in identifier order.
     ///
-    /// A candidate satisfies `dep` by its own name or by a named `%PROVIDES%` entry, and both
-    /// carry the name of `dep`. So the name group and the bucket of that name hold every
-    /// match, and a `%CONFLICTS%` entry costs those two lists, not a pass over every
-    /// candidate.
-    pub(crate) fn matching(&self, dep: &PackageRelation) -> Vec<SolvableId> {
+    /// A candidate satisfies `dep` by its own name or by a `%PROVIDES%` entry, and both carry the
+    /// name of `dep`. So the name group and the bucket of that name hold every match, and a
+    /// `%CONFLICTS%` entry costs those two lists, not a pass over every candidate. `budget` is
+    /// charged for both lists first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooManyLookups`] if `budget` runs out. Nothing is looked up then.
+    pub(crate) fn matching(
+        &self,
+        dep: &PackageRelation,
+        budget: &mut LookupBudget,
+    ) -> Result<Vec<SolvableId>> {
         let name: &str = dep.name.as_ref();
+        let named = self.candidates_named(name);
         let providers = self.provides.get(name).map_or(&[][..], Vec::as_slice);
-        let mut found: Vec<SolvableId> = self
-            .candidates_named(name)
+        budget.charge(named.len().saturating_add(providers.len()))?;
+
+        let literal = named.iter().copied().filter(|id| {
+            self.get(*id).is_some_and(|solvable| depcmp::version_satisfies(solvable.version(), dep))
+        });
+        let provided = providers
             .iter()
-            .chain(providers)
-            .copied()
-            .filter(|id| self.get(*id).is_some_and(|solvable| solvable.satisfies(dep)))
-            .collect();
+            .filter(|entry| self.line_passes(**entry, |each| depcmp::provides(each, dep)))
+            .map(|(id, _)| *id);
+        let mut found: Vec<SolvableId> = literal.chain(provided).collect();
         found.sort_unstable();
         found.dedup();
-        found
+        Ok(found)
     }
 
     /// The bucket a `%PROVIDES%` entry (or a dependency) is filed under.
@@ -1026,6 +1055,28 @@ impl<'a> Universe<'a> {
 /// everything — `alpm_sync_get_new_version`'s ungated policy.
 const fn admits(usage: DbUsage, required: DbUsage) -> bool {
     required.is_empty() || usage.intersects(required)
+}
+
+/// How many more packages one planning pass may look up. See
+/// [`Limits::solve_max_lookups`](crate::Limits::solve_max_lookups).
+#[derive(Debug)]
+pub(crate) struct LookupBudget {
+    remaining: usize,
+    max: usize,
+}
+
+impl LookupBudget {
+    /// A budget of `max` packages.
+    pub(crate) const fn new(max: usize) -> Self {
+        Self { remaining: max, max }
+    }
+
+    /// Counts `packages`, before they are looked up.
+    fn charge(&mut self, packages: usize) -> Result<()> {
+        self.remaining =
+            self.remaining.checked_sub(packages).ok_or(Error::TooManyLookups { max: self.max })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1419,21 +1470,33 @@ mod tests {
                     PackageSpec::new("impl", "1.0.0-1").provides(["virtual=1.5", "virtual=3"]),
                     PackageSpec::new("loose", "1.0.0-1").provides(["virtual"]),
                     PackageSpec::new("unrelated", "1.0.0-1").provides(["virtual2"]),
+                    PackageSpec::new("shared", "1.0.0-1").provides(["libvirtual.so=1-64"]),
                 ],
             )
             .build();
         let universe = universe(&scenario);
+        let budget = || LookupBudget::new(usize::MAX);
 
-        for text in ["virtual", "virtual>=2", "virtual<2", "virtual=3", "impl", "absent"] {
+        for text in [
+            "virtual",
+            "virtual>=2",
+            "virtual<2",
+            "virtual=3",
+            "impl",
+            "absent",
+            "libvirtual.so",
+            "libvirtual.so>1",
+        ] {
             let dep: PackageRelation = text.parse().unwrap();
             let scanned: Vec<SolvableId> = universe
                 .iter()
                 .filter(|solvable| solvable.satisfies(&dep))
                 .map(|solvable| solvable.id())
                 .collect();
-            assert_eq!(universe.matching(&dep), scanned, "{text}");
+            assert_eq!(universe.matching(&dep, &mut budget()).unwrap(), scanned, "{text}");
         }
-        assert_eq!(universe.matching(&"virtual".parse().unwrap()).len(), 4);
+        let virtual_dep = "virtual".parse().unwrap();
+        assert_eq!(universe.matching(&virtual_dep, &mut budget()).unwrap().len(), 4);
     }
 
     #[test]
@@ -1471,10 +1534,8 @@ mod tests {
         assert_eq!(bar.installed_size(), 8192);
         assert_eq!(bar.download_size(), Some(1024));
     }
-    /// One index, read in opposite directions: installing a group takes the repositories'
-    /// candidates, removing one takes the installed packages. A member that is both keeps a
-    /// repository candidate on the install side. That is what makes `piko install <group>` offer
-    /// to upgrade or reinstall it.
+    /// Installing a group takes the repositories' candidates, removing one takes the installed
+    /// packages. A member that is both stays a candidate on the install side.
     #[test]
     fn a_groups_installed_and_repository_members_are_read_separately() {
         let scenario = Scenario::new()
@@ -1508,9 +1569,8 @@ mod tests {
         assert!(universe.installed_group_members("not-a-group").is_empty());
     }
 
-    /// `alpm_find_group_pkgs` keeps the first database to carry a member. Two candidates of one
-    /// name can never both be selected. So a group that offered both would expand into a request
-    /// no solver can satisfy. See `a_member_carried_by_two_repositories_still_solves` in `encode`.
+    /// A group that offered two candidates of one name would expand into a request no solver can
+    /// satisfy.
     #[test]
     fn a_group_offers_one_candidate_per_name_in_repository_priority_order() {
         let scenario = Scenario::new()

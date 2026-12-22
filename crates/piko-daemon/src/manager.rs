@@ -5,8 +5,8 @@ use std::fs::File;
 use std::sync::{Arc, mpsc};
 
 use piko_dbus::{
-    Error, KeyList, MAX_FILE_SIZE, MAX_FILES, MAX_TARGET_LEN, MAX_TARGETS, PendingContents,
-    PendingEntry, WireMessage, action, option,
+    Error, KeyList, MAX_FILE_SIZE, MAX_FILES, MAX_PATH_LEN, MAX_READS, MAX_TARGET_LEN, MAX_TARGETS,
+    PendingContents, PendingEntry, WireMessage, action, option,
 };
 use piko_net::Cancel;
 use piko_txn::ReasonPolicy;
@@ -31,8 +31,8 @@ pub(crate) struct Manager {
 
 impl Manager {
     /// A manager that asks `authority` before each change.
-    pub(crate) fn new(authority: Authority, service: Arc<Service>) -> Self {
-        Self { authority: Arc::new(authority), service }
+    pub(crate) const fn new(authority: Arc<Authority>, service: Arc<Service>) -> Self {
+        Self { authority, service }
     }
 
     /// Checks the arguments, that no transaction runs, then the caller's authorization for each
@@ -63,7 +63,7 @@ impl Manager {
         }
         self.service.check_free()?;
         for action in actions {
-            self.authority.check(header, action).await?;
+            self.authority.check(header, action, None).await?;
         }
         Ok(flags)
     }
@@ -81,30 +81,24 @@ impl Manager {
         let cancel = Cancel::new();
         let (control, receiver) = mpsc::channel();
         let reservation = self.service.reserve(owner.clone(), cancel.clone(), control.clone())?;
+        // Dropping the reservation, on each error below, frees the service.
         let path = reservation.path.clone();
+        let object_path = OwnedObjectPath::try_from(path.clone()).map_err(Error::ZBus)?;
         let phase = SharedPhase::new();
         let object = TransactionObject {
             owner: owner.clone(),
+            number: reservation.number,
             phase: phase.clone(),
             control,
             cancel: cancel.clone(),
             authority: Arc::clone(&self.authority),
             commit_actions,
         };
-        let served = async {
-            let emitter = Emitter::new(connection, &path, owner.as_deref())?;
-            connection.object_server().at(path.as_str(), object).await?;
-            OwnedObjectPath::try_from(path.clone()).map(|path| (emitter, path))
-        };
-        let (emitter, object_path) = match served.await {
-            Ok(served) => served,
-            Err(error) => {
-                self.service.release(reservation.number);
-                return Err(Error::ZBus(error));
-            }
-        };
+        let emitter = Emitter::new(connection, &path, owner.as_deref()).map_err(Error::ZBus)?;
+        connection.object_server().at(path.as_str(), object).await.map_err(Error::ZBus)?;
         let worker = Worker {
             service: Arc::clone(&self.service),
+            authority: Arc::clone(&self.authority),
             connection: connection.clone(),
             reservation,
             phase,
@@ -112,12 +106,15 @@ impl Manager {
             cancel,
             emitter: Arc::new(emitter),
         };
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("piko-transaction".to_owned())
-            .spawn(move || worker.run(&request))
-            .map_err(|error| {
-                Error::Busy(format!("the transaction could not be started: {error}"))
-            })?;
+            .spawn(move || worker.run(&request));
+        if let Err(error) = started {
+            // The worker was dropped with its thread, and its reservation with it: the service
+            // is free. The object it would have removed is removed here.
+            let _ = connection.object_server().remove::<TransactionObject, _>(path.as_str()).await;
+            return Err(Error::Busy(format!("the transaction could not be started: {error}")));
+        }
         Ok(object_path)
     }
 }
@@ -132,6 +129,7 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
+        let _call = self.service.enter()?;
         let actions = plan_actions(&options);
         let flags =
             self.admit(&header, &actions, Some(&targets), &options, &option::INSTALL).await?;
@@ -149,6 +147,7 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
+        let _call = self.service.enter()?;
         let files = check_files(files)?;
         // The service copies each file before the plan, as root, so the change is asked for
         // first: a caller must not fill the disk of the service without authenticating.
@@ -167,6 +166,7 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
+        let _call = self.service.enter()?;
         let flags =
             self.admit(&header, &[action::PLAN], Some(&targets), &options, &option::REMOVE).await?;
         let commit = commit_actions(Some(action::REMOVE), &flags);
@@ -187,6 +187,7 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
+        let _call = self.service.enter()?;
         let (first, change) = upgrade_actions(&options);
         let flags = self.admit(&header, &[first], None, &options, &option::UPGRADE).await?;
         let commit = commit_actions(change, &flags);
@@ -204,12 +205,16 @@ impl Manager {
         &self,
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(Vec<PendingEntry>, Vec<WireMessage>), Error> {
-        self.authority.check(&header, action::LIST_PENDING).await?;
+        let _call = self.service.enter()?;
+        self.authority.check(&header, action::LIST_PENDING, None).await?;
         // After polkit, so a caller polkit refuses never makes another one busy.
-        let listing =
-            background::Listing::start(&self.service.listing_pending, "the pending files")?;
+        let listing = background::Slot::take(
+            &self.service.listing_pending,
+            1,
+            "the pending files are being listed for another caller",
+        )?;
         let pacman_conf = self.service.config.pacman_conf.clone();
-        background::off_the_bus(move || {
+        background::off_the_bus("piko-pending", move || {
             let list = pending::list(&pacman_conf);
             drop(listing);
             list
@@ -219,11 +224,16 @@ impl Manager {
 
     /// The keys of the signature keyring, each with where its trust comes from.
     async fn list_keys(&self, #[zbus(header)] header: Header<'_>) -> Result<KeyList, Error> {
-        self.authority.check(&header, action::LIST_KEYS).await?;
+        let _call = self.service.enter()?;
+        self.authority.check(&header, action::LIST_KEYS, None).await?;
         // After polkit, so a caller polkit refuses never makes another one busy.
-        let listing = background::Listing::start(&self.service.listing_keys, "the keys")?;
+        let listing = background::Slot::take(
+            &self.service.listing_keys,
+            1,
+            "the keys are being listed for another caller",
+        )?;
         let pacman_conf = self.service.config.pacman_conf.clone();
-        background::off_the_bus(move || {
+        background::off_the_bus("piko-keys", move || {
             let list = keys::list_system(&pacman_conf);
             drop(listing);
             list
@@ -237,10 +247,23 @@ impl Manager {
         pacfile: String,
         #[zbus(header)] header: Header<'_>,
     ) -> Result<PendingContents, Error> {
+        let _call = self.service.enter()?;
         check_path(&pacfile)?;
-        self.authority.check(&header, action::MERGE).await?;
+        self.authority.check(&header, action::MERGE, None).await?;
+        // After polkit, as a listing is. Each read scans the pending files again and holds up to
+        // three files in memory, so only a few run at once.
+        let reading = background::Slot::take(
+            &self.service.reading_pending,
+            MAX_READS,
+            "too many pending files are being read; call again",
+        )?;
         let pacman_conf = self.service.config.pacman_conf.clone();
-        background::off_the_bus(move || pending::read(&pacfile, &pacman_conf)).await?
+        background::off_the_bus("piko-pending", move || {
+            let read = pending::read(&pacfile, &pacman_conf);
+            drop(reading);
+            read
+        })
+        .await?
     }
 
     /// Resolves a pending file `ListPending` gave, and answers why it failed, or an empty
@@ -252,15 +275,16 @@ impl Manager {
         merged: Vec<u8>,
         #[zbus(header)] header: Header<'_>,
     ) -> Result<WireMessage, Error> {
+        let _call = self.service.enter()?;
         check_path(&pacfile)?;
         pending::check_resolution(&resolution, &merged)?;
         self.service.check_free()?;
-        self.authority.check(&header, action::MERGE).await?;
+        self.authority.check(&header, action::MERGE, None).await?;
         // Asked again after polkit, which can take as long as the user takes: a transaction
         // that started meanwhile writes the files the resolution would write.
         let held = self.service.hold_for_resolution()?;
         let pacman_conf = self.service.config.pacman_conf.clone();
-        background::off_the_bus(move || {
+        background::off_the_bus("piko-pending", move || {
             let resolved = pending::resolve(&pacfile, &resolution, &merged, &pacman_conf);
             drop(held);
             resolved
@@ -275,6 +299,7 @@ impl Manager {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
+        let _call = self.service.enter()?;
         let flags =
             self.admit(&header, &[action::REFRESH], None, &options, &option::REFRESH_KEYS).await?;
         let options =
@@ -337,7 +362,6 @@ fn asks(options: &HashMap<String, OwnedVariant>, key: &str) -> bool {
     options.get(key).is_some_and(|value| value.downcast_ref::<bool>().unwrap_or(false))
 }
 
-/// The install options `flags` set.
 fn install(flags: Flags) -> InstallOptions {
     let reasons = if flags.has(option::AS_DEPS) {
         ReasonPolicy::AllDeps
@@ -450,7 +474,7 @@ fn patterns(value: &OwnedVariant) -> Result<Vec<String>, Error> {
     Ok(patterns)
 }
 
-/// Checks the path of a pending file: one bounded, non-empty string.
+/// Checks the path of a pending file: one non-empty string within [`MAX_PATH_LEN`].
 fn check_path(path: &str) -> Result<(), Error> {
     if path.is_empty() || path.len() > MAX_PATH_LEN {
         return Err(Error::InvalidArguments(format!(
@@ -459,9 +483,6 @@ fn check_path(path: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-
-/// The longest path of a pending file a caller may name: Linux's `PATH_MAX`.
-const MAX_PATH_LEN: usize = 4096;
 
 /// Refuses a target list that is empty, too long, or holds a target that is empty or too long.
 fn check_targets(targets: &[String]) -> Result<(), Error> {
@@ -494,7 +515,6 @@ mod tests {
     use super::*;
     use crate::tests::{connect, connect_with, unused_service};
 
-    /// Calls `Install` with `targets` and `options`, and returns what it answers.
     fn install(
         authorized: bool,
         targets: &[&str],
@@ -536,7 +556,7 @@ mod tests {
     fn a_second_request_is_busy_before_polkit_is_asked() {
         let service = unused_service();
         let (control, _receiver) = mpsc::channel();
-        service.reserve(None, Cancel::new(), control).unwrap();
+        let _reserved = service.reserve(None, Cancel::new(), control).unwrap();
         let (_server, client) = connect(false, service);
         let error = zbus::block_on(async {
             let proxy = ManagerProxy::new(&client).await.unwrap();
@@ -580,7 +600,7 @@ mod tests {
     /// empty asks for the overwrite action too, at `Commit`, with the change.
     #[test]
     fn overwrite_takes_patterns_and_asks_for_its_own_action() {
-        let (_server, client) = connect_with(Authority::Only(vec![action::PLAN]), unused_service());
+        let (_server, client) = connect_with(Authority::only(vec![action::PLAN]), unused_service());
         let install = |patterns: Variant<'static>| {
             zbus::block_on(async {
                 let proxy = ManagerProxy::new(&client).await.unwrap();
@@ -621,7 +641,7 @@ mod tests {
     #[test]
     fn an_upgrade_that_refreshes_asks_for_the_upgrade_once() {
         let upgrade = |allowed: Vec<&'static str>, refresh: bool| {
-            let (_server, client) = connect_with(Authority::Only(allowed), unused_service());
+            let (_server, client) = connect_with(Authority::only(allowed), unused_service());
             zbus::block_on(async {
                 let proxy = ManagerProxy::new(&client).await.unwrap();
                 let options = HashMap::from([(option::REFRESH, Variant::from(refresh))]);
@@ -705,6 +725,16 @@ mod tests {
         assert!(check_targets(&long).is_err());
         assert!(check_targets(&[String::new()]).is_err());
         assert!(check_targets(&["foo".to_owned()]).is_ok());
+    }
+
+    /// The objects serve the interfaces `piko_dbus` names: the `interface` attribute needs a
+    /// literal.
+    #[test]
+    fn the_objects_serve_the_interfaces_piko_dbus_names() {
+        use zbus::object_server::Interface;
+
+        assert_eq!(Manager::name().as_str(), piko_dbus::MANAGER_INTERFACE);
+        assert_eq!(TransactionObject::name().as_str(), piko_dbus::TRANSACTION_INTERFACE);
     }
 
     /// The system files name what the code names: the bus name, the interfaces, and every polkit

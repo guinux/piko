@@ -40,11 +40,16 @@ pub fn key(
     }
 }
 
-/// `piko key init`.
 fn init(gpgdir: &Path, out: &mut impl std::io::Write) -> ExitCode {
     match KeyringAdmin::init(gpgdir) {
         Ok((_, outcome)) => {
-            if outcome.master_key_created {
+            if outcome.master_key_replaced {
+                emit!(
+                    out,
+                    "{}",
+                    crate::i18n::tr!("key-replaced", path = gpgdir.display().to_string())
+                );
+            } else if outcome.master_key_created {
                 emit!(
                     out,
                     "{}",
@@ -75,7 +80,6 @@ fn init(gpgdir: &Path, out: &mut impl std::io::Write) -> ExitCode {
     }
 }
 
-/// `piko key populate`.
 fn populate(
     gpgdir: &Path,
     keyring_dir: &Path,
@@ -132,7 +136,7 @@ fn populate(
                         "  {name}{}:{}: {}",
                         skipped.file.suffix(),
                         skipped.line,
-                        escaped(&skipped.reason)
+                        crate::i18n::localized(&skipped.reason)
                     );
                 }
             }
@@ -145,7 +149,6 @@ fn populate(
     ExitCode::SUCCESS
 }
 
-/// `piko key add`.
 fn add(gpgdir: &Path, files: &[std::path::PathBuf], out: &mut impl std::io::Write) -> ExitCode {
     let admin = match KeyringAdmin::open(gpgdir) {
         Ok(admin) => admin,
@@ -175,7 +178,6 @@ fn add(gpgdir: &Path, files: &[std::path::PathBuf], out: &mut impl std::io::Writ
     ExitCode::SUCCESS
 }
 
-/// `piko key lsign-key`.
 fn lsign_key(
     gpgdir: &Path,
     keyids: &[String],
@@ -463,7 +465,6 @@ fn verify(
     }
 }
 
-/// `piko key updatedb`.
 fn updatedb(gpgdir: &Path, out: &mut impl std::io::Write) -> ExitCode {
     let admin = match KeyringAdmin::open(gpgdir) {
         Ok(admin) => admin,

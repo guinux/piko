@@ -14,13 +14,14 @@
     reason = "a failing assertion in a test should abort it loudly"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use alpm_types::RelationOrSoname;
 use piko_db::{
-    config::DbUsage, fixture::DbFixture, local::LocalDatabase, repo::RepoDatabase, repo::RepoName,
-    resolve::SyncRepo, resolve::SyncRepos, solve::Request, solve::Universe, solve::UniverseOptions,
+    Limits, config::DbUsage, fixture::DbFixture, local::LocalDatabase, repo::RepoDatabase,
+    repo::RepoName, resolve::SyncRepo, resolve::SyncRepos, solve::Request, solve::Universe,
+    solve::UniverseOptions,
 };
 
 const SYNC_DIR: &str = "/var/lib/pacman/sync";
@@ -356,23 +357,17 @@ fn a_real_removal_plan_orders_every_dependent_before_its_dependencies() {
     assert_eq!(violations, 0, "a dependency was removed before its dependent");
 }
 
-/// A removal plan must not depend on which repositories are configured.
+/// A removal plan must not depend on which repositories are configured, since `piko remove` opens
+/// none.
 ///
-/// This is not a curiosity. `piko remove` is a removal-only operation. An answer independent
-/// of the repository set needs no sync database open at all. That lets it work in a chroot with
-/// none. It also saves the ~700 ms of opening `core` and `extra` before deleting some files.
-///
-/// The claim rests on `Request::is_removal_only`. A request that only takes packages away
-/// restricts the candidate set to what is already installed, so repository candidates are
-/// inert. That is an argument, not evidence, which is why this test exists. It covers `-R`,
-/// `-Rs`, `-Rc` and `-Rcs`, since each reaches the solver differently.
+/// That rests on `Request::is_removal_only`, which restricts the candidate set to what is already
+/// installed. The test covers `-R`, `-Rs`, `-Rc` and `-Rcs`, since each reaches the solver
+/// differently.
 #[test]
 #[ignore = "requires a real ALPM local database and sync databases"]
 fn a_removal_plan_is_the_same_with_and_without_repositories() {
-    /// Each target is solved eight times: four flag combinations, two universes. This knob
-    /// keeps the test runtime sensible — 25 targets costs two minutes in a debug build. A
-    /// 25-package run (75 plans) was clean when this landed; the committed sample is smaller
-    /// only to keep `--ignored` usable.
+    /// Each target is solved eight times: four flag combinations, two universes. 25 targets take
+    /// two minutes in a debug build.
     const SAMPLE: usize = 12;
 
     let repos = open_repos();
@@ -535,7 +530,6 @@ fn a_pattern_plans_exactly_what_naming_its_expansion_plans() {
     }
 }
 
-/// The package names a plan touches, as a set.
 fn plan_names(universe: &Universe<'_>, plan: &piko_db::solve::Plan) -> BTreeSet<String> {
     plan.steps()
         .iter()
@@ -550,14 +544,12 @@ fn plan_names(universe: &Universe<'_>, plan: &piko_db::solve::Plan) -> BTreeSet<
 
 /// Answering every provider question with libalpm's own default must change nothing.
 ///
-/// This is the acceptance gate for the whole `ALPM_QUESTION_SELECT_PROVIDER` path. `use_index
-/// = 0` is what a frontend that answers nothing gets, and it is the answer the non-interactive
-/// path takes. Suppose a restricted clause changed a plan when answered that way. The
-/// restriction would then be stronger than the unrestricted encoding, and every result
-/// measured against `pacman -Sp` would have to be measured again.
+/// This is the acceptance gate for the whole `ALPM_QUESTION_SELECT_PROVIDER` path. `use_index = 0`
+/// is what a frontend that answers nothing gets, and it is the answer the non-interactive path
+/// takes. A plan that changed under it would mean that the restricted clause is stronger than the
+/// unrestricted encoding.
 ///
-/// Also reports how many questions real targets raise, which is the figure the divergence
-/// register quotes.
+/// Also reports how many questions real targets raise.
 #[test]
 #[ignore = "requires a real ALPM sync database"]
 fn answering_every_question_with_the_default_leaves_the_plan_unchanged() {
@@ -943,4 +935,36 @@ fn every_remedy_a_real_diagnosis_proposes_really_works() {
         return;
     }
     eprintln!("{checked} proposed remedies applied and verified");
+}
+
+/// The default of `Limits::solve_max_lookups` is far above what a real request needs.
+///
+/// The request targets every package of every repository. No real request reaches as many
+/// packages, so it is the most these databases can cost.
+#[test]
+#[ignore = "requires a real ALPM sync database"]
+fn real_plans_stay_far_below_the_lookup_bound() {
+    let repos = open_repos();
+    if repos.is_empty() {
+        eprintln!("skipping: no repository could be opened");
+        return;
+    }
+    let fixture = DbFixture::new();
+    let local = LocalDatabase::open(fixture.path()).unwrap();
+    let universe = Universe::build(
+        &local,
+        repos.iter().map(|repo| (DbUsage::ALL, repo)),
+        UniverseOptions::new(),
+    )
+    .unwrap();
+    let request =
+        universe.iter().map(|each| each.id()).fold(Request::new(), |all, id| all.target(id));
+
+    let fits = |bound: usize| {
+        let limits = Limits { solve_max_lookups: bound, ..Limits::default() };
+        piko_db::solve::encode(&universe, &request, &limits, &HashSet::new()).is_ok()
+    };
+    let needed = (0..40).map(|power| 1_usize << power).find(|bound| fits(*bound)).unwrap();
+    println!("{} packages need at most {needed} lookups", universe.len());
+    assert!(needed <= Limits::default().solve_max_lookups / 8, "{needed}");
 }

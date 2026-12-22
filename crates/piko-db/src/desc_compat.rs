@@ -31,7 +31,7 @@ pub enum UnknownSectionPolicy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct UnknownSection {
-    /// The section keyword, without the surrounding `%`.
+    /// The section keyword, without the surrounding `%`, cut after 256 characters.
     pub keyword: String,
     /// The 1-based line number the section header appeared on.
     pub line: usize,

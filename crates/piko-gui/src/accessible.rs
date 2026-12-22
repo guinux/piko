@@ -13,9 +13,5 @@ pub(crate) fn name(widget: &(impl IsA<gtk::Widget> + IsA<gtk::Accessible>), labe
 /// The icon `name`, hidden from a screen reader: the text beside it already says what it
 /// shows.
 pub(crate) fn icon(name: &str) -> gtk::Image {
-    gtk::Image::builder()
-        .icon_name(name)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build()
+    gtk::Image::builder().icon_name(name).accessible_role(gtk::AccessibleRole::Presentation).build()
 }

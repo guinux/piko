@@ -42,11 +42,8 @@ impl Stage {
 /// Where a stage is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum State {
-    /// It has not started.
     Pending,
-    /// It runs.
     Running,
-    /// It is over.
     Done,
     /// A later stage started, and this one never did: the transaction does not need it.
     Skipped,
@@ -55,11 +52,8 @@ pub(crate) enum State {
 /// The numbers of a transaction, as its `Progress` signals give them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Tracker {
-    /// The stage that runs.
     current: Option<Stage>,
-    /// The stages that started.
     started: Vec<Stage>,
-    /// Whether the transaction is over.
     over: bool,
     /// The bytes downloaded, and the bytes to download.
     pub(crate) bytes: (u64, u64),
@@ -83,12 +77,10 @@ impl Tracker {
         Self { bytes: (0, download), ..Self::default() }
     }
 
-    /// The stage that runs.
     pub(crate) const fn current(&self) -> Option<Stage> {
         self.current
     }
 
-    /// Takes `progress` in.
     pub(crate) fn apply(&mut self, progress: &Progress) {
         let Some(stage) = Stage::of(&progress.phase) else { return };
         if self.current != Some(stage) {
@@ -128,7 +120,6 @@ impl Tracker {
         self.current = None;
     }
 
-    /// Where `stage` is.
     pub(crate) fn state(&self, stage: Stage) -> State {
         let started = self.started.contains(&stage);
         if self.current == Some(stage) {

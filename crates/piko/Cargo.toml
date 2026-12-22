@@ -23,7 +23,8 @@ piko-sig-write.workspace = true
 piko-txn.workspace = true
 # `privilege` reads the effective user ID, to refuse a system change by a user that is not root.
 # `signal` points the standard streams at `/dev/null` once the terminal hangs up.
-rustix = { workspace = true, features = ["stdio"] }
+# `output` discards what was typed before a question, as pacman's `flush_term_input` does.
+rustix = { workspace = true, features = ["stdio", "termios"] }
 signal-hook.workspace = true
 # A merge writes the base and the merged result into a private scratch directory. Writing a
 # correct `mkdtemp` by hand, in a process that may be root, is not worth the saving.

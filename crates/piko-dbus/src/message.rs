@@ -14,6 +14,11 @@
 //! Node 0 is the message itself. A `message` argument names a node after its own, and no node
 //! is named twice. So the list is a tree: it holds no cycle, and a decoder builds each node
 //! once.
+//!
+//! A message holds at most [`MAX_NODES`] nodes. The encoder writes the nodes depth first, in the
+//! order of the arguments, and a nested message past the bound becomes the text [`CUT`]. So a
+//! long list keeps its first items and ends with that mark, and a peer can always decode what
+//! the encoder sends.
 
 use piko_i18n::{Arg, Message};
 
@@ -34,16 +39,15 @@ pub type WireArg = (String, String, String, u64);
 /// decoder refuses more, so a hostile peer cannot make it build a large tree.
 pub const MAX_NODES: usize = 256;
 
-/// The kind of a text argument.
+/// The text that stands for the nested messages past [`MAX_NODES`].
+pub const CUT: &str = "…";
+
 const TEXT: &str = "text";
-/// The kind of a count argument.
 const COUNT: &str = "count";
-/// The kind of a size argument.
 const SIZE: &str = "size";
-/// The kind of an argument that is another message.
 const MESSAGE: &str = "message";
 
-/// `message` as the service sends it.
+/// `message` as the service sends it, cut at [`MAX_NODES`] nodes.
 #[must_use]
 pub fn encode(message: &Message) -> WireMessage {
     let mut nodes = Vec::new();
@@ -52,6 +56,8 @@ pub fn encode(message: &Message) -> WireMessage {
 }
 
 /// Appends `message` and the messages it nests to `nodes`, and returns the index of its node.
+/// A nested message that finds `nodes` full becomes the text [`CUT`], so `nodes` never holds
+/// more than [`MAX_NODES`].
 fn push(message: &Message, nodes: &mut WireMessage) -> usize {
     let index = nodes.len();
     nodes.push((message.id().to_owned(), Vec::new()));
@@ -61,6 +67,9 @@ fn push(message: &Message, nodes: &mut WireMessage) -> usize {
             Arg::Text(text) => (name.to_string(), TEXT.to_owned(), text.clone(), 0),
             Arg::Count(count) => (name.to_string(), COUNT.to_owned(), String::new(), *count),
             Arg::Size(size) => (name.to_string(), SIZE.to_owned(), String::new(), *size),
+            Arg::Message(_) if nodes.len() >= MAX_NODES => {
+                (name.to_string(), TEXT.to_owned(), CUT.to_owned(), 0)
+            }
             Arg::Message(nested) => {
                 let child = push(nested, nodes);
                 let child = u64::try_from(child).unwrap_or(u64::MAX);
@@ -133,7 +142,6 @@ fn build(wire: &WireMessage, index: usize, named: &mut [bool]) -> Result<Message
     Ok(message)
 }
 
-/// An [`Error::InvalidArguments`] that says what is wrong with a message.
 fn invalid(detail: String) -> Error {
     Error::InvalidArguments(detail)
 }
@@ -192,6 +200,33 @@ mod tests {
             })
             .collect();
         assert!(decode(&doubling).is_err());
+    }
+
+    /// A message past the bound is cut, and the peer decodes what is left: the first items of a
+    /// long list, then the mark.
+    #[test]
+    fn a_message_past_the_bound_is_cut_and_still_decodes() {
+        let items = (0..MAX_NODES).map(|index| Message::new("item").arg("index", index));
+        let message = Message::new("outer").arg("list", Arg::list(items, "join"));
+        let wire = encode(&message);
+        assert_eq!(wire.len(), MAX_NODES);
+        let decoded = decode(&wire).unwrap();
+        assert_ne!(decoded, message);
+
+        let mut list = arg(&decoded, "list");
+        let mut heads = Vec::new();
+        while let Some(Arg::Message(join)) = list {
+            heads.push(arg(join, "head").cloned());
+            list = arg(join, "tail");
+        }
+        assert_eq!(list, Some(&Arg::Text(CUT.to_owned())));
+        let first = Arg::from(Message::new("item").arg("index", 0usize));
+        assert_eq!(heads.first(), Some(&Some(first)));
+        assert!(heads.len() > 100, "{} items are left", heads.len());
+    }
+
+    fn arg<'a>(message: &'a Message, name: &str) -> Option<&'a Arg> {
+        message.args().iter().find(|(each, _)| each == name).map(|(_, value)| value)
     }
 
     #[test]

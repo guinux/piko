@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     error::{Error, IoAction, Result},
-    local::{create_temp, ensure_unreplaced, set_file_mode, sync_directory},
+    local::{create_exclusive, ensure_unreplaced, set_file_mode, sync_directory},
 };
 
 /// The suffix of a partial download, the one pacman uses (`dload.c`, `tempfile_name`).
@@ -17,6 +17,12 @@ use crate::{
 /// The same name lets piko resume a file pacman left behind, and lets pacman resume one piko
 /// left behind. Both write the same bytes from the same servers into the same cache.
 const PART_SUFFIX: &str = ".part";
+
+/// How many times [`ResumableFile::open`] looks at the partial file's name before it gives up.
+///
+/// It looks again only when another process replaced the file between two system calls. A name
+/// that changes at each attempt is in use.
+const OPEN_ATTEMPTS: usize = 16;
 
 /// A file that is written in more than one attempt, and becomes visible at its destination only
 /// when [`Self::commit`] is called.
@@ -42,6 +48,10 @@ const PART_SUFFIX: &str = ".part";
 /// The open file holds an exclusive `flock`. A second process that opens the same `.part`
 /// gets [`Error::PartialInUse`] immediately, rather than appending to the same file at the same
 /// time. The lock goes away with the descriptor, so a crash leaves no stale lock.
+///
+/// The lock is on the file, not on its name. The process that held it can commit the file just
+/// before this one takes the lock, and the file locked is then the complete download at the
+/// destination. So [`Self::open`] compares the name with the file again once it holds the lock.
 ///
 /// # Drop
 ///
@@ -70,20 +80,20 @@ impl ResumableFile {
     /// - [`Error::Io`] if the partial file cannot be opened, removed, created or examined.
     pub fn open(destination: &Path) -> Result<Self> {
         let part = part_path(destination);
-        let file = match open_existing(&part)? {
-            Some(file) => file,
-            None => {
-                let file = create_temp(&part)?;
-                // The mode on the open is masked by the umask, so it is set explicitly.
-                set_file_mode(&file, &part)?;
-                file
+        let mut claimed = None;
+        for _ in 0..OPEN_ATTEMPTS {
+            let opened = match open_existing(&part)? {
+                Some(file) => Some(file),
+                None => create_part(&part)?,
+            };
+            if let Some(file) = opened {
+                claimed = claim(file, &part)?;
             }
-        };
-        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::WOULDBLOCK) => return Err(Error::PartialInUse { path: part }),
-            Err(errno) => return Err(Error::io(&part, IoAction::Open, errno.into())),
+            if claimed.is_some() {
+                break;
+            }
         }
+        let Some(file) = claimed else { return Err(Error::PartialInUse { path: part }) };
         let mut resumable = Self {
             file,
             part,
@@ -216,6 +226,42 @@ pub fn part_path(destination: &Path) -> PathBuf {
     let mut name = destination.as_os_str().to_os_string();
     name.push(PART_SUFFIX);
     PathBuf::from(name)
+}
+
+/// Creates an empty partial file, or returns `None` if another process created one first. That
+/// file is left alone: the other process is writing to it.
+fn create_part(part: &Path) -> Result<Option<File>> {
+    let file = match create_exclusive(part) {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(source) => return Err(Error::io(part, IoAction::Create, source)),
+    };
+    // The mode on the open is masked by the umask, so it is set explicitly.
+    set_file_mode(&file, part)?;
+    Ok(Some(file))
+}
+
+/// Locks `file`, opened at `part`, for this process alone.
+///
+/// Returns `None` if `part` no longer names `file` once the lock is held: another process
+/// committed or removed it in between. Writing to it would then damage a complete download.
+///
+/// # Errors
+///
+/// [`Error::PartialInUse`] if another process holds the lock.
+fn claim(file: File, part: &Path) -> Result<Option<File>> {
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            return Err(Error::PartialInUse { path: part.to_path_buf() });
+        }
+        Err(errno) => return Err(Error::io(part, IoAction::Open, errno.into())),
+    }
+    match ensure_unreplaced(&file, part) {
+        Ok(()) => Ok(Some(file)),
+        Err(Error::TemporaryReplaced { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Opens an existing partial file for appending, if it is one this process may continue.
@@ -396,6 +442,39 @@ mod tests {
         assert!(matches!(err, Error::PartialInUse { .. }), "got {err:?}");
         drop(first);
         assert_eq!(ResumableFile::open(&dest).unwrap().len().unwrap(), 11);
+    }
+
+    /// The process that held the partial file commits it after this one opened it, and before
+    /// this one locks it. The file opened is then the complete download, and is not claimed.
+    #[test]
+    fn a_partial_file_committed_before_the_lock_is_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("foo.pkg.tar.zst");
+        let part = part_path(&dest);
+
+        let mut first = ResumableFile::open(&dest).unwrap();
+        first.write_all(b"complete").unwrap();
+        let opened = open_existing(&part).unwrap().unwrap();
+        first.commit().unwrap();
+
+        assert!(claim(opened, &part).unwrap().is_none(), "the committed file was claimed");
+        let second = ResumableFile::open(&dest).unwrap();
+        assert_eq!(second.len().unwrap(), 0, "the committed file was resumed");
+        drop(second);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
+    }
+
+    /// A partial file another process created first is left to it.
+    #[test]
+    fn a_partial_file_created_by_another_process_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("foo.pkg.tar.zst");
+
+        let mut first = ResumableFile::open(&dest).unwrap();
+        assert!(create_part(&part_path(&dest)).unwrap().is_none());
+        first.write_all(b"package").unwrap();
+        first.commit().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"package");
     }
 
     /// A partial file swapped for another file is never renamed over the destination.

@@ -28,7 +28,7 @@ use alpm_types::PackageInstallReason;
 
 use crate::Limits;
 use crate::diagnostics::Sink;
-use crate::solve::encode::{BrokenDependency, Divergence, Fidelity, Planned, RemovalCause};
+use crate::solve::encode::{BrokenDependency, Divergence, Fidelity, Planned};
 use crate::solve::{PackageCache, Solvable, SolvableId, Universe};
 
 /// What a plan does to one package.
@@ -154,8 +154,7 @@ impl Plan {
     /// The requirements [`Fidelity::Diverged`] counted, up to [`Limits::max_diagnostics`].
     ///
     /// Empty when [`Plan::fidelity`] is [`Fidelity::Greedy`]. A caller reporting a divergence
-    /// should quote these, not the bare count. Measurement showed the count alone is
-    /// indistinguishable from noise.
+    /// should quote these, not the bare count, which says nothing a user can act on.
     #[must_use]
     pub fn divergences(&self) -> &[Divergence] {
         &self.divergences
@@ -293,8 +292,8 @@ impl Plan {
 
         for id in ordered {
             let Some(candidate) = universe.get(id) else { continue };
-            let replaces_explicit = planned.removal_causes.iter().any(|(replaced, cause)| {
-                matches!(cause, RemovalCause::Replaced { replacement } if *replacement == id)
+            let replaces_explicit = planned.replacements.iter().any(|(replacement, replaced)| {
+                *replacement == id
                     && universe.get(*replaced).and_then(|replaced| replaced.install_reason())
                         == Some(PackageInstallReason::Explicit)
             });
@@ -497,7 +496,6 @@ mod tests {
         Fidelity, NoCache, Request, UniverseOptions, resolve_target, solve_with_removals,
     };
 
-    /// Plans removing `target` from `scenario`.
     fn plan_removal(
         scenario: &crate::fixture::BuiltScenario,
         target: &str,
@@ -891,9 +889,8 @@ mod tests {
         assert_eq!(plan_removal(&scenario, "app", true, false).unwrap(), ["app", "helper"]);
     }
 
-    /// The bug real data exposed: `-Rs` is scoped to the target's dependencies, not to every
-    /// orphan on the system. An unrelated package installed as a dependency and needed by
-    /// nothing must survive.
+    /// `-Rs` is scoped to the target's dependencies, not to every orphan on the system. An
+    /// unrelated package installed as a dependency and needed by nothing must survive.
     #[test]
     fn recursive_removal_leaves_unrelated_orphans_alone() {
         let scenario = Scenario::new()
@@ -918,12 +915,8 @@ mod tests {
         assert!(!removed.contains(&"unrelated-orphan".to_owned()));
     }
 
-    /// `-Rcs` recurses over what the *cascade* pulled in too, not only over the named target.
-    ///
-    /// `remove.c:249` runs `_alpm_recursedeps` a second time after `remove_prepare_cascade`
-    /// has appended the dependents to `trans->remove` — "`-Rcs` == `-Rc` then `-Rs`". Seeding
-    /// from the named targets alone left `dependent`'s own dependency behind: real data had
-    /// `piko remove -cs phonon-qt6` take 4 packages where `pacman -Rcs` takes 35.
+    /// `-Rcs` recurses over what the *cascade* pulled in too, not only over the named target:
+    /// `remove.c:249` runs `_alpm_recursedeps` after `remove_prepare_cascade`.
     #[test]
     fn cascading_removal_recurses_into_the_cascaded_dependents_dependencies() {
         let scenario = Scenario::new()
@@ -1054,16 +1047,9 @@ mod tests {
         assert_eq!(relation.as_deref(), Some("virtual"), "the index must reach the relation");
     }
 
-    /// This is what the scope filter is for. `encode` emits a requirement for every
-    /// `%DEPENDS%` entry of every candidate in the cone. The cone holds the whole installed
-    /// set, and "every installed package must remain" keeps all of it selected. So without
-    /// the filter, an unrelated quirk anywhere on the system counts as a divergence of every
-    /// plan, whatever the plan is.
-    ///
-    /// Here `host` already has `impl-b` answering its `virtual` dependency, while `impl-a`
-    /// outranks it in preference order. libalpm never re-resolves `host`, so installing an
-    /// unrelated package must report `Greedy`. Without the filter this reports
-    /// `Diverged { requirements: 1 }`.
+    /// Only a requirement libalpm would have raised counts. `host` already has `impl-b` answering
+    /// its `virtual` dependency, while `impl-a` outranks it in preference order. libalpm never
+    /// re-resolves `host`, so installing an unrelated package must report `Greedy`.
     #[test]
     fn a_pre_existing_provider_choice_is_not_a_divergence_of_an_unrelated_plan() {
         let scenario = Scenario::new()
@@ -1101,13 +1087,8 @@ mod tests {
         assert!(plan.divergences().is_empty());
     }
 
-    /// A provider pulled in for an *earlier* `%DEPENDS%` entry of the same package answers
-    /// the later one. So libalpm never reaches the preference order for it.
-    ///
-    /// Measured on real data as `piko plan cl-alexandria`, which declares `cl-asdf` before
-    /// `common-lisp`. `ecl` provides both, so `clisp` — the head of the `common-lisp`
-    /// preference list — is never tried. pacman's plan is `ecl` too. A divergence reported
-    /// there is a false positive.
+    /// A provider pulled in for an *earlier* `%DEPENDS%` entry of the same package answers the
+    /// later one. The real case is `cl-alexandria`: `ecl` answers `cl-asdf`, and `common-lisp` too.
     #[test]
     fn a_provider_taken_for_an_earlier_dependency_is_not_a_divergence() {
         let scenario = Scenario::new()
@@ -1144,12 +1125,9 @@ mod tests {
         );
     }
 
-    /// A package the user named is in libalpm's package list before dependency resolution
-    /// starts, so a dependency it satisfies is never raised.
-    ///
-    /// Measured as `piko plan tesseract-data-sun`. The target pulls in `tesseract`, which
-    /// requires `tessdata`. The target itself provides it, so the head of the `tessdata` list
-    /// (`tesseract-data-afr`) is never consulted. Reporting that is a false positive.
+    /// A package the user named is in libalpm's package list before dependency resolution starts,
+    /// so a dependency it satisfies is never raised. The real case is `tesseract-data-sun`, whose
+    /// `tesseract` requires the `tessdata` it provides.
     #[test]
     fn a_dependency_answered_by_the_named_target_is_not_a_divergence() {
         let scenario = Scenario::new()
@@ -1185,13 +1163,9 @@ mod tests {
         );
     }
 
-    /// An installed package the transaction keeps already satisfies the dependency. So
-    /// `alpm_checkdeps` reports nothing missing, and the repository's literal match is never
-    /// tried. That literal match outranks an installed *provider*.
-    ///
-    /// Measured as `piko plan corrosion`. It requires `rust`, `rustup` is installed and
-    /// provides it, and the literal `rust` package heads the preference list. pacman keeps
-    /// `rustup` too. Reporting that is a false positive.
+    /// An installed package the transaction keeps already satisfies the dependency, although the
+    /// repository's literal match outranks an installed *provider*. The real case is `corrosion`,
+    /// which requires `rust` where `rustup` is installed and provides it.
     #[test]
     fn a_dependency_answered_by_an_untouched_installed_package_is_not_a_divergence() {
         let scenario = Scenario::new()

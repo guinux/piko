@@ -11,7 +11,7 @@
     reason = "a failing assertion in a test should abort it loudly"
 )]
 
-use piko_sig_write::KeyringAdmin;
+use piko_sig_write::{KeyringAdmin, OwnerTrust};
 
 #[test]
 #[ignore = "generates a real RSA-4096 key; run with --ignored"]
@@ -39,7 +39,48 @@ fn init_generates_a_usable_rsa4096_master_key() {
     let secret = context.find_secret_keys(["piko@localhost"]).unwrap().next().unwrap().unwrap();
     assert!(secret.primary_key().unwrap().never_expires(), "the master key must never expire");
 
-    // Idempotent against the key it just generated.
     let (_, second) = KeyringAdmin::init(home.path()).unwrap();
     assert!(!second.master_key_created, "a second init must find the existing master key");
+}
+
+/// `trustdb.gpg` holds every ownertrust. Without it, the master key makes no key valid, so `init`
+/// generates another one, and a second `lsign` makes the key of the user valid again.
+#[test]
+#[ignore = "generates two real RSA-4096 keys; run with --ignored"]
+fn init_replaces_a_master_key_that_lost_its_trust() {
+    let home = tempfile::tempdir().unwrap();
+    let vendor = tempfile::tempdir().unwrap();
+    let mut context = piko_sig::open_context(vendor.path()).unwrap();
+    let flags = gpgme::CreateKeyFlags::SIGN | gpgme::CreateKeyFlags::NOPASSWD;
+    let generated = context
+        .create_key_with_flags(
+            "added <added@example.invalid>",
+            "ed25519",
+            std::time::Duration::ZERO,
+            flags,
+        )
+        .unwrap();
+    let added = generated.fingerprint().unwrap().to_owned();
+    let key = context.get_key(&added).unwrap();
+    let mut exported = gpgme::Data::new().unwrap();
+    context.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).unwrap();
+    let file = vendor.path().join("added.gpg");
+    std::fs::write(&file, exported.try_into_bytes().unwrap()).unwrap();
+
+    let (admin, _) = KeyringAdmin::init(home.path()).unwrap();
+    admin.import(&file).unwrap();
+    assert!(admin.lsign(&added).unwrap());
+    let validity = || admin.describe_key(&added).unwrap().validity;
+    assert_eq!(validity(), OwnerTrust::Full);
+
+    std::fs::remove_file(home.path().join("trustdb.gpg")).unwrap();
+    assert_eq!(validity(), OwnerTrust::Unknown);
+
+    let (_, outcome) = KeyringAdmin::init(home.path()).unwrap();
+    assert!(outcome.master_key_created && outcome.master_key_replaced, "{outcome:?}");
+    assert!(admin.lsign(&added).unwrap(), "the new master key has not signed it yet");
+    assert_eq!(validity(), OwnerTrust::Full);
+
+    let (_, again) = KeyringAdmin::init(home.path()).unwrap();
+    assert!(!again.master_key_created, "the new master key is found: {again:?}");
 }

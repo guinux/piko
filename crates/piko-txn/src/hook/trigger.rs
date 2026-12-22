@@ -103,18 +103,38 @@ pub fn triggered(hook: &Hook, summary: &Summary) -> Option<Vec<String>> {
     let mut targets: BTreeSet<String> = BTreeSet::new();
 
     for trigger in &hook.triggers {
-        let matches = match_trigger(trigger, summary);
-        if !matches.fires(trigger.operations) {
+        if !hook.needs_targets {
+            if fires(trigger, summary) {
+                return Some(Vec::new());
+            }
             continue;
         }
-        fired = true;
-        if !hook.needs_targets {
-            return Some(Vec::new());
+        let matches = match_trigger(trigger, summary);
+        if matches.fires(trigger.operations) {
+            fired = true;
+            targets.extend(matches.selected(trigger.operations).cloned());
         }
-        targets.extend(matches.selected(trigger.operations).cloned());
     }
 
     fired.then(|| targets.into_iter().collect())
+}
+
+/// Whether one trigger fires, for a hook that needs no targets.
+///
+/// The answer is the one [`match_trigger`] gives. But a path the transaction writes is either new
+/// or an upgrade, and one it takes away is either removed or an upgrade. So when the trigger asks
+/// for both, the first match answers, and the sets that tell them apart are not built. Almost every
+/// `Path` trigger asks for both.
+fn fires(trigger: &Trigger, summary: &Summary) -> bool {
+    let operations = trigger.operations;
+    let written = operations.contains(Operations::INSTALL | Operations::UPGRADE);
+    let taken = operations.contains(Operations::REMOVE | Operations::UPGRADE);
+    if trigger.kind != Some(TriggerKind::Path) || !(written || taken) {
+        return match_trigger(trigger, summary).fires(operations);
+    }
+    let targets = PatternList::new(trigger.targets.clone());
+    (written && written_paths(&targets, summary).next().is_some())
+        || (taken && taken_paths(&targets, summary).next().is_some())
 }
 
 /// One trigger against the transaction.
@@ -167,42 +187,38 @@ fn match_packages(targets: &PatternList, summary: &Summary) -> Matches {
 /// wrong. `alpm-hooks(5)` says so: "even if the file changes ownership from one package to
 /// another".
 fn match_paths(targets: &PatternList, summary: &Summary) -> Matches {
-    let mut install: BTreeSet<String> = BTreeSet::new();
-    let mut remove: BTreeSet<String> = BTreeSet::new();
-
-    for added in &summary.added {
-        for path in &added.files {
-            // A `NoExtract` path is never written, so nothing about it changes.
-            if summary.no_extract.matches(path) {
-                continue;
-            }
-            if targets.matches(path) {
-                install.insert(path.clone());
-            }
-        }
-        // The version being replaced loses its files, `NoExtract` or not. They are deleted
-        // rather than written, so the filter does not apply. libalpm omits it here too.
-        for path in &added.old_files {
-            if targets.matches(path) {
-                remove.insert(path.clone());
-            }
-        }
-    }
-
-    for removed in &summary.removed {
-        for path in &removed.files {
-            if targets.matches(path) {
-                remove.insert(path.clone());
-            }
-        }
-    }
-
-    let upgrade: BTreeSet<String> = install.intersection(&remove).cloned().collect();
+    let install: BTreeSet<&String> = written_paths(targets, summary).collect();
+    let remove: BTreeSet<&String> = taken_paths(targets, summary).collect();
+    let owned = |paths: &mut dyn Iterator<Item = &&String>| paths.copied().cloned().collect();
     Matches {
-        install: install.difference(&upgrade).cloned().collect(),
-        remove: remove.difference(&upgrade).cloned().collect(),
-        upgrade,
+        install: owned(&mut install.difference(&remove)),
+        remove: owned(&mut remove.difference(&install)),
+        upgrade: owned(&mut install.intersection(&remove)),
     }
+}
+
+/// The paths of `targets` that the transaction writes.
+///
+/// A `NoExtract` path is never written, so nothing about it changes.
+fn written_paths<'a>(
+    targets: &PatternList,
+    summary: &'a Summary,
+) -> impl Iterator<Item = &'a String> {
+    let added = summary.added.iter().flat_map(|added| &added.files);
+    added.filter(|path| targets.matches(path) && !summary.no_extract.matches(path))
+}
+
+/// The paths of `targets` that a removed package or a replaced version owns.
+///
+/// The version being replaced loses its files, `NoExtract` or not. They are deleted rather than
+/// written, so the filter does not apply. libalpm omits it here too.
+fn taken_paths<'a>(
+    targets: &PatternList,
+    summary: &'a Summary,
+) -> impl Iterator<Item = &'a String> {
+    let replaced = summary.added.iter().flat_map(|added| &added.old_files);
+    let removed = summary.removed.iter().flat_map(|removed| &removed.files);
+    replaced.chain(removed).filter(|path| targets.matches(path))
 }
 
 #[cfg(test)]
@@ -213,6 +229,53 @@ mod tests {
 
     fn hook(text: &str) -> Hook {
         parse("test.hook", text).unwrap()
+    }
+
+    /// A hook that needs no targets takes a shortcut. It gives the answer of the full match, for
+    /// every set of operations and each way a path or a package can change.
+    #[test]
+    fn the_shortcut_fires_as_the_full_match_does() {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let change = |files: &[&str], old_files: &[&str], removed: &[&str], no_extract| Summary {
+            added: vec![Added {
+                name: "foo".to_owned(),
+                files: owned(files),
+                old_files: owned(old_files),
+                replaces_installed: !old_files.is_empty(),
+            }],
+            removed: vec![Removed { name: "bar".to_owned(), files: owned(removed) }],
+            no_extract: PatternList::new(no_extract),
+        };
+        let hidden = vec!["usr/a".to_owned()];
+        let summaries = [
+            change(&["usr/a"], &[], &[], vec![]),
+            change(&["usr/a"], &["usr/a"], &[], vec![]),
+            change(&["usr/a"], &[], &["usr/a"], vec![]),
+            change(&["etc/a"], &["usr/a"], &[], vec![]),
+            change(&["etc/a"], &[], &["usr/a"], vec![]),
+            change(&["etc/a"], &["etc/a"], &["etc/a"], vec![]),
+            change(&["usr/a"], &[], &[], hidden.clone()),
+            change(&["usr/a"], &["usr/a"], &[], hidden),
+            Summary::default(),
+        ];
+        let all = [Operations::INSTALL, Operations::UPGRADE, Operations::REMOVE];
+        for bits in 0_u8..8 {
+            let chosen = all.iter().enumerate().filter(|(bit, _)| bits & (1 << bit) != 0);
+            let operations =
+                chosen.fold(Operations::default(), |sum, (_, operation)| sum | *operation);
+            for (kind, target) in [
+                (TriggerKind::Path, "usr/*"),
+                (TriggerKind::Package, "foo"),
+                (TriggerKind::Package, "bar"),
+            ] {
+                let trigger =
+                    Trigger { operations, kind: Some(kind), targets: vec![target.to_owned()] };
+                for summary in &summaries {
+                    let full = match_trigger(&trigger, summary).fires(operations);
+                    assert_eq!(fires(&trigger, summary), full, "{trigger:?} {summary:?}");
+                }
+            }
+        }
     }
 
     fn added(name: &str, files: &[&str]) -> Added {

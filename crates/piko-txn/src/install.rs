@@ -31,9 +31,8 @@
 //! # Scope
 //!
 //! This installs a package's *payload* only. It does not run scriptlets, check for file
-//! conflicts against other packages, or verify signatures. Each of these is a later
-//! milestone. Each is deliberately absent, not stubbed: a stub that silently succeeds is
-//! worse than a missing feature.
+//! conflicts against other packages, or verify signatures. [`crate::Transaction`] does all
+//! three.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,7 +47,7 @@ use crate::{
     error::{Error, IoAction, Result},
     extract::{
         Ownership,
-        apply::{Applied, XattrProblem, apply},
+        apply::{Applied, Held, XattrProblem, apply_held},
         archive::{self, Link, LinkKind, Member, MemberKind, PackageLimits},
         backup::{self, BackupOutcome},
         decision::{Disposition, EntryContext, Existing, PacnewReason, SkipReason, decide},
@@ -170,13 +169,9 @@ pub struct DirectoryMode {
 impl Extraction {
     /// Every `.pacnew` this extraction left on disk, in archive order.
     ///
-    /// A [`BackupOutcome::KeptBoth`] is what says a file is there. The other two backup
-    /// outcomes either moved the packaged version into place or removed the `.pacnew` as
-    /// redundant, so neither leaves anything for a user to merge.
-    ///
-    /// This is the only place that knows the rule. The recorder, the terminal and the
-    /// transaction's report each read one collected list, rather than three copies of this
-    /// `match`.
+    /// A [`BackupOutcome::KeptBoth`] is what says a file is there. The other two backup outcomes
+    /// either moved the packaged version into place or removed the `.pacnew` as redundant, so
+    /// neither leaves anything for a user to merge.
     pub fn pacnews(&self) -> impl Iterator<Item = &Path> {
         self.outcomes.iter().filter_map(|(_, outcome)| match outcome {
             Outcome::Backup(BackupOutcome::KeptBoth { pacnew }) => Some(pacnew.as_path()),
@@ -237,7 +232,8 @@ pub fn install(
     ownership: Ownership,
     limits: &PackageLimits,
 ) -> Result<Extraction> {
-    let (extraction, written) = install_unflushed(package, root, filters, ownership, limits)?;
+    let held = Held::one_by_one(root);
+    let (extraction, written) = install_unflushed(package, root, filters, ownership, limits, held)?;
     written.sync()?;
     Ok(extraction)
 }
@@ -246,12 +242,16 @@ pub fn install(
 ///
 /// The caller must flush them with [`Filesystems::sync`] before anything records the package
 /// as installed. A transaction uses this to flush a group of packages with one `syncfs`.
+///
+/// `held` decides when a new file takes the place of an older one: as soon as it is whole, or
+/// with all the others once the whole package is extracted and flushed.
 pub(crate) fn install_unflushed(
     package: &Path,
     root: &RootDir,
     filters: &Filters<'_>,
     ownership: Ownership,
     limits: &PackageLimits,
+    mut held: Held<'_>,
 ) -> Result<(Extraction, Filesystems)> {
     let mut result = Extraction::default();
     // Backup files need a second pass. The `.pacnew` can only be resolved once it exists,
@@ -303,8 +303,9 @@ pub(crate) fn install_unflushed(
             create_parents(root, &member.path)?;
         }
 
+        let problems = &mut result.xattr_problems;
         let applied =
-            apply(root, member, contents, &disposition, ownership, &mut result.xattr_problems)?;
+            apply_held(root, member, contents, &disposition, ownership, problems, &mut held)?;
         if !matches!(applied, Applied::Skipped) {
             written.note(root, &member.path)?;
         }
@@ -359,9 +360,7 @@ pub(crate) fn install_unflushed(
                 // one of this package's files.
                 claim(&mut result, &mut claimed, &member.path);
 
-                // The two reasons are *not* interchangeable. Treating them as one was a
-                // latent bug here, unreachable only because `no_upgrade` was hardcoded
-                // false. Under `NoUpgrade`, libalpm sets `notouch` and never compares a
+                // The two reasons are *not* interchangeable. Under `NoUpgrade`, libalpm sets `notouch` and never compares a
                 // hash (`add.c:303`). The installed file is never replaced, so the
                 // `.pacnew` is final. Running the three-way resolution on it would rename
                 // the `.pacnew` over the very file the directive exists to protect.
@@ -384,6 +383,13 @@ pub(crate) fn install_unflushed(
         }
         Ok(())
     })?;
+
+    // Before anything below reads or renames an extracted file. Flushed first, so that no name
+    // can lead to a file whose contents are not on disk yet.
+    if !held.is_empty() {
+        written.sync()?;
+        held.release()?;
+    }
 
     claim_parents(&mut result.owned, &unextracted_directories);
 
@@ -473,23 +479,15 @@ fn pacnew_path(path: &Path) -> PathBuf {
 
 /// Records that the package owns `path`, ignoring a repeat.
 ///
-/// # Why a set and not a list
+/// Nothing else rejects an archive that lists the same member twice: `tar` allows it, and
+/// [`archive::walk`] counts members, not distinct paths. libalpm allows it too. Nothing in
+/// `add_entry_to_files_list` (`be_package.c:385`) or `_alpm_local_db_write` (`be_local.c:1104`)
+/// deduplicates, and its `%FILES%` reader (`be_local.c:861`) appends without complaint.
 ///
-/// Nothing between a package file and here rejects an archive that lists the same member
-/// twice. `tar` allows it. [`archive::walk`] counts members, not distinct paths.
-/// Extraction happily writes the second copy over the first. libalpm allows it too:
-/// nothing in `add_entry_to_files_list` (`be_package.c:385`) or `_alpm_local_db_write`
-/// (`be_local.c:1104`) deduplicates, and its own `%FILES%` reader (`be_local.c:861`)
-/// appends without complaint. A duplicated member round-trips through pacman unnoticed.
+/// piko's own reader refuses a `files` record that lists a path twice. The install would succeed,
+/// but its entry could never be read again, and the package could be neither removed nor upgraded.
 ///
-/// `alpm-db` is stricter. It refuses such a `files` record outright
-/// (`InvalidFilesPaths { "Duplicate paths:" }`). piko must therefore not write one: the
-/// install would *succeed*, but the entry it left behind could never be read again. The
-/// package could then be neither removed nor upgraded — both now refuse an unreadable
-/// entry rather than silently doing nothing.
-///
-/// Deduplicating loses nothing. A path stated twice is the same claim twice. Every
-/// consumer on both sides treats the list as a set.
+/// A path stated twice is the same claim twice, so deduplicating loses nothing.
 fn claim(result: &mut Extraction, claimed: &mut BTreeSet<PathBuf>, path: &Path) {
     if claimed.insert(path.to_path_buf()) {
         result.owned.push(path.to_path_buf());
@@ -576,7 +574,6 @@ fn stat_in(resolved: &crate::rootfs::Resolved) -> (Existing, u32) {
     }
 }
 
-/// Creates the directories leading to `path`.
 fn create_parents(root: &RootDir, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| p.components().next().is_some()) {
         // `create_dir_all` resolves the parent of what it is given, so it is handed a

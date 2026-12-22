@@ -28,6 +28,10 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use piko_db::config::SigLevel;
@@ -99,6 +103,20 @@ impl Signer {
             return None;
         }
         Some(Self { home })
+    }
+
+    /// Adds a signing subkey of `algorithm` to the key. GnuPG signs with it from then on.
+    fn add_signing_subkey(&self, algorithm: &str) -> bool {
+        let mut context = piko_sig::open_context(self.home.path()).unwrap();
+        let key = context.find_secret_keys(["test@example.invalid"]).unwrap().next().unwrap();
+        Command::new("gpg")
+            .args(["--homedir"])
+            .arg(self.home.path())
+            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+            .args(["--quick-add-key", key.unwrap().fingerprint().unwrap()])
+            .args([algorithm, "sign", "never"])
+            .output()
+            .is_ok_and(|output| output.status.success())
     }
 
     fn path(&self) -> &Path {
@@ -254,6 +272,37 @@ fn a_signature_from_a_weak_key_is_refused() {
     assert_eq!(keyring.check(&db, required()).unwrap(), Verdict::Accepted { verified: true });
 }
 
+/// Whoever breaks a weak primary key can add a signing subkey of their own to it. So a strong
+/// subkey does not make up for the primary key that certifies it.
+#[test]
+fn a_signature_from_a_strong_subkey_of_a_weak_primary_key_is_refused() {
+    for (primary, refused) in [("rsa1024", true), ("rsa2048", false)] {
+        let Some(signer) = Signer::with_algorithm(primary) else { return };
+        assert!(signer.add_signing_subkey("ed25519"), "could not add a subkey");
+        let work = tempfile::tempdir().unwrap();
+        let db = database(work.path(), b"%FILES%\nnot really a database\n");
+        // GnuPG signs with the newest signing subkey, here the ed25519 one.
+        assert!(signer.sign(&db), "signing failed");
+
+        let verdict = Keyring::open(signer.path()).unwrap().check(&db, required()).unwrap();
+        if refused {
+            assert!(
+                matches!(
+                    &verdict,
+                    Verdict::Rejected(Rejection::WeakPrimaryKey {
+                        algorithm: "RSA",
+                        bits: 1024,
+                        ..
+                    })
+                ),
+                "{primary}: got {verdict:?}"
+            );
+        } else {
+            assert_eq!(verdict, Verdict::Accepted { verified: true }, "{primary}");
+        }
+    }
+}
+
 /// The case that matters: a mirror serving a modified database with the original signature.
 #[test]
 fn a_tampered_database_is_rejected() {
@@ -291,6 +340,41 @@ fn a_database_signed_by_an_unknown_key_is_rejected_as_unknown() {
         matches!(verdict, Verdict::Rejected(Rejection::KeyUnknown { .. })),
         "expected an unknown-key rejection, got {verdict:?}"
     );
+}
+
+/// `auto-key-retrieve` in `gpg.conf` asks GnuPG to fetch a missing key from a keyserver while it
+/// verifies. A check answers from the keyring alone, whatever `gpg.conf` says.
+#[test]
+fn a_check_never_contacts_a_keyserver() {
+    let Some(signer) = Signer::new() else { return };
+    let Some(stranger) = Signer::new() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let db = database(work.path(), b"%FILES%\ncontents\n");
+    assert!(stranger.sign(&db), "signing failed");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("keyserver hkp://{}\n", listener.local_addr().unwrap());
+    let contacted = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&contacted);
+    std::thread::spawn(move || {
+        // The connection closes with no answer, which ends a lookup at once.
+        for _connection in listener.incoming() {
+            seen.store(true, Ordering::SeqCst);
+        }
+    });
+    for (name, options) in
+        [("gpg.conf", format!("auto-key-retrieve\n{server}")), ("dirmngr.conf", server.clone())]
+    {
+        let path = signer.path().join(name);
+        std::fs::write(&path, options).unwrap();
+        // A keyring file its group may write is refused, so the mode must not follow the umask.
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+    }
+
+    let verdict = Keyring::open(signer.path()).unwrap().check(&db, required()).unwrap();
+    assert!(matches!(verdict, Verdict::Rejected(Rejection::KeyUnknown { .. })), "{verdict:?}");
+    assert!(!contacted.load(Ordering::SeqCst), "the check contacted the keyserver");
 }
 
 /// An unsigned database follows the policy. `Optional` is pacman's default for databases,
@@ -378,10 +462,37 @@ fn a_signature_from_a_disabled_key_is_rejected() {
 
     // The most permissive policy that still checks: nothing may excuse a disabled key.
     let permissive = Policy { check: true, optional: true, marginal_ok: true, unknown_ok: true };
-    let verdict = keyring.check(&db, permissive).unwrap();
+    let verdict = Keyring::open(signer.path()).unwrap().check(&db, permissive).unwrap();
+    let Verdict::Rejected(rejection) = &verdict else { unreachable!("accepted") };
+    assert!(
+        rejection.to_string().contains("(piko test signer <test@example.invalid>)"),
+        "the refusal names the owner of the key: {rejection}"
+    );
     assert!(
         matches!(verdict, Verdict::Rejected(Rejection::KeyDisabled { .. })),
         "a disabled key's signature was not refused: {verdict:?}"
+    );
+}
+
+/// A key is looked up once for each open keyring, whichever clone checks. The next open reads it
+/// again, so a key disabled since then is refused.
+#[test]
+fn a_signing_key_is_looked_up_once_for_each_open_keyring() {
+    let Some(signer) = Signer::new() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let db = database(work.path(), b"%FILES%\ncontents\n");
+    assert!(signer.sign(&db), "signing failed");
+
+    let keyring = Keyring::open(signer.path()).unwrap();
+    let accepted = Verdict::Accepted { verified: true };
+    assert_eq!(keyring.check(&db, required()).unwrap(), accepted);
+    assert!(signer.disable(), "could not disable the key");
+
+    assert_eq!(keyring.clone().check(&db, required()).unwrap(), accepted, "the key is kept");
+    let reopened = Keyring::open(signer.path()).unwrap().check(&db, required()).unwrap();
+    assert!(
+        matches!(reopened, Verdict::Rejected(Rejection::KeyDisabled { .. })),
+        "got {reopened:?}"
     );
 }
 

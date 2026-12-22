@@ -33,9 +33,10 @@ pub(crate) use clause::Problem;
 pub use details::{StepDetail, StepKind, describe_steps};
 pub use encode::resolve_target;
 pub use encode::{
-    Ambiguity, AmbiguityReport, Fidelity, GroupChoice, GroupTarget, IgnoredChange, IgnoredTarget,
-    IgnoredUpgrade, Planned, ProviderChoice, Request, Resolution, TargetResolutionFailure,
-    ambiguities, encode, fidelity, resolve_targets, solve_with_removals, sysupgrade,
+    Ambiguity, AmbiguityReport, BlockedReplacement, Fidelity, GroupChoice, GroupTarget,
+    IgnoredChange, IgnoredTarget, IgnoredUpgrade, Planned, ProviderChoice, Request, Resolution,
+    TargetResolutionFailure, ambiguities, encode, fidelity, resolve_targets, solve_with_removals,
+    sysupgrade,
 };
 pub use encode::{BrokenDependency, Divergence, Encoded, FidelityReport, RemovalCause, Sysupgrade};
 pub use explain::Derivation;

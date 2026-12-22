@@ -58,7 +58,6 @@ impl ScriptedInteractor {
         Self::new(script)
     }
 
-    /// The script for `disable`.
     pub(crate) fn disable() -> Self {
         Self::new([(KEYEDIT_PROMPT, "disable"), (KEYEDIT_PROMPT, "quit")])
     }
@@ -125,7 +124,6 @@ mod tests {
         );
     }
 
-    /// Only Ultimate carries the extra confirmation.
     #[test]
     fn only_ultimate_answers_the_extra_confirmation() {
         for digit in ["2", "3", "4"] {

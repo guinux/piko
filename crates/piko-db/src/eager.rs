@@ -30,6 +30,7 @@ use alpm_types::{Group, PackageRelation, RelationOrSoname};
 
 use crate::comparable::{self, Comparable as _};
 use crate::meta::section::{Section as TextSection, Sections};
+use crate::printable::{bounded, quoted};
 
 /// The relation sections every caller of this module needs.
 #[derive(Debug, Default)]
@@ -37,13 +38,9 @@ pub(crate) struct Relations {
     /// `%DEPENDS%`, the run-time dependencies — empty when [`Depends::Deferred`] was asked
     /// for, in which case [`Relations::depends_text`] holds the raw section instead.
     pub(crate) depends: Box<[RelationOrSoname]>,
-    /// `%PROVIDES%`.
     pub(crate) provides: Box<[RelationOrSoname]>,
-    /// `%CONFLICTS%`.
     pub(crate) conflicts: Box<[PackageRelation]>,
-    /// `%REPLACES%`.
     pub(crate) replaces: Box<[PackageRelation]>,
-    /// `%GROUPS%`.
     pub(crate) groups: Box<[Group]>,
     /// Where `%DEPENDS%` lives in the scanned text, as one `(start, end)` byte range per
     /// section, when it was deferred. Empty means it was parsed into `depends`, or the section
@@ -53,20 +50,13 @@ pub(crate) struct Relations {
 
 /// Whether [`scan`] converts `%DEPENDS%` or only records where it is.
 ///
-/// # Why this is a choice and not a constant
+/// `%DEPENDS%` is the largest relation section, and the only one that [`crate::solve::Universe`]
+/// does not index. Only `crate::solve::encode` reads it, for the candidates of its reachable cone:
+/// 2629 of 16 429 for a sysupgrade. Deferring it takes the serial eager parse of `extra.db` from 61
+/// ms to 27 ms.
 ///
-/// `%DEPENDS%` is by far the largest relation section. It holds 73 286 of the 86 006 relation
-/// entries in this machine's `extra.db`. It is also the only one whose *whole-universe*
-/// conversion is wasted work. [`crate::solve::Universe::index`] builds its maps from
-/// `%PROVIDES%`, `%CONFLICTS%`, `%GROUPS%` and `%REPLACES%`, never from `%DEPENDS%`. Only
-/// `crate::solve::encode` reads dependencies. It reads them only for the solvables inside its
-/// reachable cone — **2629 of 16 429** on this machine's sysupgrade, 16%.
-///
-/// Deferring it takes the serial eager parse of `extra.db` from 61 ms to 27 ms.
-///
-/// It is deferred for **repository** candidates only. Every installed package is a seed of
-/// that cone, so a local `desc`'s `%DEPENDS%` is always needed. Deferring it would buy
-/// nothing but a second pass.
+/// It is deferred for **repository** candidates only. Every installed package is a seed of that
+/// cone, so a local `%DEPENDS%` is always needed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Depends {
     /// Convert `%DEPENDS%` during the scan, like every other relation section.
@@ -93,7 +83,7 @@ pub enum DescFieldError {
     InvalidEntry {
         /// The `%KEYWORD%` name, without the percent signs.
         section: &'static str,
-        /// The line that failed.
+        /// The line that failed, cut after 256 characters.
         value: String,
         /// The underlying `alpm-types` failure.
         source: alpm_types::Error,
@@ -102,14 +92,14 @@ pub enum DescFieldError {
     InvalidSize {
         /// The `%KEYWORD%` name, without the percent signs.
         section: &'static str,
-        /// The line that failed.
+        /// The line that failed, cut after 256 characters.
         value: String,
     },
     /// A value line is not one of the values its section allows.
     InvalidValue {
         /// The `%KEYWORD%` name, without the percent signs.
         section: &'static str,
-        /// The line that failed.
+        /// The line that failed, cut after 256 characters.
         value: String,
     },
     /// A section that holds one value appears twice.
@@ -130,6 +120,29 @@ pub enum DescFieldError {
         /// The 1-based line number of the header.
         line: usize,
     },
+}
+
+/// Constructors for the variants that hold text from the file. A `desc` can be one line of several
+/// megabytes, so each one keeps a bounded copy of it.
+impl DescFieldError {
+    /// [`Self::InvalidEntry`] for the line `value`.
+    pub(crate) fn invalid_entry(
+        section: &'static str,
+        value: &str,
+        source: alpm_types::Error,
+    ) -> Self {
+        Self::InvalidEntry { section, value: quoted(value), source: bounded(source) }
+    }
+
+    /// [`Self::InvalidSize`] for the line `value`.
+    pub(crate) fn invalid_size(section: &'static str, value: &str) -> Self {
+        Self::InvalidSize { section, value: quoted(value) }
+    }
+
+    /// [`Self::InvalidValue`] for the line `value`.
+    pub(crate) fn invalid_value(section: &'static str, value: &str) -> Self {
+        Self::InvalidValue { section, value: quoted(value) }
+    }
 }
 
 impl std::fmt::Display for DescFieldError {
@@ -226,32 +239,21 @@ impl RelationBudget {
 /// Parses one `%DEPENDS%` or `%PROVIDES%` entry, avoiding two failed parses in the common case.
 ///
 /// `RelationOrSoname::from_str` tries alpm-sonamev2, then alpm-sonamev1, then
-/// alpm-package-relation, constructing and discarding a `winnow` error for each failed
-/// attempt. Measured over the 73 286 real `%DEPENDS%` entries in this machine's `extra.db`,
-/// that costs **1.47 µs** per entry. `PackageRelation::from_str` costs **0.15 µs**, a factor
-/// of ten less.
+/// alpm-package-relation, and builds an error for each failed attempt. It costs 1.47 µs per
+/// `%DEPENDS%` entry of `extra.db`, where `PackageRelation::from_str` costs 0.15 µs.
 ///
-/// The screen is conservative, and derived from the two upstream parsers rather than guessed.
-/// `SonameV2::parser` requires the `<prefix>:<soname>` delimiter, and `SonameV1`'s
-/// `SharedObjectName::parser` requires a literal `.so` suffix. A string containing neither
-/// can only be a `PackageRelation`, which is precisely the branch
-/// `RelationOrSoname::parser` would reach after its two failures.
+/// The screen comes from the two upstream parsers. `SonameV2::parser` requires the
+/// `<prefix>:<soname>` delimiter, and `SonameV1`'s `SharedObjectName::parser` requires a literal
+/// `.so` suffix. A string containing neither can only be a `PackageRelation`.
 ///
 /// # The screen must run before the fast parse, not after it
 ///
-/// The obvious shortcut — try `PackageRelation::from_str` first and accept whatever it
-/// returns — is **wrong**, and quietly so. `libexample.so` is a perfectly valid *package
-/// name*. So `PackageRelation` accepts it, and the result reads `Relation` where the real
-/// parser returns `SonameV1`. That is not rare. Of the 82 461 `%DEPENDS%` and `%PROVIDES%`
-/// entries across this machine's `core` and `extra`, **5320 are sonames**. Only 7 of
-/// `extra`'s `%DEPENDS%` entries fail `PackageRelation` outright. Testing the string first is
-/// what makes the difference, and
-/// `the_fast_path_agrees_on_every_real_relation_in_every_repository` is what proves it.
+/// `libexample.so` is a valid *package name*, so `PackageRelation::from_str` accepts it, and the
+/// result reads `Relation` where the real parser returns `SonameV1`. 5320 of the 82 461 entries of
+/// `core` and `extra` are sonames.
 ///
-/// The fallback is unconditional on failure, not just on a match. So a malformed entry still
-/// reports the error `RelationOrSoname::from_str` would have reported, rather than
-/// `PackageRelation`'s narrower one. That keeps this observationally identical to the parser
-/// it replaces. The cost is paid only on input that was going to be rejected anyway.
+/// A value the fast parse refuses goes to `RelationOrSoname::from_str` too, so that a malformed
+/// entry reports that parser's error.
 ///
 /// A value whose version `alpm-types` cannot compare is refused: see [`crate::comparable`].
 pub(crate) fn relation_or_soname(value: &str) -> Result<RelationOrSoname, alpm_types::Error> {
@@ -409,11 +411,7 @@ fn entry<T>(
     section: &'static str,
     parse_one: impl Fn(&str) -> Result<T, alpm_types::Error>,
 ) -> Result<T, DescFieldError> {
-    parse_one(value).map_err(|source| DescFieldError::InvalidEntry {
-        section,
-        value: value.to_owned(),
-        source,
-    })
+    parse_one(value).map_err(|source| DescFieldError::invalid_entry(section, value, source))
 }
 
 /// Parses a decimal scalar section such as `%CSIZE%`, `%ISIZE%` or `%REASON%`.
@@ -423,7 +421,7 @@ fn entry<T>(
 /// [`DescFieldError::InvalidSize`] if `value` does not parse as `T` — a non-numeric or
 /// out-of-range line.
 pub(crate) fn scalar<T: FromStr>(value: &str, section: &'static str) -> Result<T, DescFieldError> {
-    value.parse().map_err(|_| DescFieldError::InvalidSize { section, value: value.to_owned() })
+    value.parse().map_err(|_| DescFieldError::invalid_size(section, value))
 }
 
 #[cfg(test)]
@@ -528,8 +526,7 @@ mod tests {
     /// the fast path and through `RelationOrSoname::from_str`.
     ///
     /// A fixture cannot establish this. The whole optimisation is a claim about which real
-    /// strings can be sonames, and only the real repositories can refute it. `extra` alone
-    /// holds 73 286 `%DEPENDS%` entries, of which 7 are sonames.
+    /// strings can be sonames, and only the real repositories can refute it.
     #[test]
     #[ignore = "requires this machine's real /var/lib/pacman/sync"]
     fn the_fast_path_agrees_on_every_real_relation_in_every_repository() {

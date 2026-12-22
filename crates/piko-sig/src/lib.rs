@@ -1,8 +1,8 @@
 //! OpenPGP signature verification for piko, against a GnuPG keyring.
 //!
-//! This is its own crate for the same reason `piko-txn` is: it is the only part of piko that
-//! links GPGME and therefore the only part that runs GnuPG. A reader has no business being
-//! able to.
+//! This is its own crate for the same reason `piko-txn` is: it links GPGME, and so it runs GnuPG.
+//! A reader has no business being able to. Only the sibling `piko-sig-write`, which changes a
+//! keyring, does too.
 //!
 //! It splits the way every consequential rule in this workspace splits:
 //!
@@ -24,14 +24,11 @@
 //! piko does not compute the web of trust. `SigLevel`'s `TrustedOnly` is defined in terms of
 //! GnuPG's model — `trustdb.gpg`, ownertrust, marginal versus full validity — and libalpm
 //! verifies through GPGME for that reason (`signing.c`). Reimplementing it would be the
-//! riskiest code in this project. Two measurements settled the choice:
+//! riskiest code in this project.
 //!
-//! - A pure-Rust alternative (rpgp) verifies real Arch signatures correctly. But it silently
-//!   drops every subkey when reading `/etc/pacman.d/gnupg/pubring.gpg`. It parses 0 against
-//!   the 308 packet-level subkeys `gpg` reports there, because the keyring interleaves 3417
-//!   GnuPG ring-trust packets. Arch packagers sign with subkeys, so roughly 30% of a real
-//!   cache finds no signing key, and no error is raised.
-//! - GPGME, over the same corpus, returned `good` with `Full` validity for every package.
+//! A pure-Rust alternative (rpgp) silently drops every subkey of a real
+//! `/etc/pacman.d/gnupg/pubring.gpg`, because the keyring interleaves GnuPG ring-trust packets.
+//! Arch packagers sign with subkeys, so roughly 30% of a real cache finds no signing key.
 //!
 //! # Stability
 //!
@@ -76,7 +73,9 @@
 //!
 //! Verification only. Fetching a missing key from a keyserver or WKD (libalpm's
 //! `_alpm_key_import`) is not here. Importing a key on demand to make a failing signature pass
-//! is a trust decision, and piko will not make it silently on a user's behalf.
+//! is a trust decision, and piko will not make it silently on a user's behalf. GnuPG runs with no
+//! access to the network, so `auto-key-retrieve` in the keyring's `gpg.conf` does not make it
+//! either.
 //!
 //! Administering a keyring — importing a vendor's keys, granting them trust, generating piko's
 //! own signing key — is a different, explicit, human-invoked action, and lives in the sibling

@@ -27,7 +27,8 @@ use crate::package_list::{Badge, PackageKey, PackageList, PackageRow};
 use crate::selection::{self, Kind};
 use crate::side_pane::SidePane;
 use crate::states::States;
-use crate::system::{Installable, Loaded, System};
+use crate::system::{Installable, Loaded, Reads, System};
+use crate::widgets::boxed_list;
 
 /// The name of the page that lists the groups.
 const LIST: &str = "list";
@@ -43,7 +44,6 @@ pub(crate) struct Group {
     title: String,
     /// How many packages the group holds. A package that two repositories carry counts once.
     packages: usize,
-    /// How many of them are installed.
     installed: usize,
     /// How many of them are not installed, and held back by `pacman.conf`.
     held: usize,
@@ -57,11 +57,11 @@ pub(crate) struct Group {
     members: Vec<PackageRow>,
 }
 
-/// The groups screen.
 #[derive(Debug)]
 pub(crate) struct Groups {
     /// The system, once it is read.
     system: Option<Arc<System>>,
+    reads: Reads,
     /// The groups, once they are read.
     groups: Vec<Group>,
     /// The name of the group whose members show, if they do.
@@ -72,7 +72,6 @@ pub(crate) struct Groups {
     pane: SidePane,
 }
 
-/// What the groups screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum GroupsInput {
     /// The system is read, or could not be.
@@ -88,7 +87,6 @@ pub(crate) enum GroupsInput {
     FilterGroups(String),
     /// Keep the members that hold this text.
     Filter(String),
-    /// Show the details of a package.
     Open(PackageKey),
     /// Mark the members of the open group to install.
     InstallGroup,
@@ -96,20 +94,16 @@ pub(crate) enum GroupsInput {
     RemoveGroup,
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct GroupsWidgets {
-    /// The states of the screen.
     states: States,
     /// The two pages: the groups, and the members of one.
     pages: gtk::Stack,
-    /// The rows of the groups.
     rows: gtk::ListBox,
     /// The text the name of a group must hold, in lower case, shared with the filter of `rows`.
     filter: Rc<RefCell<String>>,
     /// The name of the group that is open.
     title: gtk::Label,
-    /// How many members it has.
     subtitle: gtk::Label,
     /// The text filter of its members.
     entry: gtk::SearchEntry,
@@ -127,7 +121,7 @@ impl Component for Groups {
     type Init = ();
     type Root = gtk::Box;
     type Widgets = GroupsWidgets;
-    type CommandOutput = Vec<Group>;
+    type CommandOutput = (u64, Vec<Group>);
 
     fn init_root() -> Self::Root {
         gtk::Box::new(gtk::Orientation::Vertical, 0)
@@ -163,7 +157,14 @@ impl Component for Groups {
             remove: browse.remove,
         };
         ComponentParts {
-            model: Self { system: None, groups: Vec::new(), open: None, list, pane },
+            model: Self {
+                system: None,
+                reads: Reads::default(),
+                groups: Vec::new(),
+                open: None,
+                list,
+                pane,
+            },
             widgets,
         }
     }
@@ -179,16 +180,20 @@ impl Component for Groups {
             GroupsInput::Loaded(Ok(system)) => {
                 self.pane.reload(&system);
                 self.system = Some(Arc::clone(&system));
+                let read = self.reads.start();
                 sender.spawn_oneshot_command(move || {
                     let repositories: Vec<Option<&RepoDatabase>> = system
                         .repositories
                         .iter()
                         .map(|repository| repository.database.as_ref().ok())
                         .collect();
-                    find(&system.local, &repositories, &system.installable())
+                    (read, find(&system.local, &repositories, &system.installable()))
                 });
             }
-            GroupsInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
+            GroupsInput::Loaded(Err(reason)) => {
+                self.reads.forget();
+                widgets.states.unreadable(&reason);
+            }
             GroupsInput::Browse(index) => {
                 let Some(group) = self.groups.get(index) else { return };
                 self.open = Some(group.key.clone());
@@ -247,10 +252,13 @@ impl Component for Groups {
     fn update_cmd_with_view(
         &mut self,
         widgets: &mut Self::Widgets,
-        groups: Self::CommandOutput,
+        (read, groups): Self::CommandOutput,
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
+        if !self.reads.is_last(read) {
+            return;
+        }
         fill(&widgets.rows, &groups, &sender);
         // The group that is open shows its members as the system is now. A group no package
         // carries any more is gone, and the list shows again.
@@ -279,7 +287,6 @@ impl Component for Groups {
 }
 
 impl Groups {
-    /// The group whose members show, if they do.
     fn open_group(&self) -> Option<&Group> {
         let key = self.open.as_ref()?;
         self.groups.iter().find(|group| group.key == *key)
@@ -299,10 +306,7 @@ fn group_page(
     entry.connect_search_changed(move |entry| {
         input.emit(GroupsInput::FilterGroups(entry.text().to_string()));
     });
-    let rows = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
+    let rows = boxed_list();
     rows.set_placeholder(Some(
         &gtk::Label::builder()
             .label(tr!("gui-groups-no-match"))
@@ -340,21 +344,15 @@ fn group_page(
 /// The page that lists the members of one group, and the widgets of its bar.
 #[derive(Debug)]
 struct MembersPage {
-    /// The page.
     widget: gtk::Box,
-    /// The name of the group.
     title: gtk::Label,
-    /// How many members it has.
     subtitle: gtk::Label,
     /// The text filter of the members.
     entry: gtk::SearchEntry,
-    /// The button that marks the members to install.
     install: gtk::Button,
-    /// The button that marks the installed members to remove.
     remove: gtk::Button,
 }
 
-/// The page that lists the members of one group in `list`.
 fn members_page(list: &PackageList, sender: &ComponentSender<Groups>) -> MembersPage {
     let bar = gtk::Box::builder()
         .spacing(12)
@@ -453,7 +451,6 @@ fn show_members(list: &mut PackageList, widgets: &GroupsWidgets, group: &Group) 
     list.set_rows(group.members.clone());
 }
 
-/// Puts a row for each of `groups` in `rows`.
 fn fill(rows: &gtk::ListBox, groups: &[Group], sender: &ComponentSender<Groups>) {
     rows.remove_all();
     for (index, group) in groups.iter().enumerate() {

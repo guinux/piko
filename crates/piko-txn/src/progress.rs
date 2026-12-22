@@ -5,14 +5,15 @@ use std::path::PathBuf;
 
 use piko_db::EntryName;
 
-use crate::{exec, hook, install::Extraction, scriptlet, transaction::Step};
+use crate::{
+    exec, hook,
+    install::Extraction,
+    scriptlet,
+    transaction::{RemovalProblem, Step},
+};
 
 /// One thing happening while [`crate::transaction::Transaction::commit_with_progress`] applies a
 /// plan.
-///
-/// This is `#[non_exhaustive]`. Unlike `piko_net::Event`, it carries a borrowed
-/// [`Step`] rather than duplicating its fields, because the plan already has everything worth
-/// displaying.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Event<'a> {
@@ -163,28 +164,27 @@ pub enum StepOutcome<'a> {
         replaced: Option<&'a EntryName>,
         /// What extraction did.
         extraction: &'a Extraction,
-        /// `.pacnew` files this step left on disk, if any.
-        ///
-        /// Collected once, by the step. Reading the slice keeps this and the recorder on one
-        /// list. See [`Extraction::pacnews`].
+        /// `.pacnew` files this step left on disk, if any. See [`Extraction::pacnews`].
         pacnews: &'a [PathBuf],
         /// `.pacsave` files this step created, if any (from the fake removal of a replaced
         /// version's modified backup files).
         pacsaves: &'a [PathBuf],
+        /// Files of the replaced version that are still on disk, if any.
+        left: &'a [RemovalProblem],
     },
     /// A [`Step::Remove`] finished.
     Removed {
         /// `.pacsave` files this step created, if any.
         pacsaves: &'a [PathBuf],
+        /// Files of the removed package that are still on disk, if any.
+        left: &'a [RemovalProblem],
     },
 }
 
 /// One thing happening while [`crate::transaction::Transaction::verify_with_progress`] locates,
 /// verifies, and reads every package a plan needs.
 ///
-/// This is the same exception as [`Event`]. See this module's doc comment. It is
-/// `#[non_exhaustive]` for the same reason `Event` is. A caller must not be able to
-/// exhaustively match today and break on the next variant this module adds.
+/// It is `#[non_exhaustive]`, so that a new variant does not break a caller's match.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum VerifyEvent {

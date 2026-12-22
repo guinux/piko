@@ -10,6 +10,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[non_exhaustive]
 pub enum IoAction {
     /// Downloading a file.
+    ///
+    /// This crate reports a failed request as [`Error::Request`], which names a URL rather than
+    /// a path. The variant stays for a caller that matches on it.
     Download,
     /// Creating a file.
     Create,
@@ -171,9 +174,8 @@ pub enum Error {
     /// The server answered with a body of zero bytes.
     ///
     /// A repository database or a package archive is a compressed tarball. It is never
-    /// legitimately empty. This variant exists because installing an empty body once
-    /// truncated a working database to nothing. Nothing is written for an empty body now,
-    /// either way.
+    /// legitimately empty. Installing an empty body would truncate a working database to
+    /// nothing, so nothing is written for one.
     #[error("the download of {file} was empty (nothing was written)")]
     EmptyDownload {
         /// The file that came back empty.
@@ -201,6 +203,18 @@ pub enum Error {
         file: String,
         /// What went wrong.
         reason: Uncheckable,
+    },
+
+    /// A request to one server failed: it could not be made, or its answer cannot be used.
+    ///
+    /// Another server may not fail the same way, so the next one is asked.
+    #[error("failed to download {url}: {reason}")]
+    Request {
+        /// The URL requested, without credentials.
+        url: String,
+        /// Why, as the server, the HTTP client or the download helper said it, or as piko
+        /// judged the answer.
+        reason: String,
     },
 
     /// A filesystem operation failed.
@@ -293,7 +307,7 @@ pub fn without_credentials(text: &str) -> std::borrow::Cow<'_, str> {
 /// Use this where an error becomes text, as in the attempts of [`Error::AllServersFailed`].
 /// The message of an [`Error::Io`] names the action and the path only, and its source carries
 /// the reason. A reporter that walks the chain prints that reason. `to_string` alone drops it,
-/// and the user then reads "failed to download <url>" with no reason at all.
+/// and the user then reads "failed to create <path>" with no reason at all.
 pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
     use std::fmt::Write as _;
 
@@ -308,14 +322,14 @@ pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
 
 /// The reason one server failed, as one attempt of [`Error::AllServersFailed`] records it.
 ///
-/// Each attempt is already listed under its URL, without credentials. An [`Error::Io`] about
-/// that same URL names it again in its message, so only its causes are kept. An error about
+/// Each attempt is already listed under its URL, without credentials. An [`Error::Request`] for
+/// that same URL names it again in its message, so only its reason is kept. An error about
 /// another file keeps its whole message, because which file failed is the information. The
 /// `.sig` fetched beside a download is the usual case.
 pub(crate) fn attempt_reason(url: &str, error: &Error) -> String {
     match error {
-        Error::Io { path, source, .. } if path.as_os_str() == &*without_credentials(url) => {
-            with_causes(source)
+        Error::Request { url: requested, reason } if *requested == without_credentials(url) => {
+            reason.clone()
         }
         other => with_causes(other),
     }
@@ -350,14 +364,11 @@ mod tests {
     #[test]
     fn with_causes_keeps_the_whole_chain() {
         let error = Error::Io {
-            path: "http://a.example/core.db".into(),
-            action: IoAction::Download,
-            source: std::io::Error::other("io: Connection reset by peer"),
+            path: "/var/lib/pacman/sync".into(),
+            action: IoAction::Create,
+            source: std::io::Error::other("Permission denied"),
         };
-        assert_eq!(
-            with_causes(&error),
-            "failed to download http://a.example/core.db: io: Connection reset by peer"
-        );
+        assert_eq!(with_causes(&error), "failed to create /var/lib/pacman/sync: Permission denied");
         assert_eq!(with_causes(&Error::Cancelled), "the download was cancelled");
     }
 
@@ -365,10 +376,9 @@ mod tests {
     #[test]
     fn attempt_reason_drops_only_the_repeated_url() {
         let url = "http://a.example/core.db";
-        let reset = |path: &str| Error::Io {
-            path: path.into(),
-            action: IoAction::Download,
-            source: std::io::Error::other("io: Connection reset by peer"),
+        let reset = |url: &str| Error::Request {
+            url: url.to_owned(),
+            reason: "io: Connection reset by peer".to_owned(),
         };
         assert_eq!(attempt_reason(url, &reset(url)), "io: Connection reset by peer");
         assert_eq!(
@@ -379,8 +389,6 @@ mod tests {
         assert_eq!(attempt_reason(url, &empty), empty.to_string());
     }
 
-    /// A rejection has to say the system was left alone. Otherwise the user's next move is to
-    /// panic about a half-updated database that does not exist.
     /// A server URL loses its user information and keeps everything else, as `curl_gethost`
     /// drops it.
     #[test]
@@ -428,18 +436,19 @@ mod tests {
         );
     }
 
-    /// An attempt about its own URL keeps only the causes once the path lost its credentials.
+    /// An attempt about its own URL keeps only the reason once the URL lost its credentials.
     #[test]
     fn attempt_reason_matches_the_url_without_its_credentials() {
         let url = "https://user:secret@a.example/core.db";
-        let error = Error::Io {
-            path: without_credentials(url).as_ref().into(),
-            action: IoAction::Download,
-            source: std::io::Error::other("unexpected HTTP status 404"),
+        let error = Error::Request {
+            url: without_credentials(url).into_owned(),
+            reason: "unexpected HTTP status 404".to_owned(),
         };
         assert_eq!(attempt_reason(url, &error), "unexpected HTTP status 404");
     }
 
+    /// A rejection has to say the system was left alone. Otherwise the user's next move is to
+    /// panic about a half-updated database that does not exist.
     #[test]
     fn a_rejection_says_the_existing_database_is_intact() {
         let error = Error::SignatureRejected {

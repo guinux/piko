@@ -3,7 +3,7 @@
 //! The repository equivalent is `repo::search`. Both rank hits with the shared [`MatchKind`], so a
 //! user sees one ordering regardless of which database answered.
 
-use crate::local::package::LocalPackage;
+use crate::local::package::{EagerView, LocalPackage};
 use crate::search::{Relevance, Searchable, rank};
 
 /// One installed package that matched a search query, together with why it matched.
@@ -13,28 +13,24 @@ pub(crate) type LocalSearchHit<'a> = (&'a LocalPackage, Relevance);
 
 /// Ranks `packages` against `terms`, as [`crate::search::rank`] documents.
 ///
-/// A package whose `desc` cannot be read matches nothing beyond an exact name, or a pattern its
-/// name satisfies. `%PROVIDES%`, `%DESC%` and `%GROUPS%` each need [`LocalPackage::desc`], which
-/// is lazy and can fail on a corrupt, missing or oversized `desc` file. piko normally surfaces
-/// every such failure rather than treating it as absence. This is a deliberate, narrow
-/// exception, scoped to this best-effort bulk search only. Calling [`LocalPackage::desc`]
-/// directly on that package still fails loudly, as always, and nothing about its own caching
-/// behavior changes.
+/// A package whose `desc` cannot be read matches by its name only, as
+/// [`crate::local::LocalDatabase::search`] documents.
 pub(crate) fn search<'a, 'q>(
     packages: &'a [LocalPackage],
     terms: impl IntoIterator<Item = &'q str>,
 ) -> Vec<LocalSearchHit<'a>> {
-    rank(packages, terms, LocalPackage::name, |package| {
-        package.desc().ok().map(|desc| searchable_from(&desc))
-    })
+    rank(packages, terms, LocalPackage::name, |package| package.eager().ok().map(searchable_from))
 }
 
 /// A package's searchable `desc` text, lowercased once.
-fn searchable_from(desc: &crate::local::desc::DescView<'_>) -> Searchable {
+///
+/// The eager tier holds all of it, so a search does not force the full typed parse of
+/// [`LocalPackage::desc`], and an invalid field elsewhere in the `desc` hides nothing here.
+fn searchable_from(eager: EagerView<'_>) -> Searchable {
     Searchable {
-        provides: Searchable::provide_names(desc.provides()),
-        description: desc.description().to_lowercase(),
-        groups: desc.groups().iter().map(|group| group.to_lowercase()).collect(),
+        provides: Searchable::provide_names(eager.provides()),
+        description: crate::meta::desc::description(eager.text()).to_lowercase(),
+        groups: eager.groups().iter().map(|group| group.to_lowercase()).collect(),
     }
 }
 
@@ -317,7 +313,7 @@ pgp
         assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::ExactName));
 
         let foo = db.get_str("foo").unwrap();
-        assert!(!foo.is_desc_loaded(), "an exact name match must not force a desc read");
+        assert!(!foo.is_eager_loaded(), "an exact name match must not force a desc read");
     }
 
     /// The multi-term case. Every term hitting the name exactly still needs no `desc`. A term
@@ -333,10 +329,9 @@ pgp
             Some(MatchKind::ExactName),
             "the best tier across terms still wins"
         );
-        assert!(
-            db.get_str("foo").unwrap().is_desc_loaded(),
-            "the second term can only be answered from desc"
-        );
+        let foo = db.get_str("foo").unwrap();
+        assert!(foo.is_eager_loaded(), "the second term can only be answered from desc");
+        assert!(!foo.is_desc_loaded(), "a search must not force the full typed parse");
     }
 
     #[test]

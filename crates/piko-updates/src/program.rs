@@ -23,21 +23,14 @@ use crate::state::State;
 use crate::worker::Worker;
 use crate::{desktop, notification, watch};
 
-/// What happens to the program.
 #[derive(Debug)]
 pub(crate) enum Event {
     /// Check for updates. Without `metered`, a metered connection downloads nothing.
-    Check {
-        /// Whether a metered connection may be used.
-        metered: bool,
-    },
+    Check { metered: bool },
     /// The check ended, and every repository was checked or not.
-    Checked {
-        /// Whether every repository was checked.
-        complete: bool,
-    },
-    /// The local database changed.
-    LocalChanged,
+    Checked { complete: bool },
+    /// The local database or the system's repository databases changed, and no transaction runs.
+    DatabasesChanged,
     /// The panel that takes icons came, or went.
     Watcher(bool),
     /// Show the updates in the graphical frontend, with the activation token of the click.
@@ -65,19 +58,26 @@ pub(crate) struct Settings {
     pub(crate) idle: Duration,
     /// How often the local database is looked at.
     pub(crate) interval: Duration,
+    /// How long a call to another program on a bus waits for its answer.
+    pub(crate) timeout: Duration,
 }
 
 impl Settings {
     /// A builder of a connection to the bus.
+    ///
+    /// Each call on it fails after [`Settings::timeout`]. zbus waits for ever by default, and
+    /// dbus-broker does not end a call that gets no answer either. The loop makes its calls one
+    /// after the other, so a panel or a notification server that hangs would stop it: the icon
+    /// would stay, and the program would never exit.
     fn connection(&self) -> Builder<'_> {
-        match &self.bus {
+        let builder = match &self.bus {
             Some(address) => Builder::address(address.as_str()),
             None => Builder::session(),
-        }
+        };
+        builder.method_timeout(self.timeout)
     }
 }
 
-/// The program while it runs.
 struct Program {
     settings: Settings,
     connection: zbus::Connection,
@@ -102,8 +102,8 @@ struct Program {
 pub(crate) fn run(settings: Settings) -> zbus::Result<()> {
     let (events, received) = mpsc::channel();
     // Watched before the first comparison, so no transaction goes unseen between the two.
-    let watched = found::local_dir(&settings.conf).and_then(|dir| {
-        watch::local_database(dir, settings.interval, events.clone())
+    let watched = found::db_path(&settings.conf).and_then(|dbpath| {
+        watch::databases(dbpath, settings.interval, events.clone())
             .map_err(|error| error.to_string())
     });
     if let Err(error) = watched {
@@ -192,7 +192,6 @@ impl Program {
         }
     }
 
-    /// Does what `event` asks for.
     fn take(&mut self, event: Event) {
         match event {
             Event::Check { metered } => self.check(metered),
@@ -202,10 +201,13 @@ impl Program {
                 self.notify();
                 log(zbus::block_on(published::announce(&self.published, complete)));
             }
-            Event::LocalChanged => {
+            Event::DatabasesChanged => {
+                let before = self.state.found.count();
                 self.compare();
+                // The notification gives the count: it is sent again with the new one, or
+                // removed with the last update.
                 let notified = self.notified || self.popup.is_some();
-                if notified && self.state.found.updates.is_empty() {
+                if notified && self.state.found.count() != before {
                     self.notify();
                 }
             }
@@ -245,7 +247,7 @@ impl Program {
         let events = self.events.clone();
         let thread = std::thread::Builder::new().name("piko-check".to_owned());
         let started = thread.spawn(move || {
-            let complete = (metered || !desktop::is_metered())
+            let complete = (metered || !desktop::is_metered(settings.timeout))
                 && settings.worker.download(&settings.conf, &settings.check);
             let _ = events.send(Event::Checked { complete });
         });

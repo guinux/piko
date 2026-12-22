@@ -302,21 +302,12 @@ impl RepositoryConfig {
         }
     }
 
-    /// This repository's effective `SigLevel`, falling back to `global` (`[options]`'s own
-    /// `SigLevel`) when this repository never set one at all.
+    /// This repository's effective `SigLevel`: its own, or `global` (`[options]`'s own `SigLevel`)
+    /// when its section has no `SigLevel` directive.
     ///
-    /// pacman merges the two through a mask, so a repository can relax or tighten individual
-    /// bits. The parser already resolves that for a repository that set something. A repository
-    /// section with no `SigLevel` directive at all keeps the parser's own
-    /// [`SigLevel::USE_DEFAULT`] sentinel bit instead, not [`SigLevel::default()`]. That is
-    /// `conf.c`'s `ALPM_SIG_USE_DEFAULT`, which this module's repo scratch state starts every
-    /// repository at.
-    ///
-    /// Test for the sentinel **bit**. `sig_level == SigLevel::default()` never matches:
-    /// `SigLevel::default()` is the zero value, while `USE_DEFAULT` is bit 31. Under that test
-    /// a repository that set nothing reads as `SigLevel = Never`, whatever `[options]` says.
-    /// `sig_level::apply_values` clears the sentinel the moment a repository's own `SigLevel`
-    /// directive is parsed at all. That is what separates "unset" from "explicitly set".
+    /// [`Self::sig_level`] then holds the [`SigLevel::USE_DEFAULT`] sentinel bit, never
+    /// [`SigLevel::default()`]. Read as bits, the sentinel says `SigLevel = Never`, so a caller
+    /// uses this method and not the field.
     #[must_use]
     pub fn effective_sig_level(&self, global: SigLevel) -> SigLevel {
         self.sig_level.or_inherit(global)
@@ -575,10 +566,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Installs `new_section`, flushing whatever `[reponame]` section was in progress into
-    /// `repos` first. This is the whole reason [`Section::Repo`] owns its scratch inline
-    /// rather than through an index. Translates the moment `_parse_directive` sees a new
-    /// `[name]` header in `conf.c`.
+    /// Installs `new_section`, and first flushes the `[reponame]` section in progress into `repos`,
+    /// as `_parse_directive` (`conf.c`) does at each new `[name]` header.
     fn set_section(&mut self, new_section: Section) {
         if let Section::Repo(scratch) = std::mem::replace(&mut self.section, new_section) {
             self.repos.push(scratch);
@@ -849,8 +838,7 @@ fn apply_bare_option(
         }
         "DisableSandboxFilesystem" => options.disable_sandbox_filesystem = true,
         "DisableSandboxSyscalls" => options.disable_sandbox_syscalls = true,
-        // Explicitly unsupported: logging concerns, a stated non-goal. Recognized and silently
-        // dropped, not reported as unknown.
+        // Logging directives, which piko does not support: recognized, and not reported as unknown.
         "UseSyslog" | "ILoveCandy" | "VerbosePkgLists" => {}
         _ => {
             return Some(ConfigDiagnostic::UnknownDirective {
@@ -1254,6 +1242,21 @@ mod tests {
         assert_eq!(refused, [("core", Unregistered::Duplicate), ("local", Unregistered::Reserved)]);
         let core = RepoName::parse("core").unwrap();
         assert_eq!(config.repository(&core).unwrap().servers, ["https://a.invalid/core"]);
+
+        let catalog =
+            piko_i18n::Catalog::new(piko_i18n::Language::English, piko_i18n::Placeables::Plain);
+        let warned: Vec<String> = config
+            .diagnostic_messages()
+            .iter()
+            .map(|message| catalog.try_format(message).unwrap())
+            .collect();
+        assert_eq!(
+            warned,
+            [
+                "repository [core] is not used: an earlier section has the same name",
+                "repository [local] is not used: the name is reserved for the local database",
+            ]
+        );
     }
 
     /// The error for a `$arch` with no `Architecture` names the directive the line holds.
@@ -1508,12 +1511,8 @@ mod tests {
         );
     }
 
-    /// What `RepositoryConfig::effective_sig_level` exists for. A repository with no
-    /// `SigLevel` directive at all must inherit the global one. Do not read that condition by
-    /// comparing the parser's raw `RepositoryConfig::sig_level` against `SigLevel::default()`.
-    /// That comparison never matches. `SigLevel::default()` is the zero value, not the
-    /// `USE_DEFAULT` sentinel a repository that said nothing carries. So every such repository
-    /// reads as `SigLevel = Never`, whatever `[options]` says.
+    /// A repository with no `SigLevel` directive inherits the global one. Its raw `sig_level` holds
+    /// the `USE_DEFAULT` sentinel, which reads as `SigLevel = Never`.
     #[test]
     fn a_repository_with_no_sig_level_inherits_the_global_one() {
         let dir = TempDir::new().unwrap();
@@ -1556,10 +1555,8 @@ mod tests {
         assert!(config.repository(&name("testing")).is_none());
     }
 
-    /// A package file named by path or by URL is held to the global `SigLevel` when no
-    /// directive sets its own. The raw fields hold the `USE_DEFAULT` sentinel, which has no
-    /// `PACKAGE` bit: read as bits, they say `SigLevel = Never`. They keep the sentinel so
-    /// that `piko conf` prints no line for either directive, as `pacman-conf` prints none.
+    /// A package file named by path or by URL is held to the global `SigLevel` when no directive
+    /// sets its own. The raw fields hold the `USE_DEFAULT` sentinel.
     #[test]
     fn a_file_sig_level_no_directive_sets_inherits_the_global_one() {
         let dir = TempDir::new().unwrap();

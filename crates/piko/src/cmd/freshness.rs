@@ -12,14 +12,14 @@ use std::time::{Duration, SystemTime};
 
 use piko_db::repo::{
     RepoName,
-    freshness::{self, Comparison, DEFAULT_MAX_AGE, Publication, Staleness, Tier},
+    freshness::{self, DEFAULT_MAX_AGE, Publication, Staleness, Tier},
 };
 use piko_net::FreshnessNote;
 use piko_txn::history::LastRefresh;
 
-/// Seconds in a day, the unit `--max-age` is given in.
 use crate::i18n::{tr, warning};
 
+/// Seconds in a day, the unit `--max-age` is given in.
 const DAY: u64 = 86_400;
 
 /// `--max-age`'s default, in days: [`DEFAULT_MAX_AGE`].
@@ -32,83 +32,48 @@ pub fn max_age(days: u64) -> Option<Duration> {
 }
 
 /// The line to print for one note about `file`, prefix included.
+///
+/// The text comes from [`FreshnessNote::message`], and the prefix from
+/// [`FreshnessNote::is_warning`]. Two notes name an option of this command, and so have a text of
+/// their own here: an old database, which `--max-age` judges, and an older one installed because of
+/// `--accept-older`.
 pub fn render_note(file: &str, note: &FreshnessNote, zone: piko_txn::history::LocalZone) -> String {
-    match note {
-        FreshnessNote::Behind { server, last_modified } => crate::i18n::note(&tr!(
-            "fresh-behind",
-            server = server.to_string(),
-            file = file,
-            date = date(*last_modified, zone)
-        )),
-        FreshnessNote::RefusedOlder { server, candidate, installed, comparison } => {
-            match comparison {
-                Comparison::LostAuthentication => warning(&tr!(
-                    "fresh-lost-signature",
-                    file = file,
-                    server = server.to_string(),
-                    installed = describe(*installed, zone)
-                )),
-                _ if candidate.is_some_and(|candidate| candidate.tier == Tier::Authenticated) => {
-                    warning(&tr!(
-                        "fresh-refused-older",
-                        file = file,
-                        server = server.to_string(),
-                        candidate = describe(*candidate, zone),
-                        installed = describe(*installed, zone)
-                    ))
-                }
-                _ => crate::i18n::note(&tr!(
-                    "fresh-older",
-                    server = server.to_string(),
-                    file = file,
-                    candidate = describe(*candidate, zone),
-                    installed = describe(*installed, zone)
-                )),
-            }
-        }
-        FreshnessNote::AcceptedOlder { server, candidate, replaced } => warning(&tr!(
+    let text = match note {
+        FreshnessNote::AcceptedOlder { server, candidate, replaced } => tr!(
             "fresh-accepted-older",
             file = file,
             server = server.to_string(),
             candidate = describe(*candidate, zone),
             replaced = describe(*replaced, zone)
-        )),
+        ),
         FreshnessNote::Stale { publication, age, max_age, probed } => {
             let checked = match probed {
                 0 => tr!("fresh-no-other-server"),
                 many => tr!("fresh-other-servers", count = *many),
             };
-            warning(&tr!(
+            tr!(
                 "fresh-stale",
                 file = file,
                 age = human_age(*age),
                 publication = describe(Some(*publication), zone),
                 checked = checked,
                 limit = human_age(*max_age)
-            ))
+            )
         }
-        FreshnessNote::FromTheFuture { publication, ahead } => {
-            future(file, *publication, *ahead, zone)
-        }
-        FreshnessNote::FutureBaselineIgnored { installed, ahead } => warning(&tr!(
-            "fresh-future-baseline",
-            file = file,
-            ahead = human_age(*ahead),
-            publication = describe(Some(*installed), zone)
-        )),
-        // `FreshnessNote` is non-exhaustive. A kind this build does not know is still worth a
-        // line, rather than silence.
-        other => crate::i18n::note(&format!("{file}: {other:?}")),
-    }
+        other => crate::i18n::render(&other.message(file, &|at| date(at, zone))),
+    };
+    if note.is_warning() { warning(&text) } else { crate::i18n::note(&text) }
 }
 
-/// The line for a refresh that kept the installed database because every server was older.
+/// The line to print when a refresh kept the `file` it had, because no server had one as new,
+/// or `None` when it did not.
 pub fn render_kept(
     file: &str,
-    installed: Option<Publication>,
+    refreshed: &piko_net::Refreshed,
     zone: piko_txn::history::LocalZone,
-) -> String {
-    warning(&tr!("fresh-kept", file = file, installed = describe(installed, zone)))
+) -> Option<String> {
+    let message = refreshed.kept_message(file, &|at| date(at, zone))?;
+    Some(warning(&crate::i18n::render(&message)))
 }
 
 /// Warns about each repository database that is too old, or dated in the future.
@@ -139,6 +104,25 @@ pub fn report_stale<'a>(
             }
         }
     }
+}
+
+/// The freshness policy for a refresh, from `--accept-older` and `--max-age`, at the current
+/// time.
+pub fn policy(accept_older: bool, max_age_days: u64) -> piko_net::FreshnessPolicy {
+    piko_net::FreshnessPolicy::new(SystemTime::now())
+        .with_accept_older(accept_older)
+        .with_max_age(max_age(max_age_days))
+}
+
+/// Warns about each database in `repos` that is older than `--max-age`, or dated in the future:
+/// [`report_stale`], at the current time.
+pub fn report_stale_repos<'a>(
+    repos: impl IntoIterator<Item = &'a piko_db::repo::RepoDatabase>,
+    max_age_days: u64,
+    zone: piko_txn::history::LocalZone,
+) {
+    let dated: Vec<_> = repos.into_iter().map(|db| (db.name(), db.publication())).collect();
+    report_stale(dated, SystemTime::now(), max_age(max_age_days), zone);
 }
 
 /// Says when the repositories were last refreshed and by which tool, for a command that reads
@@ -219,6 +203,8 @@ fn human_age(age: Duration) -> String {
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use std::path::Path;
+
+    use piko_db::repo::freshness::Comparison;
 
     use super::*;
 

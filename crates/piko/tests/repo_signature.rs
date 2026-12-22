@@ -1,18 +1,10 @@
-//! A configured repository's database is verified when it is opened, not only when downloaded.
+//! A configured repository's database is verified when it is opened, not only when downloaded, as
+//! libalpm does: `sync_db_validate` (`be_sync.c:71`) runs at registration (`be_sync.c:758`) and
+//! after a download (`be_sync.c:248`).
 //!
-//! # What this exists to catch
-//!
-//! piko once had this check, then removed it on the belief that libalpm verifies a sync
-//! database only at download. That belief was wrong: `sync_db_validate` (`be_sync.c:71`) runs
-//! both at registration (`be_sync.c:758`) and after a download (`be_sync.c:248`). The check is
-//! back for that reason.
-//!
-//! The subtle half is `a_repository_that_declares_no_sig_level_is_still_verified`. A repository
-//! section with no `SigLevel` directive keeps the parser's `USE_DEFAULT` sentinel (bit 31) in
-//! `RepositoryConfig::sig_level`, rather than the global value. The removed check read that
-//! field directly, which resolves a policy whose `check` bit is clear and **silently verifies
-//! nothing**. Nothing else in the suite would notice: the command succeeds, which is what it
-//! does when a signature is fine.
+//! The subtle half is `a_repository_that_declares_no_sig_level_is_still_verified`. Such a section
+//! keeps the parser's `USE_DEFAULT` sentinel in `RepositoryConfig::sig_level`. Read directly, that
+//! field gives a policy that **silently verifies nothing**, and every command still succeeds.
 
 #![expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 

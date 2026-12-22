@@ -9,10 +9,10 @@
 //! upgrade follows leaves the system open to a partial upgrade. It then compares the installed
 //! packages with the newest database of each repository.
 //!
-//! While updates are available, it shows a `StatusNotifierItem`, which the panels of KDE Plasma,
-//! Xfce, Cinnamon, MATE, LXQt, Budgie and COSMIC take. A click shows the updates in the graphical
-//! frontend. Each check that finds updates also sends a notification, with the same click. Both go
-//! once a transaction of any tool leaves nothing to update.
+//! While updates are available, it shows a `StatusNotifierItem`, which most panels take, KDE
+//! Plasma's for example. A click shows the updates in the graphical frontend. Each check that finds
+//! updates also sends a notification, with the same click. Both go once a transaction of any tool
+//! leaves nothing to update.
 //!
 //! A systemd timer of the user runs `piko-updates check`, which asks for a check over the bus. The
 //! program exits a minute after it has nothing to show, so an up-to-date system has no process of
@@ -52,12 +52,14 @@ use worker::Worker;
 /// The configuration file pacman and piko read by default.
 const CONFIG_PATH: &str = "/etc/pacman.conf";
 
-/// How long the program stays with nothing to show.
 const IDLE: Duration = Duration::from_secs(60);
 
-/// How often the local database is looked at. The icon goes between one and two of these after
-/// the end of the upgrade.
+/// The icon goes between one and two of these after the end of the upgrade.
 const INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a call to another program on a bus waits for its answer: the default of libdbus and
+/// GDBus.
+const TIMEOUT: Duration = Duration::from_secs(25);
 
 fn main() -> ExitCode {
     // A download runs in piko's confined helper, which re-executes this binary.
@@ -97,6 +99,7 @@ fn serve() -> Result<(), String> {
         bus: None,
         idle: IDLE,
         interval: INTERVAL,
+        timeout: TIMEOUT,
     };
     program::run(settings).map_err(|error| error.to_string())
 }

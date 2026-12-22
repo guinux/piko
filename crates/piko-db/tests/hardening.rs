@@ -327,6 +327,9 @@ fn an_entry_swapped_for_a_symlink_after_the_scan_is_not_followed() {
     assert!(matches!(&*desc_error, Error::Io { .. }), "got {desc_error:?}");
     let files_error = package.files().unwrap_err();
     assert!(matches!(&*files_error, Error::Io { .. }), "got {files_error:?}");
+    // An error, not `None`: `None` says that the package has no `mtree`.
+    let mtree_error = package.mtree().unwrap_err();
+    assert!(matches!(&*mtree_error, Error::Io { .. }), "got {mtree_error:?}");
     assert!(!package.has_install_scriptlet());
 }
 

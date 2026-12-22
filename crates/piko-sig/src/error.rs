@@ -33,13 +33,10 @@ impl std::fmt::Display for Operation {
     }
 }
 
-/// Something went wrong while verifying, as opposed to a file simply failing verification.
+/// piko could not get an answer, as opposed to a file simply failing verification.
 ///
-/// The distinction is the point of this type. "This package's signature is untrusted" is not
-/// an error. It is [`crate::Verdict::Rejected`], an answer the caller asked for. An
-/// error here means piko could not get an answer. The two must never be conflated. Treating a
-/// broken keyring as a failed signature would refuse valid packages. Treating it as a pass
-/// would install unverified ones.
+/// An untrusted signature is not an error. It is [`crate::Verdict::Rejected`], an answer the caller
+/// asked for.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -63,10 +60,7 @@ pub enum Error {
         path: PathBuf,
         /// What was being attempted.
         action: Operation,
-        /// What GnuPG said.
-        ///
-        /// Text, not GPGME's error type. That type is not `Send`, and a caller wanting to
-        /// react to a specific code should read a [`crate::Verdict`].
+        /// What GnuPG said, as text.
         message: String,
     },
 }

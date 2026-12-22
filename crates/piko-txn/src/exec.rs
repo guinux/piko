@@ -25,6 +25,18 @@
 //! than two, and it matters here. The umask, the environment, and the stdio wiring cannot
 //! differ between the case every test exercises and the case `--root /mnt` alone reaches.
 //!
+//! # A command has no terminal
+//!
+//! The helper starts a session of its own before anything else. A Ctrl+C reaches every process
+//! of the terminal's foreground group. Without that session, it ends the command that runs, for
+//! example `mkinitcpio` while it writes an initramfs, although the transaction promises to
+//! finish its running step before it stops. A closed terminal hangs up on the same group. The
+//! first milliseconds are the exception: until the helper runs, it is still in that group.
+//!
+//! So a command cannot open `/dev/tty` to ask a question. Its standard input is not the terminal
+//! either, and a service that runs the same transaction has no terminal to give. A frontend that
+//! ends its own process at once calls [`interrupt`] first, so that the command ends with it.
+//!
 //! # What is *not* a sandbox
 //!
 //! A chroot confines paths and nothing else. A scriptlet or hook runs with piko's own
@@ -37,6 +49,7 @@ use std::{
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use crate::error::{Error, IoAction, Result};
@@ -70,6 +83,47 @@ const CHILD_UMASK: u32 = 0o022;
 /// child on a full pipe forever. So this bounds memory, not the command.
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
+/// The command that runs now, as the process id of its helper, or 0 when none runs.
+///
+/// One for the whole process, because [`interrupt`] is called from a thread that holds no
+/// [`Runner`]. A transaction runs its commands one at a time.
+static RUNNING: AtomicU32 = AtomicU32::new(0);
+
+/// Says in [`RUNNING`] that a command runs, until it is dropped.
+struct Running;
+
+impl Running {
+    fn new(child: &std::process::Child) -> Self {
+        RUNNING.store(child.id(), Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Sends `SIGINT` to the scriptlet or hook that runs now, and to every process of its group.
+///
+/// For a frontend that ends its own process without waiting for the step, as on a second Ctrl+C.
+/// The terminal does not reach the command, which has a session of its own. Left alone, the
+/// command would go on changing the system after the frontend is gone. Nothing happens when no
+/// command runs.
+pub fn interrupt() {
+    let Some(pid) =
+        i32::try_from(RUNNING.load(Ordering::SeqCst)).ok().and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    let signal = rustix::process::Signal::INT;
+    // The group exists once the helper started its session. Before that, the helper is alone.
+    if rustix::process::kill_process_group(pid, signal).is_err() {
+        let _ = rustix::process::kill_process(pid, signal);
+    }
+}
+
 /// What a command did.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
@@ -100,6 +154,15 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// The outcome of a command that the system did not let start, for `reason`.
+    fn not_started(reason: &std::io::Error) -> Self {
+        Self {
+            status: Status::NotStarted(reason.to_string()),
+            output: Vec::new(),
+            truncated: false,
+        }
+    }
+
     /// Whether the command ran and exited zero.
     #[must_use]
     pub fn succeeded(&self) -> bool {
@@ -200,6 +263,27 @@ impl Runner {
             .try_clone()
             .map_err(|source| Error::io(&self.helper, IoAction::Create, source))?;
 
+        // The input is written on its own thread. A command is free to ignore its stdin. An
+        // inline write would then block once the pipe filled, with nothing draining the output
+        // side. The thread starts before the command, so a command whose input nothing can write
+        // does not run at all.
+        let (stdin, feeder) = match command.stdin.clone() {
+            None => (Stdio::null(), None),
+            Some(payload) => {
+                let (input, mut handle) = std::io::pipe()
+                    .map_err(|source| Error::io(&self.helper, IoAction::Create, source))?;
+                let feeder = std::thread::Builder::new().spawn(move || {
+                    // A command that exits without reading gives `EPIPE`. This is ordinary — it
+                    // is how libalpm's poll loop ends too.
+                    let _ = handle.write_all(&payload);
+                });
+                match feeder {
+                    Ok(feeder) => (Stdio::from(input), Some(feeder)),
+                    Err(source) => return Ok(Outcome::not_started(&source)),
+                }
+            }
+        };
+
         // This block is scoped so both of the parent's copies of the write end close before
         // the read below. With one left open, the read never sees end-of-file and the
         // transaction hangs with no output. That is the hardest shape of defect to diagnose.
@@ -212,37 +296,22 @@ impl Runner {
                 .args(&command.args)
                 .stdout(Stdio::from(writer))
                 .stderr(Stdio::from(second))
-                .stdin(if command.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+                .stdin(stdin);
             apply_environment(&mut spawn);
 
             match spawn.spawn() {
                 Ok(child) => child,
-                Err(source) => {
-                    return Ok(Outcome {
-                        status: Status::NotStarted(source.to_string()),
-                        output: Vec::new(),
-                        truncated: false,
-                    });
-                }
+                Err(source) => return Ok(Outcome::not_started(&source)),
             }
         };
         let mut child = child;
-
-        // This write runs on its own thread. A command is free to ignore its stdin. An inline
-        // write would then block once the pipe filled, with nothing draining the output side.
-        let feeder = command.stdin.clone().and_then(|payload| {
-            let mut handle = child.stdin.take()?;
-            Some(std::thread::spawn(move || {
-                // A command that exits without reading gives `EPIPE`. This is ordinary — it is
-                // how libalpm's poll loop ends too.
-                let _ = handle.write_all(&payload);
-            }))
-        });
+        let running = Running::new(&child);
 
         let (output, truncated) = drain(&mut reader, on_line);
 
         let status =
             child.wait().map_err(|source| Error::io(&command.program, IoAction::Read, source))?;
+        drop(running);
         if let Some(handle) = feeder {
             drop(handle.join());
         }
@@ -346,7 +415,6 @@ fn drain(reader: &mut std::io::PipeReader, on_line: &mut dyn FnMut(&str)) -> (Ve
     (lines, truncated)
 }
 
-/// Turns an `ExitStatus` into a [`Status`].
 fn classify(status: &std::process::ExitStatus) -> Status {
     use std::os::unix::process::ExitStatusExt as _;
     match (status.code(), status.signal()) {
@@ -373,6 +441,11 @@ fn classify(status: &std::process::ExitStatus) -> Status {
 pub fn helper_main(
     arguments: &[OsString],
 ) -> std::result::Result<std::convert::Infallible, String> {
+    // First, so that a Ctrl+C on the terminal reaches this process for as short a time as
+    // possible. It fails only for the leader of a process group, which `Runner` never makes of
+    // the helper: a shell that calls the helper by hand does, and then the terminal stays.
+    let _ = rustix::process::setsid();
+
     let Some((root, rest)) = arguments.split_first() else {
         return Err("no root was given to the exec helper".to_owned());
     };
@@ -440,6 +513,27 @@ pub fn is_helper_argument(argument: &OsStr) -> bool {
 mod tests {
     use super::*;
 
+    /// An interrupt reaches the whole group of the command that runs, and nothing once the
+    /// command ended.
+    #[test]
+    fn an_interrupt_reaches_the_group_of_the_command_that_runs() {
+        use std::os::unix::process::CommandExt as _;
+
+        interrupt();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 60; exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let running = Running::new(&child);
+
+        interrupt();
+
+        assert_eq!(classify(&child.wait().unwrap()), Status::Signalled(2));
+        drop(running);
+        assert_eq!(RUNNING.load(Ordering::SeqCst), 0);
+    }
+
     /// The helper is `piko` itself, and the unit tests are not `piko`. Anything that needs a
     /// *working* helper runs from `crates/piko/tests/`, where the binary exists. These tests
     /// cover only the parts that are testable without one.
@@ -475,6 +569,20 @@ mod tests {
         let outcome =
             Outcome { status: Status::Signalled(9), output: Vec::new(), truncated: false };
         assert_eq!(outcome.describe(), "was killed by signal 9");
+    }
+
+    /// A command that has an input does not run when no thread can write it.
+    #[test]
+    fn a_refused_thread_stops_a_command_that_has_an_input() {
+        if !crate::refused_threads::active(
+            "exec::tests::a_refused_thread_stops_a_command_that_has_an_input",
+        ) {
+            return;
+        }
+        let mut command = Command::new("/usr/bin/true");
+        command.stdin = Some(b"usr/bin/foo\n".to_vec());
+        let outcome = Runner::new(Path::new("/")).unwrap().run(&command, &mut |_| {}).unwrap();
+        assert!(matches!(outcome.status, Status::NotStarted(_)), "{outcome:?}");
     }
 
     /// A bare program name is found where `execv` finds it, in the working directory, and never

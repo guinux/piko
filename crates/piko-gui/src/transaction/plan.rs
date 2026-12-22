@@ -14,7 +14,6 @@ use crate::transaction::client::{self, Conflict, Detail, Details, Options, Reque
 /// One package of the plan, as its row shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Line {
-    /// The package name.
     pub(crate) name: String,
     /// The version the step installs, or removes.
     pub(crate) version: String,
@@ -128,8 +127,8 @@ pub(crate) fn summarize_steps(steps: &[Step]) -> Summary {
 ///
 /// Only an update of the system does, and only when its plan is the list the updates screen showed
 /// before the user asked for it: each step the service described updates a listed package to the
-/// listed version, no listed update is missing, and the service sent no notice and no removal
-/// `HoldPkg` covers. So an update that refreshes the databases first shows for review when it finds
+/// listed version, no listed update is missing, and the service sent no notice but notes, and no
+/// removal `HoldPkg` covers. A note names a mirror that is behind, and the end page lists it. So an update that refreshes the databases first shows for review when it finds
 /// another update, or a newer version. Applying the plan still asks polkit for the change, unless
 /// the service asked for it before a refresh.
 pub(crate) fn applies_at_once(
@@ -141,7 +140,7 @@ pub(crate) fn applies_at_once(
     let (Request::Upgrade { listed, .. }, Some(details)) = (request, details) else {
         return false;
     };
-    notices.is_empty()
+    notices.iter().all(|(level, _)| level == piko_dbus::level::NOTE)
         && held.is_empty()
         && !details.steps.is_empty()
         && details.steps.len() == listed.len()
@@ -185,7 +184,6 @@ pub(crate) fn recursive_switch(request: &Request, asked: &Options) -> Option<boo
     matches!(request, Request::Remove(_)).then_some(asked.recursive)
 }
 
-/// Sorts each group by name.
 fn sort(summary: &mut Summary) {
     for group in
         [&mut summary.install, &mut summary.upgrade, &mut summary.reinstall, &mut summary.remove]
@@ -295,6 +293,8 @@ mod tests {
             assert!(!applies_at_once(&update, None, &[], &[]), "a plan not described");
             let warning = [(piko_dbus::level::WARNING.to_owned(), "local is newer".to_owned())];
             assert!(!applies_at_once(&update, Some(&updates), &warning, &[]));
+            let note = [(piko_dbus::level::NOTE.to_owned(), "a mirror is behind".to_owned())];
+            assert!(applies_at_once(&update, Some(&updates), &note, &[]), "a note");
             let held = ["glibc".to_owned()];
             assert!(!applies_at_once(&update, Some(&updates), &[], &held));
         }

@@ -17,8 +17,9 @@ use crate::package_list::PackageKey;
 use crate::shortcuts;
 use crate::side_pane::SidePane;
 use crate::states::States;
-use crate::system::{Loaded, System};
+use crate::system::{Loaded, Reads, System};
 use crate::transaction::{self, client::Request};
+use crate::widgets::clear;
 
 /// How many updates a repository group shows before its "show more" row.
 const VISIBLE_ROWS: usize = 5;
@@ -30,11 +31,11 @@ const CONTENT_WIDTH: i32 = 880;
 /// versions after the name.
 const LIST_WIDTH: i32 = 440;
 
-/// The updates screen.
 #[derive(Debug)]
 pub(crate) struct Updates {
     /// The system, once it is read.
     system: Option<Arc<System>>,
+    reads: Reads,
     /// The updates held back, for the dialog that lists them.
     held: Vec<Held>,
     /// How many updates are available, once they are found.
@@ -47,7 +48,6 @@ pub(crate) struct Updates {
     lists: Vec<gtk::ListBox>,
 }
 
-/// What the updates screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum UpdatesInput {
     /// The system is read, or could not be.
@@ -70,7 +70,6 @@ pub(crate) enum UpdatesInput {
 /// One available update.
 #[derive(Debug)]
 pub(crate) struct Update {
-    /// The package name.
     name: String,
     /// The description of the new version, escaped.
     description: String,
@@ -85,7 +84,6 @@ pub(crate) struct Update {
 /// The updates one repository provides.
 #[derive(Debug)]
 pub(crate) struct Group {
-    /// The repository.
     repository: String,
     /// Its updates, in name order.
     updates: Vec<Update>,
@@ -94,13 +92,11 @@ pub(crate) struct Group {
 /// An update `IgnorePkg` or `IgnoreGroup` holds back.
 #[derive(Debug)]
 pub(crate) struct Held {
-    /// The package name.
     name: String,
     /// The installed version.
     from: String,
     /// The version the repository has.
     to: String,
-    /// The rule that holds it back.
     reason: IgnoreReason,
 }
 
@@ -109,9 +105,7 @@ pub(crate) struct Held {
 pub(crate) enum Found {
     /// The available updates, by repository in priority order.
     Updates {
-        /// The groups.
         groups: Vec<Group>,
-        /// The updates held back.
         held: Vec<Held>,
         /// The installed size of the installed versions, then of the new versions.
         installed: (u64, u64),
@@ -123,16 +117,13 @@ pub(crate) enum Found {
 /// What the available updates add up to.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Totals {
-    /// How many updates are available.
     pub(crate) count: usize,
     /// The size of the packages to download.
     download: u64,
-    /// The installed size of the installed versions, then of the new versions.
     installed: (u64, u64),
 }
 
 impl Totals {
-    /// The totals of `groups`, whose installed sizes are `installed`.
     fn of(groups: &[Group], installed: (u64, u64)) -> Self {
         let updates = || groups.iter().flat_map(|group| &group.updates);
         Self {
@@ -148,10 +139,8 @@ impl Totals {
     }
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct UpdatesWidgets {
-    /// The states of the screen.
     states: States,
     /// The updates held back.
     banner: adw::Banner,
@@ -161,9 +150,7 @@ pub(crate) struct UpdatesWidgets {
     dated: gtk::Label,
     /// How many updates are available.
     title: gtk::Label,
-    /// What the upgrade downloads, and what it changes on the disk.
     summary: gtk::Label,
-    /// The repository groups.
     groups: gtk::Box,
 }
 
@@ -174,7 +161,7 @@ impl Component for Updates {
     type Init = ();
     type Root = gtk::Box;
     type Widgets = UpdatesWidgets;
-    type CommandOutput = Found;
+    type CommandOutput = (u64, Found);
 
     fn init_root() -> Self::Root {
         gtk::Box::new(gtk::Orientation::Vertical, 0)
@@ -271,6 +258,7 @@ impl Component for Updates {
         let widgets = UpdatesWidgets { states, banner, freshness, dated, title, summary, groups };
         let model = Self {
             system: None,
+            reads: Reads::default(),
             held: Vec::new(),
             count: None,
             listed: BTreeMap::new(),
@@ -293,9 +281,13 @@ impl Component for Updates {
                 self.count = None;
                 self.pane.reload(&system);
                 self.system = Some(Arc::clone(&system));
-                sender.spawn_oneshot_command(move || find(&system));
+                let read = self.reads.start();
+                sender.spawn_oneshot_command(move || (read, find(&system)));
             }
-            UpdatesInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
+            UpdatesInput::Loaded(Err(reason)) => {
+                self.reads.forget();
+                widgets.states.unreadable(&reason);
+            }
             UpdatesInput::Select(index, key) => {
                 for (_, other) in self.lists.iter().enumerate().filter(|(each, _)| *each != index) {
                     other.unselect_all();
@@ -331,10 +323,13 @@ impl Component for Updates {
     fn update_cmd_with_view(
         &mut self,
         widgets: &mut Self::Widgets,
-        found: Self::CommandOutput,
+        (read, found): Self::CommandOutput,
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
+        if !self.reads.is_last(read) {
+            return;
+        }
         let (groups, held, installed) = match found {
             Found::Failed(reason) => {
                 widgets.states.error(&tr!("gui-updates-failed"), &reason);
@@ -364,9 +359,7 @@ impl Component for Updates {
         }
         widgets.title.set_label(&tr!("gui-updates-count", count = count));
         widgets.summary.set_label(&totals.summary());
-        while let Some(child) = widgets.groups.first_child() {
-            widgets.groups.remove(&child);
-        }
+        clear(&widgets.groups);
         for (index, group) in groups.iter().enumerate() {
             let (section, list) = group_widget(index, group, &sender);
             widgets.groups.append(&section);
@@ -377,7 +370,6 @@ impl Component for Updates {
 }
 
 impl Updates {
-    /// Shows the details of `key`.
     fn open(&self, key: PackageKey) {
         if let Some(system) = &self.system {
             self.pane.show(system, key);

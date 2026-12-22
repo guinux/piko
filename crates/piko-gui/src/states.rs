@@ -22,9 +22,7 @@ const EMPTY: &str = "empty";
 pub(crate) struct States {
     /// The pages, one visible at a time.
     stack: gtk::Stack,
-    /// The page of [`States::error`].
     error: adw::StatusPage,
-    /// The page of [`States::empty`].
     empty: adw::StatusPage,
 }
 
@@ -77,7 +75,6 @@ impl States {
         self.stack.set_visible_child_name(LOADING);
     }
 
-    /// Shows the content of the screen.
     pub(crate) fn content(&self) {
         self.stack.set_visible_child_name(CONTENT);
     }

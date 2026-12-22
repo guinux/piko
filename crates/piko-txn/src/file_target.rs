@@ -325,25 +325,14 @@ pub fn load_targets(
 
 /// Fetches a package named by URL, and returns where it landed.
 ///
-/// This is `alpm_fetch_pkgurl` (`dload.c:1324`), including its cache rule. A copy already in
-/// a cache directory is used. The exception is a `policy` asking for a signature with no
-/// `.sig` beside the copy. The hit is then discarded and the file is fetched again, so the
-/// signature arrives with it.
+/// This is `alpm_fetch_pkgurl` (`dload.c:1324`), including its cache rule. A copy already in a
+/// cache directory is used. The exception is a `policy` asking for a signature with no `.sig`
+/// beside the copy. The hit is then discarded and the file is fetched again, so the signature
+/// arrives with it.
 ///
-/// The URL is split at its last `/` into a server and a file name. That pair goes to the same
-/// `piko-net` download every repository package uses. That is what makes the `.sig` fetch, the
-/// size bound, the atomic write and the cancellation check identical on both paths. It also
-/// means the last component must be a name `alpm_types::PackageFileName` accepts.
-///
-/// # Where the file lands
-///
-/// [`crate::select_download_dir`] runs here, the second place it runs. The other is
-/// `DownloadingSource::new`. It has to run here, because this download happens before a plan
-/// exists. There is no transaction source yet to borrow one from.
-///
-/// It runs *after* the URL is parsed and after the cache is asked. So a malformed URL is
-/// reported as a malformed URL rather than as a cache problem. And a URL already in the cache
-/// needs no writable directory at all.
+/// The last component of the URL must be a name `alpm_types::PackageFileName` accepts. The file
+/// lands in the directory [`crate::select_download_dir`] chooses. That choice comes after the URL
+/// is parsed and the cache is asked, so a URL already in the cache needs no writable directory.
 ///
 /// The download is confined and bounded by `downloads`, as every repository package's is.
 ///
@@ -352,11 +341,11 @@ pub fn load_targets(
 ///
 /// # Errors
 ///
-/// [`Error::InvalidPackageUrl`] if the URL has no usable last component.
-/// [`Error::UnsupportedPackageCompression`] if that component's suffix declares a compression
-/// piko does not decode.
-/// [`Error::NoWritableCacheDir`] if the download has nowhere to go.
-/// [`Error::Download`] if no server could supply it, or the download was cancelled.
+/// - [`Error::InvalidPackageUrl`] if the URL has no usable last component.
+/// - [`Error::UnsupportedPackageCompression`] if that component's suffix declares a compression
+///   piko does not decode.
+/// - [`Error::NoWritableCacheDir`] if the download has nowhere to go.
+/// - [`Error::Download`] if no server could supply it, or the download was cancelled.
 pub fn fetch_url(
     url: &str,
     cache: &CacheDirSource,
@@ -655,7 +644,7 @@ mod tests {
         }
     }
 
-    /// A URL naming an xz package is refused before the download, even when a copy is
+    /// A URL naming a bzip2 package is refused before the download, even when a copy is
     /// already cached: the bytes would be refused after it anyway.
     #[test]
     fn a_url_naming_a_bzip2_package_is_refused_before_any_io() {

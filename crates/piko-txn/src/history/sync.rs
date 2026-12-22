@@ -90,8 +90,9 @@ pub fn path(dbpath: &Path) -> PathBuf {
 
 /// Reads the record of `dbpath`, in the order of its lines.
 ///
-/// A line that cannot be read is skipped: a record written by a later build may hold a result
-/// this one does not know. A missing record is empty: piko has not refreshed this database
+/// A line that cannot be read is skipped, one that is not UTF-8 included: a record written by a
+/// later build may hold a result this one does not know, and the next [`record`] writes the file
+/// again without a damaged line. A missing record is empty: piko has not refreshed this database
 /// path yet.
 ///
 /// # Errors
@@ -103,9 +104,13 @@ pub fn read(dbpath: &Path) -> std::io::Result<Vec<Check>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let mut text = String::new();
-    file.take(MAX_BYTES).read_to_string(&mut text)?;
-    Ok(self::parse(&text))
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES).read_to_end(&mut bytes)?;
+    let lines: Vec<&str> = bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .collect();
+    Ok(self::parse(&lines.join("\n")))
 }
 
 /// The checks `text` records, in the order of its lines.
@@ -185,6 +190,23 @@ mod tests {
             read(dir.path()).unwrap(),
             [check("core.db", 1_000, Checked::UpToDate), check("extra.db", 2_000, Checked::Failed)]
         );
+    }
+
+    /// A damaged line does not stop the record: the next refresh writes the file without it.
+    #[test]
+    fn a_line_that_is_not_utf8_goes_with_the_next_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            path(dir.path()),
+            b"core.db = 1970-01-01T00:16:40+0000 up-to-date\n\xff\xfe = damaged\n",
+        )
+        .unwrap();
+
+        let extra = check("extra.db", 2_000, Checked::Updated);
+        record(dir.path(), std::slice::from_ref(&extra), LocalZone::UTC).unwrap();
+
+        assert_eq!(read(dir.path()).unwrap(), [check("core.db", 1_000, Checked::UpToDate), extra]);
+        assert!(String::from_utf8(std::fs::read(path(dir.path())).unwrap()).is_ok());
     }
 
     #[test]

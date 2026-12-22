@@ -50,9 +50,6 @@ struct Installed {
 }
 
 /// Who owns what, loaded from the local database only once something asks.
-///
-/// Deliberately not built in the constructor. Most transactions never reach a rule that needs
-/// it, and building it forces every installed package's `files` to be read.
 #[derive(Debug)]
 pub struct Owners<'db> {
     local: &'db LocalDatabase,
@@ -114,19 +111,13 @@ impl<'db> Owners<'db> {
         self.all().iter().any(|(_, files)| files.contains(path))
     }
 
-    /// The file list of an installed package, if it is installed.
+    /// The file list of an installed package, if it is installed. The list is empty when the
+    /// package's `files` cannot be read.
     ///
-    /// Indexed rather than scanned, and that is not premature. This is the one accessor asked
-    /// per **path and per target**: [`crate::conflict`]'s `examine` consults it once for every
-    /// other target in the transaction. So a linear scan would put the whole installed set
-    /// inside two nested loops. See that module's "What it costs" note for the measurement.
-    ///
-    /// This accessor does not build the index. It reads the one package that it is asked about,
-    /// and keeps the list for the next call. The conflict check asks for every target's list,
-    /// and an upgrade seldom asks anything else, so the other packages' `files` are not read at
-    /// all. To parse every installed file list took about 0.5 s on a system with 1245 packages.
-    /// The answer is the index's answer: the same package, and an empty list when its `files`
-    /// cannot be read.
+    /// This reads the one package that it is asked about, and keeps the list for the next call. The
+    /// conflict check asks for every target's list, and an upgrade seldom asks anything else, so
+    /// the other packages' `files` are not read at all. To parse every installed file list took
+    /// about 0.5 s on a system with 1245 packages.
     pub(crate) fn files_of(&mut self, name: &str) -> Option<&FileList> {
         if let Some(installed) = &self.loaded {
             let index = *installed.by_name.get(name)?;

@@ -121,9 +121,7 @@ mod tests {
         );
     }
 
-    /// A comment starts only at the beginning of the (trimmed) line. A later `#` is part of
-    /// the value. This test pins that behavior, so it does not get "fixed" into stripping
-    /// inline comments.
+    /// Pins the rule, so that a later change does not strip inline comments.
     #[test]
     fn keeps_a_trailing_hash_as_part_of_the_value() {
         let got = tokens("Server = https://host/$repo # note");

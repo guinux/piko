@@ -15,7 +15,7 @@ use crate::output::{emit, report};
 /// Mirrors `pacman -Qu`: `name old -> new`, one per line, in the order
 /// [`LocalDatabase::check_updates`] returns (sorted by name). Old and new versions align into
 /// a column across the whole listing, computed in one pass before anything prints. That is the
-/// same two-pass shape `cmd::plan::column_widths`/`print_steps` uses.
+/// same two-pass shape `cmd::plan::print_steps` uses.
 ///
 /// There is no icon column here, unlike `crate::style::ChangeKind` or `cmd::search`'s
 /// checkmark. Both of those exist to tell rows of different kinds apart, and every row here is

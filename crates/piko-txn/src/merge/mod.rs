@@ -1,13 +1,13 @@
 //! The `.pacnew` and `.pacsave` files a transaction leaves behind, and what to do with them.
 //!
-//! A transaction that meets an edited configuration file keeps both copies. The package's
-//! version lands beside the user's as `<path>.pacnew` ([`crate::extract`]), or the user's is
-//! kept as `<path>.pacsave` when the package goes away (`crate::remove`). Neither is the
-//! final state. Someone has to look at the pair and decide.
+//! A transaction that meets an edited configuration file keeps both copies. The package's version
+//! lands beside the user's as `<path>.pacnew` ([`crate::extract`]), or the user's is kept as
+//! `<path>.pacsave` when the package goes away (`crate::remove`). Neither is the final state.
+//! Someone has to look at the pair and decide.
 //!
-//! This module is the half of that job a front end must not re-derive. It finds the pending
-//! files, says how each pair compares, picks the base for a three-way merge, names the
-//! programs to run and the order of their arguments, and carries out the answer.
+//! This module is the half of that job a front end must not re-derive. It finds the pending files,
+//! says how each pair compares, picks the base for a three-way merge, names the programs to run and
+//! the order of their arguments, and carries out the answer.
 //!
 //! # What stays outside
 //!
@@ -18,18 +18,15 @@
 //!
 //! libalpm creates these files and reports them through `ALPM_EVENT_PACNEW_CREATED` and
 //! `ALPM_EVENT_PACSAVE_CREATED`. It keeps nothing. The resolution lives in `pacdiff`, a shell
-//! script shipped separately from pacman. That script recovers the list by scanning
-//! `%BACKUP%`, then asks `pacman -Qoq` one file at a time for the owning package. The scan
-//! here answers both questions at once, because it starts from the package rather than from
-//! the file.
+//! script shipped separately from pacman.
 //!
 //! # Paths
 //!
-//! Every path in this module is root-relative, the way `%BACKUP%` spells it (`etc/foo.conf`),
-//! with no leading separator. That is the spelling [`crate::rootfs::RootDir`] resolves, and the one a
+//! Every path in this module is root-relative, the way `%BACKUP%` spells it (`etc/foo.conf`), with
+//! no leading separator. That is the spelling [`crate::rootfs::RootDir`] resolves, and the one a
 //! package archive uses for the same file. A caller that displays one joins the root itself. A
-//! caller never *acts* on a joined path: every write goes through a [`crate::rootfs::Resolved`], so the
-//! directory acted in is the object that was checked.
+//! caller never *acts* on a joined path: every write goes through a [`crate::rootfs::Resolved`], so
+//! the directory acted in is the object that was checked.
 
 use std::path::{Component, Path, PathBuf};
 

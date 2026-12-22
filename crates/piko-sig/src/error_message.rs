@@ -50,42 +50,54 @@ impl Localize for Operation {
     }
 }
 
-/// The key a rejection names: its fingerprint, or a phrase for a key with none.
-fn key(fingerprint: Option<&String>) -> Arg {
-    fingerprint.map_or_else(|| Message::new("sig-unnamed-key").into(), Arg::from)
+/// The key a rejection names: its fingerprint, with its owner when the keyring names one, or a
+/// phrase for a key with no fingerprint.
+fn key(fingerprint: Option<&String>, signer: Option<&str>) -> Arg {
+    match (fingerprint, signer) {
+        (None, _) => Message::new("sig-unnamed-key").into(),
+        (Some(fingerprint), None) => Arg::from(fingerprint),
+        (Some(fingerprint), Some(signer)) => Message::new("sig-named-key")
+            .arg("fingerprint", fingerprint.as_str())
+            .arg("owner", signer)
+            .into(),
+    }
 }
 
 impl Localize for Rejection {
     fn message(&self) -> Message {
         match self {
             Self::MissingRequired => Message::new("sig-rejection-missing-required"),
-            Self::MarginalTrust { fingerprint } => {
-                Message::new("sig-rejection-marginal-trust").arg("key", key(fingerprint.as_ref()))
+            Self::MarginalTrust { fingerprint, signer } => {
+                Message::new("sig-rejection-marginal-trust")
+                    .arg("key", key(fingerprint.as_ref(), signer.as_deref()))
             }
-            Self::UnknownTrust { fingerprint } => {
-                Message::new("sig-rejection-unknown-trust").arg("key", key(fingerprint.as_ref()))
+            Self::UnknownTrust { fingerprint, signer } => {
+                Message::new("sig-rejection-unknown-trust")
+                    .arg("key", key(fingerprint.as_ref(), signer.as_deref()))
             }
-            Self::NeverTrust { fingerprint } => {
-                Message::new("sig-rejection-never-trust").arg("key", key(fingerprint.as_ref()))
-            }
+            Self::NeverTrust { fingerprint, signer } => Message::new("sig-rejection-never-trust")
+                .arg("key", key(fingerprint.as_ref(), signer.as_deref())),
             Self::SignatureExpired => Message::new("sig-rejection-signature-expired"),
-            Self::KeyUnknown { fingerprint } => {
-                Message::new("sig-rejection-key-unknown").arg("key", key(fingerprint.as_ref()))
-            }
-            Self::KeyDisabled { fingerprint } => {
-                Message::new("sig-rejection-key-disabled").arg("key", key(fingerprint.as_ref()))
-            }
-            Self::KeyRevoked { fingerprint } => {
-                Message::new("sig-rejection-key-revoked").arg("key", key(fingerprint.as_ref()))
-            }
+            Self::KeyUnknown { fingerprint } => Message::new("sig-rejection-key-unknown")
+                .arg("key", key(fingerprint.as_ref(), None)),
+            Self::KeyDisabled { fingerprint, signer } => Message::new("sig-rejection-key-disabled")
+                .arg("key", key(fingerprint.as_ref(), signer.as_deref())),
+            Self::KeyRevoked { fingerprint, signer } => Message::new("sig-rejection-key-revoked")
+                .arg("key", key(fingerprint.as_ref(), signer.as_deref())),
             Self::WeakDigest { fingerprint, algorithm } => {
                 Message::new("sig-rejection-weak-digest")
-                    .arg("key", key(fingerprint.as_ref()))
+                    .arg("key", key(fingerprint.as_ref(), None))
                     .arg("algorithm", *algorithm)
             }
             Self::WeakKey { fingerprint, algorithm, bits } => {
                 Message::new("sig-rejection-weak-key")
-                    .arg("key", key(fingerprint.as_ref()))
+                    .arg("key", key(fingerprint.as_ref(), None))
+                    .arg("algorithm", *algorithm)
+                    .arg("bits", *bits)
+            }
+            Self::WeakPrimaryKey { fingerprint, algorithm, bits } => {
+                Message::new("sig-rejection-weak-primary-key")
+                    .arg("key", key(fingerprint.as_ref(), None))
                     .arg("algorithm", *algorithm)
                     .arg("bits", *bits)
             }
@@ -109,6 +121,9 @@ impl Localize for Status {
             Self::WeakKey { algorithm, bits } => {
                 Message::new("sig-status-weak-key").arg("algorithm", *algorithm).arg("bits", *bits)
             }
+            Self::WeakPrimaryKey { algorithm, bits } => Message::new("sig-status-weak-primary-key")
+                .arg("algorithm", *algorithm)
+                .arg("bits", *bits),
             Self::Invalid => Message::new("sig-status-invalid"),
         }
     }
@@ -156,20 +171,28 @@ mod tests {
             }),
         );
         let named = || Some("0123456789ABCDEF".to_owned());
+        let owner = || Some(Box::from("A B <a@example.invalid>"));
         let mut rejections = vec![
             Rejection::MissingRequired,
             Rejection::SignatureExpired,
             Rejection::Invalid,
             Rejection::WeakKey { fingerprint: named(), algorithm: "RSA", bits: 1024 },
+            Rejection::WeakPrimaryKey { fingerprint: named(), algorithm: "RSA", bits: 1024 },
         ];
-        for fingerprint in [named(), None] {
+        for (fingerprint, signer) in [(named(), owner()), (named(), None), (None, None)] {
             rejections.extend([
-                Rejection::MarginalTrust { fingerprint: fingerprint.clone() },
-                Rejection::UnknownTrust { fingerprint: fingerprint.clone() },
-                Rejection::NeverTrust { fingerprint: fingerprint.clone() },
+                Rejection::MarginalTrust {
+                    fingerprint: fingerprint.clone(),
+                    signer: signer.clone(),
+                },
+                Rejection::UnknownTrust {
+                    fingerprint: fingerprint.clone(),
+                    signer: signer.clone(),
+                },
+                Rejection::NeverTrust { fingerprint: fingerprint.clone(), signer: signer.clone() },
                 Rejection::KeyUnknown { fingerprint: fingerprint.clone() },
-                Rejection::KeyDisabled { fingerprint: fingerprint.clone() },
-                Rejection::KeyRevoked { fingerprint: fingerprint.clone() },
+                Rejection::KeyDisabled { fingerprint: fingerprint.clone(), signer: signer.clone() },
+                Rejection::KeyRevoked { fingerprint: fingerprint.clone(), signer: signer.clone() },
                 Rejection::WeakDigest { fingerprint: fingerprint.clone(), algorithm: "SHA1" },
             ]);
         }
@@ -192,6 +215,7 @@ mod tests {
                 | Rejection::KeyRevoked { .. }
                 | Rejection::WeakDigest { .. }
                 | Rejection::WeakKey { .. }
+                | Rejection::WeakPrimaryKey { .. }
                 | Rejection::Invalid => {}
             }
         }
@@ -222,6 +246,7 @@ mod tests {
             Status::KeyRevoked,
             Status::WeakDigest { algorithm: "SHA1" },
             Status::WeakKey { algorithm: "RSA", bits: 1024 },
+            Status::WeakPrimaryKey { algorithm: "RSA", bits: 1024 },
             Status::Invalid,
         ];
         for status in &statuses {
@@ -234,6 +259,7 @@ mod tests {
                 | Status::KeyRevoked
                 | Status::WeakDigest { .. }
                 | Status::WeakKey { .. }
+                | Status::WeakPrimaryKey { .. }
                 | Status::Invalid => {}
             }
         }

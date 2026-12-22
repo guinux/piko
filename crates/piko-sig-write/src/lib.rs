@@ -24,9 +24,8 @@
 //! is defined in terms of GnuPG's own trust computation, and a pure-Rust parse of a real
 //! keyring silently dropped every subkey. That same reasoning rules out the other common
 //! shortcut: `pacman-key` itself is a shell script driving the `gpg` binary as a subprocess.
-//! This crate does not do that. Every operation here — key generation, import, local signing,
-//! ownertrust, disabling a key — goes through `gpgme`'s C API bindings, the same library
-//! `piko-sig` already links, so administering a keyring adds no new binary dependency and no
+//! Every operation here goes through `gpgme`'s C API bindings, the same library `piko-sig`
+//! already links, so administering a keyring adds no new binary dependency and no
 //! subprocess/argv attack surface.
 //!
 //! # Stability
@@ -36,7 +35,8 @@
 //!
 //! - **A result, a report, a diagnostic or a failure is `#[non_exhaustive]`:**
 //!   [`ImportSummary`], [`InitOutcome`], [`KeyInfo`], [`ListedKey`], [`Origin`], [`Overview`],
-//!   [`PopulateSummary`], [`Verification`], [`Error`]. A later release can add a variant or a field. Match it with a wildcard arm.
+//!   [`PopulateSummary`], [`SkippedLine`], [`SkipReason`], [`Verification`], [`Error`]. A later
+//!   release can add a variant or a field. Match it with a wildcard arm.
 //! - **A decision, and a closed set, are exhaustive.** A new variant changes what every caller
 //!   must do, so it must break the build of each caller: [`OwnerTrust`].
 //!
@@ -89,5 +89,5 @@ mod verify;
 pub use admin::{ImportSummary, InitOutcome, KeyInfo, KeyringAdmin, OwnerTrust};
 pub use error::{Error, Operation, Result};
 pub use overview::{DEFAULT_KEYRINGS_DIR, ListedKey, Origin, Overview};
-pub use populate::{PopulateSummary, SideFile, SkippedLine, discover_keyrings};
+pub use populate::{PopulateSummary, SideFile, SkipReason, SkippedLine, discover_keyrings};
 pub use verify::{Verification, verify};

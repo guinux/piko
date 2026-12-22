@@ -1,15 +1,12 @@
 //! Where package files come from.
 //!
-//! A commit needs the `.pkg.tar.*` file behind every install step. [`PackageSource`] is the
-//! seam that supplies it. It decouples the transaction engine from where the file comes from.
-//! Everything the engine sees is a [`Location`] — a path to a regular file that exists right
-//! now. It may come from a cache or a fresh download.
+//! A commit needs the `.pkg.tar.*` file behind every install step. [`PackageSource`] is the seam
+//! that supplies it. Everything the engine sees is a [`Location`] — a path to a regular file that
+//! exists right now. It may come from a cache or a fresh download.
 //!
-//! [`CacheDirSource`] is the *offline* implementation. It reads what pacman already downloaded
-//! into `CacheDir`. That is enough to build and exercise the whole engine against real packages,
-//! without piko fetching anything. A real system holds 1872 of them.
-//! [`DownloadingSource`] is the second implementation. It wraps a [`CacheDirSource`] and, on a
-//! genuine miss, downloads the file through `piko-net` before answering.
+//! [`CacheDirSource`] is the *offline* implementation. It reads what pacman already downloaded into
+//! `CacheDir`. [`DownloadingSource`] wraps one and, on a genuine miss, downloads the file through
+//! `piko-net` before answering.
 
 use std::{
     collections::HashMap,
@@ -24,8 +21,9 @@ use std::{
 };
 
 use alpm_types::PackageFileName;
+use piko_i18n::{Localize, Message};
 
-use crate::error::{Error, IoAction, Result};
+use crate::error::{Error, IoAction, Result, shown};
 
 /// Why a candidate package file was not usable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,8 +32,7 @@ pub enum SkipReason {
     /// The path exists but is a directory, FIFO, socket or device node.
     ///
     /// libalpm logs this as a warning and keeps searching (`util.c:869`). piko also keeps
-    /// searching, but returns the fact instead of logging it. This follows piko-db's
-    /// principle 7.
+    /// searching, but returns the fact instead of logging it.
     NotARegularFile,
     /// The path could not be stat'ed for a reason other than not existing.
     Unreadable,
@@ -135,8 +132,7 @@ impl Location {
 
 /// Supplies the package files a transaction needs.
 ///
-/// Implementations must work from several threads at once. Extraction will eventually run in
-/// parallel, and adding a lock to this trait later would change every implementation.
+/// An implementation must answer from several threads at once.
 pub trait PackageSource: fmt::Debug + Send + Sync {
     /// Locates the package file named `file_name`.
     ///
@@ -325,6 +321,21 @@ impl DownloadDir {
     #[must_use]
     pub fn rejected(&self) -> &[RejectedCacheDir] {
         &self.rejected
+    }
+
+    /// What the choice of this directory passed over, and whether it created the directory,
+    /// as messages: none in the ordinary case.
+    ///
+    /// libalpm logs both at `ALPM_LOG_DEBUG` (`util.c:916`, `:924`). A configured `CacheDir`
+    /// passed over in silence is the mistake worth naming, so a frontend shows these as
+    /// warnings.
+    #[must_use]
+    pub fn notices(&self) -> Vec<Message> {
+        let mut notices: Vec<Message> = self.rejected().iter().map(Localize::message).collect();
+        if self.created() {
+            notices.push(Message::new("txn-creating-cache").arg("path", shown(self.path())));
+        }
+        notices
     }
 }
 
@@ -1819,19 +1830,6 @@ mod tests {
         assert!(matches!(err, Error::UnusableSource { .. }), "got {err:?}");
     }
 
-    /// The trait is object-safe and thread-safe, both of which the engine above relies on.
-    #[test]
-    fn the_trait_is_usable_as_an_object() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), PACKAGE, b"payload");
-        let source: Box<dyn PackageSource> =
-            Box::new(CacheDirSource::new([dir.path().to_path_buf()]).unwrap());
-        assert!(source.contains(&file_name()));
-
-        const fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<CacheDirSource>();
-    }
-
     /// Like `conditional.rs`/`package.rs` in `piko-net`, this is the crudest HTTP server that
     /// works: one response per connection.
     ///
@@ -2171,26 +2169,5 @@ mod tests {
         // a server that was somehow unreachable.
         assert!(source.locate(&file_name()).is_ok());
         assert!(source.contains(&file_name()));
-    }
-
-    /// The trait is object-safe and thread-safe, both of which the engine above relies on.
-    #[test]
-    fn downloading_source_is_usable_as_an_object() {
-        let dir = tempfile::tempdir().unwrap();
-        let source: Box<dyn PackageSource> = Box::new(
-            DownloadingSource::new(
-                [dir.path().to_path_buf()],
-                HashMap::new(),
-                piko_net::Cancel::new(),
-                piko_net::Concurrency::default(),
-                piko_net::DownloadSettings::unconfined(),
-                |_| {},
-            )
-            .unwrap(),
-        );
-        assert!(!source.contains(&file_name()));
-
-        const fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<DownloadingSource>();
     }
 }

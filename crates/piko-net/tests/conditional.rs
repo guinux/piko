@@ -1,23 +1,15 @@
 //! Regression tests for the conditional-request path, against a local HTTP server.
 //!
-//! ```text
-//! cargo test -p piko-net --test conditional
-//! ```
+//! Hermetic: a `TcpListener` on `127.0.0.1:0` in a background thread, a `TempDir` for the sync
+//! directory, no network and no keyring.
 //!
-//! Hermetic: a `TcpListener` on `127.0.0.1:0` in a background thread, a `TempDir` for the
-//! sync directory, no network and no keyring.
+//! ureq returns `304 Not Modified` as `Ok` with an empty body, so a successful conditional request
+//! looks like a successful download of nothing. Installed, it truncates a working `core.db` to zero
+//! bytes. Signature verification cannot catch it: with `DatabaseOptional` and no signature there is
+//! nothing to contradict an empty file.
 //!
-//! # What these exist for
-//!
-//! A mishandled `304 Not Modified` destroys the local database. ureq returns 304 as `Ok`
-//! with an empty body rather than as `Err(StatusCode(304))`, so a successful conditional
-//! request looks like a successful download of nothing, and installing it truncates a working
-//! `core.db` to zero bytes — seen against a real mirror. Signature verification cannot catch
-//! it: with `DatabaseOptional` and no signature there is nothing to contradict an empty file.
-//! Only a test at this level can.
-//!
-//! Both halves are pinned here: that a 304 leaves the database alone, and that a 200 with an
-//! empty body is refused rather than installed.
+//! Both halves are pinned here: that a 304 leaves the database alone, and that a 200 with an empty
+//! body is refused rather than installed.
 
 #![expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 

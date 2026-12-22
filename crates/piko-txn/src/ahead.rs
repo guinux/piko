@@ -22,7 +22,6 @@ use crate::{
 /// One package to install: where its file is, and what its validation found.
 #[derive(Debug)]
 pub(crate) struct Candidate<'a> {
-    /// The package's file name.
     pub(crate) package: &'a PackageFileName,
     /// Where the file is, once something located it. Set once, so that every check reads the
     /// file that was validated.
@@ -64,6 +63,11 @@ impl<'a> Candidate<'a> {
         Some(self.validation.get_or_init(|| rules.validate(self.package, location.path())))
     }
 
+    /// What [`Self::validate`] found, if it ran. This starts no check and waits for none.
+    pub(crate) fn validation(&self) -> Option<&Result<Validation>> {
+        self.validation.get()
+    }
+
     /// What [`Self::validate`] found and where the file is, if it ran.
     pub(crate) fn into_parts(self) -> Option<(Location, Result<Validation>)> {
         Some((self.location.into_inner()?, self.validation.into_inner()?))
@@ -74,7 +78,8 @@ impl<'a> Candidate<'a> {
 /// whole batch is. Then runs `then` with the outcome of the fetch, and returns its answer.
 ///
 /// `early` receives the index of a package in `packages`. It runs on up to `threads` threads, and
-/// on none when the source announces no package (see [`PackageSource::prefetch_with`]).
+/// on none when the source announces no package (see [`PackageSource::prefetch_with`]) or when the
+/// system refuses a thread. `then` does what no `early` did.
 ///
 /// Once the fetch returns, no further `early` starts, so that `then` does the rest, with its
 /// progress reports. An `early` that already runs goes on beside `then`. So what both of them
@@ -91,7 +96,7 @@ pub(crate) fn during_prefetch<T>(
     let receiver = Mutex::new(receiver);
     std::thread::scope(|scope| {
         for _ in 0..threads.min(packages.len()) {
-            scope.spawn(|| {
+            let worker = || {
                 loop {
                     // The lock is released at the end of this statement, before the work.
                     let next = receiver.lock().unwrap_or_else(PoisonError::into_inner).recv();
@@ -101,13 +106,18 @@ pub(crate) fn during_prefetch<T>(
                     }
                     early(index);
                 }
-            });
+            };
+            // `Scope::spawn` panics when the system refuses a thread. The next one would be
+            // refused too.
+            if std::thread::Builder::new().spawn_scoped(scope, worker).is_err() {
+                break;
+            }
         }
         // Owned by this block, so that the threads end when it does, on a panic too.
         let sender = sender;
         let outcome = source.prefetch_with(packages, &|package| {
             if let Some(index) = packages.iter().position(|candidate| candidate == package) {
-                // The threads end only after this sender is gone, so the send cannot fail.
+                // The receiver outlives this scope, so the send cannot fail.
                 let _ = sender.send(index);
             }
         });
@@ -178,6 +188,37 @@ mod tests {
             );
             assert_eq!(answer.unwrap(), "then");
         }
+    }
+
+    /// With no thread, the fetch still announces its packages, and every check is left to `then`.
+    #[test]
+    fn a_refused_thread_leaves_every_check_to_then() {
+        #[derive(Debug)]
+        struct Announcing;
+        impl PackageSource for Announcing {
+            fn locate(&self, _: &PackageFileName) -> Result<Location> {
+                Err(Error::Cancelled { completed: 0, total: 0 })
+            }
+            fn prefetch_with(
+                &self,
+                file_names: &[PackageFileName],
+                ready: &(dyn Fn(&PackageFileName) + Sync),
+            ) -> Result<()> {
+                file_names.iter().for_each(ready);
+                Ok(())
+            }
+        }
+        if !crate::refused_threads::active(
+            "ahead::tests::a_refused_thread_leaves_every_check_to_then",
+        ) {
+            return;
+        }
+        let early = Mutex::new(0_usize);
+        let packages = packages(&["aaa", "bbb"]);
+        let count = |_| *early.lock().unwrap() = 1;
+        let outcome = during_prefetch(&Announcing, &packages, 4, count, |fetched| fetched);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(early.into_inner().unwrap(), 0);
     }
 
     /// A source that announces nothing leaves every check to `then`, and its error reaches it.

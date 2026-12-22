@@ -46,20 +46,14 @@
 //!   `alpm_pkg_load` and then skips `check_validity` four times over.
 //! - **A path is resolved inside the root, never against the host.** [`rootfs`] opens each
 //!   component with `openat`, so a symlink planted in the root cannot redirect a write outside
-//!   it. `UnsafePath` is what a refusal looks like.
+//!   it.
 //! - **Destructive behavior is opt-in.** Scriptlets, hooks and history recording are all off in
 //!   [`Transaction::new`], because running vendor shell code with piko's privileges is the
 //!   CLI's decision to make, not a library default.
 //! - **An interruption is detectable.** [`journal`] records intent before each step and
-//!   completion after it. It does not make the step reversible — see the crate's known gaps.
-//! - **Diagnostics are returned, never logged**, as everywhere else in the workspace. A failed
-//!   scriptlet, an unreadable hook file and a `pacman.log` that cannot be written all come back
-//!   on [`Report`] rather than failing the transaction or printing anything.
-//!
-//! # Nothing here writes to a real system in tests
-//!
-//! Every test writes into a `tempfile::TempDir`. The real cache and the real database stay
-//! read-only inputs.
+//!   completion after it. It does not make the step reversible.
+//! - **Diagnostics are returned, never logged.** A failed scriptlet or an unreadable hook file
+//!   comes back on [`Report`] rather than failing the transaction or printing anything.
 //!
 //! # Stability
 //!
@@ -154,6 +148,8 @@ pub mod pkginfo;
 mod plan;
 pub mod progress;
 pub mod record;
+#[cfg(test)]
+mod refused_threads;
 mod remove;
 mod restart;
 pub mod rootfs;
@@ -170,7 +166,7 @@ pub use error::{Discarded, IoAction, MemberType, Obstacle, PackageLimit, Signatu
 pub use plan::DownloadOnlyOutcome;
 pub use plan::{
     PackageOrigins, ReasonPolicy, TransactionPlan, check_architecture, check_compression,
-    download_only,
+    download_only, download_only_with,
 };
 pub use source::RejectionReason;
 pub use source::{
@@ -178,7 +174,7 @@ pub use source::{
 };
 pub use source::{DownloadTarget, Location, PlanSource, RejectedCacheDir, SkipReason};
 pub use target::{TargetKind, classify};
-pub use transaction::{BackupProblem, ScriptletRun};
+pub use transaction::{BackupProblem, RemovalProblem, ScriptletRun};
 #[doc(hidden)]
 pub use transaction::{Expected, Published, validate_package};
 pub use transaction::{Patterns, Report, Staged, Step, Transaction, Validation, Verification};

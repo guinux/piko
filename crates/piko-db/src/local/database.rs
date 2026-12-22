@@ -293,11 +293,9 @@ impl LocalDatabase {
 
             match EntryName::parse(name) {
                 Ok(parsed) => {
-                    // Checked here, not at the top of the loop, so the bound counts packages
-                    // rather than directory entries. `ALPM_DB_VERSION` is always present and
-                    // always enumerated, so counting entries would reject a database holding
-                    // exactly `max_entries` packages. Whether it did would then depend on
-                    // readdir order — the same nondeterminism `drop_duplicates` avoids.
+                    // Checked here, not at the top of the loop, so that the bound counts packages
+                    // and not directory entries. `ALPM_DB_VERSION` is always one of those, at a
+                    // position that readdir chooses.
                     if packages.len() >= options.limits.max_entries {
                         return Err(Error::TooManyEntries {
                             path: root.to_path_buf(),
@@ -382,23 +380,18 @@ impl LocalDatabase {
 
     /// Searches for packages matching every one of `terms`, ranked by relevance.
     ///
-    /// A package must match **all** of `terms` (AND, not OR) to be included at all.
-    /// Searching `["firefox", "browser"]` only returns packages that independently satisfy
-    /// both. See [`search::MatchKind`](crate::search::MatchKind) for the ways a single term
-    /// can match, and [`search::Relevance`](crate::search::Relevance) for how two matches of
-    /// one tier compare.
+    /// A package must match **all** of `terms`, not one of them. See
+    /// [`search::MatchKind`](crate::search::MatchKind) for the ways a single term can match, and
+    /// [`search::Relevance`](crate::search::Relevance) for how two matches of one tier compare.
     ///
     /// Comparisons are case-insensitive. Blank terms are dropped. If nothing is left, nothing
-    /// matches. Each package appears at most once, scored by the single highest
-    /// [`search::Relevance`](crate::search::Relevance) any one of its terms achieved. Results
-    /// are sorted most-relevant-first, then by name to break ties deterministically.
+    /// matches. Each package appears at most once, scored by the highest
+    /// [`search::Relevance`](crate::search::Relevance) any one of its terms achieved. Results are
+    /// sorted most-relevant-first, then by name.
     ///
-    /// A package whose `desc` cannot be read is excluded from anything beyond an exact name
-    /// match, rather than surfacing the read failure. Elsewhere in piko, a load failure must
-    /// always surface on access and never look like an empty result. This function makes a
-    /// deliberate, narrow exception, scoped to this best-effort bulk search only. Calling
-    /// [`LocalPackage::desc`] directly on that package still fails loudly, as always; nothing
-    /// about its own caching behavior changes.
+    /// A package whose `desc` cannot be read matches by its name only, and the read failure is not
+    /// reported. This best-effort search is the one exception to the rule that a load failure
+    /// surfaces on access. [`LocalPackage::desc`] still returns the failure for that package.
     #[must_use]
     pub fn search<'q>(
         &self,
@@ -693,9 +686,7 @@ mod tests {
         assert!(db.get_str("not a valid name!").is_none());
     }
 
-    /// The bound counts packages, not directory entries. `ALPM_DB_VERSION` is always present
-    /// and always enumerated. So counting entries would reject a database holding exactly
-    /// `max_entries` packages, and whether it did would depend on readdir order.
+    /// The bound counts packages, and `ALPM_DB_VERSION` is not one.
     #[test]
     fn a_database_with_exactly_max_entries_packages_opens() {
         let fixture = DbFixture::new();

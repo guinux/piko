@@ -413,7 +413,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Solves `request` and explains the result.
     fn explained(universe: &Universe<'_>, request: &Request) -> (Planned, PlanExplanation) {
         let limits = Limits::default();
         let planned = match solve_with_removals(universe, request, &limits) {

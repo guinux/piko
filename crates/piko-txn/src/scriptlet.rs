@@ -141,17 +141,14 @@ struct Staging {
     tmp: crate::rootfs::Resolved,
     /// The created directory and the script's name within it, for the final `unlink`.
     ///
-    /// This is a second [`crate::rootfs::Resolved`] rather than a flag, because the two
-    /// removals happen in *different* directories. Holding only `tmp`'s descriptor would
-    /// unlink `tmp/.INSTALL`, a path that does not exist — the real script sits one directory
-    /// deeper. The unlink then does nothing and the script stays in place. `rmdir` fails with
-    /// `ENOTEMPTY`, and every scriptlet leaks a directory into the root.
+    /// A second [`crate::rootfs::Resolved`], because the two removals happen in *different*
+    /// directories: the script is one level below the `tmp` that holds the directory.
     script: Option<crate::rootfs::Resolved>,
 }
 
 impl Staging {
     /// Creates `<root>/tmp/alpm_<something>` and writes `script` into it.
-    fn create(root: &RootDir, script: &[u8]) -> Result<Self> {
+    fn create(root: &RootDir, mut script: impl std::io::Read) -> Result<Self> {
         // `tmp` itself may not exist yet, in a root being populated from nothing.
         let tmp_slot = root.resolve_parent(Path::new("tmp"))?;
         let created =
@@ -194,7 +191,7 @@ impl Staging {
             match rustix::fs::mkdirat(dir.dir(), dir.name(), Mode::from_raw_mode(0o700)) {
                 Ok(()) => {
                     let mut staging = Self { name, tmp: dir, script: None };
-                    staging.write_script(root, script)?;
+                    staging.write_script(root, &mut script)?;
                     return Ok(staging);
                 }
                 Err(source) => last = source,
@@ -205,7 +202,10 @@ impl Staging {
     }
 
     /// Writes the scriptlet inside the freshly created directory.
-    fn write_script(&mut self, root: &RootDir, script: &[u8]) -> Result<()> {
+    ///
+    /// The file is in [`Self::script`] as soon as it exists, so a write that fails, on a full
+    /// disk for example, leaves neither the file nor the directory.
+    fn write_script(&mut self, root: &RootDir, script: &mut dyn std::io::Read) -> Result<()> {
         let inside = root.resolve_parent(&self.relative().join(SCRIPTLET_FILE))?;
         let file = rustix::fs::openat(
             inside.dir(),
@@ -217,11 +217,11 @@ impl Staging {
             Error::io(root.path().join(self.relative()), IoAction::Create, source.into())
         })?;
 
-        let mut file = std::fs::File::from(file);
-        std::io::Write::write_all(&mut file, script).map_err(|source| {
+        self.script = Some(inside);
+
+        std::io::copy(script, &mut std::fs::File::from(file)).map_err(|source| {
             Error::io(root.path().join(self.relative()), IoAction::Write, source)
         })?;
-        self.script = Some(inside);
         Ok(())
     }
 
@@ -505,7 +505,7 @@ mod tests {
         let dir = RootDir::open(root.path()).unwrap();
 
         let leftover = {
-            let staging = Staging::create(&dir, b"post_install() { :; }\n").unwrap();
+            let staging = Staging::create(&dir, &b"post_install() { :; }\n"[..]).unwrap();
             let path = root.path().join(staging.relative());
             assert_eq!(
                 std::fs::read(path.join(SCRIPTLET_FILE)).unwrap(),
@@ -527,7 +527,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let dir = RootDir::open(root.path()).unwrap();
-        drop(Staging::create(&dir, b"post_install() { :; }\n").unwrap());
+        drop(Staging::create(&dir, &b"post_install() { :; }\n"[..]).unwrap());
 
         let mode = std::fs::metadata(root.path().join("tmp")).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o1777, "tmp is {:o}", mode & 0o7777);
@@ -545,10 +545,26 @@ mod tests {
             .unwrap();
 
         let dir = RootDir::open(root.path()).unwrap();
-        drop(Staging::create(&dir, b"post_install() { :; }\n").unwrap());
+        drop(Staging::create(&dir, &b"post_install() { :; }\n"[..]).unwrap());
 
         let mode = std::fs::metadata(root.path().join("tmp")).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o700, "an existing tmp was re-permissioned");
+    }
+
+    /// A scriptlet that cannot be written whole leaves nothing in the root's `/tmp`.
+    #[test]
+    fn a_script_cut_by_a_failed_write_leaves_nothing_behind() {
+        struct Full;
+        impl std::io::Read for Full {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = RootDir::open(root.path()).unwrap();
+
+        assert!(Staging::create(&dir, std::io::Read::chain(&b"partial"[..], Full)).is_err());
+        assert_eq!(std::fs::read_dir(root.path().join("tmp")).unwrap().count(), 0);
     }
 
     /// Two scriptlets running against the same root do not collide.
@@ -557,8 +573,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = RootDir::open(root.path()).unwrap();
 
-        let first = Staging::create(&dir, b"x\n").unwrap();
-        let second = Staging::create(&dir, b"y\n").unwrap();
+        let first = Staging::create(&dir, &b"x\n"[..]).unwrap();
+        let second = Staging::create(&dir, &b"y\n"[..]).unwrap();
         assert_ne!(first.name, second.name);
     }
 }

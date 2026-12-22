@@ -36,16 +36,8 @@ fn file_line(name: impl std::fmt::Display, path: impl std::fmt::Display, quiet: 
 /// `piko files --installed <name>...`: the files each named installed package owns, from its
 /// `files` file.
 ///
-/// Continues past a name that is not installed, or whose `files` file cannot be read, instead
-/// of stopping at the first one. Each is reported to stderr. The exit code is a failure only
-/// once something was missing or unreadable. `piko files` accepts more than one name, and a
-/// typo in one of several should not hide the rest.
-///
-/// Unlike the repository case ([`files_repo`], [`files_installed_then_repos`]), there is no
-/// batching win to be had here. [`piko_db::local::LocalPackage::file_list`] is a plain, cheap,
-/// lazily-cached read of one package's own `files` file. It is not a shared archive walked
-/// once for many packages, the way a repository's `.files` archive is. A simple per-name loop
-/// is the right amount of machinery.
+/// One read per name, with no batching: a local `files` holds one package, unlike a repository's
+/// `.files` archive.
 pub fn files_installed(
     db: &LocalDatabase,
     names: &[String],
@@ -134,17 +126,12 @@ pub fn files_repo(
 /// `piko files <name>...` (default source, neither `--installed` nor `--repo` given): the files
 /// each named package owns.
 ///
-/// Checks installed packages first. For any name not installed, checks `dbs`, the configured
-/// repositories, in file (priority) order.
+/// Checks installed packages first. For any name not installed, checks `dbs` in file (priority)
+/// order. `dbs` need not hold every configured repository, only enough of them to find each name:
+/// see [`crate::context::open_repos_for_packages`].
 ///
-/// `dbs` need not hold every configured repository. The caller only opens as many as are
-/// needed to resolve whichever names [`piko_db::search::resolve_installed_or_repo`] did not already
-/// find locally, via [`crate::context::open_repos_for_packages`]. Names resolved against a
-/// repository are grouped by which one. So each repository's `.files` archive is still walked
-/// once for all of them, not once per package. This mirrors [`files_repo`]'s own batching.
-///
-/// An index kept alongside each name restores the overall order `names` was given in. That
-/// happens once installed and repository results are merged back together.
+/// The output follows the order of `names`. Each repository's `.files` archive is walked once for
+/// all the names it answers.
 pub fn files_installed_then_repos(
     local: &LocalDatabase,
     dbs: &[RepoDatabase],

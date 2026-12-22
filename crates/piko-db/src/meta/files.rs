@@ -28,10 +28,9 @@ use std::{
 use alpm_types::{Md5Checksum, RelativeFilePath};
 
 use super::section::{Section, Sections};
+use crate::printable::{quoted, quoted_path};
 
-/// The `%FILES%` keyword.
 const FILES: &str = "FILES";
-/// The `%BACKUP%` keyword.
 const BACKUP: &str = "BACKUP";
 /// The value pacman writes for a backup entry it could not hash.
 const NULL_HASH: &str = "(null)";
@@ -142,7 +141,9 @@ impl<'a> Iterator for FilePaths<'a> {
 impl ExactSizeIterator for FilePaths<'_> {}
 
 /// Why a `files` file was refused.
-#[derive(Debug, thiserror::Error)]
+///
+/// A line or a keyword it quotes is cut after 256 characters, and a path after 4096.
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FilesError {
     /// A section other than `%FILES%` and `%BACKUP%`.
@@ -280,7 +281,7 @@ fn read_sections<'a, const N: usize>(
     for section in sections.by_ref() {
         let Some(index) = keywords.iter().position(|keyword| *keyword == section.keyword) else {
             return Err(FilesError::UnknownSection {
-                keyword: section.keyword.to_owned(),
+                keyword: quoted(section.keyword),
                 line: section.line,
             });
         };
@@ -300,7 +301,6 @@ fn read_sections<'a, const N: usize>(
 
 /// The `%FILES%` paths, sorted by [`Path`]'s order, and how they were compared.
 struct Sorted<'a> {
-    /// The paths, as written.
     paths: Vec<&'a str>,
     /// Whether every path has one spelling, so [`Spelling::Canonical`] gives [`Path`]'s answers.
     spelling: Spelling,
@@ -359,7 +359,7 @@ fn sorted_paths(files: Option<Section<'_>>) -> Result<Sorted<'_>, FilesError> {
     let mut canonical = true;
     for value in files.iter().flat_map(Section::values) {
         if value.trim().is_empty() || !Path::new(value).is_relative() {
-            return Err(FilesError::InvalidPath { value: value.to_owned() });
+            return Err(FilesError::InvalidPath { value: quoted(value) });
         }
         canonical = canonical && is_canonical(value);
         paths.push(value);
@@ -440,9 +440,9 @@ fn check_canonical(paths: &[&str], checked: &mut Checked) {
             && last == current
         {
             if parent_missing {
-                checked.note(FilesDefect::MissingParent { path: PathBuf::from(path) });
+                checked.note(FilesDefect::MissingParent { path: quoted_path(path) });
             }
-            checked.note(FilesDefect::DuplicatePath { path: PathBuf::from(path) });
+            checked.note(FilesDefect::DuplicatePath { path: quoted_path(path) });
             continue;
         }
         while ancestors.last().is_some_and(|top| !is_below(current, top)) {
@@ -451,7 +451,7 @@ fn check_canonical(paths: &[&str], checked: &mut Checked) {
         let parent_missing =
             current.rsplit_once('/').is_some_and(|(parent, _)| ancestors.last() != Some(&parent));
         if parent_missing {
-            checked.note(FilesDefect::MissingParent { path: PathBuf::from(path) });
+            checked.note(FilesDefect::MissingParent { path: quoted_path(path) });
         }
         previous = Some((current, parent_missing));
         ancestors.push(current);
@@ -472,17 +472,17 @@ fn check_by_components(paths: &[&str], checked: &mut Checked) {
             && !parent.as_os_str().is_empty()
             && !listed.contains(parent)
         {
-            checked.note(FilesDefect::MissingParent { path: path.to_path_buf() });
+            checked.note(FilesDefect::MissingParent { path: quoted_path(&path.to_string_lossy()) });
         }
         if !listed.insert(path) {
-            checked.note(FilesDefect::DuplicatePath { path: path.to_path_buf() });
+            checked.note(FilesDefect::DuplicatePath { path: quoted_path(&path.to_string_lossy()) });
         }
     }
 }
 
 /// Parses one `%BACKUP%` line: a path, one tab, then an MD5 hash or `(null)`.
 fn backup(value: &str) -> Result<Backup, FilesError> {
-    let invalid = || FilesError::InvalidBackup { value: value.to_owned() };
+    let invalid = || FilesError::InvalidBackup { value: quoted(value) };
     let (path, hash) = value.split_once('\t').ok_or_else(invalid)?;
     if path.trim().is_empty() {
         return Err(invalid());
@@ -504,10 +504,10 @@ fn check_backups(entries: &[Backup], listed: &Sorted<'_>) -> Result<(), FilesErr
     for entry in entries.iter().filter(|entry| entry.md5.is_some()) {
         let path = entry.path.inner();
         if !listed.lists(path) {
-            return Err(FilesError::BackupNotListed { path: path.to_path_buf() });
+            return Err(FilesError::BackupNotListed { path: quoted_path(&path.to_string_lossy()) });
         }
         if !seen.insert(path) {
-            return Err(FilesError::DuplicateBackup { path: path.to_path_buf() });
+            return Err(FilesError::DuplicateBackup { path: quoted_path(&path.to_string_lossy()) });
         }
     }
     Ok(())

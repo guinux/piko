@@ -509,13 +509,11 @@ impl Bounds {
     }
 }
 
-/// A reader that refuses to yield more than `limit` bytes in total, or more than the declared
-/// bound its [`Bounds`] holds.
+/// A reader that refuses to yield more than `limit` bytes in total, or more than the declared bound
+/// its [`Bounds`] holds.
 ///
 /// A compressed archive can inflate to arbitrarily more than its own size. Without this, a few
-/// kilobytes on disk can exhaust memory or fill a filesystem. `alpm-compress`'s `TarballReader`
-/// cannot be bounded this way: its field is concretely `Archive<CompressionDecoder>`, not generic
-/// over `Read`. Driving `tar::Archive` over this reader is why piko reads archives itself.
+/// kilobytes on disk can exhaust memory or fill a filesystem.
 #[derive(Debug)]
 pub struct BoundedReader<R> {
     inner: R,

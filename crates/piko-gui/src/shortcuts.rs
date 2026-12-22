@@ -27,9 +27,9 @@ pub(crate) const SCREEN: &str = "screen";
 /// starts it; no accelerator does.
 pub(crate) const SHOW_GROUP: &str = "show-group";
 /// The action of the application that shows the window and the available updates. The icon of
-/// `piko-updates` starts it over the session bus, so its name is an interface. No accelerator
-/// starts it.
-pub(crate) const SHOW_UPDATES: &str = "show-updates";
+/// `piko-updates` starts it over the session bus, so its name is part of the interface the two
+/// share. No accelerator starts it.
+pub(crate) const SHOW_UPDATES: &str = piko_dbus::updates::SHOW_UPDATES;
 /// The action that stops the application, which GNOME applications bind to Ctrl+Q.
 pub(crate) const QUIT: &str = "quit";
 /// The action that shows the shortcuts dialog, which GNOME applications bind to Ctrl+?.

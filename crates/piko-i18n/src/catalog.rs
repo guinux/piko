@@ -191,7 +191,6 @@ impl Catalog {
     }
 }
 
-/// A bundle for `language`, with no message yet.
 fn empty_bundle(language: Language, placeables: Placeables) -> Bundle {
     // Every tag parses: `Language`'s tests check it. The default identifier is `und`, whose
     // plural rules only the English ones would differ from.

@@ -36,10 +36,10 @@
 //! failures in configuration order regardless of how the transfers finished.
 //!
 //! Cancellation is checked before a worker claims its next file, before each request is
-//! issued, and once per 64 KiB of body. A worker already inside a connect or a TLS handshake
-//! when the signal lands still waits that request out. [`Limits::timeout`] bounds it,
-//! and `Refresher`'s connect timeout is deliberately much shorter than its overall one, so a
-//! cancellation is prompt rather than instant.
+//! issued, and once per 64 KiB of body. With a [`Sandbox`], the helper's watchdog also reads it
+//! every 100 ms and kills a helper that waits in a name lookup, a connect or a TLS handshake.
+//! Without one, a worker inside those waits still waits that request out: a name lookup and a
+//! connection are bounded at 10 s each, and the start of the response by [`Limits::timeout`].
 //!
 //! # Stability
 //!
@@ -114,19 +114,14 @@
 //! # A signature proves origin, not freshness
 //!
 //! A mirror can serve an old but correctly signed database, or keep serving the same one.
-//! So a refresh also compares the date of what it downloads with the date of what is
-//! installed, refuses an older database, and moves on to the next server. It warns about a
-//! database older than an age limit, after asking a few more servers for a newer one. See
-//! [`FreshnessPolicy`] for the two levels of protection this gives, and for why an older database
-//! moves on to the next server while a bad signature does not.
+//! So a refresh also judges the date of what it downloads: see [`FreshnessPolicy`].
 //!
 //! # Every request runs in a confined helper
 //!
 //! The code that parses a mirror's answer runs before the signature check. So a [`Refresher`]
 //! given a [`Sandbox`] makes each request in a helper process that cannot write a file, start a
-//! program, or reach an unexpected port, and runs as `DownloadUser`, or `nobody`, under root. The helper sends
-//! the body back on a pipe, and everything above happens in the caller's process. See
-//! [`Sandbox`].
+//! program, or reach an unexpected port. The helper sends the body back on a pipe, and everything
+//! above happens in the caller's process. See [`Sandbox`].
 //!
 //! # What is deliberately not here
 //!
@@ -149,6 +144,8 @@ mod health;
 mod pool;
 mod progress;
 mod refresh;
+#[cfg(test)]
+mod refused_threads;
 mod sandbox;
 mod targets;
 mod transport;

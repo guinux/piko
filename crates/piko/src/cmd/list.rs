@@ -36,14 +36,11 @@ impl Row {
     }
 }
 
-/// Prints every row.
+/// Prints every row, then a summary. In quiet mode, prints just the names, one per line, as
+/// `pacman -Qgq`/`-Sgq` do for a group listing.
 ///
-/// In quiet mode, prints just `row.name`, one per line, and nothing else. That is also what
-/// `pacman -Qgq`/`-Sgq` print for a group listing. Otherwise, it aligns rows into
-/// group/name/version columns computed from the widest entry in `rows`. The group column is
-/// left out entirely unless some row carries one. `with_icon` prefixes each line with
-/// [`checkmark`]. That serves installed packages only, since a repository listing does not
-/// check what is installed at all. A blank line and `"{rows.len()} {summary_word}"` follow.
+/// `with_icon` prefixes each line with [`checkmark`]. It serves installed packages only, since a
+/// repository listing does not check what is installed.
 fn print_rows(
     rows: &[Row],
     with_icon: bool,
@@ -115,13 +112,11 @@ pub fn repo_names(config: &PacmanConfig, quiet: bool, out: &mut impl std::io::Wr
 
 /// `piko list -e`/`--explicit`: every explicitly installed package, `pacman -Qe`.
 ///
-/// Unlike [`installed`], this reads each installed package's `desc` to check `%REASON%`, so it
-/// does not keep `list`'s directory-name-only laziness. It reads the eager tier
+/// Unlike [`installed`], this reads each installed package's `desc` to check `%REASON%`, so it does
+/// not keep `list`'s directory-name-only laziness. It reads the eager tier
 /// ([`piko_db::local::LocalPackage::eager`]), not the typed parse, so a `%LICENSE%` or `%PACKAGER%`
-/// that does not convert cannot drop a package from the list. A package whose `desc` cannot be
-/// read is reported to stderr and excluded. This is the same continue-past-a-miss convention
-/// [`crate::cmd::files::files_installed`] uses. The exit code is a failure only once something
-/// was unreadable.
+/// that does not convert cannot drop a package from the list. A package whose `desc` cannot be read
+/// is reported to stderr and excluded, and the exit code is then a failure.
 pub fn explicit(db: &LocalDatabase, quiet: bool, out: &mut impl std::io::Write) -> ExitCode {
     let mut rows = Vec::new();
     let mut ok = true;
@@ -317,10 +312,7 @@ mod tests {
     /// Runs a listing and returns its exit code with its lines, styling removed and columns
     /// collapsed to single spaces.
     ///
-    /// A test harness captures `print!`, never file descriptor 1. `console` decides on color
-    /// by testing that descriptor. So a suite run from a terminal styles this output, and a
-    /// piped one does not. The subject here is which rows come out, in which order and under
-    /// which group. The colors are [`crate::style`]'s to test.
+    /// `console` styles the output of a suite run from a terminal, and not of a piped one.
     fn lines(run: impl FnOnce(&mut Vec<u8>) -> ExitCode) -> (ExitCode, Vec<String>) {
         let mut out = Vec::new();
         let code = run(&mut out);

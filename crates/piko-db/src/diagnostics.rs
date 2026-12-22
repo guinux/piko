@@ -24,7 +24,6 @@ pub(crate) struct Sink<T> {
 }
 
 impl<T> Sink<T> {
-    /// Creates a sink bounded by `limits`.
     pub(crate) const fn new(limits: &Limits) -> Self {
         Self { collected: Vec::new(), dropped: 0, max: limits.max_diagnostics }
     }

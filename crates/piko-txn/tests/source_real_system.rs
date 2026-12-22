@@ -114,12 +114,9 @@ fn an_absent_package_is_not_located() {
     assert!(!source.contains(&absent));
 }
 
-/// How much of the installed system the cache could actually reinstall offline.
+/// How much of the installed system the cache could reinstall offline.
 ///
-/// This is informational, not a hard threshold. How much is cached depends on when the user
-/// last ran `pacman -Sc`, which is not something to assert. It runs as a test because the
-/// number answers "can the commit engine be developed offline against real packages". As a
-/// test it stays checked while the engine grows.
+/// This is informational, not a threshold: it depends on when the user last ran `pacman -Sc`.
 #[test]
 #[ignore = "requires a real pacman cache and local database"]
 fn reports_how_much_of_the_installed_system_is_cached() {

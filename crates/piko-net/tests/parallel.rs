@@ -208,8 +208,7 @@ fn work_is_spread_so_no_mirror_sees_more_than_the_per_host_cap() {
     assert!(busiest > 1, "nothing ran concurrently at all — the test proved nothing");
 }
 
-/// The regression gate for the whole design. One worker must behave exactly like the serial
-/// code path it replaced: it must never open a second connection.
+/// The regression gate for the whole design: one worker must never open a second connection.
 #[test]
 fn parallel_downloads_of_one_never_opens_a_second_connection() {
     let (url, seen) = mirror();

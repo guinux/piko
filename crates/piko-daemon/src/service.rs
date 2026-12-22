@@ -2,7 +2,7 @@
 //! been idle.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -25,7 +25,8 @@ pub(crate) struct Timeouts {
     /// From the plan to the `Commit` that runs it, in all. Nothing starts it again, so a caller
     /// whose `Commit` polkit refuses again and again cannot hold the one transaction for ever.
     pub(crate) confirm: Duration,
-    /// With no transaction, before the service exits. D-Bus activation starts it again.
+    /// With no transaction and no call, before the service exits. D-Bus activation starts it
+    /// again.
     pub(crate) idle: Duration,
 }
 
@@ -46,7 +47,6 @@ pub(crate) struct Config {
     /// The `pacman.conf` every transaction reads. Its `RootDir` and `DBPath` name the system
     /// the service changes.
     pub(crate) pacman_conf: PathBuf,
-    /// The waits.
     pub(crate) timeouts: Timeouts,
     /// The time zone of the history records.
     pub(crate) zone: LocalZone,
@@ -75,22 +75,22 @@ impl Config {
 /// The state every object of the service shares.
 #[derive(Debug)]
 pub(crate) struct Service {
-    /// What the service reads at its start.
     pub(crate) config: Config,
     state: Mutex<State>,
     /// Signalled when a transaction ends.
     ended: Condvar,
-    /// Whether a listing of the keys runs: one runs at a time.
-    pub(crate) listing_keys: Arc<AtomicBool>,
-    /// Whether a listing of the pending files runs: one runs at a time.
-    pub(crate) listing_pending: Arc<AtomicBool>,
+    /// The listings of the keys that run: one at a time.
+    pub(crate) listing_keys: Arc<AtomicUsize>,
+    /// The listings of the pending files that run: one at a time.
+    pub(crate) listing_pending: Arc<AtomicUsize>,
+    /// The reads of a pending file that run: at most `piko_dbus::MAX_READS`.
+    pub(crate) reading_pending: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
 struct State {
     /// The number of the next transaction.
     next: u64,
-    /// The transaction that runs, if one does.
     active: Option<Active>,
     /// When the last transaction ended, or when the service started.
     idle_since: Instant,
@@ -99,13 +99,15 @@ struct State {
     /// A pending file is being resolved. A resolution writes to the root as a transaction
     /// does, so each excludes the other.
     resolving: bool,
+    /// The calls of the manager in progress. An idle service waits for them before it exits.
+    calls: usize,
 }
 
 impl State {
     /// Why the service takes no new transaction and no resolution now, if it does not.
     fn busy(&self) -> Option<Error> {
         if self.closing {
-            Some(Error::Busy("the service is stopping; call again".to_owned()))
+            Some(stopping())
         } else if self.active.is_some() {
             Some(Error::Busy("another transaction runs".to_owned()))
         } else if self.resolving {
@@ -115,13 +117,18 @@ impl State {
         }
     }
 
-    /// Whether a transaction or a resolution runs.
+    /// Whether a transaction or a resolution runs: work that writes to the root, which even a
+    /// shutdown waits for.
     const fn working(&self) -> bool {
         self.active.is_some() || self.resolving
     }
 }
 
-/// The transaction that runs.
+/// The refusal of a service that exits.
+fn stopping() -> Error {
+    Error::Busy("the service is stopping; call again".to_owned())
+}
+
 #[derive(Debug)]
 struct Active {
     number: u64,
@@ -145,11 +152,41 @@ impl Drop for Resolution {
     }
 }
 
-/// The transaction a call reserved: its number and its object path.
+/// A call of the manager in progress. Dropping it ends the call.
+///
+/// The service does not exit for being idle while a call runs, and its idle time starts again
+/// when the call ends. A call can wait for polkit as long as the user takes to authenticate, and
+/// a listing can take seconds: an exit in the middle would leave the caller with no answer.
 #[derive(Debug)]
+pub(crate) struct Call(Arc<Service>);
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.calls = state.calls.saturating_sub(1);
+        state.idle_since = Instant::now();
+        drop(state);
+        self.0.ended.notify_all();
+    }
+}
+
+/// The transaction a call reserved: its number and its object path. Dropping it ends the
+/// transaction, and frees the service for the next one.
+///
+/// The worker holds it, so the service is freed however the worker ends: at the end of its run,
+/// when it unwinds, or when its thread never starts.
+#[derive(Debug)]
+#[must_use = "dropping the reservation frees the service at once"]
 pub(crate) struct Reservation {
     pub(crate) number: u64,
     pub(crate) path: String,
+    service: Arc<Service>,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.service.release(self.number);
+    }
 }
 
 impl Service {
@@ -163,10 +200,12 @@ impl Service {
                 idle_since: Instant::now(),
                 closing: false,
                 resolving: false,
+                calls: 0,
             }),
             ended: Condvar::new(),
-            listing_keys: Arc::new(AtomicBool::new(false)),
-            listing_pending: Arc::new(AtomicBool::new(false)),
+            listing_keys: Arc::new(AtomicUsize::new(0)),
+            listing_pending: Arc::new(AtomicUsize::new(0)),
+            reading_pending: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -184,13 +223,28 @@ impl Service {
         self.state().busy().map_or(Ok(()), Err)
     }
 
-    /// Makes the transaction of `owner` the one that runs.
+    /// Starts a call of the manager, until the [`Call`] is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Busy`] when the service exits: a new instance takes the call.
+    pub(crate) fn enter(self: &Arc<Self>) -> Result<Call, Error> {
+        let mut state = self.state();
+        if state.closing {
+            return Err(stopping());
+        }
+        state.calls = state.calls.saturating_add(1);
+        Ok(Call(Arc::clone(self)))
+    }
+
+    /// Makes the transaction of `owner` the one that runs, until the [`Reservation`] is
+    /// dropped.
     ///
     /// # Errors
     ///
     /// [`Error::Busy`] when another transaction or a resolution runs, or when the service exits.
     pub(crate) fn reserve(
-        &self,
+        self: &Arc<Self>,
         owner: Option<String>,
         cancel: Cancel,
         control: Sender<Control>,
@@ -202,7 +256,11 @@ impl Service {
         let number = state.next;
         state.next = number.saturating_add(1);
         state.active = Some(Active { number, owner, cancel, control });
-        Ok(Reservation { number, path: format!("{}/{number}", piko_dbus::TRANSACTION_PATH_PREFIX) })
+        Ok(Reservation {
+            number,
+            path: format!("{}/{number}", piko_dbus::TRANSACTION_PATH_PREFIX),
+            service: Arc::clone(self),
+        })
     }
 
     /// Holds the service for the resolution of one pending file, until the [`Resolution`] is
@@ -224,7 +282,7 @@ impl Service {
     }
 
     /// Ends the transaction `number`. The service is idle from now.
-    pub(crate) fn release(&self, number: u64) {
+    fn release(&self, number: u64) {
         let mut state = self.state();
         if state.active.as_ref().is_some_and(|active| active.number == number) {
             state.active = None;
@@ -267,17 +325,23 @@ impl Service {
     }
 
     /// Blocks until the service has been idle for [`Timeouts::idle`], or until no transaction
-    /// and no resolution runs after [`Service::shut_down`]. From then on it refuses every new transaction.
+    /// and no resolution runs after [`Service::shut_down`]. From then on it refuses every new
+    /// transaction and every new call.
+    ///
+    /// An idle service also waits for the calls in progress, and is idle from the end of the
+    /// last one. A shutdown does not wait for them: they write nothing, and a stop must not
+    /// wait for a user to authenticate.
     pub(crate) fn wait_until_idle(&self) {
         let idle = self.config.timeouts.idle;
         let mut state = self.state();
         loop {
             let waited = state.idle_since.elapsed();
-            if !state.working() && (state.closing || waited >= idle) {
+            let called = state.calls > 0;
+            if !state.working() && (state.closing || (!called && waited >= idle)) {
                 state.closing = true;
                 return;
             }
-            let left = if state.working() { idle } else { idle.saturating_sub(waited) };
+            let left = if state.working() || called { idle } else { idle.saturating_sub(waited) };
             state = self
                 .ended
                 .wait_timeout(state, left)
@@ -312,9 +376,27 @@ mod tests {
         assert!(matches!(service.check_free(), Err(Error::Busy(_))));
         let second = service.reserve(Some(":1.2".to_owned()), Cancel::new(), control.clone());
         assert!(matches!(second, Err(Error::Busy(_))));
-        service.release(first.number);
+        let first_path = first.path.clone();
+        drop(first);
         let third = service.reserve(Some(":1.2".to_owned()), Cancel::new(), control).unwrap();
-        assert_ne!(third.path, first.path);
+        assert_ne!(third.path, first_path);
+    }
+
+    /// The service is freed however the worker ends, since its reservation frees it when
+    /// dropped: a worker that unwinds, or whose thread never starts, does not hold it for ever.
+    #[test]
+    fn a_dropped_reservation_frees_the_service() {
+        let service = service(Duration::from_secs(60));
+        let (control, _receiver) = mpsc::channel();
+        let reserved = service.reserve(None, Cancel::new(), control.clone()).unwrap();
+        assert!(matches!(service.check_free(), Err(Error::Busy(_))));
+        let unwinding = std::thread::spawn(move || {
+            let _held = reserved;
+            std::panic::resume_unwind(Box::new("the worker failed"));
+        });
+        assert!(unwinding.join().is_err());
+        assert!(service.check_free().is_ok());
+        assert!(service.reserve(None, Cancel::new(), control).is_ok());
     }
 
     /// Only the caller's own departure cancels its transaction.
@@ -323,7 +405,7 @@ mod tests {
         let service = service(Duration::from_secs(60));
         let (control, receiver) = mpsc::channel();
         let cancel = Cancel::new();
-        service.reserve(Some(":1.7".to_owned()), cancel.clone(), control).unwrap();
+        let _reserved = service.reserve(Some(":1.7".to_owned()), cancel.clone(), control).unwrap();
 
         service.owner_left(":1.8");
         assert!(!cancel.is_requested());
@@ -352,8 +434,30 @@ mod tests {
         let exit = std::thread::spawn(move || waiting.wait_until_idle());
         std::thread::sleep(Duration::from_millis(50));
         assert!(!exit.is_finished(), "the service exited while a transaction ran");
-        service.release(reserved.number);
+        drop(reserved);
         exit.join().unwrap();
+    }
+
+    /// An idle service waits for a call in progress, such as one polkit asks a user about, and
+    /// is idle from its end. A shutdown does not wait for it.
+    #[test]
+    fn a_call_in_progress_keeps_an_idle_service_running() {
+        let service = service(Duration::from_millis(200));
+        let call = service.enter().unwrap();
+        let waiting = Arc::clone(&service);
+        let exit = std::thread::spawn(move || waiting.wait_until_idle());
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!exit.is_finished(), "the service exited during a call");
+        drop(call);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!exit.is_finished(), "the idle time did not start again at the end of the call");
+        exit.join().unwrap();
+        assert!(matches!(service.enter(), Err(Error::Busy(_))), "an exiting service took a call");
+
+        let stopping = self::service(Duration::from_secs(3600));
+        let _call = stopping.enter().unwrap();
+        stopping.shut_down();
+        stopping.wait_until_idle();
     }
 
     /// A resolution and a transaction exclude each other, and the service waits for a
@@ -378,7 +482,7 @@ mod tests {
         let committing = service(Duration::from_secs(3600));
         let reserved = committing.reserve(None, Cancel::new(), control).unwrap();
         assert!(matches!(committing.hold_for_resolution(), Err(Error::Busy(_))));
-        committing.release(reserved.number);
+        drop(reserved);
         assert!(committing.hold_for_resolution().is_ok());
     }
 

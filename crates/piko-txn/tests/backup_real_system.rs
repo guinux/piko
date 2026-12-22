@@ -24,7 +24,7 @@
 //!
 //! # Why this test exists at all
 //!
-//! `%BACKUP%` recording is reachable only through `install_step`'s `Filters`. A default
+//! `%BACKUP%` recording is reachable only through the `Filters` of `extract_step`. A default
 //! `Filters` answers no to `is_backup`, and then every package piko installs records an
 //! **empty** `%BACKUP%`. Unit tests do not catch that: the mechanism itself passes them while
 //! no transaction ever reaches it. This test runs the transaction.

@@ -18,6 +18,11 @@ members = [
 [workspace.package]
 version = "1.1.0"
 edition = "2024"
+# Measured by bisection, not taken from a dependency: 1.88 and 1.89 fail, 1.90 builds.
+# `alpm-types` 0.11.2 declares 1.85 but moves out of `ParseIntError::kind()`, and
+# `IntErrorKind` is `Copy` only from 1.90. `crc-fast` 1.10 needs 1.89. Bisect again after a
+# dependency update: `cargo update` can raise the floor without a change to a declared value.
+# `piko-gui` alone declares 1.93, because cargo refuses `relm4` 0.11 below its declared 1.93.
 rust-version = "1.90"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/guinux/piko"
@@ -120,6 +125,9 @@ unic-langid = "0.9"
 # The D-Bus service and its client side. Pure Rust, with its own runtime: no Tokio. Each crate
 # turns on the half it uses, `proxy` or `service`.
 zbus = { version = "6.5", default-features = false, features = ["default-rt"] }
+# The structs of the D-Bus interface, each serialized as the tuple of its fields. zbus already
+# depends on it, with `derive`.
+serde = { version = "1.0.200", features = ["derive"] }
 # The client of polkit's `org.freedesktop.PolicyKit1.Authority`, over the same zbus.
 zbus_polkit = "7.1"
 # The graphical frontend: Relm4 over GTK 4 and libadwaita, both linked from the system.

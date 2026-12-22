@@ -68,7 +68,6 @@ impl Screen {
         }
     }
 
-    /// The screen whose page name is `name`.
     pub(crate) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|screen| screen.name() == name)
     }
@@ -103,7 +102,6 @@ impl Screen {
         }
     }
 
-    /// The section of the sidebar that holds the screen.
     pub(crate) const fn section(self) -> Section {
         match self {
             Self::Home | Self::Updates | Self::Search | Self::Installed | Self::Groups => {

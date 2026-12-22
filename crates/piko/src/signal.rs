@@ -12,6 +12,9 @@
 //! the packages of a group together, after one flush, so the first signal can take seconds to
 //! act. The handler's message says both once the commit started, see [`commit_started`].
 //!
+//! The first signal never reaches a scriptlet or a hook: each runs in a session of its own. The
+//! second Ctrl+C passes the interrupt on, so that the command ends with piko.
+//!
 //! A hangup and a terminate request only ever raise the flag. Neither one forces the exit,
 //! however many arrive. pacman's soft interrupt handler takes `SIGHUP` the same way: during a
 //! commit, it marks the transaction interrupted and returns (`sighandler.c:52`). A closed SSH
@@ -34,31 +37,15 @@
 //!
 //! Instead, a caller installs this only once it is about to download or to commit. It
 //! then passes the resulting [`Handoff`] on to whatever comes after it in the same run, rather
-//! than installing a second time:
-//!
-//! - `Command::Refresh`'s dispatch arm (`main.rs`) installs it and passes the `Cancel` half
-//!   into `cmd::refresh::refresh`. `refresh` has no confirmation prompt, so the `PromptMode`
-//!   half goes unused there.
-//! - `Command::CheckUpdates`'s dispatch arm does the same before it downloads the user's copies
-//!   of the databases.
-//! - `main::sync`'s pre-refresh step installs it, when `update` is refreshing, and passes the
-//!   whole `Handoff` into `cmd::txn::InstallOptions::pre_cancel`. `cmd::txn::install` brackets
-//!   its confirmation prompt in `PromptMode::during_prompt`. So Ctrl+C kills the process
-//!   immediately right there. The same handler stays installed for the refresh that already
-//!   ran, and for the download phase that follows an accepted prompt.
-//! - `cmd::txn::install` installs one before it fetches a package named by URL. That download
-//!   necessarily precedes the plan, and therefore the prompt. It then brackets the prompt in
-//!   `PromptMode::during_prompt` through the same `pre_cancel` slot. So Ctrl+C there still
-//!   kills the process on the first press.
-//! - Failing all of the above, `cmd::txn::install` installs its own handler right after its
-//!   confirmation gate passes. Nothing is installed yet while that prompt is up, so Ctrl+C
-//!   already kills the process by the OS's default disposition.
-//! - `cmd::txn::remove` installs one after its prompts too. A removal downloads nothing, but
-//!   its commit stops between two steps in the same way.
+//! than installing a second time. A run that has to download before its prompt, for a refresh or
+//! a package named by URL, brackets the prompt in `PromptMode::during_prompt`, so Ctrl+C still
+//! kills the process on the first press there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+use crate::error::Error;
 
 /// Whether the commit started. One handler serves the whole process, so one flag does too.
 static COMMITTING: AtomicBool = AtomicBool::new(false);
@@ -121,14 +108,18 @@ pub(crate) struct Handoff {
 /// bare `eprintln!` mid-line. The cost is that the handler waits for indicatif's draw lock. A
 /// blocked `stdout` under `CommitDriver::print_line` therefore delays Ctrl+C for as long as the
 /// reader of that pipe takes.
-pub(crate) fn install_cancel_handler() -> (piko_net::Cancel, PromptMode) {
+///
+/// # Errors
+///
+/// [`Error::SignalHandler`] when the system refuses the registration or the thread. The caller
+/// must then stop. Without a handler, a signal could end the process in the middle of a package.
+pub(crate) fn install_cancel_handler() -> Result<(piko_net::Cancel, PromptMode), Error> {
     let cancel = piko_net::Cancel::new();
     let instant_kill = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handler =
         Handler { cancel: cancel.clone(), instant_kill: std::sync::Arc::clone(&instant_kill) };
-    #[expect(clippy::expect_used, reason = "the only registration reachable in one process run")]
-    handler.spawn().expect("installing the signal handler cannot fail here");
-    (cancel, PromptMode(instant_kill))
+    handler.spawn().map_err(Error::SignalHandler)?;
+    Ok((cancel, PromptMode(instant_kill)))
 }
 
 /// What the handler thread reads on each signal.
@@ -149,7 +140,6 @@ impl Handler {
         Ok(())
     }
 
-    /// Answers one signal.
     fn answer(&self, signal: std::ffi::c_int) {
         if signal == SIGHUP {
             detach_from_terminal();
@@ -175,6 +165,8 @@ impl Handler {
             // line, so the rows have no reason to come back.
             crate::progress::clear_active();
             eprintln!("{}", crate::i18n::tr!("signal-forcing-exit"));
+            // A scriptlet or a hook has a session of its own, so this Ctrl+C did not reach it.
+            piko_txn::exec::interrupt();
             std::process::exit(130);
         }
         if signal != SIGHUP {
@@ -209,7 +201,6 @@ fn detach_from_terminal() {
     }
 }
 
-/// Whether `stream` is a regular file.
 fn is_regular_file(stream: impl std::os::fd::AsFd) -> bool {
     rustix::fs::fstat(stream)
         .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file())

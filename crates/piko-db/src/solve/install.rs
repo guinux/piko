@@ -10,9 +10,9 @@ use std::collections::HashMap;
 
 use crate::solve::justify::relation_text;
 use crate::solve::{
-    Ambiguity, AmbiguityReport, Diagnosis, Expansion, GroupChoice, GroupTarget, IgnoredTarget,
-    IgnoredUpgrade, PackageCache, Plan, PlanExplanation, ProviderChoice, Request, SolvableId,
-    TargetResolutionFailure, Universe, ambiguities, explain_plan, resolve_targets,
+    Ambiguity, AmbiguityReport, BlockedReplacement, Diagnosis, Expansion, GroupChoice, GroupTarget,
+    IgnoredTarget, IgnoredUpgrade, PackageCache, Plan, PlanExplanation, ProviderChoice, Request,
+    SolvableId, TargetResolutionFailure, Universe, ambiguities, explain_plan, resolve_targets,
     solve_with_removals,
 };
 use crate::{Error, Limits};
@@ -99,6 +99,9 @@ pub struct ResolutionNotes<'a> {
     pub groups: &'a [GroupTarget],
     /// The upgrades a sysupgrade did not make because a package is ignored.
     pub ignored_upgrades: &'a [IgnoredUpgrade],
+    /// The replacements a sysupgrade did not make because the transaction already holds another
+    /// package of that name.
+    pub blocked_replacements: &'a [BlockedReplacement],
 }
 
 /// How to plan an install.
@@ -223,6 +226,7 @@ pub fn plan_install(
             ignored: &resolution.ignored,
             groups: &resolution.groups,
             ignored_upgrades: request.ignored_upgrades(),
+            blocked_replacements: request.blocked_replacements(),
         },
     );
 
@@ -617,7 +621,7 @@ mod tests {
 
     /// A `%REPLACES%` replacement nobody named takes the reason of what it replaces, as
     /// `check_replacers` copies it: an explicit package stays explicit under its new name, and
-    /// a dependency stays a dependency.
+    /// a dependency stays a dependency. Each of several replacements takes it.
     #[test]
     fn a_replacement_takes_the_reason_of_what_it_replaces() {
         use alpm_types::PackageInstallReason::{Depend, Explicit};
@@ -625,7 +629,11 @@ mod tests {
         for (replaced, expected) in [(Explicit, Explicit), (Depend, Depend)] {
             let scenario = Scenario::new()
                 .installed(PackageSpec::new("old", "1.0.0-1").reason(replaced))
-                .repo("core", [PackageSpec::new("new", "1.0.0-1").replaces(["old"])])
+                .repo(
+                    "core",
+                    ["new", "new-too"]
+                        .map(|name| PackageSpec::new(name, "1.0.0-1").replaces(["old"])),
+                )
                 .build();
             let universe = universe(&scenario);
             let options = InstallOptions { sysupgrade: Some(false), ..InstallOptions::default() };
@@ -641,7 +649,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(reasons, [expected], "replacing a package installed as {replaced:?}");
+            assert_eq!(reasons, [expected; 2], "replacing a package installed as {replaced:?}");
         }
     }
 }

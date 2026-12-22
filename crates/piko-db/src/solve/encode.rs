@@ -42,6 +42,7 @@ use crate::resolve::IgnoreReason;
 use crate::solve::clause::{ClauseId, ClauseKind, Lit, Problem};
 use crate::solve::glob::{Expansion, ExpansionFailure, expand_installable_targets};
 use crate::solve::solver::Solution;
+use crate::solve::universe::LookupBudget;
 use crate::solve::{Origin, Solvable, SolvableId, Universe};
 use crate::{Error, Limits, Result};
 
@@ -54,6 +55,8 @@ pub struct Request {
     allow_removals: bool,
     recursive: bool,
     ignored_upgrades: Vec<IgnoredUpgrade>,
+    /// What [`Self::with_sysupgrade`] could not replace. See [`Self::blocked_replacements`].
+    blocked_replacements: Vec<BlockedReplacement>,
     sysupgrade_upgrades: Vec<SolvableId>,
     sysupgrade_replacements: Vec<(SolvableId, SolvableId)>,
     provider_choices: Vec<ProviderChoice>,
@@ -83,6 +86,7 @@ impl Request {
             allow_removals: true,
             recursive: false,
             ignored_upgrades: Vec::new(),
+            blocked_replacements: Vec::new(),
             sysupgrade_upgrades: Vec::new(),
             sysupgrade_replacements: Vec::new(),
             provider_choices: Vec::new(),
@@ -138,16 +142,11 @@ impl Request {
 
     /// Adds `-Su`'s target set to this request.
     ///
-    /// Every package [`sysupgrade`] selects becomes a target. Every `%REPLACES%` pair becomes
-    /// a target plus the removal it displaces. This mirrors `alpm_sync_sysupgrade`'s own
-    /// effect on a transaction. An installed package the request already targets or removes
-    /// by name is left to the request: pacman adds the named targets before it calls
-    /// `alpm_sync_sysupgrade`, which skips them. So call this after every
+    /// Every package [`sysupgrade`] selects becomes a target. Every `%REPLACES%` pair becomes a
+    /// target plus the removal it displaces, as `alpm_sync_sysupgrade` does. An installed package
+    /// the request already targets or removes by name is left to the request: pacman adds the named
+    /// targets before it calls `alpm_sync_sysupgrade`, which skips them. So call this after every
     /// [`Self::target`] and [`Self::remove`].
-    ///
-    /// `piko plan -u` and `piko update` both need exactly this. The second only commits what
-    /// the first prints. The logic lives here once. A hand-written loop at each call site
-    /// could drift apart from the other.
     #[must_use]
     pub fn with_sysupgrade(mut self, universe: &Universe<'_>, downgrade: bool) -> Self {
         let settled: Vec<SolvableId> = self.targets.iter().chain(&self.removals).copied().collect();
@@ -159,6 +158,7 @@ impl Request {
             self = self.target(*replacement).remove(*replaced);
         }
         self.ignored_upgrades = upgrade.ignored;
+        self.blocked_replacements = upgrade.blocked;
         self.sysupgrade_upgrades = upgrade.upgrades;
         self.sysupgrade_replacements = upgrade.replacements;
         self
@@ -198,6 +198,15 @@ impl Request {
     #[must_use]
     pub fn ignored_upgrades(&self) -> &[IgnoredUpgrade] {
         &self.ignored_upgrades
+    }
+
+    /// The replacements this upgrade left out, because the transaction already holds another
+    /// package of the same name as the replacement.
+    ///
+    /// Empty unless [`Self::with_sysupgrade`] was applied.
+    #[must_use]
+    pub fn blocked_replacements(&self) -> &[BlockedReplacement] {
+        &self.blocked_replacements
     }
 
     /// The requested targets.
@@ -372,7 +381,6 @@ pub struct Encoded {
 }
 
 impl Encoded {
-    /// The compiled problem.
     #[must_use]
     pub(crate) const fn problem(&self) -> &Problem {
         &self.problem
@@ -532,45 +540,30 @@ pub struct Resolution {
 
 /// Resolves `targets` against `universe`, adding each one to `request`.
 ///
-/// A target is tried as a literal dependency string first (`resolve_target`, matching a
-/// package name or a soname). A target that resolves to nothing may still name a `%GROUPS%`
-/// group, which pacman expands to its members. This group check runs second, so a package
-/// always wins over a group of the same name.
+/// A target is tried as a literal dependency string first (`resolve_target`, matching a package
+/// name or a soname). A target that resolves to nothing may still name a `%GROUPS%` group, which
+/// expands to its members as in pacman. The group check runs second, so a package always wins over
+/// a group of the same name.
 ///
-/// Shared by `piko plan` and `piko install`. A name-based install resolves its arguments
-/// through exactly this rule. So both commands treat `foo`, `foo>=1.0`, and a group name
-/// alike.
-///
-/// # A glob target is rewritten before any of that
-///
-/// A target carrying `*`, `?` or `[` is a pattern. `expand_installable_targets` expands it
-/// into the names it selects, ahead of the loop below. So the loop sees only names the user
-/// could have typed. A pattern then plans exactly what naming its expansion would plan. This
-/// expansion belongs here rather than in a frontend, so that `piko install`, `piko plan` and
-/// `piko update` cannot read one pattern differently. All three arrive through this function.
+/// A target carrying `*`, `?` or `[` is a pattern. `expand_installable_targets` first rewrites it
+/// into the names it selects. So a pattern plans exactly what naming its expansion would plan.
 ///
 /// # `IgnorePkg` is reported, never overridden
 ///
-/// A target every candidate of which is ignored fails with
-/// [`TargetResolutionFailure::Ignored`] rather than being installed anyway. pacman asks
-/// `ALPM_QUESTION_INSTALL_IGNOREPKG` here and installs on a yes. piko does not ask, and the
-/// answer is always no.
+/// A target every candidate of which is ignored fails with [`TargetResolutionFailure::Ignored`].
+/// pacman asks `ALPM_QUESTION_INSTALL_IGNOREPKG` here and installs on a yes. piko does not ask, and
+/// the answer is always no.
 ///
-/// A group target is the partial case. Its non-ignored members are still resolved. The ignored
-/// ones come back in the returned list, so the caller can say what it left out. A pattern
-/// behaves as a group does, and for the same reason. It names a set, so dropping one member
-/// leaves the target meaningful. A pattern whose every candidate is ignored is the literal case
-/// again, and fails.
+/// A group or a pattern names a set. Its non-ignored members are resolved, and the ignored ones
+/// come back in the returned list. A pattern whose every candidate is ignored fails as a literal
+/// does.
 ///
 /// # A group's members can be chosen
 ///
-/// Every group a target expanded to comes back on [`Resolution::groups`].
-/// [`Request::choose_group`] then restricts one group to the members the user kept.
-///
-/// piko cannot prompt from a library. So the question is data here, and the caller asks it.
-/// The caller resolves a second time with the answers. That second call cannot produce a
-/// different set of groups. Expansion reads the universe and the target list, and never the
-/// answers.
+/// Every group a target expanded to comes back on [`Resolution::groups`]. The caller asks which
+/// members to keep, restricts the group with [`Request::choose_group`], and resolves a second time.
+/// That second call returns the same groups, because expansion reads the universe and the targets,
+/// never the answers.
 ///
 /// # Errors
 ///
@@ -655,7 +648,9 @@ fn select_members(request: &Request, group: &str, members: &[SolvableId]) -> Vec
 ///
 /// [`Error::SolveBudgetExhausted`] is not raised here — that is the solver's bound.
 /// [`Error::TooManyClauses`] is raised if the encoding exceeds
-/// [`Limits::solve_max_clauses`](crate::Limits::solve_max_clauses). The bound is checked
+/// [`Limits::solve_max_clauses`](crate::Limits::solve_max_clauses), and
+/// [`Error::TooManyLookups`] if it exceeds
+/// [`Limits::solve_max_lookups`](crate::Limits::solve_max_lookups). Both bounds are checked
 /// while clauses are emitted, not afterwards. So a pathological repository costs a comparison
 /// rather than the whole encoding.
 pub fn encode(
@@ -667,6 +662,7 @@ pub fn encode(
     let mut problem = Problem::new(universe.len());
     let mut requirements = Vec::new();
     let mut broken = Vec::new();
+    let mut lookups = LookupBudget::new(limits.solve_max_lookups);
 
     // Deliberately built *after* the cone, and never fed into it. The cone must keep every
     // candidate of every name group. Otherwise the "something called X must remain" and
@@ -744,7 +740,7 @@ pub fn encode(
         let Some(solvable) = universe.get(*id) else { continue };
 
         for (index, dep) in solvable.depends()?.iter().enumerate() {
-            let mut satisfiers = in_cone(&cone, &universe.satisfiers(dep));
+            let mut satisfiers = in_cone(&cone, &universe.satisfiers_within(dep, &mut lookups)?);
             // `alpm_checkdeps`' reverse pass (`deps.c:369`) raises a dependency of an
             // installed package only when the transaction itself breaks it. Its comment: "we
             // won't break this depend, if it is already broken, we ignore it". A `%DEPENDS%`
@@ -765,10 +761,8 @@ pub fn encode(
                 broken.push(BrokenDependency { dependent: *id, dependency: index });
                 continue;
             }
-            // The caller answered `ALPM_QUESTION_SELECT_PROVIDER` for this entry, so only the
-            // provider they named satisfies it now. An answer naming something that cannot
-            // satisfy it is dropped. The alternative is a clause with no satisfier, which
-            // forbids `id` outright and explains nothing.
+            // Only the provider the caller chose for this entry satisfies it.
+            // `Request::choose_provider` says why an answer that cannot satisfy it is dropped.
             let answered = choices.get(&(*id, index)).filter(|chosen| satisfiers.contains(chosen));
             if let Some(chosen) = answered {
                 satisfiers = vec![*chosen];
@@ -795,7 +789,7 @@ pub fn encode(
             // pass. Every installed package is in the cone, so its own conflicts are iterated
             // here too. The matches come from the name index in identifier order, which is
             // the order of the cone.
-            for other in in_cone(&cone, &universe.matching(conflict)) {
+            for other in in_cone(&cone, &universe.matching(conflict, &mut lookups)?) {
                 if other == *id {
                     continue;
                 }
@@ -873,6 +867,7 @@ fn reachable_cone(
         !installed_only || universe.get(id).is_some_and(|solvable| solvable.is_installed())
     };
 
+    let mut lookups = LookupBudget::new(limits.solve_max_lookups);
     let mut index = 0;
     while let Some(id) = queue.get(index).copied() {
         index = index.saturating_add(1);
@@ -884,7 +879,7 @@ fn reachable_cone(
             }
         }
         for dep in solvable.depends()? {
-            for satisfier in universe.satisfiers(dep) {
+            for satisfier in universe.satisfiers_within(dep, &mut lookups)? {
                 if admit(universe, satisfier) && seen.insert(satisfier) {
                     queue.push(satisfier);
                 }
@@ -905,11 +900,8 @@ fn in_cone(cone: &[SolvableId], ids: &[SolvableId]) -> Vec<SolvableId> {
     ids.iter().copied().filter(|id| cone.binary_search(id).is_ok()).collect()
 }
 
-/// Fails once the clause count exceeds its bound.
-///
-/// Checked as clauses are emitted, not after the fact. The point of the bound is to stop the
-/// allocation. A repository crafted to explode the encoding would already have been fully
-/// compiled by the time an after-the-fact check fired.
+/// Fails once the clause count exceeds [`Limits::solve_max_clauses`]. Called while clauses are
+/// emitted, so that the bound stops the allocation.
 fn check_clause_budget(problem: &Problem, limits: &Limits) -> Result<()> {
     if problem.len() > limits.solve_max_clauses {
         return Err(Error::TooManyClauses { max: limits.solve_max_clauses });
@@ -927,16 +919,15 @@ pub enum Fidelity {
     Greedy,
     /// Some requirement was satisfied by a lower-preference candidate.
     ///
-    /// The plan is valid. It may simply not be the one `pacman -Sp` prints. **This does not
-    /// mean pacman would have failed.** Two different situations produce it, and the count
-    /// does not distinguish them:
+    /// The plan is valid. It may simply not be the one `pacman -Sp` prints. **This does not mean
+    /// pacman would have failed.** Two different situations produce it, and the count does not
+    /// distinguish them:
     ///
     /// - libalpm's first choice was impossible, and it would have failed where this backtracked.
     /// - A provider selected for some other requirement already satisfied this one, so the
-    ///   preferred candidate was never needed. pacman succeeds here too, with a plan of the
-    ///   same size or larger. Its own answer depends on the order targets are named on the
-    ///   command line; this one does not. `piko plan cl-hu-dwim-stefil` is the case measured
-    ///   on real data.
+    ///   preferred candidate was never needed. pacman succeeds here too, with a plan of the same
+    ///   size or larger. Its own answer depends on the order targets are named on the command line;
+    ///   this one does not.
     ///
     /// The count is of requirements, not of packages. [`FidelityReport::diverged`] names them.
     Diverged {
@@ -1007,30 +998,23 @@ struct Raised<'a> {
 
 /// Visits every requirement libalpm's descent would have raised for this solution.
 ///
-/// [`encode`] emits a requirement for every `%DEPENDS%` entry of every candidate in the cone.
-/// The cone is seeded with the whole installed set, and "every installed package must remain"
-/// keeps all of them selected. So `encoded.requirements` covers the entire installed system,
-/// not the transaction. libalpm reaches the preference order only through `alpm_checkdeps`. That
-/// raises a dependency **only when the package list it has already accumulated does not satisfy
-/// it**. Three things are in that list before the order is ever consulted. A requirement any of
-/// them answers is one libalpm never walked:
+/// [`encode`] emits a requirement for every `%DEPENDS%` entry of every candidate in the cone, which
+/// holds the whole installed system. libalpm reaches the preference order only through
+/// `alpm_checkdeps`, which raises a dependency **only when the package list it has already
+/// accumulated does not satisfy it**. Three things are in that list before the order is ever
+/// consulted. A requirement any of them answers is one libalpm never walked:
 ///
 /// - an installed package the transaction keeps,
 /// - a package the user named, which is in the list before resolution starts,
 /// - a provider pulled in for an *earlier* `%DEPENDS%` entry of the same dependent. libalpm
 ///   resolves one package's dependencies in declaration order.
 ///
-/// That third filter is modeled per dependent, not across the whole descent. libalpm's outer
-/// queue order also decides which provider arrives first. To reproduce that, piko would have to
-/// run a second resolver alongside the one whose answer is being audited. The measured false
-/// positives came from the inner loop instead. `cl-alexandria` declares `cl-asdf` before
-/// `common-lisp`, so `ecl` answers both and `clisp` is never tried.
+/// That third filter is modeled per dependent, not across the whole descent. libalpm's outer queue
+/// order also decides which provider arrives first, and to reproduce that piko would have to run a
+/// second resolver.
 ///
-/// Both [`fidelity`] and [`ambiguities`] ask one same question. "Would the descent have
-/// reached this requirement at all?" They must not answer it two different ways. Drop any one
-/// filter here and a measured false positive comes back (`corrosion`, `tesseract-data-sun`,
-/// `cl-alexandria` respectively). A second copy of the filters is a second chance for one of
-/// them to go missing.
+/// [`fidelity`] and [`ambiguities`] both walk through here, because they must agree on what the
+/// descent reached.
 fn visit_raised_requirements(
     universe: &Universe<'_>,
     encoded: &Encoded,
@@ -1326,6 +1310,11 @@ pub struct Planned {
     /// source an entry came from. This map records the answer where it is known. A caller
     /// reporting a removal reads it instead of inferring one from the plan.
     pub removal_causes: HashMap<SolvableId, RemovalCause>,
+    /// The `(replacement, replaced)` pairs the request took from `%REPLACES%`.
+    ///
+    /// `removal_causes` names one replacement for each removed package. Several packages can
+    /// replace the same one, and each takes its install reason from it.
+    pub replacements: Vec<(SolvableId, SolvableId)>,
     /// How closely the solution tracked libalpm's greedy descent, and which requirements
     /// departed from it.
     pub fidelity: FidelityReport,
@@ -1343,7 +1332,8 @@ pub struct Planned {
 pub enum RemovalCause {
     /// A `%REPLACES%` entry of an incoming package names this one.
     Replaced {
-        /// The incoming package carrying the `%REPLACES%` entry.
+        /// The incoming package carrying the `%REPLACES%` entry. The first one, when several
+        /// replace this package: [`Planned::replacements`] has each of them.
         replacement: SolvableId,
     },
     /// The caller asked for this package to be removed.
@@ -1431,17 +1421,22 @@ fn relaxed_cause(
 ///
 /// A pin is appended to a copy of the clause set, so a trial costs one solve and no second
 /// encoding. An upgrade satisfies a pin, as it does in [`encode`]: the clause is on the name.
+///
+/// `forced` holds the pins [`forced_removals`] proved impossible. They get no trial.
 fn restore_pins(
     universe: &Universe<'_>,
     request: &Request,
     limits: &Limits,
     relaxed: &mut HashSet<SolvableId>,
+    forced: &HashSet<SolvableId>,
     encoded: Encoded,
     solution: Solution,
 ) -> Result<(Encoded, Solution)> {
-    if relaxed.is_empty() {
+    let mut order: Vec<SolvableId> = relaxed.difference(forced).copied().collect();
+    if order.is_empty() {
         return Ok((encoded, solution));
     }
+    order.sort_unstable();
     let cone = reachable_cone(universe, request, limits)?;
     let pin = |id: SolvableId| {
         let name = universe.get(id)?.name().as_ref();
@@ -1450,8 +1445,6 @@ fn restore_pins(
     };
 
     let chosen: HashSet<SolvableId> = solution.selected().iter().copied().collect();
-    let mut order: Vec<SolvableId> = relaxed.iter().copied().collect();
-    order.sort_unstable();
     let (kept, dropped): (Vec<SolvableId>, Vec<SolvableId>) = order
         .into_iter()
         .partition(|id| pin(*id).is_some_and(|group| group.iter().any(|c| chosen.contains(c))));
@@ -1479,6 +1472,25 @@ fn restore_pins(
     Ok(current)
 }
 
+/// The installed packages that cannot stay whatever else is removed, as unit propagation proves.
+///
+/// Each pin of `encoded` is tested against the problem with no pin at all. A pin refuted there is
+/// refuted in every round of [`solve_with_removals`], which only drops pins. A removal that
+/// cascades condemns its dependents this way in one pass. The unsatisfiable core names one of
+/// them, so the rounds alone cost one encoding for each package: 8.9 s instead of 30 ms for the
+/// 1259 packages that need `glibc`.
+///
+/// A package missing here can still have to go, and the rounds then find it.
+fn forced_removals(encoded: &Encoded, limits: &Limits) -> HashSet<SolvableId> {
+    let problem = encoded.problem();
+    let free = problem.without_pins();
+    let pins = problem.iter().filter_map(|(id, clause)| match clause.kind() {
+        ClauseKind::Installed { installed } => Some((installed, problem.literals_of(id))),
+        _ => None,
+    });
+    crate::solve::Solver::new(&free, *limits).refuted(pins).into_iter().collect()
+}
+
 /// Solves `request`, removing installed packages that stand in the way when policy allows.
 ///
 /// This is `_alpm_sync_prepare`'s conflict step (`sync.c:367`) expressed as a loop rather
@@ -1489,9 +1501,10 @@ fn restore_pins(
 ///
 /// piko cannot prompt from a library. Diagnostics are returned to the caller, never printed
 /// or logged. So the question becomes a policy on the [`Request`], and the retry becomes
-/// explicit. Solve with every installed package pinned. If that is unsatisfiable, relax exactly
-/// the pins the unsatisfiable core blames, then solve again. Once a solution exists, put back
-/// each relaxed pin that the request can hold. A package is removed only when the solver has
+/// explicit. Solve with every installed package pinned. If that is unsatisfiable, relax every pin
+/// that no solution can hold (`forced_removals`). If it still is, relax exactly the pins the
+/// unsatisfiable core blames, then solve again. Once a solution exists, put back each relaxed pin
+/// that the request can hold. A package is removed only when the solver has
 /// proved the request impossible while it stays with the packages that do stay.
 ///
 /// # Errors
@@ -1504,6 +1517,8 @@ pub fn solve_with_removals(
     limits: &Limits,
 ) -> Result<std::result::Result<Planned, Encoded>> {
     let mut relaxed: HashSet<SolvableId> = HashSet::new();
+    // Computed after the first failure only: a request that removes nothing pays nothing.
+    let mut forced: Option<HashSet<SolvableId>> = None;
 
     // Each pass relaxes at least one pin. There are finitely many installed packages, so this
     // terminates without needing a bound of its own.
@@ -1513,8 +1528,16 @@ pub fn solve_with_removals(
 
         let unsat = match outcome {
             crate::solve::Outcome::Satisfied(solution) => {
-                let (encoded, solution) =
-                    restore_pins(universe, request, limits, &mut relaxed, encoded, solution)?;
+                let forced = forced.unwrap_or_default();
+                let (encoded, solution) = restore_pins(
+                    universe,
+                    request,
+                    limits,
+                    &mut relaxed,
+                    &forced,
+                    encoded,
+                    solution,
+                )?;
                 let mut selected: Vec<SolvableId> = solution.selected().to_vec();
                 let chosen: HashSet<SolvableId> = selected.iter().copied().collect();
 
@@ -1534,7 +1557,9 @@ pub fn solve_with_removals(
                 // precedence `RemovalCause` documents.
                 let mut causes: HashMap<SolvableId, RemovalCause> = HashMap::new();
                 for (replacement, replaced) in &request.sysupgrade_replacements {
-                    causes.insert(*replaced, RemovalCause::Replaced { replacement: *replacement });
+                    causes
+                        .entry(*replaced)
+                        .or_insert(RemovalCause::Replaced { replacement: *replacement });
                 }
                 for id in &request.removals {
                     causes.entry(*id).or_insert(RemovalCause::Requested);
@@ -1557,14 +1582,10 @@ pub fn solve_with_removals(
                             universe.get(*id).is_some_and(|solvable| solvable.is_installed())
                         })
                         .collect();
-                    // Seeded from *everything* being removed, not just what the user named.
-                    // `_alpm_remove_prepare` (`remove.c:249`) runs `_alpm_recursedeps` over
-                    // `trans->remove` *after* the cascade has appended the dependents to it.
-                    // Its own comment: "`-Rcs` == `-Rc` then `-Rs`". Seeding from the named
-                    // targets alone leaves every cascaded dependent's own dependencies behind.
-                    // Unseeded, `piko remove -cs phonon-qt6` takes 4 packages where
-                    // `pacman -Rcs` takes 35. The 31 belong to the cascaded `phonon-qt6-vlc`,
-                    // not to the target.
+                    // Seeded from *everything* being removed, not just what the user named, as
+                    // `_alpm_remove_prepare` does (`remove.c:249`): "`-Rcs` == `-Rc` then `-Rs`".
+                    // Seeded from the named targets alone, `piko remove -cs phonon-qt6` would take
+                    // 4 packages where `pacman -Rcs` takes 35.
                     let orphans = recurse_unneeded(universe, &removed, &survivors, false);
                     let gone: HashSet<SolvableId> = orphans.iter().copied().collect();
                     selected.retain(|id| !gone.contains(id));
@@ -1586,6 +1607,7 @@ pub fn solve_with_removals(
                     selected,
                     removed,
                     removal_causes: causes,
+                    replacements: request.sysupgrade_replacements.clone(),
                     fidelity,
                 }));
             }
@@ -1594,6 +1616,14 @@ pub fn solve_with_removals(
 
         if !request.allow_removals {
             return Ok(Err(encoded));
+        }
+
+        if forced.is_none() {
+            let found = forced.insert(forced_removals(&encoded, limits));
+            if !found.is_empty() {
+                relaxed.extend(found.iter().copied());
+                continue;
+            }
         }
 
         let newly: Vec<SolvableId> = unsat
@@ -1621,18 +1651,14 @@ pub fn solve_with_removals(
 /// individually:
 ///
 /// 1. `keep` starts as everything still installed once the targets are gone.
-/// 2. Everything the **targets** depend on, then, transitively, everything the newly-doomed
-///    depend on, moves from `keep` into `rem`. This is filtered to `ALPM_PKG_REASON_DEPEND`
-///    unless `include_explicit` (`-Rss`).
-/// 3. **Re-widen**: anything a surviving `keep` package still needs moves back out of `rem`.
-///    Run to a fixpoint, because rescuing one package can rescue its dependencies too.
+/// 2. Everything the **targets** depend on, then, transitively, everything the newly-doomed depend
+///    on, moves from `keep` into `rem`. This is filtered to `ALPM_PKG_REASON_DEPEND` unless
+///    `include_explicit` (`-Rss`).
+/// 3. **Re-widen**: anything a surviving `keep` package still needs moves back out of `rem`. Run to
+///    a fixpoint, because rescuing one package can rescue its dependencies too.
 ///
-/// The seeding in phase 2 is easy to get wrong, and impossible to spot without real data. A
-/// sweep of *every* orphan on the system looks like it converges to the same fixpoint. An
-/// orphan here is any installed dependency nothing needs any more. It does not converge to the
-/// same fixpoint. A system accumulates orphans unrelated to the package being removed.
-/// `pacman -Rs amberol` removes one package where a whole-system sweep removes eighty-one.
-/// `-Rs` is scoped to the targets' own dependencies, not to tidiness.
+/// Phase 2 starts from the targets, never from every orphan on the system: `pacman -Rs amberol`
+/// removes one package where a whole-system sweep removes eighty-one.
 #[must_use]
 pub(crate) fn recurse_unneeded(
     universe: &Universe<'_>,
@@ -1702,10 +1728,27 @@ pub(crate) fn recurse_unneeded(
 pub struct Sysupgrade {
     /// Repository candidates to install, in installed-set order.
     pub upgrades: Vec<SolvableId>,
-    /// `(replacement, replaced)` pairs from `%REPLACES%`.
+    /// `(replacement, replaced)` pairs from `%REPLACES%`. One package can be replaced by
+    /// several, and one can replace several.
     pub replacements: Vec<(SolvableId, SolvableId)>,
     /// What `IgnorePkg`/`IgnoreGroup` kept out, in the same order.
     pub ignored: Vec<IgnoredUpgrade>,
+    /// The replacements left out because the transaction already holds their name, in the same
+    /// order.
+    pub blocked: Vec<BlockedReplacement>,
+}
+
+/// A `%REPLACES%` pair a full system upgrade left out: the transaction already holds another
+/// package of the name of the replacement, from another repository or from a package file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct BlockedReplacement {
+    /// The installed package that is not replaced.
+    pub installed: SolvableId,
+    /// The repository package that would have replaced it.
+    pub replacement: SolvableId,
+    /// The package the transaction already holds under that name.
+    pub held: SolvableId,
 }
 
 /// Which change `IgnorePkg`/`IgnoreGroup` prevented.
@@ -1794,10 +1837,23 @@ pub struct IgnoredUpgrade {
 ///
 /// `settled` names the candidates the request already targets or removes. An installed package
 /// carrying one of their names is skipped, as `alpm_sync_sysupgrade` skips a package already
-/// in `trans->add` or `trans->remove` (`sync.c:211-219`). A replacement this walk adds counts
-/// too, because libalpm appends it to `trans->add` before it reaches the next installed
-/// package. Without the skip, `piko update 'foo<3'` targets both the named `foo` and the
-/// upgrade's `foo`, and the request is unsatisfiable.
+/// in `trans->add` or `trans->remove` (`sync.c:211-219`). What this walk adds counts too,
+/// because libalpm appends it to `trans->add` before it reaches the next installed package.
+/// Without the skip, `piko update 'foo<3'` targets both the named `foo` and the upgrade's
+/// `foo`, and the request is unsatisfiable.
+///
+/// A replacer is tested the same way. When the transaction holds another package of its name, it
+/// replaces nothing, and is returned in [`Sysupgrade::blocked`]. This is the `cannot replace %s
+/// by %s` of `check_replacers` (`sync.c:170-176`). The walk then goes on as if the repository had
+/// no such replacer, so the installed package can still get its own upgrade.
+///
+/// # Every replacer of one repository is taken
+///
+/// A package split in several names each part as its replacement, and `check_replacers` returns
+/// all of them (`sync.c:124`). Two replacers can also be alternatives that conflict with one
+/// another, such as `kodi` and `kodi-gles`. Targeting both makes the request unsatisfiable, so a
+/// replacer that conflicts with one already taken is left out. A replacer `settled` names comes
+/// first, then repository order: the caller chooses an alternative when it targets it.
 #[must_use]
 pub fn sysupgrade(
     universe: &Universe<'_>,
@@ -1805,15 +1861,14 @@ pub fn sysupgrade(
     settled: &[SolvableId],
 ) -> Sysupgrade {
     let mut result = Sysupgrade::default();
-    let mut held: HashSet<String> = settled
-        .iter()
-        .filter_map(|id| universe.get(*id))
-        .map(|candidate| candidate.name().to_string())
-        .collect();
+    let mut held: HashMap<String, SolvableId> = HashMap::new();
+    for candidate in settled.iter().filter_map(|id| universe.get(*id)) {
+        held.entry(candidate.name().to_string()).or_insert(candidate.id());
+    }
 
     for installed in universe.iter().filter(Solvable::is_installed) {
         let name = installed.name().as_ref();
-        if held.contains(name) {
+        if held.contains_key(name) {
             continue;
         }
         // The `lpkg` half of the test, which no filter upstream of here can apply.
@@ -1827,7 +1882,8 @@ pub fn sysupgrade(
 
             // `%REPLACES%` first. An ignored replacer is reported and skipped rather than
             // ending the search, matching `check_replacers`' `continue`. So a second replacer
-            // in the same repository is still considered, and so is the literal name below.
+            // in the same repository is still considered, and so is the literal name below. An
+            // ignored installed package passes over each of its replacers the same way.
             let replaces_installed = |entry: &alpm_types::PackageRelation| {
                 entry.name.as_ref() == name
                     && crate::depcmp::version_satisfies(installed.version(), entry)
@@ -1844,27 +1900,45 @@ pub fn sysupgrade(
                     kind: IgnoredChange::Replacement,
                 });
             }
-            let replacer = universe.replacers_of(name).iter().copied().find(|id| {
-                let Some(candidate) = universe.get(*id) else { return false };
-                if candidate.origin() != Origin::Repository(index) {
-                    return false;
-                }
-                candidate.replaces().iter().any(replaces_installed)
-            });
-            if let Some(replacer) = replacer {
-                match (&local, universe.get(replacer)) {
-                    (Some(reason), Some(candidate)) => result.ignored.push(IgnoredUpgrade {
+            let (mut replacers, others): (Vec<Solvable<'_>>, Vec<Solvable<'_>>) = universe
+                .replacers_of(name)
+                .iter()
+                .filter_map(|id| universe.get(*id))
+                .filter(|candidate| {
+                    candidate.origin() == Origin::Repository(index)
+                        && candidate.replaces().iter().any(replaces_installed)
+                })
+                .partition(|candidate| settled.contains(&candidate.id()));
+            replacers.extend(others);
+            if let Some(reason) = &local {
+                for replacer in replacers.drain(..) {
+                    result.ignored.push(IgnoredUpgrade {
                         installed: installed.id(),
-                        name: candidate.name().clone(),
-                        version: candidate.version().clone(),
+                        name: replacer.name().clone(),
+                        version: replacer.version().clone(),
                         reason: reason.clone(),
                         kind: IgnoredChange::Replacement,
-                    }),
-                    (_, candidate) => {
-                        if let Some(candidate) = candidate {
-                            held.insert(candidate.name().to_string());
-                        }
-                        result.replacements.push((replacer, installed.id()));
+                    });
+                }
+            }
+            replacers.retain(|replacer| match held.get(replacer.name().as_ref()) {
+                Some(holder) if *holder != replacer.id() => {
+                    result.blocked.push(BlockedReplacement {
+                        installed: installed.id(),
+                        replacement: replacer.id(),
+                        held: *holder,
+                    });
+                    false
+                }
+                _ => true,
+            });
+            if !replacers.is_empty() {
+                let mut taken: Vec<Solvable<'_>> = Vec::new();
+                for replacer in replacers {
+                    if !taken.iter().any(|other| in_conflict(&replacer, other)) {
+                        held.insert(replacer.name().to_string(), replacer.id());
+                        result.replacements.push((replacer.id(), installed.id()));
+                        taken.push(replacer);
                     }
                 }
                 break;
@@ -1886,7 +1960,10 @@ pub fn sysupgrade(
                         reason,
                         kind,
                     }),
-                    (Some(_), None) => result.upgrades.push(id),
+                    (Some(_), None) => {
+                        held.insert(name.to_owned(), id);
+                        result.upgrades.push(id);
+                    }
                     (None, _) => {}
                 }
                 break;
@@ -1915,6 +1992,12 @@ pub fn sysupgrade(
     }
 
     result
+}
+
+/// Whether `%CONFLICTS%` keeps `a` and `b` apart, whichever of the two declares it.
+fn in_conflict(a: &Solvable<'_>, b: &Solvable<'_>) -> bool {
+    a.conflicts().iter().any(|conflict| b.satisfies(conflict))
+        || b.conflicts().iter().any(|conflict| a.satisfies(conflict))
 }
 
 /// Which change a version pair would have produced, or `None` when it would have produced
@@ -2091,6 +2174,193 @@ mod tests {
         assert_eq!(universe.get(replaced).unwrap().name().as_ref(), "old-name");
     }
 
+    /// The names of the replacements `result` took, in order.
+    fn replacement_names<'a>(universe: &Universe<'a>, result: &Sysupgrade) -> Vec<&'a str> {
+        named(universe, &result.replacements.iter().map(|(by, _)| *by).collect::<Vec<_>>())
+    }
+
+    /// A package split in several: `check_replacers` returns each part, and the plan installs
+    /// all of them in place of the old one.
+    #[test]
+    fn every_replacer_of_a_repository_is_taken() {
+        let part = |name: &str| PackageSpec::new(name, "2.0.0-1").replaces(["sasl-plugins"]);
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("sasl-plugins", "1.0.0-1"))
+            .repo("core", [part("sasl-gssapi"), part("sasl-ldap"), part("sasl-sql")])
+            .repo("extra", [part("sasl-other")])
+            .build();
+        let universe = universe_of(&scenario, DbUsage::ALL);
+
+        let result = sysupgrade(&universe, false, &[]);
+        assert_eq!(
+            replacement_names(&universe, &result),
+            ["sasl-gssapi", "sasl-ldap", "sasl-sql"],
+            "the first repository with a replacer settles the search"
+        );
+
+        let request = Request::new().with_sysupgrade(&universe, false);
+        let planned =
+            solve_with_removals(&universe, &request, &Limits::default()).unwrap().unwrap();
+        assert_eq!(named(&universe, &planned.selected), ["sasl-gssapi", "sasl-ldap", "sasl-sql"]);
+        assert_eq!(named(&universe, &planned.removed), ["sasl-plugins"]);
+        let first = result.replacements[0].0;
+        assert_eq!(
+            planned.removal_causes.get(&planned.removed[0]),
+            Some(&RemovalCause::Replaced { replacement: first })
+        );
+    }
+
+    /// Two replacers that conflict are alternatives. Taking both leaves no solution, so the
+    /// first one is taken, or the one the request already targets.
+    #[test]
+    fn a_replacer_in_conflict_with_one_already_taken_is_left_out() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("kodi-x11", "1.0.0-1"))
+            .repo(
+                "extra",
+                [
+                    PackageSpec::new("kodi", "2.0.0-1").replaces(["kodi-x11"]),
+                    PackageSpec::new("kodi-gles", "2.0.0-1")
+                        .replaces(["kodi-x11"])
+                        .provides(["kodi"])
+                        .conflicts(["kodi"]),
+                    PackageSpec::new("kodi-tools", "2.0.0-1").replaces(["kodi-x11"]),
+                ],
+            )
+            .build();
+        let universe = universe_of(&scenario, DbUsage::ALL);
+        let gles = universe.candidates_named("kodi-gles")[0];
+
+        for (request, expected) in [
+            (Request::new(), ["kodi", "kodi-tools"]),
+            (Request::new().target(gles), ["kodi-gles", "kodi-tools"]),
+        ] {
+            let request = request.with_sysupgrade(&universe, false);
+            let planned =
+                solve_with_removals(&universe, &request, &Limits::default()).unwrap().unwrap();
+            assert_eq!(named(&universe, &planned.selected), expected);
+            assert_eq!(named(&universe, &planned.removed), ["kodi-x11"]);
+        }
+    }
+
+    /// `extra` replaces `old` by a `new` the transaction already takes from `core`: as a named
+    /// target, then as the upgrade of an installed `new`, which the walk reaches first. Targeting
+    /// both leaves no solution. `old` gets its own upgrade, if a repository has one.
+    #[test]
+    fn a_replacer_whose_name_another_repository_fills_is_left_out() {
+        for (named_target, upgrade_of_old) in [(true, false), (true, true), (false, false)] {
+            let mut extra = vec![PackageSpec::new("new", "3.0.0-1").replaces(["old"])];
+            if upgrade_of_old {
+                extra.push(PackageSpec::new("old", "2.0.0-1"));
+            }
+            let mut scenario = Scenario::new().installed(PackageSpec::new("old", "1.0.0-1"));
+            if !named_target {
+                scenario = scenario.installed(PackageSpec::new("new", "1.0.0-1"));
+            }
+            let scenario = scenario
+                .repo("core", [PackageSpec::new("new", "2.0.0-1")])
+                .repo("extra", extra)
+                .build();
+            let universe = universe_of(&scenario, DbUsage::ALL);
+            let from = |index| {
+                let wanted = Origin::Repository(index);
+                let mut all = universe.candidates_named("new").iter().copied();
+                all.find(|id| universe.get(*id).unwrap().origin() == wanted).unwrap()
+            };
+            let mut request = Request::new();
+            if named_target {
+                request = request.target(from(0));
+            }
+
+            let request = request.with_sysupgrade(&universe, false);
+
+            let old = universe.installed_named("old").unwrap().id();
+            assert_eq!(
+                request.blocked_replacements(),
+                [BlockedReplacement { installed: old, replacement: from(1), held: from(0) }]
+            );
+            assert!(request.sysupgrade_replacements().is_empty());
+            let planned =
+                solve_with_removals(&universe, &request, &Limits::default()).unwrap().unwrap();
+            assert!(planned.selected.contains(&from(0)));
+            assert!(planned.removed.is_empty(), "{:?}", named(&universe, &planned.removed));
+            assert_eq!(planned.selected.contains(&old), !upgrade_of_old);
+        }
+    }
+
+    /// `IgnorePkg` on the installed package holds back each of its replacers, and each one is
+    /// reported.
+    #[test]
+    fn every_replacer_of_an_ignored_package_is_reported() {
+        let part = |name: &str| PackageSpec::new(name, "2.0.0-1").replaces(["old"]);
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("old", "1.0.0-1"))
+            .repo("core", [part("new-a"), part("new-b")])
+            .build();
+        let ignored = vec!["old".to_owned()];
+        let ignores = IgnoreList::new(&ignored, &[]);
+        let universe = ignoring(&scenario, &ignores);
+
+        let result = sysupgrade(&universe, false, &[]);
+        assert!(result.replacements.is_empty());
+        let names: Vec<&str> = result.ignored.iter().map(|entry| entry.name.as_ref()).collect();
+        assert_eq!(names, ["new-a", "new-b"]);
+    }
+
+    /// A replacement held back does not end the walk: `check_replacers` returns nothing, so
+    /// `alpm_sync_sysupgrade` looks at the literal name, then at the next repository.
+    #[test]
+    fn a_held_back_replacement_does_not_hide_the_upgrade_held_back_too() {
+        let replacer = || PackageSpec::new("new", "2.0.0-1").replaces(["old"]);
+        let upgrade = || PackageSpec::new("old", "1.5.0-1");
+        for repositories in
+            [vec![vec![replacer(), upgrade()]], vec![vec![replacer()], vec![upgrade()]]]
+        {
+            let mut scenario = Scenario::new().installed(PackageSpec::new("old", "1.0.0-1"));
+            for (index, packages) in repositories.into_iter().enumerate() {
+                scenario = scenario.repo(["core", "extra"][index], packages);
+            }
+            let scenario = scenario.build();
+            let ignored = vec!["old".to_owned()];
+            let ignores = IgnoreList::new(&ignored, &[]);
+            let universe = ignoring(&scenario, &ignores);
+
+            let result = sysupgrade(&universe, false, &[]);
+            assert!(result.replacements.is_empty() && result.upgrades.is_empty());
+            let held: Vec<_> =
+                result.ignored.iter().map(|entry| (entry.name.as_ref(), entry.kind)).collect();
+            assert_eq!(
+                held,
+                [("new", IgnoredChange::Replacement), ("old", IgnoredChange::Upgrade)]
+            );
+        }
+    }
+
+    /// Each package provides and needs one name, so the clauses are few and each one is long. Only
+    /// the count of lookups sees it. A conflict costs the same lookups, and one that matches
+    /// nothing adds no clause at all.
+    #[test]
+    fn packages_that_all_answer_one_relation_are_stopped_by_the_lookup_bound() {
+        let limits = Limits { solve_max_lookups: 1000, ..Limits::default() };
+        let spec = |index: usize| {
+            PackageSpec::new(&format!("pkg{index}"), "1.0.0-1").provides(["shared=1"])
+        };
+        let depends: Vec<_> = (0..100).map(|index| spec(index).depends(["shared"])).collect();
+        let conflicts: Vec<_> = (0..100)
+            .map(|index| spec(index).depends(["shared=2"]).conflicts(["shared=2"]))
+            .collect();
+        for packages in [depends, conflicts] {
+            let scenario = Scenario::new().repo("core", packages).build();
+            let universe = universe_of(&scenario, DbUsage::ALL);
+            let all: Vec<SolvableId> = universe.iter().map(|each| each.id()).collect();
+            let request = all.into_iter().fold(Request::new(), Request::target);
+
+            let error = encode(&universe, &request, &limits, &HashSet::new()).unwrap_err();
+            assert!(matches!(error, Error::TooManyLookups { max: 1000 }), "got {error:?}");
+            encode(&universe, &request, &Limits::default(), &HashSet::new()).unwrap();
+        }
+    }
+
     /// `check_replacers` matches with `_alpm_depcmp_literal` only, so a version constraint on
     /// the `%REPLACES%` entry is honoured.
     #[test]
@@ -2245,10 +2515,9 @@ mod tests {
         assert_eq!(result.ignored[0].kind, IgnoredChange::Upgrade);
     }
 
-    /// `_alpm_db_get_pkgfromcache` finds a package whatever its ignore status, and the caller
-    /// then `break`s. So the first repository carrying the name settles the outcome. A candidate
-    /// filtered out of the universe must not let a lower-priority repository volunteer an
-    /// upgrade pacman never offers.
+    /// `_alpm_db_get_pkgfromcache` finds a package whatever its ignore status, so the first
+    /// repository carrying the name settles the outcome. A lower-priority repository must not
+    /// volunteer an upgrade pacman never offers.
     #[test]
     fn an_ignored_copy_in_the_first_repository_settles_the_search() {
         // Only `core`'s copy carries the ignored group. So `extra`'s newer copy is a perfectly
@@ -2706,14 +2975,9 @@ mod tests {
         );
     }
 
-    /// The reason the answer narrows the clause instead of reordering it.
-    ///
-    /// `Solver`::decide` skips a clause another clause has already satisfied, so its literal
-    /// order is never consulted there. Here `impl-b` is selected for `helper`'s `asdf`, which
-    /// also satisfies `app`'s `virtual`. Real data shows the same shape as
-    /// `cl-hu-dwim-stefil requires common-lisp`, answered by the `ecl` that `cl-alexandria`
-    /// pulled in. A reordered candidate list would leave the answer unapplied in exactly this
-    /// case.
+    /// The answer narrows the clause instead of reordering it. Here `impl-b`, selected for
+    /// `helper`'s `asdf`, already satisfies `app`'s `virtual`, so `Solver::decide` never reads the
+    /// order.
     #[test]
     fn an_answer_binds_even_when_another_requirement_already_answered_it() {
         let scenario = Scenario::new()
@@ -2753,10 +3017,8 @@ mod tests {
         assert!(installing.contains(&"impl-b"), "and `asdf` still needs it: {installing:?}");
     }
 
-    /// The answer is keyed by `(dependent, dependency)`, not by the dependency's text. The
-    /// cone is seeded with the whole installed set. So a text-keyed answer would rewrite
-    /// `host`'s identical requirement too. It would pull a second provider in for a package
-    /// this transaction never touches.
+    /// The answer is keyed by `(dependent, dependency)`, so it does not reach `host`'s identical
+    /// requirement.
     #[test]
     fn an_answer_does_not_reach_an_untouched_installed_package() {
         let scenario = Scenario::new()
@@ -2914,6 +3176,37 @@ mod tests {
         assert_eq!(named(&universe, &planned.removed), ["old"]);
     }
 
+    /// A cascade is found in one pass, through a dependency with two providers that both go. A
+    /// package with another provider stays, and every removal names what it needed.
+    #[test]
+    fn a_cascade_is_found_without_a_round_for_each_package() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("base", "1-1"))
+            .installed(PackageSpec::new("left", "1-1").depends(["base"]).provides(["side"]))
+            .installed(PackageSpec::new("right", "1-1").depends(["base"]).provides(["side"]))
+            .installed(PackageSpec::new("top", "1-1").depends(["side"]))
+            .installed(PackageSpec::new("spare", "1-1").provides(["base-like"]))
+            .installed(PackageSpec::new("stays", "1-1").depends(["base-like"]))
+            .build();
+        let universe = universe_of(&scenario, DbUsage::ALL);
+        let base = universe.installed_named("base").unwrap().id();
+        let request = Request::new().remove(base).allow_removals(true);
+
+        let encoded = encode(&universe, &request, &Limits::default(), &HashSet::new()).unwrap();
+        let mut forced: Vec<SolvableId> =
+            forced_removals(&encoded, &Limits::default()).into_iter().collect();
+        forced.sort_unstable();
+        assert_eq!(named(&universe, &forced), ["left", "right", "top"]);
+
+        let planned =
+            solve_with_removals(&universe, &request, &Limits::default()).unwrap().unwrap();
+        assert_eq!(named(&universe, &planned.removed), ["base", "left", "right", "top"]);
+        for id in &forced {
+            let cause = planned.removal_causes.get(id);
+            assert!(matches!(cause, Some(RemovalCause::Cascaded { .. })), "got {cause:?}");
+        }
+    }
+
     /// A scenario with `broken` installed and depending on `absent`, which nothing installed
     /// provides. That is the state a `pacman -Rdd` of `absent` leaves behind.
     ///
@@ -2933,12 +3226,8 @@ mod tests {
             .build()
     }
 
-    /// Installing something unrelated leaves a package with an unsatisfiable dependency
-    /// alone.
-    ///
-    /// `alpm_checkdeps` never raises such a dependency (`deps.c:369`), so no clause encodes
-    /// it. A clause for it carries no positive literal. It contradicts "every installed
-    /// package must remain", and the relaxation loop then removes the package.
+    /// Installing something unrelated leaves alone a package whose dependency was already
+    /// unsatisfiable, as `alpm_checkdeps` does (`deps.c:369`).
     #[test]
     fn an_already_broken_dependency_of_an_untouched_installed_package_is_not_a_removal() {
         let scenario = broken_scenario(false);
@@ -2979,11 +3268,7 @@ mod tests {
     }
 
     /// Without a repository copy of the broken package, no `ClauseKind::Installed` clause is
-    /// available to relax.
-    ///
-    /// An encoded clause then costs the whole transaction rather than one package. The
-    /// unsatisfiable core names nothing the relaxation loop can give up, so
-    /// `solve_with_removals` returns `Err`.
+    /// available to relax. An encoded clause would then fail the whole transaction.
     #[test]
     fn an_already_broken_dependency_without_a_repository_copy_still_solves() {
         let scenario = Scenario::new()

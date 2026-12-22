@@ -21,6 +21,9 @@ use alpm_types::{
 };
 use piko_db::comparable::Comparable;
 use piko_db::{desc_compat::UNKNOWN_PACKAGER, meta::kv::Pairs};
+use piko_i18n::{Localize, Message};
+
+use crate::error::said;
 
 /// Every key of the `PKGINFOv1` and `PKGINFOv2` specifications, and `basever`, which libalpm
 /// reads and ignores.
@@ -122,6 +125,19 @@ pub enum Problem {
         /// The number of lines.
         count: usize,
     },
+}
+
+impl Problem {
+    /// This problem, after the name of the package whose `.PKGINFO` has it:
+    /// `foo: unknown key "x" on line 3`.
+    ///
+    /// The name is escaped, because a package file names itself.
+    #[must_use]
+    pub fn message_for(&self, package: &str) -> Message {
+        Message::new("txn-package-problem")
+            .arg("package", said(package))
+            .arg("problem", self.message())
+    }
 }
 
 /// A key that is shown only.
@@ -442,7 +458,6 @@ impl<'a> Read<'a> {
     }
 }
 
-/// Converts `value` of `key` with the parser of `T`.
 fn convert<T>(key: &'static str, value: &str) -> Result<T, PkgInfoError>
 where
     T: FromStr,

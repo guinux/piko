@@ -54,9 +54,8 @@ pub struct Resolution {
     pub recorded_hash: Option<Md5Checksum>,
     /// Whether a hash could not be computed.
     ///
-    /// This is reported rather than swallowed, per principle 7. An unreadable file is
-    /// *unknown*, and `resolve_backup` deliberately keeps the user's copy when a hash is
-    /// unknown. The caller should still be able to say so.
+    /// An unreadable file is *unknown*, and `resolve_backup` deliberately keeps the user's copy
+    /// when a hash is unknown. The caller should still be able to say so.
     pub unreadable: bool,
 }
 

@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use alpm_types::{PackageInstallReason, RelationOrSoname};
+use alpm_types::{PackageInstallReason, RelationOrSoname, Url};
 use piko_db::local::LocalPackage;
 use piko_db::printable;
 use piko_db::repo::{RepoDatabase, RepoPackage};
@@ -33,6 +33,7 @@ use crate::selection::{self, Kind};
 use crate::shortcuts;
 use crate::states::States;
 use crate::system::{Reinstall, System};
+use crate::widgets::boxed_list;
 
 /// The name of the overview tab.
 const OVERVIEW: &str = "overview";
@@ -66,7 +67,6 @@ pub(crate) struct Optional {
     pub(crate) target: String,
     /// What it adds, as the package says.
     pub(crate) reason: String,
-    /// Whether something installed satisfies it.
     pub(crate) satisfied: Satisfied,
     /// Why an install of [`Optional::target`] would install nothing
     /// (`Installable::held_target`). `None` when it installs a package, and when something
@@ -85,7 +85,6 @@ struct Link {
 }
 
 impl Link {
-    /// A link to the installed package `name`.
     fn installed(name: &str) -> Self {
         Self { text: printable(name), key: Some(PackageKey::Installed(name.to_string())) }
     }
@@ -109,15 +108,11 @@ enum Why {
 /// What the details show of one package.
 #[derive(Debug)]
 pub(crate) struct Info {
-    /// The package name.
     name: String,
-    /// The one-line description.
     description: String,
     /// The version, the repository, the architecture and whether it is installed.
     meta: String,
-    /// The web page, if the package names one.
     url: Option<String>,
-    /// Whether the package is installed.
     installed: bool,
     /// Why an install that names the package would install nothing, so it cannot be marked.
     /// `None` for an installed package.
@@ -132,7 +127,6 @@ pub(crate) struct Info {
     groups: Vec<String>,
     /// The dependencies, as the package writes them, each with the package that satisfies it.
     depends: Vec<Link>,
-    /// The optional dependencies.
     optional: Vec<Optional>,
     /// The installed packages that depend on this one, or why they cannot be read.
     required_by: Result<Vec<Link>, String>,
@@ -141,9 +135,7 @@ pub(crate) struct Info {
 /// The package the details show, as the button that marks it reads it.
 #[derive(Debug)]
 struct Shown {
-    /// The name of the package.
     name: String,
-    /// Whether it is installed.
     installed: bool,
     /// Why it cannot be marked to install, if it cannot.
     held: Option<String>,
@@ -151,12 +143,10 @@ struct Shown {
     reinstall: Option<Reinstall>,
 }
 
-/// The details component.
 #[derive(Debug)]
 pub(crate) struct Details {
     /// The number of the last package asked for. A result for an older one is dropped.
     generation: u64,
-    /// The web page of the package shown.
     url: Option<String>,
     /// The package shown, as its button marks it.
     package: Option<Shown>,
@@ -168,7 +158,6 @@ pub(crate) struct Details {
     alone: bool,
     /// The system the details read, which a link reads again.
     system: Option<Arc<System>>,
-    /// The files of the package shown.
     files: TypedListView<FileRow, gtk::NoSelection>,
     /// Whether the files of the package shown were asked for. They are read when its files tab
     /// first shows.
@@ -177,7 +166,6 @@ pub(crate) struct Details {
     files_filter: Rc<RefCell<String>>,
 }
 
-/// What the details are asked to do.
 #[derive(Debug)]
 pub(crate) enum DetailsInput {
     /// Show this package of this system, and forget the packages shown before.
@@ -186,7 +174,6 @@ pub(crate) enum DetailsInput {
     Follow(u32),
     /// Show the package shown before, or the list when there is none and the details cover it.
     Back,
-    /// Close the details.
     Close,
     /// The details cover the list, or show beside it again.
     Alone(bool),
@@ -196,7 +183,6 @@ pub(crate) enum DetailsInput {
     Clear,
     /// Show the tab with this name.
     Tab(&'static str),
-    /// Open the web page of the package.
     OpenUrl,
     /// Mark the package shown to install or to remove it, or remove its mark.
     Mark,
@@ -228,7 +214,6 @@ pub(crate) enum Read {
     Gone(u64),
 }
 
-/// The widgets the details change.
 #[derive(Debug)]
 pub(crate) struct DetailsWidgets {
     /// The states of the whole view.
@@ -239,40 +224,27 @@ pub(crate) struct DetailsWidgets {
     close: gtk::Button,
     /// The package of each link of the package shown, by the index its action carries.
     links: Vec<PackageKey>,
-    /// The package name.
     name: gtk::Label,
-    /// The description.
     description: gtk::Label,
     /// The version line.
     meta: gtk::Label,
-    /// The button that opens the web page.
     website: gtk::Button,
     /// The button that marks the package to install or to remove it.
     action: gtk::ToggleButton,
     /// The button that marks an installed package to reinstall it.
     reinstall: gtk::ToggleButton,
-    /// The tabs.
     tabs: adw::ToggleGroup,
-    /// The pages of the tabs.
     pages: gtk::Stack,
-    /// The properties of the overview.
     properties: gtk::ListBox,
-    /// The dependencies.
     depends: gtk::ListBox,
-    /// The section of the dependencies.
     depends_section: gtk::Box,
-    /// The optional dependencies.
     optional: gtk::ListBox,
     /// The button of each optional dependency that nothing installed satisfies, with the name
     /// it marks and why it cannot mark it, if it cannot.
     optional_marks: Vec<(String, gtk::ToggleButton, Option<String>)>,
-    /// The section of the optional dependencies.
     optional_section: gtk::Box,
-    /// The installed packages that depend on this one.
     required_by: gtk::ListBox,
-    /// The section of the installed packages that depend on this one.
     required_by_section: gtk::Box,
-    /// The states of the files tab.
     files_states: States,
     /// The filter field of the files, which shows only when the package has files.
     files_entry: gtk::SearchEntry,
@@ -295,145 +267,16 @@ impl Component for Details {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        // The tile keeps its size: the image centered in it expands, and would otherwise widen it.
-        let tile = gtk::Box::builder()
-            .width_request(64)
-            .height_request(64)
-            .hexpand(false)
-            .vexpand(false)
-            .halign(gtk::Align::Start)
-            .valign(gtk::Align::Center)
-            .css_classes(["card"])
-            .build();
-        tile.append(
-            &gtk::Image::builder()
-                .icon_name("package-x-generic-symbolic")
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .pixel_size(32)
-                .hexpand(true)
-                .css_classes(["dim-label"])
-                .build(),
-        );
-        let name = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .selectable(true)
-            .css_classes(["title-1"])
-            .build();
-        let description = gtk::Label::builder().xalign(0.0).wrap(true).build();
-        let meta = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim-label"]).build();
-        let text = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .hexpand(true)
-            .valign(gtk::Align::Center)
-            .build();
-        text.append(&name);
-        text.append(&description);
-        text.append(&meta);
-        let back = gtk::Button::builder()
-            .icon_name("go-previous-symbolic")
-            .visible(false)
-            .css_classes(["flat"])
-            .build();
-        let input = sender.input_sender().clone();
-        back.connect_clicked(move |_| input.emit(DetailsInput::Back));
-        let close = gtk::Button::builder()
-            .icon_name("window-close-symbolic")
-            .halign(gtk::Align::End)
-            .hexpand(true)
-            .css_classes(["flat"])
-            .build();
-        accessible::name(&close, &tr!("gui-details-close"));
-        let input = sender.input_sender().clone();
-        close.connect_clicked(move |_| input.emit(DetailsInput::Close));
-        // The bar is outside the states: a package that is gone can be closed too.
-        let bar = gtk::Box::builder().margin_top(6).margin_start(12).margin_end(12).build();
-        bar.append(&back);
-        bar.append(&close);
-        root.append(&bar);
-        let follow = gtk::gio::SimpleAction::new(FOLLOW, Some(gtk::glib::VariantTy::UINT32));
-        let input = sender.input_sender().clone();
-        follow.connect_activate(move |_, index| {
-            if let Some(index) = index.and_then(gtk::glib::Variant::get::<u32>) {
-                input.emit(DetailsInput::Follow(index));
-            }
-        });
-        let actions = gtk::gio::SimpleActionGroup::new();
-        actions.add_action(&follow);
-        root.insert_action_group(ACTIONS, Some(&actions));
-        let keys = gtk::ShortcutController::new();
-        let input = sender.input_sender().clone();
-        keys.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Alt>Left"),
-            Some(gtk::CallbackAction::new(move |_, _| {
-                input.emit(DetailsInput::Back);
-                gtk::glib::Propagation::Stop
-            })),
-        ));
-        root.add_controller(keys);
-        let website = gtk::Button::builder()
-            .child(
-                &adw::ButtonContent::builder()
-                    .icon_name("adw-external-link-symbolic")
-                    .label(tr!("gui-details-website"))
-                    .build(),
-            )
-            .valign(gtk::Align::Center)
-            .build();
-        let input = sender.input_sender().clone();
-        website.connect_clicked(move |_| input.emit(DetailsInput::OpenUrl));
-        let action = gtk::ToggleButton::builder()
-            .css_classes(["pill", "suggested-action"])
-            .valign(gtk::Align::Center)
-            .build();
-        let input = sender.input_sender().clone();
-        action.connect_toggled(move |_| input.emit(DetailsInput::Mark));
-        let reinstall = gtk::ToggleButton::builder()
-            .label(tr!("gui-details-reinstall"))
-            .css_classes(["pill"])
-            .valign(gtk::Align::Center)
-            .visible(false)
-            .build();
-        let input = sender.input_sender().clone();
-        reinstall.connect_toggled(move |_| input.emit(DetailsInput::MarkReinstall));
+        let (identity, name, description, meta) = identity();
+        let (back, close) = navigation(&root, &sender);
+        let (buttons, website, action, reinstall) = buttons(&sender);
         let input = sender.input_sender().clone();
         selection::listen(move |_| input.send(DetailsInput::Marks).is_ok());
-        // The buttons go under the name when the pane is too narrow for both, and under each
-        // other when it is too narrow for them.
-        let identity = gtk::Box::builder().spacing(18).build();
-        identity.append(&tile);
-        identity.append(&text);
-        let buttons = adw::WrapBox::builder()
-            .child_spacing(8)
-            .line_spacing(8)
-            .valign(gtk::Align::Center)
-            .build();
-        buttons.append(&website);
-        buttons.append(&reinstall);
-        buttons.append(&action);
         let header = adw::WrapBox::builder().child_spacing(18).line_spacing(12).build();
         header.append(&identity);
         header.append(&buttons);
 
-        let tabs = adw::ToggleGroup::builder().halign(gtk::Align::Start).build();
-        for (tab, label) in [
-            (OVERVIEW, tr!("gui-details-overview")),
-            (DEPENDENCIES, tr!("gui-details-dependencies")),
-            (FILES, tr!("gui-details-files")),
-        ] {
-            tabs.add(adw::Toggle::builder().name(tab).label(label).build());
-        }
-        tabs.set_active_name(Some(OVERVIEW));
-        let input = sender.input_sender().clone();
-        tabs.connect_active_name_notify(move |tabs| {
-            let tab = match tabs.active_name().as_deref() {
-                Some(DEPENDENCIES) => DEPENDENCIES,
-                Some(FILES) => FILES,
-                _ => OVERVIEW,
-            };
-            input.emit(DetailsInput::Tab(tab));
-        });
+        let tabs = tabs(&sender);
 
         let properties = boxed_list();
         let overview = column();
@@ -453,36 +296,13 @@ impl Component for Details {
         all.append(&optional_section);
         all.append(&required_by_section);
 
-        let mut files = TypedListView::<FileRow, gtk::NoSelection>::new();
-        files.view.add_css_class("file-list");
-        let files_filter = Rc::new(RefCell::new(String::new()));
-        let shared = Rc::clone(&files_filter);
-        files.add_filter(move |row| keeps_file(&row.0, &shared.borrow()));
-        let files_scrolled = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&files.view)
-            .build();
-        let files_states = States::new(&files_scrolled, "folder-symbolic");
-        let files_entry = gtk::SearchEntry::builder()
-            .placeholder_text(tr!("gui-details-files-filter"))
-            .margin_start(28)
-            .margin_end(28)
-            .margin_bottom(6)
-            .visible(false)
-            .build();
-        let input = sender.input_sender().clone();
-        files_entry.connect_search_changed(move |entry| {
-            input.emit(DetailsInput::FilterFiles(entry.text().to_string()));
-        });
-        // Enter in the field moves to the files.
-        let view = files.view.clone();
-        files_entry.connect_activate(move |_| {
-            view.grab_focus();
-        });
-        let files_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        files_page.append(&files_entry);
-        files_page.append(files_states.widget());
+        let FilesTab {
+            list: files,
+            filter: files_filter,
+            states: files_states,
+            entry: files_entry,
+            page: files_page,
+        } = files_tab(&sender);
 
         let pages = gtk::Stack::builder().vexpand(true).build();
         pages.add_named(&scrolled(&overview), Some(OVERVIEW));
@@ -676,7 +496,7 @@ impl Component for Details {
             }
             Read::Files(generation, files) if generation == self.generation => match files {
                 Ok(paths) => {
-                    self.files.extend_from_iter(paths.into_iter().map(FileRow));
+                    self.files.extend_from_iter(paths.into_iter().map(FileRow::new));
                     widgets.files_entry.set_visible(!self.files.is_empty());
                     self.show_files(widgets);
                 }
@@ -786,7 +606,6 @@ fn show_marks(widgets: &DetailsWidgets, package: Option<&Shown>) {
         widgets.reinstall.set_visible(reinstall.is_some());
         let reinstalling = *installed && mark == Some(Kind::Install);
         widgets.reinstall.set_active(reinstalling);
-        // A held package cannot be marked, and the button says why. A mark can always go.
         let held = match reinstall {
             Some(Reinstall::Held(rule)) if !reinstalling => Some(rule.as_str()),
             _ => None,
@@ -802,7 +621,6 @@ fn show_marks(widgets: &DetailsWidgets, package: Option<&Shown>) {
     for (name, button, held) in &widgets.optional_marks {
         let marked = selection::marked(name).is_some();
         button.set_active(marked);
-        // A held dependency cannot be marked, and the button says why. A mark can always go.
         let held = held.as_deref().filter(|_| !marked);
         button.set_sensitive(held.is_none());
         button.set_tooltip_text(held);
@@ -838,7 +656,6 @@ fn selected() -> adw::ButtonContent {
         .build()
 }
 
-/// Puts `info` in the widgets.
 fn fill(widgets: &mut DetailsWidgets, info: &Info, input: &Sender<DetailsInput>) {
     widgets.name.set_label(&info.name);
     widgets.description.set_label(&info.description);
@@ -899,12 +716,208 @@ fn fill(widgets: &mut DetailsWidgets, info: &Info, input: &Sender<DetailsInput>)
     widgets.pages.set_visible_child_name(OVERVIEW);
 }
 
-/// A list in a card, whose rows do not stay selected.
-fn boxed_list() -> gtk::ListBox {
-    gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build()
+/// The icon, the name, the description and the line under them of the package shown, with
+/// the three labels.
+fn identity() -> (gtk::Box, gtk::Label, gtk::Label, gtk::Label) {
+    // The tile keeps its size: the image centered in it expands, and would otherwise widen it.
+    let tile = gtk::Box::builder()
+        .width_request(64)
+        .height_request(64)
+        .hexpand(false)
+        .vexpand(false)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .css_classes(["card"])
+        .build();
+    tile.append(
+        &gtk::Image::builder()
+            .icon_name("package-x-generic-symbolic")
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .pixel_size(32)
+            .hexpand(true)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    let name = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .css_classes(["title-1"])
+        .build();
+    let description = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    let meta = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim-label"]).build();
+    let text = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    text.append(&name);
+    text.append(&description);
+    text.append(&meta);
+    let identity = gtk::Box::builder().spacing(18).build();
+    identity.append(&tile);
+    identity.append(&text);
+    (identity, name, description, meta)
+}
+
+/// The buttons of the package shown, with the website button, the button that marks the
+/// package, and the reinstall button.
+fn buttons(
+    sender: &ComponentSender<Details>,
+) -> (adw::WrapBox, gtk::Button, gtk::ToggleButton, gtk::ToggleButton) {
+    let website = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("adw-external-link-symbolic")
+                .label(tr!("gui-details-website"))
+                .build(),
+        )
+        .valign(gtk::Align::Center)
+        .build();
+    let input = sender.input_sender().clone();
+    website.connect_clicked(move |_| input.emit(DetailsInput::OpenUrl));
+    let action = gtk::ToggleButton::builder()
+        .css_classes(["pill", "suggested-action"])
+        .valign(gtk::Align::Center)
+        .build();
+    let input = sender.input_sender().clone();
+    action.connect_toggled(move |_| input.emit(DetailsInput::Mark));
+    let reinstall = gtk::ToggleButton::builder()
+        .label(tr!("gui-details-reinstall"))
+        .css_classes(["pill"])
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    let input = sender.input_sender().clone();
+    reinstall.connect_toggled(move |_| input.emit(DetailsInput::MarkReinstall));
+    // The buttons go under the name when the pane is too narrow for both, and under each
+    // other when it is too narrow for them.
+    let buttons =
+        adw::WrapBox::builder().child_spacing(8).line_spacing(8).valign(gtk::Align::Center).build();
+    buttons.append(&website);
+    buttons.append(&reinstall);
+    buttons.append(&action);
+    (buttons, website, action, reinstall)
+}
+
+/// The back and close buttons in a bar at the top of `root`, the action that follows a link,
+/// and Alt+Left, which goes back.
+fn navigation(root: &gtk::Box, sender: &ComponentSender<Details>) -> (gtk::Button, gtk::Button) {
+    let back = gtk::Button::builder()
+        .icon_name("go-previous-symbolic")
+        .visible(false)
+        .css_classes(["flat"])
+        .build();
+    let input = sender.input_sender().clone();
+    back.connect_clicked(move |_| input.emit(DetailsInput::Back));
+    let close = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .halign(gtk::Align::End)
+        .hexpand(true)
+        .css_classes(["flat"])
+        .build();
+    accessible::name(&close, &tr!("gui-details-close"));
+    let input = sender.input_sender().clone();
+    close.connect_clicked(move |_| input.emit(DetailsInput::Close));
+    // The bar is outside the states: a package that is gone can be closed too.
+    let bar = gtk::Box::builder().margin_top(6).margin_start(12).margin_end(12).build();
+    bar.append(&back);
+    bar.append(&close);
+    root.append(&bar);
+    let follow = gtk::gio::SimpleAction::new(FOLLOW, Some(gtk::glib::VariantTy::UINT32));
+    let input = sender.input_sender().clone();
+    follow.connect_activate(move |_, index| {
+        if let Some(index) = index.and_then(gtk::glib::Variant::get::<u32>) {
+            input.emit(DetailsInput::Follow(index));
+        }
+    });
+    let actions = gtk::gio::SimpleActionGroup::new();
+    actions.add_action(&follow);
+    root.insert_action_group(ACTIONS, Some(&actions));
+    let keys = gtk::ShortcutController::new();
+    let input = sender.input_sender().clone();
+    keys.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Alt>Left"),
+        Some(gtk::CallbackAction::new(move |_, _| {
+            input.emit(DetailsInput::Back);
+            gtk::glib::Propagation::Stop
+        })),
+    ));
+    root.add_controller(keys);
+    (back, close)
+}
+
+fn tabs(sender: &ComponentSender<Details>) -> adw::ToggleGroup {
+    let tabs = adw::ToggleGroup::builder().halign(gtk::Align::Start).build();
+    for (tab, label) in [
+        (OVERVIEW, tr!("gui-details-overview")),
+        (DEPENDENCIES, tr!("gui-details-dependencies")),
+        (FILES, tr!("gui-details-files")),
+    ] {
+        tabs.add(adw::Toggle::builder().name(tab).label(label).build());
+    }
+    tabs.set_active_name(Some(OVERVIEW));
+    let input = sender.input_sender().clone();
+    tabs.connect_active_name_notify(move |tabs| {
+        let tab = match tabs.active_name().as_deref() {
+            Some(DEPENDENCIES) => DEPENDENCIES,
+            Some(FILES) => FILES,
+            _ => OVERVIEW,
+        };
+        input.emit(DetailsInput::Tab(tab));
+    });
+    tabs
+}
+
+#[derive(Debug)]
+struct FilesTab {
+    list: TypedListView<FileRow, gtk::NoSelection>,
+    filter: Rc<RefCell<String>>,
+    states: States,
+    entry: gtk::SearchEntry,
+    page: gtk::Box,
+}
+
+/// The files tab: a field that filters the files, above their list.
+fn files_tab(sender: &ComponentSender<Details>) -> FilesTab {
+    let mut files = TypedListView::<FileRow, gtk::NoSelection>::new();
+    files.view.add_css_class("file-list");
+    let files_filter = Rc::new(RefCell::new(String::new()));
+    let shared = Rc::clone(&files_filter);
+    files.add_filter(move |row| keeps_file(row, &shared.borrow()));
+    let files_scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&files.view)
+        .build();
+    let files_states = States::new(&files_scrolled, "folder-symbolic");
+    let files_entry = gtk::SearchEntry::builder()
+        .placeholder_text(tr!("gui-details-files-filter"))
+        .margin_start(28)
+        .margin_end(28)
+        .margin_bottom(6)
+        .visible(false)
+        .build();
+    let input = sender.input_sender().clone();
+    files_entry.connect_search_changed(move |entry| {
+        input.emit(DetailsInput::FilterFiles(entry.text().to_string()));
+    });
+    // Enter in the field moves to the files.
+    let view = files.view.clone();
+    files_entry.connect_activate(move |_| {
+        view.grab_focus();
+    });
+    let files_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    files_page.append(&files_entry);
+    files_page.append(files_states.widget());
+    FilesTab {
+        list: files,
+        filter: files_filter,
+        states: files_states,
+        entry: files_entry,
+        page: files_page,
+    }
 }
 
 /// The page of a tab, before it scrolls.
@@ -919,7 +932,6 @@ fn column() -> gtk::Box {
         .build()
 }
 
-/// `child` in a window that scrolls up and down.
 fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(child).build()
 }
@@ -969,7 +981,6 @@ fn property(title: &str, value: &str) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().activatable(false).child(&content).build()
 }
 
-/// A small colored label.
 fn badge(text: &str, class: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
@@ -1145,9 +1156,21 @@ fn optional_row(
     (gtk::ListBoxRow::builder().activatable(false).child(&content).build(), mark)
 }
 
-/// One file of the package, in the files tab.
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct FileRow(String);
+pub(crate) struct FileRow {
+    /// The path, as the package writes it.
+    path: String,
+    /// The path in lowercase, which the filter of the files reads. It is set once, when the
+    /// files are read, rather than at each key the user types in the filter.
+    lowercase: String,
+}
+
+impl FileRow {
+    fn new(path: String) -> Self {
+        let lowercase = path.to_lowercase();
+        Self { path, lowercase }
+    }
+}
 
 impl RelmListItem for FileRow {
     type Root = gtk::Label;
@@ -1167,14 +1190,14 @@ impl RelmListItem for FileRow {
     }
 
     fn bind(&mut self, _widgets: &mut (), root: &mut gtk::Label) {
-        root.set_label(&self.0);
+        root.set_label(&self.path);
     }
 }
 
-/// Whether the filter of the files keeps `path`: `text`, in lowercase, is empty or in it, in
-/// any case.
-fn keeps_file(path: &str, text: &str) -> bool {
-    text.is_empty() || path.to_lowercase().contains(text)
+/// Whether the filter of the files keeps `row`: `text`, in lowercase, is empty or in its path,
+/// in any case.
+fn keeps_file(row: &FileRow, text: &str) -> bool {
+    text.is_empty() || row.lowercase.contains(text)
 }
 
 /// The dependencies of a package, as it writes them, escaped, each with the package that
@@ -1294,11 +1317,18 @@ impl Info {
     }
 }
 
+/// The address of `url`, when the website button may open it: an `http` or `https` address.
+///
+/// The package chose the address, and the desktop opens any other scheme with the program that
+/// claims it: a `file` address opens a local file, and a custom scheme starts its own handler.
+fn web_page(url: &Url) -> Option<String> {
+    matches!(url.inner().scheme(), "http" | "https").then(|| url.to_string())
+}
+
 /// The installed packages whose `%DEPENDS%` requires `name`, as `pacman -Qi` lists them under
 /// "Required By", or why the local database cannot be read. None, for a package not installed.
 fn required_by(system: &System, name: &str) -> Result<Vec<Link>, String> {
-    let dependents =
-        piko_db::solve::dependents(&system.local, name).map_err(|error| i18n::localized(&error))?;
+    let dependents = system.dependents().map_err(str::to_owned)?.get(name);
     Ok(dependents.required_by.iter().map(|each| Link::installed(each.as_ref())).collect())
 }
 
@@ -1322,7 +1352,6 @@ fn why(system: &System, name: &str) -> Option<Why> {
     }
 }
 
-/// The details of an installed package.
 fn installed(system: &System, package: &LocalPackage) -> Info {
     let name = package.name().to_string();
     let version = package.version().to_string();
@@ -1353,7 +1382,7 @@ fn installed(system: &System, package: &LocalPackage) -> Info {
             tr!("gui-details-meta-local", version = version.as_str(), architecture = architecture)
         }
     };
-    info.url = desc.url().map(ToString::to_string);
+    info.url = desc.url().and_then(web_page);
     if let Some((repository, newer)) =
         available.filter(|(_, available)| available.version() > package.version())
     {
@@ -1395,7 +1424,6 @@ fn installed(system: &System, package: &LocalPackage) -> Info {
     info
 }
 
-/// The details of a repository package.
 fn available(system: &System, package: &RepoPackage, repository: &str) -> Info {
     let version = package.version().to_string();
     let local = system.local.get(package.name());
@@ -1432,7 +1460,7 @@ fn available(system: &System, package: &RepoPackage, repository: &str) -> Info {
             architecture = desc.architecture().to_string()
         ),
     };
-    info.url = desc.url().map(ToString::to_string);
+    info.url = desc.url().and_then(web_page);
     info.properties.extend([
         (tr!("gui-details-licenses"), list(desc.licenses().unwrap_or_default())),
         (tr!("gui-details-download-size"), i18n::size(package.compressed_size())),
@@ -1523,11 +1551,24 @@ mod tests {
         assert!(repository_files(&database, "bar").is_err());
     }
 
+    /// The website button opens a web page, and no address of another scheme a package chose.
+    #[test]
+    fn only_a_web_address_opens_from_the_details() {
+        let page = |text: &str| web_page(&text.parse::<Url>().unwrap());
+        assert_eq!(page("https://archlinux.org/").as_deref(), Some("https://archlinux.org/"));
+        assert_eq!(page("HTTP://example.org").as_deref(), Some("http://example.org/"));
+        for refused in ["file:///etc/passwd", "smb://host/share", "steam://run/1", "javascript:x"] {
+            assert_eq!(page(refused), None, "{refused}");
+        }
+    }
+
     #[test]
     fn the_file_filter_keeps_a_path_that_holds_the_text_in_any_case() {
-        assert!(keeps_file("usr/bin/gedit", ""));
-        assert!(keeps_file("usr/share/applications/org.gnome.TextEditor.desktop", "texteditor"));
-        assert!(keeps_file("usr/bin/gedit", "bin/ged"));
-        assert!(!keeps_file("usr/bin/gedit", "lib"));
+        let gedit = FileRow::new("usr/bin/gedit".to_owned());
+        let editor = FileRow::new("usr/share/applications/org.gnome.TextEditor.desktop".to_owned());
+        assert!(keeps_file(&gedit, ""));
+        assert!(keeps_file(&editor, "texteditor"));
+        assert!(keeps_file(&gedit, "bin/ged"));
+        assert!(!keeps_file(&gedit, "lib"));
     }
 }

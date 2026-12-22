@@ -1,20 +1,14 @@
 //! A compact store for every package's file list in a repository database.
 //!
-//! A full `.files` archive holds millions of paths. The real `extra` repository measures
-//! 7 639 616 of them, 509 MiB of path bytes. Storing one `Vec<PathBuf>` per package
-//! would cost roughly 800 MiB for that repository, once allocator overhead is counted.
-//! Concatenating every path into one `String` and indexing into it with `u32` offsets measures
-//! 538 MiB for the same data. That is smaller, with far fewer allocations.
+//! A full `.files` archive holds millions of paths. `extra` takes 538 MiB as one `String` indexed
+//! by `u32` offsets, where a `Vec<PathBuf>` per package would take about 800 MiB.
 //!
 //! # Why the index is keyed by name, not shared with the package list positionally
 //!
-//! `<repo>.db` and `<repo>.files` are refreshed independently by pacman (`-Sy` versus `-Fy`).
-//! They routinely describe different builds of the same package. On this machine, right now,
-//! 12 of `core`'s 296 packages disagree. A positional index would silently serve one package's
-//! file list under another package's name whenever the two archives drift. It would raise no
-//! error at all. Keying by [`Name`] and checking the [`FullVersion`] at lookup
-//! time turns that into [`Error::FilesVersionSkew`]. This is the whole reason this module
-//! exists in this shape, rather than as a plain `Vec<Vec<PathBuf>>`.
+//! pacman refreshes `<repo>.db` and `<repo>.files` independently (`-Sy` and `-Fy`), so they
+//! routinely describe different builds of one package. A positional index would then serve one
+//! package's file list under another package's name, with no error. Keying by [`Name`] and checking
+//! the [`FullVersion`] at lookup time turns that into [`Error::FilesVersionSkew`].
 
 use std::{collections::HashMap, ops::Range, path::Path};
 
@@ -23,7 +17,17 @@ use alpm_types::{FullVersion, Name};
 use crate::{
     error::{Error, Result},
     limits::Limit,
+    meta::files::FilesError,
 };
+
+/// What the archive holds for one package.
+#[derive(Debug)]
+enum Listing {
+    /// A list, as the range of its path indices.
+    Paths(Range<u32>),
+    /// A `files` member that did not parse, and why.
+    Malformed(FilesError),
+}
 
 /// Every path for every package, concatenated, indexed by `u32` byte offsets.
 ///
@@ -38,12 +42,11 @@ pub(crate) struct FilesArena {
     starts: Vec<u32>,
     /// See `starts`.
     ends: Vec<u32>,
-    /// Package name to (its version, the range of path indices belonging to it).
-    index: HashMap<Name, (FullVersion, Range<u32>)>,
+    /// Package name to its version and its list.
+    index: HashMap<Name, (FullVersion, Listing)>,
 }
 
 impl FilesArena {
-    /// Creates an empty arena.
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -100,8 +103,19 @@ impl FilesArena {
         }
 
         let range_end = self.path_count_as_u32(archive_path, max_bytes)?;
-        self.index.insert(name, (version, range_start..range_end));
+        self.index.insert(name, (version, Listing::Paths(range_start..range_end)));
         Ok(())
+    }
+
+    /// Records that the `files` member of `name` did not parse, so [`Self::file_list`] answers
+    /// with the cause. The first entry of one name is kept, as in [`Self::insert`].
+    pub(crate) fn insert_malformed(
+        &mut self,
+        name: Name,
+        version: FullVersion,
+        source: FilesError,
+    ) {
+        self.index.entry(name).or_insert((version, Listing::Malformed(source)));
     }
 
     /// Discards every path from index `count` onwards, along with its bytes.
@@ -158,12 +172,18 @@ impl FilesArena {
     /// - [`Error::FilesMissingForPackage`] if `name` has no entry in this arena at all.
     /// - [`Error::FilesVersionSkew`] if `name` is present but at a different version — the
     ///   `.db`/`.files` drift documented on this type.
+    /// - [`Error::RepoFilesUnparsable`] if `name` is present at `version`, and its member did not
+    ///   parse.
     pub(crate) fn file_list(&self, name: &Name, version: &FullVersion) -> Result<PathIter<'_>> {
         match self.index.get(name) {
             None => Err(Error::FilesMissingForPackage { name: name.clone() }),
-            Some((files_version, range)) if files_version == version => {
-                Ok(self.iter_range(range.clone()))
-            }
+            Some((files_version, listing)) if files_version == version => match listing {
+                Listing::Paths(range) => Ok(self.iter_range(range.clone())),
+                Listing::Malformed(source) => Err(Error::RepoFilesUnparsable {
+                    name: name.clone(),
+                    source: Box::new(source.clone()),
+                }),
+            },
             Some((files_version, _)) => Err(Error::FilesVersionSkew {
                 name: name.clone(),
                 db_version: Box::new(version.clone()),
@@ -264,6 +284,23 @@ mod tests {
         let arena = FilesArena::new();
         let err = arena.file_list(&name("absent"), &version("1.0.0-1")).unwrap_err();
         assert!(matches!(err, Error::FilesMissingForPackage { .. }), "got {err:?}");
+    }
+
+    /// The cause is the answer for that build only. Another build is a skew first.
+    #[test]
+    fn a_malformed_member_is_reported_with_its_cause() {
+        let mut arena = FilesArena::new();
+        let source = FilesError::StrayLine { line: 3 };
+        arena.insert_malformed(name("foo"), version("1-1"), source);
+
+        let error = arena.file_list(&name("foo"), &version("1-1")).unwrap_err();
+        assert!(
+            matches!(&error, Error::RepoFilesUnparsable { source, .. }
+                if matches!(**source, FilesError::StrayLine { line: 3 })),
+            "got {error:?}"
+        );
+        let skewed = arena.file_list(&name("foo"), &version("2-1")).unwrap_err();
+        assert!(matches!(skewed, Error::FilesVersionSkew { .. }), "got {skewed:?}");
     }
 
     /// The property this whole module exists for: a `.db`/`.files` disagreement about which

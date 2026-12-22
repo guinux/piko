@@ -16,11 +16,9 @@ use crate::program::Event;
 
 /// The name a panel owns to take icons.
 pub(crate) const WATCHER: &str = "org.kde.StatusNotifierWatcher";
-/// The path of the watcher object.
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 /// The path of the icon object, where every panel looks for it.
 const ITEM_PATH: &str = "/StatusNotifierItem";
-/// The path of the menu object.
 const MENU_PATH: &str = "/MenuBar";
 
 /// The icon, which the graphical frontend installs in the icon theme.
@@ -32,9 +30,7 @@ type Image = (i32, i32, Vec<u8>);
 /// The text a panel shows over the icon: an icon name, an image, a title and a text.
 type ToolTip = (String, Vec<Image>, String, String);
 
-/// The icon object.
 struct Item {
-    /// How many updates are available.
     count: u32,
     /// The token the panel gave for the next click, with which a window takes the focus under
     /// Wayland.
@@ -43,7 +39,6 @@ struct Item {
 }
 
 impl Item {
-    /// What the icon says.
     fn text(&self) -> String {
         tr!("updates-count", count = self.count)
     }

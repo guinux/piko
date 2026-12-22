@@ -52,7 +52,6 @@ const LOCKED: &str = "dbw-error-database-locked";
 /// same for every such package, so the end page drops it when it shows the offer.
 const ALLOW_REMOVAL: &str = "solve-remedy-allow-removal";
 
-/// The transaction dialog.
 #[derive(Debug)]
 pub(crate) struct TransactionDialog {
     /// The system, once it is read.
@@ -79,7 +78,6 @@ pub(crate) struct TransactionDialog {
 /// One transaction, from its request to its end.
 #[derive(Debug)]
 struct Run {
-    /// What the user asked for.
     request: Request,
     /// The transaction object, once the service created it.
     proxy: Option<TransactionProxy<'static>>,
@@ -95,7 +93,6 @@ struct Run {
     locked: Option<String>,
     /// What the service said about each step of the plan, until the plan comes.
     details: Option<Details>,
-    /// The plan.
     planned: Option<Planned>,
     /// The plan in groups.
     summary: Summary,
@@ -104,7 +101,6 @@ struct Run {
     differs: bool,
     /// How far the commit is.
     tracker: Tracker,
-    /// When the commit started.
     committed: Option<Instant>,
     /// What each database of a refresh became: its file name and one of
     /// `piko_dbus::refreshed`.
@@ -129,7 +125,6 @@ struct Run {
 }
 
 impl Run {
-    /// A transaction for `request` with `options`, before the service is asked.
     fn new(request: Request, options: &Options) -> Self {
         Self {
             recursive: plan::recursive_switch(&request, options),
@@ -164,7 +159,6 @@ impl Run {
     }
 }
 
-/// What the transaction dialog is asked to do.
 #[derive(Debug)]
 pub(crate) enum TransactionInput {
     /// The system is read, or could not be.
@@ -175,7 +169,6 @@ pub(crate) enum TransactionInput {
     Apply,
     /// Run the plan, although it removes packages `HoldPkg` covers.
     ApplyHeld,
-    /// Stop the transaction.
     Cancel,
     /// Answer a question with the indices of the chosen choices.
     Answer(u32, Vec<u32>),
@@ -196,7 +189,6 @@ pub(crate) enum TransactionInput {
     Background,
     /// The window presented the dialog.
     Presented,
-    /// Show the transaction history.
     History,
     /// Show this pending file, absolute, on the `.pacnew` screen.
     ShowPending(String),
@@ -204,7 +196,6 @@ pub(crate) enum TransactionInput {
     CopyReport,
 }
 
-/// What the transaction dialog tells the window.
 #[derive(Debug)]
 pub(crate) enum TransactionOutput {
     /// A transaction started: present the dialog.
@@ -215,7 +206,6 @@ pub(crate) enum TransactionOutput {
     /// The transaction ended. `changed` when the system may have changed, so the window reads
     /// it again.
     Ended {
-        /// Whether the system may have changed.
         changed: bool,
         /// What the end page says, when it shows one. A dialog shows instead for a lock, and
         /// nothing for a plan the user replaced.
@@ -414,7 +404,6 @@ impl Component for TransactionDialog {
 }
 
 impl TransactionDialog {
-    /// Asks the service for `request`, with `options`.
     fn start(
         &mut self,
         pages: &Pages,
@@ -522,7 +511,6 @@ impl TransactionDialog {
         self.call(sender, |proxy| async move { proxy.cancel().await });
     }
 
-    /// Stops the transaction.
     fn cancel(&mut self, pages: &Pages, sender: &ComponentSender<Self>) {
         let Some(run) = &mut self.run else { return };
         // Once a transaction is cancelled, only its end is shown.
@@ -575,7 +563,34 @@ impl TransactionDialog {
         });
     }
 
-    /// Takes in one event of the transaction.
+    /// Takes in the plan of the transaction: applies it at once when the user saw it already,
+    /// or shows it.
+    fn planned(&mut self, pages: &Pages, planned: Planned, sender: &ComponentSender<Self>) {
+        let Some(run) = &mut self.run else { return };
+        let as_listed =
+            plan::applies_at_once(&run.request, run.details.as_ref(), &run.notices, &planned.held);
+        let at_once = as_listed && !run.cancelled;
+        run.differs = matches!(run.request, Request::Upgrade { .. }) && !as_listed;
+        run.summary = match run.details.take() {
+            Some(details) => plan::summarize(&details),
+            None => plan::summarize_steps(&planned.steps),
+        };
+        if !at_once {
+            pages.plan(
+                &run.request,
+                &planned,
+                &run.summary,
+                &run.notices,
+                run.differs,
+                run.recursive,
+            );
+        }
+        run.planned = Some(planned);
+        if at_once {
+            self.commit(pages, sender);
+        }
+    }
+
     fn event(
         &mut self,
         pages: &Pages,
@@ -621,37 +636,12 @@ impl TransactionDialog {
             Event::RetryWith(options) => run.retry = options,
             Event::PendingLeft(paths) => run.left = paths,
             Event::RestartAdvised(packages) => run.restart = packages,
-            Event::Planned(planned) => {
-                let as_listed = plan::applies_at_once(
-                    &run.request,
-                    run.details.as_ref(),
-                    &run.notices,
-                    &planned.held,
-                );
-                let at_once = as_listed && !run.cancelled;
-                run.differs = matches!(run.request, Request::Upgrade { .. }) && !as_listed;
-                run.summary = match run.details.take() {
-                    Some(details) => plan::summarize(&details),
-                    None => plan::summarize_steps(&planned.steps),
-                };
-                if !at_once {
-                    pages.plan(
-                        &run.request,
-                        &planned,
-                        &run.summary,
-                        &run.notices,
-                        run.differs,
-                        run.recursive,
-                    );
-                }
-                run.planned = Some(planned);
-                if at_once {
-                    self.commit(pages, sender);
-                }
-            }
+            Event::Planned(planned) => self.planned(pages, planned, sender),
             Event::Progress(progress) => {
                 if matches!(run.request, Request::Refresh { .. }) {
                     pages.refresh_progress(&progress);
+                } else if run.planned.is_none() && progress.phase == piko_dbus::phase::COPY {
+                    pages.copying(&progress);
                 } else if run.planned.is_some() {
                     // Before the plan, an upgrade that refreshes first downloads databases. The
                     // stages count the packages alone.
@@ -690,11 +680,10 @@ impl TransactionDialog {
                 run.refreshed.push((file, result));
             }
             Event::Finished(outcome) => self.finish(pages, &outcome, sender, root),
-            Event::Failed(failure) => self.fail(pages, failure, sender, root),
+            Event::Failed(failure) => self.fail(pages, &failure, sender, root),
         }
     }
 
-    /// Ends the transaction with `outcome`.
     fn finish(
         &mut self,
         pages: &Pages,
@@ -784,7 +773,7 @@ impl TransactionDialog {
     fn fail(
         &mut self,
         pages: &Pages,
-        failure: Failure,
+        failure: &Failure,
         sender: &ComponentSender<Self>,
         root: &adw::Dialog,
     ) {
@@ -799,20 +788,20 @@ impl TransactionDialog {
             return;
         }
         // A dismissed authentication dialog of a request is the user's choice: nothing to show.
-        if failure == Failure::Dismissed {
+        if *failure == Failure::Dismissed {
             let _ = sender.output(TransactionOutput::Ended { changed: false, ending: None });
             pages.idle();
             let _ = sender.output(TransactionOutput::Leave);
             return;
         }
-        if failure == Failure::Busy {
+        if *failure == Failure::Busy {
             let _ = sender.output(TransactionOutput::Ended { changed: false, ending: None });
             pages.idle();
             pages::locked(None, root, sender.input_sender());
             let _ = sender.output(TransactionOutput::Leave);
             return;
         }
-        let ending = pages.failed(&failure);
+        let ending = pages.failed(failure);
         let _ = sender.output(TransactionOutput::Ended { changed: false, ending: Some(ending) });
     }
 }

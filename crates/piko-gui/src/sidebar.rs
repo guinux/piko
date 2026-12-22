@@ -15,11 +15,9 @@ const COUNTED: [Screen; 2] = [Screen::Updates, Screen::Merge];
 pub(crate) struct Sidebar {
     /// The badge at the end of each row that counts something: the updates, the pending files.
     badges: Vec<(Screen, gtk::Label)>,
-    /// The list of the rows.
     list: gtk::ListBox,
 }
 
-/// What the sidebar is asked to show.
 #[derive(Debug)]
 pub(crate) enum SidebarInput {
     /// The number of things to see on this screen. The badge is hidden for zero.
@@ -103,7 +101,6 @@ impl SimpleComponent for Sidebar {
     }
 }
 
-/// Selects the row of `screen` in `list`.
 fn select(list: &gtk::ListBox, screen: Screen) {
     let index = Screen::ALL.iter().position(|each| *each == screen);
     let index = index.and_then(|index| i32::try_from(index).ok());
@@ -121,7 +118,6 @@ fn row(screen: Screen, badge: Option<&gtk::Label>) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&content).build()
 }
 
-/// The heading of a section.
 fn heading(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)

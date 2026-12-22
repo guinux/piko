@@ -1,7 +1,5 @@
-//! The one piece of the CLI's visual language shared verbatim across command modules.
-//!
-//! [`crate::progress`] and [`crate::cmd::plan`] follow the same conventions. Most conventions are
-//! domain-specific and stay local to the module that draws them.
+//! The parts of the CLI's visual language that several command modules share. A convention that one
+//! module draws stays in that module.
 
 use piko_db::solve::StepKind;
 
@@ -26,51 +24,28 @@ pub(crate) fn checkmark() -> console::StyledObject<&'static str> {
 /// A field of the `piko info` grid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Field {
-    /// `Repository`.
     Repository,
-    /// `Name`.
     Name,
-    /// `Version`.
     Version,
-    /// `Description`.
     Description,
-    /// `Architecture`.
     Architecture,
-    /// `URL`.
     Url,
-    /// `Licenses`.
     Licenses,
-    /// `Groups`.
     Groups,
-    /// `Provides`.
     Provides,
-    /// `Depends On`.
     DependsOn,
-    /// `Optional Deps`.
     OptionalDeps,
-    /// `Required By`.
     RequiredBy,
-    /// `Optional For`.
     OptionalFor,
-    /// `Conflicts With`.
     ConflictsWith,
-    /// `Replaces`.
     Replaces,
-    /// `Download Size`.
     DownloadSize,
-    /// `Installed Size`.
     InstalledSize,
-    /// `Packager`.
     Packager,
-    /// `Build Date`.
     BuildDate,
-    /// `Install Date`.
     InstallDate,
-    /// `Install Reason`.
     InstallReason,
-    /// `Install Script`.
     InstallScript,
-    /// `Validated By`.
     ValidatedBy,
 }
 
@@ -210,14 +185,9 @@ pub(crate) fn info_url(
 
 /// What a transaction does to one package.
 ///
-/// The icon and the color, and nothing else. The *word* stays with each command module.
-/// `piko plan` conjugates in the present ("upgrade", about to happen). `piko history` uses the
-/// past ("upgraded", already done). Sharing the glyph is what makes a plan line and a history
-/// line read alike. Sharing the word would make one of them lie about its tense.
-///
-/// This is the second thing in this module, after [`checkmark`], that more than one command
-/// module needs with the exact same meaning. `cmd::search`'s green ✓ and `cmd::files`'s dimmed
-/// name are still local vocabularies, and stay where they are.
+/// The icon and the color, and nothing else. The *word* stays with each command module. `piko plan`
+/// conjugates in the present ("upgrade", about to happen). `piko history` uses the past
+/// ("upgraded", already done).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChangeKind {
     /// Nothing of this name was installed.
@@ -256,11 +226,8 @@ impl ChangeKind {
         }
     }
 
-    /// A reinstall changes nothing, so it stays dim instead of taking its own color. A
-    /// downgrade is a regression worth flagging, not just narrating, so it gets amber instead
-    /// of a neutral tone. This detects terminal support the same way [`checkmark`] does.
-    /// Piped output gets plain text with no ANSI codes, as does every test that captures into
-    /// a `Vec<u8>`.
+    /// A reinstall changes nothing, so it stays dim instead of taking its own color. A downgrade is
+    /// a regression worth flagging, so it gets amber instead of a neutral tone.
     pub(crate) fn style(self) -> console::Style {
         let style = console::Style::new();
         match self {

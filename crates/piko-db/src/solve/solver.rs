@@ -2,40 +2,33 @@
 //!
 //! # Why a solver at all
 //!
-//! libalpm's `_alpm_resolvedeps` (`deps.c:788`) runs a greedy depth-first search. It takes
-//! the first provider, recurses, and on failure rolls the accumulator back and gives up on
-//! that target. It cannot back out of a choice that only turns out wrong later. It reports
-//! the failure as a single `alpm_depmissing_t`.
+//! libalpm's `_alpm_resolvedeps` (`deps.c:788`) runs a greedy depth-first search. It takes the
+//! first provider, recurses, and on failure rolls the accumulator back and gives up on that target.
+//! It cannot back out of a choice that only turns out wrong later. It reports the failure as a
+//! single `alpm_depmissing_t`.
 //!
-//! A solver is safe to substitute here because **libalpm's answer is this solver's first
-//! descent**. ALPM offers exactly one candidate version per name per repository. So the
-//! search space is a choice among providers, not a search over version ranges. [`Problem`]
-//! stores each requirement's satisfiers in `resolvedep` preference order.
-//! [`Solver::decide`] always takes the first unassigned literal of the first unsatisfied
-//! clause. A run that never hits a conflict selects exactly what libalpm selects. Propagation
-//! and learning engage only where libalpm would have failed outright. [`Solution::conflicts`]
-//! reports whether that happened, so the difference is never silent.
+//! A solver is safe to substitute here because **libalpm's answer is this solver's first descent**.
+//! ALPM offers exactly one candidate version per name per repository. So the search space is a
+//! choice among providers, not a search over version ranges. [`Problem`] stores each requirement's
+//! satisfiers in `resolvedep` preference order. [`Solver::decide`] always takes the first
+//! unassigned literal of the first unsatisfied clause. [`crate::solve::fidelity`] reports where the
+//! answer still differs.
 //!
 //! # Shape
 //!
-//! Textbook CDCL, deliberately unclever: two watched literals, unit propagation, 1UIP
-//! conflict analysis, learned clauses, non-chronological backjumping.
+//! Textbook CDCL, deliberately unclever: two watched literals, unit propagation, 1UIP conflict
+//! analysis, learned clauses, non-chronological backjumping.
 //!
 //! The one non-textbook part is the decision rule. A general SAT solver picks any unassigned
-//! variable (VSIDS and similar heuristics). That would be wrong twice over here: it would
-//! install packages nothing asked for, and it would not reproduce libalpm's ordering. Instead
-//! the default polarity is "not selected". A decision is only ever made to *repair* a clause
-//! that is not yet satisfied. It selects the highest-priority candidate that would satisfy
-//! it. This is how libsolv drives package solving. It is also what makes the greedy descent
-//! and the search share one code path.
+//! variable (VSIDS and similar heuristics). That would install packages nothing asked for, and
+//! would not reproduce libalpm's ordering. Instead the default polarity is "not selected". A
+//! decision is only ever made to *repair* a clause that is not yet satisfied, and selects the
+//! highest-priority candidate that would satisfy it. This is how libsolv drives package solving.
 //!
 //! # Termination
 //!
 //! Bounded by [`crate::Limits::solve_max_conflicts`]. Exhausting it produces
-//! [`crate::Error::SolveBudgetExhausted`], never a hang. A hostile repository can craft a
-//! clause set with pathological search behaviour. "Takes forever" is not an acceptable
-//! outcome for a package manager. The bound applies to conflicts, not time, so the result
-//! stays reproducible.
+//! [`crate::Error::SolveBudgetExhausted`], never a hang.
 
 use crate::solve::SolvableId;
 use crate::solve::clause::{ClauseId, Lit, Problem};
@@ -56,18 +49,12 @@ impl Solution {
         &self.selected
     }
 
-    /// How many times the search had to backtrack.
+    /// How many times the search had to backtrack, the quantity
+    /// [`crate::Limits::solve_max_conflicts`] caps.
     ///
-    /// Zero means no *decision* was ever retracted. It does **not** by itself mean the answer
-    /// equals libalpm's. Unit propagation can forestall a decision that libalpm would have
-    /// made and then failed on, reaching a better answer without ever backtracking. The
-    /// observable symptom is a requirement whose selected satisfier is not its first-listed
-    /// one. That is measured where the requirements are still in scope — see
-    /// [`solve::fidelity`](crate::solve::fidelity) — rather than guessed at from this counter.
-    ///
-    /// This bounds *work*, not fidelity: it is the quantity
-    /// [`crate::Limits::solve_max_conflicts`] caps, so a hostile clause set cannot make the
-    /// search run away.
+    /// Zero does **not** by itself mean the answer equals libalpm's: unit propagation can reject
+    /// libalpm's first choice with no decision ever retracted.
+    /// [`solve::fidelity`](crate::solve::fidelity) measures that.
     #[cfg(test)]
     #[must_use]
     pub const fn conflicts(&self) -> usize {
@@ -92,7 +79,6 @@ impl Unsatisfiable {
     }
 }
 
-/// The outcome of a solve.
 #[derive(Clone, Debug)]
 pub(crate) enum Outcome {
     /// A selection satisfying every clause.
@@ -197,6 +183,39 @@ impl<'p> Solver<'p> {
                     self.assign(literal, None);
                 }
                 None => return self.finish().map(Outcome::Satisfied),
+            }
+        }
+    }
+
+    /// The keys of the `groups` of which no literal can be true, as unit propagation alone proves.
+    ///
+    /// A group absent from the answer can still be impossible: that takes a search. A group in it
+    /// is false in every solution. The answer is empty when the problem itself contradicts before
+    /// any decision, because a group is then no part of the reason.
+    pub fn refuted<'g, K>(mut self, groups: impl IntoIterator<Item = (K, &'g [Lit])>) -> Vec<K> {
+        if self.attach_all().is_some() || self.propagate().is_some() {
+            return Vec::new();
+        }
+        groups
+            .into_iter()
+            .filter(|(_, group)| group.iter().all(|literal| self.refutes(*literal)))
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Whether propagating `literal` contradicts a clause. Leaves the assignment as it was.
+    ///
+    /// Called at level 0, with every consequence already propagated.
+    fn refutes(&mut self, literal: Lit) -> bool {
+        match self.value_of(literal) {
+            Value::True => false,
+            Value::False => true,
+            Value::Unassigned => {
+                self.level_starts.push(self.trail.len());
+                self.assign(literal, None);
+                let refuted = self.propagate().is_some();
+                self.backtrack_to(0);
+                refuted
             }
         }
     }
@@ -574,8 +593,6 @@ impl<'p> Solver<'p> {
                 *flag = true;
             }
 
-            // Only problem clauses are reported. A learned clause is a derived fact, not
-            // something a user could act on, so it is traversed but never named.
             if slot < self.problem.len() {
                 core.push(id);
             }
@@ -663,6 +680,29 @@ pub(crate) fn core_kinds(
 mod tests {
     use super::*;
     use crate::solve::clause::ClauseKind;
+
+    /// `1` needs `0`, `2` needs `1`, and `0` is excluded, so neither can be true. `3` needs `0`
+    /// or `4`, and `4` is free. Each answer leaves the solver ready for the next group.
+    #[test]
+    fn propagation_refutes_a_whole_chain_and_nothing_with_a_way_out() {
+        let kind = |raw| ClauseKind::Excluded { excluded: id(raw) };
+        let negative = |raw| Lit::negative(id(raw));
+        let mut problem = Problem::new(5);
+        problem.add([negative(0)], kind(0));
+        problem.add([negative(1), pos(0)], kind(1));
+        problem.add([negative(2), pos(1)], kind(2));
+        problem.add([negative(3), pos(0), pos(4)], kind(3));
+        let groups = [vec![pos(3)], vec![pos(2)], vec![pos(1)], vec![pos(4)], vec![pos(2), pos(3)]];
+
+        let refuted = Solver::new(&problem, Limits::default())
+            .refuted(groups.iter().enumerate().map(|(index, group)| (index, group.as_slice())));
+        assert_eq!(refuted, [1, 2], "a group with one possible literal is not refuted");
+
+        problem.add([pos(0)], kind(0));
+        let refuted = Solver::new(&problem, Limits::default())
+            .refuted(groups.iter().enumerate().map(|(index, group)| (index, group.as_slice())));
+        assert!(refuted.is_empty(), "the problem contradicts itself, whatever the group");
+    }
 
     fn id(raw: u32) -> SolvableId {
         SolvableId::from_raw(raw)
@@ -810,15 +850,12 @@ mod tests {
         assert!(!chosen.contains(&1), "both versions must not be selected: {chosen:?}");
     }
 
-    /// A chain whose far end conflicts with the target is rejected *without* backtracking.
-    /// Unit propagation runs the implication backwards from the conflict at level 0.
+    /// A chain whose far end conflicts with the target is rejected *without* backtracking. Unit
+    /// propagation runs the implication backwards from the conflict at level 0.
     ///
-    /// libalpm cannot do this. `_alpm_resolvedeps` would take the first provider (1), pull 3,
-    /// then pull 4. It would discover only at `_alpm_sync_prepare`'s conflict step that 4
-    /// cannot coexist with the target, a hard `ALPM_ERR_CONFLICTING_DEPS`.
-    ///
-    /// This is also why a zero [`Solution::conflicts`] does not on its own mean "libalpm's
-    /// answer". Propagation forestalled the decision libalpm would have made.
+    /// libalpm cannot do this. `_alpm_resolvedeps` would take the first provider (1), pull 3, then
+    /// pull 4. It would discover only at `_alpm_sync_prepare`'s conflict step that 4 cannot coexist
+    /// with the target, a hard `ALPM_ERR_CONFLICTING_DEPS`.
     #[test]
     fn a_chain_that_conflicts_with_the_target_is_rejected_by_propagation_alone() {
         let mut problem = Problem::new(8);

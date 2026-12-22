@@ -61,6 +61,10 @@
 //! `stop` line covers wrote nothing, so it is not one of them. So those
 //! packages are reinstalled apart from the others, with their files released from the conflict
 //! check.
+//!
+//! The `PostTransaction` hooks run after the last step, so a transaction that stopped before its
+//! end ran none of them, or only the first ones. [`Record::missed_hooks`] works out which ones
+//! the completed steps call for, and which packages to install again to run them.
 
 use std::{
     fmt::Write as _,
@@ -72,7 +76,10 @@ use std::{
 use alpm_types::{Name, PackageFileName, PackageInstallReason};
 use piko_db::{EntryName, local::LocalDatabase};
 
-use crate::error::{Error, IoAction, Result};
+use crate::{
+    error::{Error, IoAction, Result},
+    hook::{Added, Hooks, Summary, When, triggered},
+};
 
 /// The journal's file name, inside the database path.
 ///
@@ -100,6 +107,14 @@ pub enum Intent {
         /// The entry directory name, `<name>-<version>`.
         entry: String,
     },
+    /// A step that the journal no longer says: its line is damaged, or it is missing.
+    ///
+    /// Only [`read`] makes one. It keeps the place of the step, so every `done` line still names
+    /// the step it was written for.
+    Unreadable {
+        /// The damaged line, or `step <index>` for a line that is missing.
+        line: String,
+    },
 }
 
 impl Intent {
@@ -108,10 +123,10 @@ impl Intent {
         match self {
             Self::Install { package, .. } => format!("install {package}"),
             Self::Remove { entry } => format!("remove {entry}"),
+            Self::Unreadable { line } => format!("unreadable {line}"),
         }
     }
 
-    /// Parses a rendered intent.
     fn parse(text: &str) -> Option<Self> {
         let (verb, rest) = text.split_once(' ')?;
         match verb {
@@ -169,8 +184,7 @@ impl Record {
     #[must_use]
     pub fn recovery(&self, local: &LocalDatabase) -> Recovery {
         let first = (0..self.steps.len()).find(|index| !self.completed.contains(index));
-        // The steps the interruption can have cut: the first outstanding one, or the whole
-        // group it belongs to. A group's steps are extracted before any of them is recorded.
+        // The steps the interruption can have cut: the first outstanding one, or its whole group.
         let cut = first.map(|first| {
             self.groups
                 .iter()
@@ -201,6 +215,7 @@ impl Record {
                         recovery.remove.push(name);
                     }
                 }
+                Intent::Unreadable { line } => recovery.unreadable.push(line.clone()),
                 Intent::Install { package, reason } => {
                     let Ok(file) = package.parse::<PackageFileName>() else {
                         recovery.unreadable.push(package.clone());
@@ -217,6 +232,114 @@ impl Record {
         }
         recovery
     }
+
+    /// Works out which `PostTransaction` hooks the completed installs call for, and which
+    /// packages to install again so that these hooks run.
+    ///
+    /// `local` is the local database the transaction changed, and `hook_dirs` the directories of
+    /// [`crate::hook::directories`], both read now. A new kernel installed by a step that
+    /// completed has no initramfs until a hook builds it, and nothing else says so.
+    ///
+    /// The package list is as short as it can be without a search. A hook with `NeedsTargets`
+    /// acts on the targets it is given, so it needs every package it matches. Any other hook
+    /// does the same work whatever set it off, so one package is enough.
+    ///
+    /// Installed again at the same version, a package counts as an upgrade for a trigger. So a
+    /// hook that follows only a first install or a removal cannot run this way, and is not
+    /// named. Neither is one that a completed removal calls for: the entry that listed its files
+    /// is gone. A package whose installed version is no longer the one the journal names is left
+    /// out, because a later transaction changed it and ran its hooks.
+    #[must_use]
+    pub fn missed_hooks(&self, local: &LocalDatabase, hook_dirs: &[PathBuf]) -> MissedHooks {
+        let completed: Vec<(Reinstall, Summary)> = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.completed.contains(index))
+            .filter_map(|(_, intent)| self::reinstalled(intent, local))
+            .collect();
+        let mut missed = MissedHooks::default();
+        if completed.is_empty() {
+            return missed;
+        }
+
+        let (hooks, _) = Hooks::collect(hook_dirs);
+        // The packages to install again, by position in `completed`.
+        let mut chosen: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        // For each hook that one package is enough for, the packages that set it off.
+        let mut satisfied_by_one: Vec<Vec<usize>> = Vec::new();
+        for hook in hooks.all() {
+            if hook.when != Some(When::PostTransaction) || !hook.is_active() {
+                continue;
+            }
+            let matching: Vec<usize> = completed
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, summary))| triggered(hook, summary).is_some())
+                .map(|(position, _)| position)
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            missed.hooks.push(hook.name.clone());
+            if hook.needs_targets {
+                chosen.extend(matching);
+            } else {
+                satisfied_by_one.push(matching);
+            }
+        }
+        // After the others, so that a package already chosen serves here too.
+        for matching in satisfied_by_one {
+            if !matching.iter().any(|position| chosen.contains(position)) {
+                chosen.extend(matching.first());
+            }
+        }
+        missed.packages = completed
+            .into_iter()
+            .enumerate()
+            .filter(|(position, _)| chosen.contains(position))
+            .map(|(_, (package, _))| package)
+            .collect();
+        missed
+    }
+}
+
+/// The install of `intent` done again, as a hook trigger sees it: the package, and a summary in
+/// which it replaces itself.
+///
+/// `None` for a removal, for a package that is not installed at the journal's version any more,
+/// and for a step that cannot be read. A file list that cannot be read counts as empty: a
+/// trigger on the package name still matches.
+fn reinstalled(intent: &Intent, local: &LocalDatabase) -> Option<(Reinstall, Summary)> {
+    let Intent::Install { package, reason } = intent else { return None };
+    let file: PackageFileName = package.parse().ok()?;
+    let installed = local.get_str(file.name().as_ref())?;
+    if installed.entry().version() != file.version() {
+        return None;
+    }
+    let files: Vec<String> =
+        installed.file_list().map(|paths| paths.map(str::to_owned).collect()).unwrap_or_default();
+    let added = Added {
+        name: file.name().to_string(),
+        old_files: files.clone(),
+        files,
+        replaces_installed: true,
+    };
+    let summary = Summary { added: vec![added], ..Summary::default() };
+    Some((Reinstall { name: file.name().clone(), reason: *reason }, summary))
+}
+
+/// The hooks that follow a transaction and did not all run, because it stopped before its end.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct MissedHooks {
+    /// The hooks, by file name, in the order they run.
+    pub hooks: Vec<String>,
+    /// The packages to install again so that each of [`Self::hooks`] runs, in step order.
+    ///
+    /// Install them last, once [`Record::recovery`] is done: a hook acts on the files of the
+    /// packages still to install too.
+    pub packages: Vec<Reinstall>,
 }
 
 /// What finishes an interrupted transaction.
@@ -242,7 +365,7 @@ pub struct Recovery {
     pub remove: Vec<Name>,
     /// Packages still to install. None of them was started.
     pub install: Vec<Reinstall>,
-    /// Steps whose package name cannot be read from the journal.
+    /// Steps that cannot be read from the journal, or whose package name cannot.
     ///
     /// piko writes these names from parsed values, so this is empty unless the journal was
     /// damaged. They are reported rather than dropped.
@@ -487,6 +610,10 @@ pub fn read(dbpath: &Path) -> Result<Option<Record>> {
 /// in, so a body read under the wrong format is a guess. After the header, an unrecognised or
 /// truncated line is skipped rather than failing the whole read. A journal is read precisely
 /// when something went wrong, and reporting nine of ten steps beats reporting nothing.
+///
+/// A step takes the place its own index gives. A step line that cannot be read, or that is
+/// missing, is an [`Intent::Unreadable`] at its place: without it, a `done` line would name the
+/// step after its own, and a step that never ran would count as completed.
 fn parse(text: &str) -> std::result::Result<Record, Unreadable> {
     let mut lines = text.lines();
     let version = lines
@@ -507,6 +634,8 @@ fn parse(text: &str) -> std::result::Result<Record, Unreadable> {
         groups: Vec::new(),
         stopped: None,
     };
+    // No journal holds more steps than lines. So a damaged index cannot ask for millions of them.
+    let most = text.lines().count();
     // A last line with no newline can be cut short, and `stop 3` can be the start of `stop 30`.
     let unfinished = if text.ends_with('\n') { None } else { text.lines().last() };
 
@@ -516,11 +645,19 @@ fn parse(text: &str) -> std::result::Result<Record, Unreadable> {
         } else if let Some(value) = line.strip_prefix("dbpath ") {
             record.dbpath = PathBuf::from(value);
         } else if let Some(value) = line.strip_prefix("step ") {
-            if let Some((_, rest)) = value.split_once(' ')
-                && let Some(intent) = Intent::parse(rest)
-            {
-                record.steps.push(intent);
+            let (index, intent) = value.split_once(' ').unwrap_or((value, ""));
+            // The steps are written in order. So a damaged index is the next one.
+            let next = record.steps.len();
+            let index = index.parse().ok().filter(|index| (next..most).contains(index));
+            while record.steps.len() < index.unwrap_or(next) {
+                let missing = format!("step {}", record.steps.len());
+                record.steps.push(Intent::Unreadable { line: missing });
             }
+            record.steps.push(
+                index
+                    .and_then(|_| Intent::parse(intent))
+                    .unwrap_or_else(|| Intent::Unreadable { line: line.to_owned() }),
+            );
         } else if let Some(value) = line.strip_prefix("reason ") {
             if let Some((index, word)) = value.split_once(' ')
                 && let Ok(index) = index.parse::<usize>()
@@ -830,6 +967,63 @@ mod tests {
         assert!(record.recovery(&local).remove.is_empty());
     }
 
+    /// A hook that reacts to `target`, after the transaction.
+    fn path_hook(target: &str, needs_targets: bool) -> String {
+        format!(
+            "[Trigger]\nType = Path\nOperation = Install\nOperation = Upgrade\nTarget = {target}\n\n\
+             [Action]\nWhen = PostTransaction\nExec = /bin/true\n{}",
+            if needs_targets { "NeedsTargets\n" } else { "" }
+        )
+    }
+
+    /// The hooks of the steps that completed are named, with the packages that run them again.
+    /// One package is enough for a hook that takes no targets. A hook before the transaction ran
+    /// already, and a package whose version changed since is not this transaction's any more.
+    #[test]
+    fn the_hooks_the_completed_steps_call_for_are_named() {
+        let fixture = DbFixture::new();
+        for (entry, file) in [
+            ("aaa-1.0-1", "usr/bin/aaa"),
+            ("info-1.0-1", "usr/share/info"),
+            ("linux-1.0-1", "usr/vmlinuz"),
+            ("lts-1.0-1", "usr/vmlinuz-lts"),
+            ("newer-2.0-1", "usr/share/fonts"),
+        ] {
+            let files = format!("%FILES%\nusr/\n{file}\n");
+            fixture.package(entry).with_defaults().files(&files).build();
+        }
+        let local = LocalDatabase::open(fixture.path()).unwrap();
+        let hooks = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("10-any.hook", path_hook("usr/", false)),
+            ("20-info.hook", path_hook("usr/share/info", false)),
+            ("50-fonts.hook", path_hook("usr/share/fonts", false)),
+            (
+                "80-before.hook",
+                path_hook("usr/", true).replace("PostTransaction", "PreTransaction"),
+            ),
+            ("90-initcpio.hook", path_hook("usr/vmlinuz*", true)),
+        ] {
+            std::fs::write(hooks.path().join(name), text).unwrap();
+        }
+        let package = |name: &str| {
+            install(&format!("{name}-1.0-1-x86_64.pkg.tar.zst"), PackageInstallReason::Explicit)
+        };
+        let mut record = record(
+            ["aaa", "info", "linux", "lts", "newer", "unfinished"].map(package).to_vec(),
+            vec![0, 1, 2, 3, 4],
+        );
+        let hook_dirs = [hooks.path().to_path_buf()];
+
+        let missed = record.missed_hooks(&local, &hook_dirs);
+        assert_eq!(missed.hooks, ["10-any.hook", "20-info.hook", "90-initcpio.hook"]);
+        let explicit = |text| reinstall(text, PackageInstallReason::Explicit);
+        assert_eq!(missed.packages, [explicit("info"), explicit("linux"), explicit("lts")]);
+
+        record.completed.clear();
+        assert_eq!(record.missed_hooks(&local, &hook_dirs), MissedHooks::default());
+    }
+
     /// Every step completed: only the journal is left to remove.
     #[test]
     fn a_completed_transaction_needs_no_recovery() {
@@ -947,6 +1141,41 @@ mod tests {
         let record = read(dir.path()).unwrap().unwrap();
         assert_eq!(record.completed, [0], "the complete line survived, the partial one did not");
         assert_eq!(record.steps.len(), 2);
+    }
+
+    /// A damaged step line keeps its place. Each `done` line still names its own step, and the
+    /// step that never ran is still to do.
+    #[test]
+    fn a_damaged_step_line_does_not_move_the_steps_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(JOURNAL_FILE);
+        let damaged = |line: &str| Intent::Unreadable { line: line.to_owned() };
+        let cases = [
+            ("step 0 ins\u{fffd}all aaa", damaged("step 0 ins\u{fffd}all aaa")),
+            ("step x install aaa", damaged("step x install aaa")),
+            ("step 99999999999 install aaa", damaged("step 99999999999 install aaa")),
+            ("stfp 0 install aaa", damaged("step 0")),
+        ];
+        for (line, expected) in cases {
+            let text = format!(
+                "piko-journal 1\nroot /\n{line}\nstep 1 remove bbb-1-1\nstep 2 remove ccc-1-1\n\
+                 begin\ndone 0\ndone 1\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            let record = read(dir.path()).unwrap().unwrap();
+            assert_eq!(record.steps, [expected.clone(), remove("bbb-1-1"), remove("ccc-1-1")]);
+            assert_eq!(record.outstanding(), [&remove("ccc-1-1")], "{line}");
+        }
+
+        // One that did not complete is reported, and not taken for done.
+        std::fs::write(&path, "piko-journal 1\nstep 0 bad\nstep 1 remove b-1-1\nbegin\ndone 1\n")
+            .unwrap();
+        let record = read(dir.path()).unwrap().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        std::fs::create_dir(db.path().join("local")).unwrap();
+        std::fs::write(db.path().join("local/ALPM_DB_VERSION"), "9\n").unwrap();
+        let recovery = record.recovery(&LocalDatabase::open(db.path().join("local")).unwrap());
+        assert_eq!(recovery.unreadable, ["step 0 bad"]);
     }
 
     /// A journal in a format this build does not know is not read as version 1. It is

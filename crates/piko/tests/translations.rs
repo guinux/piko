@@ -23,10 +23,8 @@ use piko_i18n::{Catalog, Language, Message, Placeables, audit};
 /// The variable that makes the test write the system files, rather than compare them.
 const WRITE: &str = "PIKO_WRITE_TRANSLATIONS";
 
-/// The polkit policy of the service.
 const POLICY: &str = "crates/piko-daemon/data/org.manjaro.Piko1.policy";
 
-/// The desktop file of the graphical frontend.
 const DESKTOP: &str = "crates/piko-gui/data/org.manjaro.Piko.desktop";
 
 /// The keys of [`DESKTOP`] that are translated, each with its message.

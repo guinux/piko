@@ -16,6 +16,7 @@ use crate::{
     desc_compat::{UNKNOWN_PACKAGER, UnknownSection},
     eager::DescFieldError,
     meta::section::{Section, Sections},
+    printable::quoted,
 };
 
 /// The known sections of one `desc`, in text order, and the unknown ones.
@@ -35,10 +36,8 @@ impl<'a> Index<'a> {
             if known.contains(&section.keyword) {
                 sections.push(section);
             } else {
-                unknown.push(UnknownSection {
-                    keyword: section.keyword.to_owned(),
-                    line: section.line,
-                });
+                unknown
+                    .push(UnknownSection { keyword: quoted(section.keyword), line: section.line });
             }
         }
         Self { sections, unknown }
@@ -59,17 +58,7 @@ impl<'a> Index<'a> {
     ///   value, so a second section is not something to add to the first.
     /// - [`DescFieldError::TooManyValues`] if the section holds more than one value line.
     pub(crate) fn scalar(&self, keyword: &'static str) -> Result<Option<&'a str>, DescFieldError> {
-        let mut found = self.all(keyword);
-        let Some(section) = found.next() else { return Ok(None) };
-        if found.next().is_some() {
-            return Err(DescFieldError::DuplicateSection { section: keyword });
-        }
-        let mut values = section.values();
-        let value = values.next().unwrap_or_default();
-        if values.next().is_some() {
-            return Err(DescFieldError::TooManyValues { section: keyword });
-        }
-        Ok(Some(value))
+        scalar_of(self.sections.iter().copied(), keyword)
     }
 
     /// A scalar section that must be present, converted by `parse`.
@@ -103,10 +92,36 @@ impl<'a> Index<'a> {
         self.all(keyword).flat_map(Section::values).map(&mut parse).collect()
     }
 
-    /// Whether a section named `keyword` is present.
     pub(crate) fn has(&self, keyword: &str) -> bool {
         self.all(keyword).next().is_some()
     }
+}
+
+/// The one value line of the section named `keyword` among `sections`. See [`Index::scalar`].
+fn scalar_of<'a>(
+    sections: impl Iterator<Item = Section<'a>>,
+    keyword: &'static str,
+) -> Result<Option<&'a str>, DescFieldError> {
+    let mut found = sections.filter(|section| section.keyword == keyword);
+    let Some(section) = found.next() else { return Ok(None) };
+    if found.next().is_some() {
+        return Err(DescFieldError::DuplicateSection { section: keyword });
+    }
+    let mut values = section.values();
+    let value = values.next().unwrap_or_default();
+    if values.next().is_some() {
+        return Err(DescFieldError::TooManyValues { section: keyword });
+    }
+    Ok(Some(value))
+}
+
+/// `%DESC%` of a `desc` text, empty when the section is unusable, as `RepoDescView::description`
+/// and `DescView::description` read it.
+///
+/// This converts no other field. A search reads the description of every package, and the full
+/// typed parse would convert a license, a URL and a checksum for each one, and keep them all.
+pub(crate) fn description(text: &str) -> &str {
+    scalar_of(Sections::new(text), "DESC").ok().flatten().unwrap_or_default()
 }
 
 /// `%URL%`, kept as written and normalized separately.
@@ -163,7 +178,6 @@ pub(crate) struct PackagerField {
 }
 
 impl PackagerField {
-    /// Reads `%PACKAGER%`.
     pub(crate) fn read(index: &Index<'_>) -> Self {
         let raw = index.scalar("PACKAGER").map(|value| value.map(Box::from));
         let (parsed, defect) = match &raw {
@@ -217,11 +231,7 @@ where
     T: FromStr<Err = alpm_types::Error>,
 {
     move |value| {
-        T::from_str(value).map_err(|source| DescFieldError::InvalidEntry {
-            section,
-            value: value.to_owned(),
-            source,
-        })
+        T::from_str(value).map_err(|source| DescFieldError::invalid_entry(section, value, source))
     }
 }
 
@@ -238,11 +248,8 @@ where
     T: FromStr<Err = alpm_types::Error> + crate::comparable::Comparable,
 {
     move |value| {
-        crate::comparable::parse::<T>(value).map_err(|source| DescFieldError::InvalidEntry {
-            section,
-            value: value.to_owned(),
-            source,
-        })
+        crate::comparable::parse::<T>(value)
+            .map_err(|source| DescFieldError::invalid_entry(section, value, source))
     }
 }
 
@@ -255,10 +262,7 @@ where
 pub(crate) fn named<T: FromStr>(
     section: &'static str,
 ) -> impl Fn(&str) -> Result<T, DescFieldError> {
-    move |value| {
-        T::from_str(value)
-            .map_err(|_| DescFieldError::InvalidValue { section, value: value.to_owned() })
-    }
+    move |value| T::from_str(value).map_err(|_| DescFieldError::invalid_value(section, value))
 }
 
 /// Converts `value` as a decimal integer.

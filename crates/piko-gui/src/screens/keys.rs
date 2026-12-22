@@ -17,6 +17,7 @@ use crate::service;
 use crate::states::States;
 use crate::transaction::client::Failure;
 use crate::transaction::pages::failure_text;
+use crate::widgets::{boxed_list, clear};
 
 /// How many keys a group lists before its "show the others" row.
 const VISIBLE_ROWS: usize = 5;
@@ -45,19 +46,27 @@ pub(crate) struct Key {
     created: i64,
     /// When the key expires, in seconds since the epoch, or 0 when it never does.
     expires: i64,
-    /// Whether the key is disabled.
     disabled: bool,
-    /// Whether the key is revoked.
     revoked: bool,
-    /// Whether the key has expired.
     expired: bool,
 }
 
 impl Key {
-    /// The key `entry` describes.
     fn from_entry(entry: KeyEntry) -> Self {
-        let (fingerprint, user_ids, origin, keyring, validity, owner_trust, algorithm) =
-            (entry.0, entry.1, entry.2, entry.3, entry.4, entry.5, entry.6);
+        let KeyEntry {
+            fingerprint,
+            user_ids,
+            origin,
+            keyring,
+            validity,
+            owner_trust,
+            algorithm,
+            created,
+            expires,
+            disabled,
+            revoked,
+            expired,
+        } = entry;
         Self {
             fingerprint,
             user_ids,
@@ -66,11 +75,11 @@ impl Key {
             validity,
             owner_trust,
             algorithm,
-            created: entry.7,
-            expires: entry.8,
-            disabled: entry.9,
-            revoked: entry.10,
-            expired: entry.11,
+            created,
+            expires,
+            disabled,
+            revoked,
+            expired,
         }
     }
 
@@ -143,7 +152,6 @@ pub(crate) struct Status {
     valid_others: usize,
 }
 
-/// The status of a keyring that holds `keys`.
 pub(crate) fn status(keys: &[Key]) -> Status {
     Status {
         ready: keys.iter().any(|key| key.origin == origin::LOCAL),
@@ -203,7 +211,6 @@ fn short_fingerprint(fingerprint: &str) -> String {
     }
 }
 
-/// The keys screen.
 #[derive(Debug)]
 pub(crate) struct Keys {
     /// Whether the screen was shown once: it lists the keys only then.
@@ -222,7 +229,6 @@ pub(crate) struct Keys {
     zone: LocalZone,
 }
 
-/// What the keys screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum KeysInput {
     /// The screen is shown: list the keys the first time.
@@ -235,16 +241,11 @@ pub(crate) enum KeysInput {
     Expand(usize),
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct KeysWidgets {
-    /// The states of the screen.
     states: States,
-    /// The page of the groups.
     page: adw::PreferencesPage,
-    /// The groups on the page.
     shown_groups: Vec<adw::PreferencesGroup>,
-    /// The details of the selected key.
     details: gtk::Box,
 }
 
@@ -429,7 +430,6 @@ impl Keys {
         self.add_groups(widgets, sender);
     }
 
-    /// Adds a group of rows for each group of keys.
     fn add_groups(&self, widgets: &mut KeysWidgets, sender: &ComponentSender<Self>) {
         for (index, group) in self.groups.iter().enumerate() {
             let (title, description) = group_title(group);
@@ -460,11 +460,8 @@ impl Keys {
         }
     }
 
-    /// Shows the details of the selected key.
     fn show_details(&self, widgets: &KeysWidgets) {
-        while let Some(child) = widgets.details.first_child() {
-            widgets.details.remove(&child);
-        }
+        clear(&widgets.details);
         let Some(key) = self.selected.and_then(|index| self.keys.get(index)) else { return };
         let (name, email) = key.name_and_email();
         let heading =
@@ -508,10 +505,7 @@ impl Keys {
         fingerprint.append(&code);
         widgets.details.append(&fingerprint);
 
-        let facts = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
+        let facts = boxed_list();
         for (label, value) in self.facts(key) {
             let row = adw::ActionRow::builder().use_markup(false).title(label).build();
             row.add_suffix(&gtk::Label::builder().label(value).wrap(true).xalign(1.0).build());
@@ -520,7 +514,6 @@ impl Keys {
         widgets.details.append(&facts);
     }
 
-    /// The facts the details list about `key`.
     fn facts(&self, key: &Key) -> Vec<(String, String)> {
         let date = |seconds: i64| piko_txn::history::render_timestamp(seconds, self.zone);
         let mut facts = vec![
@@ -544,7 +537,6 @@ impl Keys {
     }
 }
 
-/// The card that says whether the keyring is ready.
 fn status_card(status: Status, home: &str) -> gtk::Box {
     let card = gtk::Box::builder().spacing(14).css_classes(["card", "tile"]).build();
     let (icon, style, title, detail) = if status.ready {
@@ -586,7 +578,6 @@ fn status_card(status: Status, home: &str) -> gtk::Box {
     card
 }
 
-/// The title and the description of a group.
 fn group_title(group: &Group) -> (String, String) {
     match group.origin.as_str() {
         origin::ADDED => (tr!("gui-keys-group-added"), tr!("gui-keys-group-added-detail")),

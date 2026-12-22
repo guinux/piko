@@ -84,7 +84,6 @@ impl Tag {
 /// One request, as the parent sends it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Request {
-    /// The URL to fetch.
     pub(crate) url: String,
     /// The `If-Modified-Since` value, if the request is conditional.
     pub(crate) if_modified_since: Option<String>,
@@ -202,7 +201,6 @@ fn parse_flag(text: &str) -> Result<bool, String> {
 /// The status and the headers of a response, as the header frame carries them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Header {
-    /// The HTTP status code.
     pub(crate) status: u16,
     /// The `Last-Modified` header, verbatim.
     pub(crate) last_modified: Option<String>,

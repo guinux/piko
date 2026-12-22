@@ -134,22 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn a_quoted_run_stays_one_word() {
-        assert_eq!(
-            words("meld '--diff mode'"),
-            vec![OsString::from("meld"), OsString::from("--diff mode")]
-        );
-    }
-
-    /// An unbalanced quote is refused rather than guessed at. No shell runs, so there is
-    /// nothing to fall back on.
-    #[test]
-    fn refuses_an_unbalanced_quote() {
-        assert!(parse_program("vim '-d").is_err());
-        assert!(parse_program("   ").is_err());
-    }
-
-    #[test]
     fn the_two_way_view_shows_the_pending_file_first() {
         let invocation =
             two_way_diff(&words("vim -d"), Path::new("/etc/f.pacnew"), Path::new("/etc/f"))

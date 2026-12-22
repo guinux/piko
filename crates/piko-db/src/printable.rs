@@ -6,6 +6,8 @@
 //! line break could print a line piko never wrote. So every such value is escaped before it
 //! reaches a message.
 
+use std::path::PathBuf;
+
 /// `text` with every control character and every bidirectional formatting character written as
 /// an escape.
 ///
@@ -31,8 +33,55 @@ pub fn printable_lines(text: &str) -> String {
 /// For content a file chose, quoted in an error: a hostile file cannot flood the message.
 #[must_use]
 pub fn excerpt(text: &str) -> String {
-    const MAX: usize = 32;
-    match text.char_indices().nth(MAX) {
+    cut(text, 32)
+}
+
+/// The most characters of a value that [`quoted`] keeps.
+const QUOTED: usize = 256;
+
+/// A value line as an error keeps it: whole up to 256 characters, then cut with `…`.
+///
+/// The bound leaves a package relation and a keyword whole, and stops a file from making an error
+/// as large as itself.
+pub(crate) fn quoted(text: &str) -> String {
+    cut(text, QUOTED)
+}
+
+/// A path as an error keeps it: whole up to 4096 characters, then cut with `…`.
+///
+/// Linux opens no longer path (`PATH_MAX`), so a path that is cut names nothing on disk.
+pub(crate) fn quoted_path(path: &str) -> PathBuf {
+    PathBuf::from(cut(path, 4096))
+}
+
+/// `error` without the copy of a long value that it holds.
+///
+/// Several `alpm-types` errors hold the text they refused. A caller that names the value next to
+/// the error keeps it through [`quoted`], and this bounds the second copy. A short error is
+/// returned as it is. In a longer one, each long line is cut, so the lines that say what was
+/// expected stay.
+pub(crate) fn bounded(error: alpm_types::Error) -> alpm_types::Error {
+    use alpm_types::Error;
+
+    let text = match error {
+        Error::RegexDoesNotMatch { value, regex_type, regex } => {
+            return Error::RegexDoesNotMatch { value: quoted(&value), regex_type, regex };
+        }
+        Error::ParseError(text) => text,
+        other => {
+            let text = other.to_string();
+            if text.len() <= QUOTED.saturating_mul(4) {
+                return other;
+            }
+            text
+        }
+    };
+    Error::ParseError(text.lines().map(quoted).collect::<Vec<_>>().join("\n"))
+}
+
+/// The first `max` characters of `text`, with `…` after them if `text` is longer.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
         Some((index, _)) => {
             let head = text.get(..index).unwrap_or_default();
             format!("{head}…")
@@ -92,6 +141,27 @@ mod tests {
             "a\\u{1b}]52;c;cHduZWQ=\\u{7}\\rb\n"
         );
         assert_eq!(printable_lines("abc\u{202e}fed"), "abc\\u{202e}fed");
+    }
+
+    /// Each error keeps a bounded copy of the value, and the lines that say what was expected.
+    #[test]
+    fn an_upstream_error_keeps_no_copy_of_a_long_value() {
+        let long = "a".repeat(100_000);
+        let refused = [
+            format!("{long} ").parse::<alpm_types::PackageRelation>().map(drop),
+            format!("-{long}").parse::<alpm_types::Name>().map(drop),
+            format!("{long} AND").parse::<alpm_types::License>().map(drop),
+            format!("{long}/b").parse::<alpm_types::Packager>().map(drop),
+        ];
+        for error in refused.into_iter().filter_map(Result::err) {
+            let text = bounded(error).to_string();
+            assert!(text.len() < 4096, "{} bytes", text.len());
+        }
+
+        let short = "foo bar".parse::<alpm_types::PackageRelation>().map(drop);
+        let rendered = short.as_ref().map_err(ToString::to_string).err();
+        assert!(rendered.is_some());
+        assert_eq!(short.map_err(|error| bounded(error).to_string()).err(), rendered);
     }
 
     #[test]

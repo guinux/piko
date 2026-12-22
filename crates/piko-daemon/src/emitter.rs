@@ -67,7 +67,6 @@ impl Emitter {
         self.send(TransactionObject::progress(&self.emitter, phase, subject, done, total));
     }
 
-    /// The plan in detail: each step of `details`, and the change of the disk use.
     pub(crate) fn plan_details(&self, details: &[StepDetail], disk_change: i64) {
         let steps: Vec<StepEntry> = details.iter().map(step_entry).collect();
         self.send(TransactionObject::plan_details(&self.emitter, &steps, disk_change));
@@ -81,7 +80,6 @@ impl Emitter {
         self.send(TransactionObject::file_conflicts(&self.emitter, &entries, total));
     }
 
-    /// The `.pacnew` and `.pacsave` files the commit left, absolute.
     pub(crate) fn pending_left(&self, paths: &[String]) {
         self.send(TransactionObject::pending_left(&self.emitter, paths));
     }
@@ -159,17 +157,17 @@ fn step_entry(detail: &StepDetail) -> StepEntry {
         // A cause this version does not know, or a plan that was not explained.
         _ => "",
     };
-    (
-        kind.to_owned(),
-        detail.name.clone(),
-        detail.version.clone(),
-        detail.from.clone().unwrap_or_default(),
-        detail.download,
-        detail.installed_size,
-        detail.replaced_size,
-        cause.to_owned(),
-        detail.cause_package.clone().unwrap_or_default(),
-    )
+    StepEntry {
+        change: kind.to_owned(),
+        name: detail.name.clone(),
+        version: detail.version.clone(),
+        from: detail.from.clone().unwrap_or_default(),
+        download: detail.download,
+        installed_size: detail.installed_size,
+        replaced_size: detail.replaced_size,
+        cause: cause.to_owned(),
+        cause_package: detail.cause_package.clone().unwrap_or_default(),
+    }
 }
 
 /// One path of `FileConflicts`, as the wire carries it.
@@ -183,5 +181,10 @@ fn conflict_entry(conflict: &FileConflict) -> ConflictEntry {
         // A blocker this version does not know.
         _ => ("", String::new()),
     };
-    (conflict.package.clone(), conflict.path.to_string_lossy().into_owned(), kind.to_owned(), other)
+    ConflictEntry {
+        package: conflict.package.clone(),
+        path: conflict.path.to_string_lossy().into_owned(),
+        blocker: kind.to_owned(),
+        other,
+    }
 }

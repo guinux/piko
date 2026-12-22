@@ -28,9 +28,10 @@ use crate::screens::updates::{Updates, UpdatesInput};
 use crate::selection::{self, Kind};
 use crate::shortcuts;
 use crate::sidebar::{Sidebar, SidebarInput};
-use crate::system::{self, Loaded, System};
+use crate::system::{self, Loaded, Reads, System};
 use crate::transaction::client::Request;
 use crate::transaction::{self, TransactionDialog, TransactionInput, TransactionOutput};
+use crate::widgets::boxed_list;
 
 /// The screen the window opens on.
 const FIRST: Screen = Screen::Home;
@@ -42,10 +43,9 @@ const COLLAPSE_BELOW: &str = "max-width: 600sp";
 /// The main window, and the screen it shows.
 #[derive(Debug)]
 pub(crate) struct Window {
-    /// The screen the window shows.
     screen: Screen,
-    /// The last read of the system.
     latest: Option<Loaded>,
+    reads: Reads,
     /// The screens that have not had the last read of the system. Each gets it when it shows.
     stale: Vec<Screen>,
     /// Whether a transaction runs to its end with no more answer from the user, which the
@@ -55,34 +55,36 @@ pub(crate) struct Window {
     parts: Parts,
 }
 
-/// The components of the window.
 #[derive(Debug)]
 struct Parts {
-    /// The sidebar.
     sidebar: Controller<Sidebar>,
-    /// The home screen.
     home: Controller<Home>,
-    /// The updates screen.
     updates: Controller<Updates>,
-    /// The search screen.
     search: Controller<Search>,
-    /// The installed screen.
     installed: Controller<Installed>,
-    /// The groups screen.
     groups: Controller<Groups>,
-    /// The repositories screen.
     repositories: Controller<Repositories>,
-    /// The history screen.
     history: Controller<History>,
-    /// The `.pacnew` screen.
     merge: Controller<Merge>,
-    /// The keys screen.
     keys: Controller<Keys>,
-    /// The transaction dialog.
     transaction: Controller<TransactionDialog>,
 }
 
 impl Parts {
+    fn widget(&self, screen: Screen) -> gtk::Widget {
+        match screen {
+            Screen::Home => self.home.widget().clone().upcast(),
+            Screen::Updates => self.updates.widget().clone().upcast(),
+            Screen::Search => self.search.widget().clone().upcast(),
+            Screen::Installed => self.installed.widget().clone().upcast(),
+            Screen::Groups => self.groups.widget().clone().upcast(),
+            Screen::Repositories => self.repositories.widget().clone().upcast(),
+            Screen::History => self.history.widget().clone().upcast(),
+            Screen::Keys => self.keys.widget().clone().upcast(),
+            Screen::Merge => self.merge.widget().clone().upcast(),
+        }
+    }
+
     /// Gives `loaded` to `screen`, when it reads the system.
     fn load(&self, screen: Screen, loaded: &Loaded) {
         match screen {
@@ -114,10 +116,8 @@ impl Parts {
     }
 }
 
-/// What the window is asked to do.
 #[derive(Debug)]
 pub(crate) enum WindowInput {
-    /// Show this screen.
     Show(Screen),
     /// Show this screen, and select its row in the sidebar: a shortcut asks for it.
     Select(Screen),
@@ -145,7 +145,6 @@ pub(crate) struct WindowWidgets {
     content: adw::NavigationPage,
     /// The sidebar and the page.
     split: adw::NavigationSplitView,
-    /// The header bar of the page.
     header: adw::HeaderBar,
     /// The search field of the search screen, the title of the header bar on that screen.
     search_entry: gtk::SearchEntry,
@@ -155,7 +154,6 @@ pub(crate) struct WindowWidgets {
     window: adw::ApplicationWindow,
     /// The page and its bars, which shows the bar of the selection.
     content_view: adw::ToolbarView,
-    /// The bar of the selection.
     selection: SelectionBar,
     /// The overlay that shows a toast over the window.
     toasts: adw::ToastOverlay,
@@ -166,12 +164,10 @@ pub(crate) struct WindowWidgets {
 struct SelectionBar {
     /// The count of the marked packages, which opens their list.
     count: gtk::MenuButton,
-    /// The popover of the list.
     popover: gtk::Popover,
     /// The marked packages, each with a button that removes its mark. Built when the popover
     /// shows.
     list: gtk::ListBox,
-    /// The button that starts the transaction.
     apply: gtk::Button,
 }
 
@@ -181,7 +177,7 @@ impl Component for Window {
     type Init = ();
     type Root = adw::ApplicationWindow;
     type Widgets = WindowWidgets;
-    type CommandOutput = Loaded;
+    type CommandOutput = (u64, Loaded);
 
     fn init_root() -> Self::Root {
         // The icon the desktop file names, which `data/icons/` installs.
@@ -233,25 +229,27 @@ impl Component for Window {
         let transaction = TransactionDialog::builder()
             .launch_with_broker((), &transaction::REQUESTS)
             .forward(sender.input_sender(), WindowInput::Transaction);
+        let parts = Parts {
+            sidebar,
+            home,
+            updates,
+            search,
+            installed,
+            groups,
+            repositories,
+            history,
+            merge,
+            keys,
+            transaction,
+        };
         for screen in Screen::ALL {
-            let widget: gtk::Widget = match screen {
-                Screen::Home => home.widget().clone().upcast(),
-                Screen::Updates => updates.widget().clone().upcast(),
-                Screen::Search => search.widget().clone().upcast(),
-                Screen::Installed => installed.widget().clone().upcast(),
-                Screen::Groups => groups.widget().clone().upcast(),
-                Screen::Repositories => repositories.widget().clone().upcast(),
-                Screen::History => history.widget().clone().upcast(),
-                Screen::Keys => keys.widget().clone().upcast(),
-                Screen::Merge => merge.widget().clone().upcast(),
-            };
-            stack.add_named(&widget, Some(screen.name()));
+            stack.add_named(&parts.widget(screen), Some(screen.name()));
         }
         stack.set_visible_child_name(FIRST.name());
 
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(sidebar.widget())
+            .child(parts.sidebar.widget())
             .build();
         let (sidebar_view, sidebar_header) = toolbar(&scrolled);
         sidebar_header.pack_end(&main_menu());
@@ -274,12 +272,8 @@ impl Component for Window {
         toasts.set_child(Some(&split));
         root.set_content(Some(&toasts));
         // The user can type a search as soon as the window opens.
-        home.model().field().grab_focus();
-        if let Ok(condition) = adw::BreakpointCondition::parse(COLLAPSE_BELOW) {
-            let breakpoint = adw::Breakpoint::new(condition);
-            breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
-            root.add_breakpoint(breakpoint);
-        }
+        parts.home.model().field().grab_focus();
+        collapse_when_narrow(&root, &split);
 
         let unattended = Unattended::default();
         background::install(&root, &unattended);
@@ -288,23 +282,18 @@ impl Component for Window {
         let input = sender.input_sender().clone();
         selection::listen(move |event| input.send(WindowInput::Selection(event.clone())).is_ok());
 
-        sender.spawn_oneshot_command(|| System::load().map(Arc::new));
+        let mut reads = Reads::default();
+        read_system(&mut reads, &sender);
 
-        let parts = Parts {
-            sidebar,
-            home,
-            updates,
-            search,
-            installed,
-            groups,
-            repositories,
-            history,
-            merge,
-            keys,
-            transaction,
-        };
         ComponentParts {
-            model: Self { screen: FIRST, latest: None, stale: Vec::new(), unattended, parts },
+            model: Self {
+                screen: FIRST,
+                latest: None,
+                reads,
+                stale: Vec::new(),
+                unattended,
+                parts,
+            },
             widgets: WindowWidgets {
                 stack,
                 content,
@@ -312,7 +301,7 @@ impl Component for Window {
                 header,
                 search_entry,
                 search_filters,
-                window: root.clone(),
+                window: root,
                 content_view,
                 selection: selection_bar,
                 toasts,
@@ -334,7 +323,7 @@ impl Component for Window {
                 self.select(widgets, Screen::Updates);
                 // The first read runs already.
                 if self.latest.is_some() {
-                    sender.spawn_oneshot_command(|| System::load().map(Arc::new));
+                    read_system(&mut self.reads, &sender);
                 }
             }
             WindowInput::ShowGroup(name) => {
@@ -366,7 +355,7 @@ impl Component for Window {
                 background::ended(&widgets.window, &self.unattended, ending.as_ref());
                 // The screens show the system as the transaction left it.
                 if changed {
-                    sender.spawn_oneshot_command(|| System::load().map(Arc::new));
+                    read_system(&mut self.reads, &sender);
                 }
             }
             // The dialog cannot close on its own: it decided to close.
@@ -407,10 +396,16 @@ impl Component for Window {
 
     fn update_cmd(
         &mut self,
-        loaded: Self::CommandOutput,
+        (read, loaded): Self::CommandOutput,
         _sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
+        if !self.reads.is_last(read) {
+            if let Ok(older) = loaded {
+                system::release(older);
+            }
+            return;
+        }
         // A mark the last transaction did is gone: an install that is installed, a removal that
         // is not. What it did not do stays marked, to try again.
         if let Ok(system) = &loaded {
@@ -436,7 +431,6 @@ impl Component for Window {
 }
 
 impl Window {
-    /// Shows `screen`.
     fn show(&mut self, widgets: &WindowWidgets, screen: Screen) {
         self.screen = screen;
         widgets.stack.set_visible_child_name(screen.name());
@@ -504,7 +498,6 @@ impl Window {
         self.parts.sidebar.emit(SidebarInput::Select(screen));
     }
 
-    /// Sets the bar of the selection from the selection.
     fn show_selection(widgets: &WindowWidgets) {
         let current = selection::current();
         let bar = &widgets.selection;
@@ -530,12 +523,23 @@ impl Window {
     }
 }
 
-/// The bar of the selection, and its widgets.
+/// Reads the system on a worker thread. The window drops the result of a read started before
+/// another one.
+fn read_system(reads: &mut Reads, sender: &ComponentSender<Window>) {
+    let read = reads.start();
+    sender.spawn_oneshot_command(move || (read, System::load().map(Arc::new)));
+}
+
+fn collapse_when_narrow(root: &adw::ApplicationWindow, split: &adw::NavigationSplitView) {
+    if let Ok(condition) = adw::BreakpointCondition::parse(COLLAPSE_BELOW) {
+        let breakpoint = adw::Breakpoint::new(condition);
+        breakpoint.add_setter(split, "collapsed", Some(&true.to_value()));
+        root.add_breakpoint(breakpoint);
+    }
+}
+
 fn selection_bar() -> (gtk::ActionBar, SelectionBar) {
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
+    let list = boxed_list();
     let scrolled = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
@@ -733,11 +737,15 @@ fn about_dialog() -> adw::AboutDialog {
         .build()
 }
 
+/// The names of the package files the file dialog shows: one for each format piko decodes,
+/// zstd, gzip, xz and an uncompressed tar.
+const PACKAGE_FILES: [&str; 4] = ["*.pkg.tar.zst", "*.pkg.tar.gz", "*.pkg.tar.xz", "*.pkg.tar"];
+
 /// Asks the user for package files, and asks the service to install them.
 fn choose_package_files(window: &adw::ApplicationWindow) {
     let filter = gtk::FileFilter::new();
     filter.set_name(Some(&tr!("gui-files-filter")));
-    for pattern in ["*.pkg.tar.zst", "*.pkg.tar.gz", "*.pkg.tar"] {
+    for pattern in PACKAGE_FILES {
         filter.add_pattern(pattern);
     }
     let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
@@ -769,4 +777,27 @@ fn toolbar(content: &impl IsA<gtk::Widget>) -> (adw::ToolbarView, adw::HeaderBar
     let header = adw::HeaderBar::new();
     view.add_top_bar(&header);
     (view, header)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+mod tests {
+    use alpm_types::PackageFileName;
+
+    use super::*;
+
+    /// The file dialog shows a package file of each format piko decodes, and of no other one.
+    #[test]
+    fn the_file_dialog_shows_each_format_piko_decodes() {
+        let suffixes = ["", ".gz", ".zst", ".xz", ".bz2", ".lz4", ".lz", ".lzo", ".lrz", ".Z"];
+        for suffix in suffixes {
+            let file = format!("vim-9.1.0-1-x86_64.pkg.tar{suffix}");
+            let parsed: PackageFileName = file.parse().unwrap();
+            let decoded = piko_db::compression::from_extension(parsed.compression()).is_ok();
+            let shown = PACKAGE_FILES
+                .iter()
+                .any(|pattern| pattern.strip_prefix('*').is_some_and(|end| file.ends_with(end)));
+            assert_eq!(shown, decoded, "{file}");
+        }
+    }
 }

@@ -41,11 +41,9 @@ struct Row {
 
 /// A [`Row`] with what orders it among the rows of other databases.
 struct Ranked {
-    /// How well the package matched.
     relevance: Relevance,
     /// The position of its repository in `pacman.conf`; 0 for an installed package.
     repository: usize,
-    /// The line itself.
     row: Row,
 }
 
@@ -77,17 +75,13 @@ pub fn all_blank(terms: &[String]) -> bool {
     terms.iter().all(|term| term.trim().is_empty())
 }
 
-/// Prints every row, and returns failure when there is none.
+/// Prints every row, then a summary. In quiet mode, prints just the names, one per line.
 ///
-/// In quiet mode, prints just `row.name`, one per line, nothing else: no icon, no repository
-/// prefix, no version, no description, no summary. Otherwise, aligns rows into name/version
-/// columns computed from the widest entry in `rows`, followed by a one-line summary. That
-/// summary reads `"N found"`, or `"N found · M installed"` once `installed_count` is `Some`
-/// and distinguishes them. A search restricted to `--installed` passes `None`, since every row
-/// is installed there and the clause would be redundant.
+/// `installed_count` is `None` for a search restricted to `--installed`: every row is installed
+/// there, and the "M installed" clause would be redundant.
 ///
-/// No row prints `0 found`, or nothing in quiet mode, and returns [`ExitCode::FAILURE`]: the
-/// exit code `pacman -Ss` and `-Qs` give when nothing matches.
+/// No row prints `0 found`, or nothing in quiet mode, and returns [`ExitCode::FAILURE`]: the exit
+/// code `pacman -Ss` and `-Qs` give when nothing matches.
 fn print_rows(
     rows: &[Row],
     installed_count: Option<usize>,

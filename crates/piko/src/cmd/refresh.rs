@@ -55,8 +55,7 @@ pub fn refresh(
     recording: &piko_txn::history::Recording,
 ) -> ExitCode {
     let Options { force, files, freshness } = options;
-    // One list holds every repository's row, rather than one list per repository. With
-    // several refreshes in flight there is no longer a single row at a time to draw.
+    // One list holds every repository's row, because several refreshes are in flight at once.
     let rows = Rows::new();
     let request = RefreshRequest { only, files, force, freshness, recording: Some(recording) };
     let refreshed = match session::refresh(config, dbpath, request, cancel, &rows) {
@@ -73,7 +72,6 @@ pub fn refresh(
     }
 }
 
-/// Prints why a refresh did not start.
 pub fn report_failure(failure: &RefreshFailure) {
     match failure {
         RefreshFailure::Targets(piko_net::Error::KeyringUnusable { source }) => {
@@ -102,7 +100,7 @@ pub fn render(
     zone: piko_txn::history::LocalZone,
 ) -> bool {
     for problem in &refreshed.problems {
-        crate::output::warn(problem);
+        crate::output::warn(crate::i18n::localized(problem));
     }
     let steps = &rows.steps;
     let drawn = rows.rows.get().map_or(&[][..], Vec::as_slice);
@@ -135,9 +133,7 @@ pub fn render(
                 );
                 // After the notes, which name each server that was passed over and why. This
                 // line is their conclusion.
-                if refreshed.outcome == Outcome::Kept {
-                    notes.push(freshness::render_kept(&file, refreshed.publication, zone));
-                }
+                notes.extend(freshness::render_kept(&file, refreshed, zone));
             }
             Err(error) => {
                 if let Some(row) = row {

@@ -16,7 +16,6 @@ use piko_txn::session::UpdateCheck;
 
 use crate::cli::Cli;
 use crate::error::Error;
-use crate::output::report_dropped_diagnostics;
 
 /// The local database lives in this subdirectory of the database path.
 const LOCAL_DB_DIR: &str = "local";
@@ -32,11 +31,13 @@ const SYNC_DB_DIR: &str = "sync";
 /// every file it `Include`s, and would print each parse diagnostic once per call.
 ///
 /// `Err` is cached too, for the same reason [`piko_db::Lazy`] caches one. A config that could
-/// not be read will not read differently a moment later, and the fallback warning belongs on
-/// screen once.
+/// not be read will not read differently a moment later, and each fallback warning belongs on
+/// screen once, however many steps resolve the same path.
 #[derive(Debug, Default)]
 pub struct ConfigCache {
     parsed: std::cell::OnceCell<Result<PacmanConfig, String>>,
+    /// The fallback paths already warned about.
+    warned: std::cell::RefCell<std::collections::BTreeSet<PathBuf>>,
 }
 
 impl ConfigCache {
@@ -48,23 +49,25 @@ impl ConfigCache {
         self.parsed
             .get_or_init(|| {
                 PacmanConfig::open(&cli.config)
-                    .inspect(|config| {
-                        for diagnostic in config.diagnostics() {
-                            crate::output::warn(diagnostic);
-                        }
-                        // pacman reports each refusal of `alpm_register_syncdb` and continues.
-                        for (repo, refusal) in config.unregistered_repositories() {
-                            crate::output::warn(crate::i18n::tr!(
-                                "context-repository-unused",
-                                name = repo.name.to_string(),
-                                reason = refusal.to_string()
-                            ));
-                        }
-                    })
+                    .inspect(|config| warn_all(&config.diagnostic_messages()))
                     .map_err(|error| crate::output::describe(&error))
             })
             .as_ref()
             .map_err(String::as_str)
+    }
+
+    /// Warns that `fallback` is used because the config could not be read, for `reason`. A
+    /// fallback already warned about says nothing.
+    fn warn_fallback(&self, cli: &Cli, reason: &str, fallback: &Path) {
+        if !self.warned.borrow_mut().insert(fallback.to_path_buf()) {
+            return;
+        }
+        crate::output::warn(crate::i18n::tr!(
+            "context-config-fallback",
+            config = cli.config.display().to_string(),
+            reason = reason,
+            fallback = fallback.display().to_string()
+        ));
     }
 }
 
@@ -141,9 +144,6 @@ pub fn ignore_lists(cli: &Cli, config: &ConfigCache) -> (Vec<String>, Vec<String
 
 /// Resolves the effective installation root: `RootDir` from the parsed pacman.conf, else the
 /// hardcoded default with a warning if that cannot be read.
-///
-/// Used by `check`, which has no `--root` flag at all. Also used by `install`/`update`/`remove`
-/// when `--root` is omitted, the same way [`resolve_dbpath`] resolves `DBPath`.
 pub fn resolve_root_dir(cli: &Cli, config: &ConfigCache) -> PathBuf {
     configured_path(None, cli, config, |options| &options.root_dir, DEFAULT_ROOT_DIR)
 }
@@ -230,12 +230,7 @@ fn rooted_path(
         Ok(parsed) => configured(&parsed.options, root),
         Err(error) => {
             let path = default(root);
-            crate::output::warn(crate::i18n::tr!(
-                "context-config-fallback",
-                config = cli.config.display().to_string(),
-                reason = error,
-                fallback = path.display().to_string()
-            ));
+            config.warn_fallback(cli, error, &path);
             path
         }
     }
@@ -256,15 +251,19 @@ fn configured_path(
     match config.get(cli) {
         Ok(parsed) => field(&parsed.options).clone(),
         Err(error) => {
-            crate::output::warn(crate::i18n::tr!(
-                "context-config-fallback",
-                config = cli.config.display().to_string(),
-                reason = error,
-                fallback = default
-            ));
-            PathBuf::from(default)
+            let path = PathBuf::from(default);
+            config.warn_fallback(cli, error, &path);
+            path
         }
     }
+}
+
+/// The `HookDir` list of the parsed pacman.conf, without the system's own directory.
+///
+/// Empty when the configuration cannot be read: `piko report` then names the hooks of the system
+/// directory alone, and [`resolve_dbpath`] has said that the configuration was not used.
+pub fn configured_hook_dirs<'a>(cli: &Cli, config: &'a ConfigCache) -> &'a [PathBuf] {
+    config.get(cli).map_or(&[], |parsed| &parsed.options.hook_dirs)
 }
 
 /// Builds the transaction record for this invocation. That is the shared `LogFile` and the history
@@ -329,18 +328,19 @@ pub fn open_local_db(cli: &Cli, config: &ConfigCache) -> Result<LocalDatabase, p
     let root = resolve_dbpath(cli, config).join(LOCAL_DB_DIR);
 
     let db = LocalDatabase::open_with(&root, OpenOptions::new())?;
-    for diagnostic in db.diagnostics() {
-        crate::output::warn(diagnostic);
-    }
-    report_dropped_diagnostics(db.diagnostics_dropped());
+    warn_all(&db.diagnostic_messages());
     Ok(db)
 }
 
 fn print_repo_diagnostics(db: &RepoDatabase) {
-    for diagnostic in db.diagnostics() {
-        crate::output::warn(diagnostic);
+    warn_all(&db.diagnostic_messages());
+}
+
+/// Warns about each of `messages`, one line each: what a read went past.
+fn warn_all(messages: &[piko_i18n::Message]) {
+    for message in messages {
+        crate::output::warn(crate::i18n::render(message));
     }
-    report_dropped_diagnostics(db.diagnostics_dropped());
 }
 
 /// Opens a repository database archive, printing scan diagnostics.
@@ -355,7 +355,7 @@ pub fn open_repo_db(path: &Path) -> Result<RepoDatabase, piko_db::Error> {
     Ok(db)
 }
 
-/// Parses a `--repo` repository-name argument (`list`, `repo-files`, `search`).
+/// Parses the repository name given to `--repo`.
 ///
 /// Returns the failure rather than printing it. The caller then propagates it with `?`, like every
 /// other failure in the dispatch. [`crate::output::report`] renders it at the top.
@@ -365,6 +365,17 @@ pub fn open_repo_db(path: &Path) -> Result<RepoDatabase, piko_db::Error> {
 /// [`Error::InvalidRepoName`] if `repo` is not a name `RepoName` accepts.
 pub fn parse_repo_arg(repo: &str) -> Result<RepoName, Error> {
     RepoName::parse(repo).map_err(|_| Error::InvalidRepoName { name: repo.to_owned() })
+}
+
+/// Opens the repository a `--repo` argument names, from the resolved database path: the
+/// [`parse_repo_arg`] and [`open_repo_by_name`] pair every `--repo` option uses.
+///
+/// # Errors
+///
+/// As [`parse_repo_arg`] and [`open_repo_by_name`].
+pub fn open_named_repo(cli: &Cli, config: &ConfigCache, name: &str) -> Result<RepoDatabase, Error> {
+    let repo = parse_repo_arg(name)?;
+    open_repo_by_name(&resolve_dbpath(cli, config), &repo, cli, config)
 }
 
 /// Opens `<dbpath>/sync/<repo>.db` (preferring `.db` over `.files`), printing scan diagnostics.
@@ -425,23 +436,14 @@ fn repository_error(error: piko_db::Error) -> Error {
     }
 }
 
-/// Opens every repository configured in `pacman.conf`, in file (priority) order, skipping any that
-/// fails to open with a warning.
+/// Opens every repository configured in `pacman.conf`, in file (priority) order, each with its
+/// `Usage`.
 ///
-/// Used where every configured repository's own results are wanted regardless of what any other
-/// repository holds. A lookup that stops at the first match wants [`open_repos_for_packages`]
-/// instead. That one does not pay to open a repository once the search it exists for is satisfied.
+/// For a caller that wants every repository's own results. A lookup that stops at the first match
+/// wants [`open_repos_for_packages`] instead, which opens no more repositories than it needs.
 ///
-/// Carries each repository's `Usage` alongside it. Three callers gate on it:
-/// [`resolve`](piko_db::resolve), [`Universe::build`](piko_db::solve::Universe::build), and
-/// `piko plan`/`piko install`/`piko update`. Two callers do not gate on it: `repo-search`'s
-/// `--repo`-less form and `check-updates`. Both simply discard their half of the pair. Bundling
-/// `Usage` here beats returning the bare `RepoDatabase`s. One function then serves every subcommand
-/// that needs "every configured repository, opened and verified". Each would otherwise maintain its
-/// own loop.
-///
-/// A repository that fails to open is warned about and skipped. So this fails only when there is
-/// no configuration to read at all.
+/// A repository that fails to open is warned about and skipped. So this fails only when there is no
+/// configuration to read at all.
 ///
 /// # Errors
 ///
@@ -534,7 +536,7 @@ pub fn open_newest_repos(
 /// layer down. It stops decompressing once every wanted name has been seen.
 ///
 /// Returns every repository actually opened, not just the ones that matched. The caller still looks
-/// each name up itself, because `repo-files`' batching needs to know which repository each match
+/// each name up itself, because `cmd::files`' batching needs to know which repository each match
 /// came from. This only limits how many repositories get opened in the first place.
 ///
 /// A repository that fails to open is warned about and skipped, as in [`open_all_repos`].
@@ -581,9 +583,7 @@ pub fn open_repos_for_packages(
 
 /// The parsed pacman.conf, or a failure the caller reports as its own error.
 ///
-/// Unlike [`resolve_dbpath`], a subcommand that is *about* the configuration cannot fall back to a
-/// default. There is nothing to fall back to. So this turns the cached failure into an error. Those
-/// subcommands are `conf`, `resolve`, and a `check-updates` with no explicit archives.
+/// For a subcommand that has no default to fall back to, unlike [`resolve_dbpath`].
 ///
 /// # Errors
 ///

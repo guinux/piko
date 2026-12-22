@@ -96,3 +96,17 @@ pub(crate) async fn publish(
 pub(crate) async fn announce(object: &InterfaceRef<Published>, complete: bool) -> zbus::Result<()> {
     Published::checked(object.signal_emitter(), complete).await
 }
+
+#[cfg(test)]
+mod tests {
+    use zbus::object_server::Interface;
+
+    use super::*;
+
+    /// The object serves the interface `piko_dbus::updates` names: the `interface` attribute
+    /// needs a literal.
+    #[test]
+    fn the_object_serves_the_interface_piko_dbus_names() {
+        assert_eq!(Published::name().as_str(), piko_dbus::updates::INTERFACE);
+    }
+}

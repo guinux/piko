@@ -7,15 +7,13 @@
 
 use std::collections::HashMap;
 
-use piko_dbus::updates::NOTIFICATION;
+use piko_dbus::updates::{FRONTEND, NOTIFICATION, SHOW_UPDATES};
 use zbus::Variant;
 
-use crate::desktop::{FRONTEND, SHOW_UPDATES};
 use crate::i18n::tr;
 
 /// The name GNOME Shell owns to take the notifications of applications.
 pub(crate) const SHELL: &str = "org.gtk.Notifications";
-/// The path of its object.
 pub(crate) const SHELL_PATH: &str = "/org/gtk/Notifications";
 
 /// Says that `count` updates are available, in place of the last notification, which has
@@ -68,7 +66,6 @@ pub(crate) async fn withdraw(connection: &zbus::Connection) -> zbus::Result<()> 
     Ok(())
 }
 
-/// Whether GNOME Shell runs.
 async fn has_shell(connection: &zbus::Connection) -> zbus::Result<bool> {
     let bus = zbus::fdo::DBusProxy::new(connection).await?;
     Ok(bus.name_has_owner(SHELL.try_into()?).await?)

@@ -58,11 +58,9 @@ pub fn answer(
     choices
 }
 
-/// Reports the groups a non-interactive run took whole.
+/// Reports the groups a non-interactive run took whole, as `pacman -Sp` takes them.
 ///
-/// `piko plan` never asks, and neither does `--noconfirm`. A preview that blocks on stdin is
-/// worse than one that states its assumption. This goes to stderr, so `plan --names` stays
-/// diffable against `pacman -Sp`, which takes every member too.
+/// This goes to stderr, so `plan --names` stays diffable against `pacman -Sp`.
 pub fn report_defaults(universe: &Universe<'_>, groups: &[GroupTarget]) {
     if groups.is_empty() {
         return;

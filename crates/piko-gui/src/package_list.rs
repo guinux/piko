@@ -45,9 +45,7 @@ impl PackageKey {
 /// style sheet: `success`, `accent`, `neutral`, `warning` or `purple`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Badge {
-    /// The text.
     pub(crate) text: String,
-    /// The style class.
     pub(crate) style: &'static str,
 }
 
@@ -56,13 +54,10 @@ pub(crate) struct Badge {
 pub(crate) struct PackageRow {
     /// The position of the row in the order its screen chose.
     pub(crate) order: usize,
-    /// The package the row shows.
     pub(crate) key: PackageKey,
-    /// The package name.
     pub(crate) name: String,
     /// The version, or the change of version.
     pub(crate) version: String,
-    /// The one-line description.
     pub(crate) description: String,
     /// The text at the end of the row: a size, or a repository.
     pub(crate) detail: String,
@@ -75,7 +70,6 @@ pub(crate) struct PackageRow {
     pub(crate) orphan: bool,
     /// Whether the package is foreign: installed, and in no configured repository.
     pub(crate) foreign: bool,
-    /// Whether the package is installed.
     pub(crate) installed: bool,
     /// The index in `System::repositories` of the repository the row is filed under, if any.
     pub(crate) repository: Option<usize>,
@@ -97,13 +91,64 @@ impl PartialOrd for PackageRow {
     }
 }
 
+/// A row in the list, with the text the text filter reads. The text is put in lowercase once,
+/// when the rows are set, rather than at each key the user types in the search entry.
+#[derive(Debug)]
+struct Listed {
+    row: PackageRow,
+    /// [`PackageRow::name`], in lowercase.
+    name: String,
+    /// [`PackageRow::description`], in lowercase.
+    description: String,
+}
+
+impl Listed {
+    fn new(row: PackageRow) -> Self {
+        let name = row.name.to_lowercase();
+        let description = row.description.to_lowercase();
+        Self { row, name, description }
+    }
+}
+
+impl Ord for Listed {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.row.cmp(&other.row)
+    }
+}
+
+impl PartialOrd for Listed {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Listed {
+    fn eq(&self, other: &Self) -> bool {
+        self.row == other.row
+    }
+}
+
+impl Eq for Listed {}
+
+impl RelmListItem for Listed {
+    type Root = gtk::Box;
+    type Widgets = RowWidgets;
+
+    fn setup(item: &gtk::ListItem) -> (gtk::Box, RowWidgets) {
+        PackageRow::setup(item)
+    }
+
+    fn bind(&mut self, widgets: &mut RowWidgets, root: &mut gtk::Box) {
+        self.row.bind(widgets, root);
+    }
+}
+
 /// The package a row widget shows. `None` until the widget is bound to a row.
 type Bound = Rc<RefCell<Option<Shown>>>;
 
 /// The package a row widget shows, as its check box reads it.
 #[derive(Clone, Debug)]
 struct Shown {
-    /// The name of the package.
     name: String,
     /// The kind of mark it gets.
     kind: Kind,
@@ -118,15 +163,10 @@ pub(crate) struct RowWidgets {
     mark: gtk::CheckButton,
     /// The package the widgets show, which the check box and the selection read.
     bound: Bound,
-    /// [`PackageRow::name`].
     name: gtk::Label,
-    /// [`PackageRow::version`].
     version: gtk::Label,
-    /// [`PackageRow::badge`].
     badge: gtk::Label,
-    /// [`PackageRow::description`].
     description: gtk::Label,
-    /// [`PackageRow::detail`].
     detail: gtk::Label,
 }
 
@@ -289,25 +329,23 @@ struct RowFilter {
 }
 
 impl RowFilter {
-    /// Whether `row` stays visible.
-    fn keeps(&self, row: &PackageRow) -> bool {
+    fn keeps(&self, listed: &Listed) -> bool {
+        let row = &listed.row;
         self.reason.keeps(row)
             && self.repository.is_none_or(|wanted| row.repository == Some(wanted))
             && (!self.installed_only || row.installed)
             && (self.text.is_empty()
-                || row.name.to_lowercase().contains(&self.text)
-                || row.description.to_lowercase().contains(&self.text))
+                || listed.name.contains(&self.text)
+                || listed.description.contains(&self.text))
     }
 }
 
 /// A list of packages in a scrolled window.
 #[derive(Debug)]
 pub(crate) struct PackageList {
-    /// The rows.
-    list: TypedListView<PackageRow, gtk::SingleSelection>,
+    list: TypedListView<Listed, gtk::SingleSelection>,
     /// What the list keeps, shared with the filter of the list.
     filter: Rc<RefCell<RowFilter>>,
-    /// The scrolled window that holds the list.
     scrolled: gtk::ScrolledWindow,
 }
 
@@ -315,7 +353,7 @@ impl PackageList {
     /// An empty list. `open` receives the package of each row the user selects, or of each row
     /// the user clicks once [`PackageList::open_on_activate`] says so.
     pub(crate) fn new(open: impl Fn(PackageKey) + 'static) -> Self {
-        let mut list = TypedListView::<PackageRow, gtk::SingleSelection>::new();
+        let mut list = TypedListView::<Listed, gtk::SingleSelection>::new();
         list.selection_model.set_autoselect(false);
         list.selection_model.set_can_unselect(true);
         let filter = Rc::new(RefCell::new(RowFilter::default()));
@@ -383,10 +421,9 @@ impl PackageList {
         }
     }
 
-    /// Replaces the rows.
     pub(crate) fn set_rows(&mut self, rows: Vec<PackageRow>) {
         self.list.clear();
-        self.list.extend_from_iter(rows);
+        self.list.extend_from_iter(rows.into_iter().map(Listed::new));
     }
 
     /// How many rows the filters keep.
@@ -412,7 +449,6 @@ impl PackageList {
         self.list.notify_filter_changed(0);
     }
 
-    /// Keeps the rows with this install reason.
     pub(crate) fn set_reason(&self, reason: Reason) {
         self.filter.borrow_mut().reason = reason;
         self.list.notify_filter_changed(0);
@@ -426,7 +462,7 @@ impl PackageList {
 /// first row built, not the first row of the list. The position of each row decides instead. A
 /// row is marked again when its position changes, and every row when the filters change the
 /// number of rows.
-fn round_the_ends(list: &TypedListView<PackageRow, gtk::SingleSelection>) {
+fn round_the_ends(list: &TypedListView<Listed, gtk::SingleSelection>) {
     let Some(factory) = list.view.factory().and_downcast::<gtk::SignalListItemFactory>() else {
         return;
     };
@@ -472,7 +508,7 @@ fn mark_ends(item: &gtk::ListItem, count: u32) {
 }
 
 /// Makes Space mark the package of the selected row of `list`, or remove its mark.
-fn mark_with_space(list: &TypedListView<PackageRow, gtk::SingleSelection>) {
+fn mark_with_space(list: &TypedListView<Listed, gtk::SingleSelection>) {
     let keys = gtk::EventControllerKey::new();
     // Before the row: a list item takes Space to select itself.
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -493,17 +529,15 @@ fn mark_with_space(list: &TypedListView<PackageRow, gtk::SingleSelection>) {
     list.view.add_controller(keys);
 }
 
-/// The visible row at `position` of `model`.
 fn row_at(model: &impl IsA<gtk::gio::ListModel>, position: u32) -> Option<PackageRow> {
     if position == gtk::INVALID_LIST_POSITION {
         return None;
     }
     let item = model.item(position)?;
     let row = item.downcast::<gtk::glib::BoxedAnyObject>().ok()?;
-    row.try_borrow::<PackageRow>().ok().map(|row| row.clone())
+    row.try_borrow::<Listed>().ok().map(|listed| listed.row.clone())
 }
 
-/// The package of the visible row at `position` of `model`.
 fn key_at(model: &impl IsA<gtk::gio::ListModel>, position: u32) -> Option<PackageKey> {
     row_at(model, position).map(|row| row.key)
 }
@@ -512,8 +546,8 @@ fn key_at(model: &impl IsA<gtk::gio::ListModel>, position: u32) -> Option<Packag
 mod tests {
     use super::*;
 
-    fn row(name: &str, description: &str, explicit: Option<bool>) -> PackageRow {
-        PackageRow {
+    fn row(name: &str, description: &str, explicit: Option<bool>) -> Listed {
+        Listed::new(PackageRow {
             order: 0,
             key: PackageKey::Installed(name.to_owned()),
             name: name.to_owned(),
@@ -527,7 +561,7 @@ mod tests {
             installed: explicit.is_some(),
             repository: None,
             held: None,
-        }
+        })
     }
 
     #[test]
@@ -549,9 +583,9 @@ mod tests {
     #[test]
     fn the_repository_and_installed_filters_combine() {
         let mut in_core = row("bash", "", None);
-        in_core.repository = Some(0);
+        in_core.row.repository = Some(0);
         let mut installed = row("zsh", "", Some(true));
-        installed.repository = Some(1);
+        installed.row.repository = Some(1);
         let core = RowFilter { repository: Some(0), ..RowFilter::default() };
         assert!(core.keeps(&in_core));
         assert!(!core.keeps(&installed));
@@ -563,9 +597,9 @@ mod tests {
     #[test]
     fn rows_keep_the_order_their_screen_chose() {
         let mut first = row("zsh", "", None);
-        first.order = 0;
+        first.row.order = 0;
         let mut second = row("bash", "", None);
-        second.order = 1;
+        second.row.order = 1;
         assert!(first < second);
     }
 }

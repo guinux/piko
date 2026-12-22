@@ -8,3 +8,4 @@ Description=Ask piko to check for updates
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/piko/piko-updates check
+NoNewPrivileges=yes

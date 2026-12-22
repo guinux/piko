@@ -20,13 +20,13 @@ use crate::package_list::{Badge, PackageKey, PackageList, PackageRow, Reason};
 use crate::selection::{self, Kind};
 use crate::side_pane::SidePane;
 use crate::states::States;
-use crate::system::{Loaded, System};
+use crate::system::{Loaded, Reads, System};
 
-/// The installed screen.
 #[derive(Debug)]
 pub(crate) struct Installed {
     /// The system, once it is read.
     system: Option<Arc<System>>,
+    reads: Reads,
     /// The installed packages.
     list: PackageList,
     /// The list beside the details of the selected package.
@@ -42,7 +42,6 @@ pub(crate) struct Installed {
 /// How the rows are sorted.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Sort {
-    /// By name.
     #[default]
     Name,
     /// The largest installed size first. The end of a row shows the size.
@@ -67,7 +66,6 @@ pub(crate) struct Entry {
     date: String,
 }
 
-/// What the installed screen is asked to do.
 #[derive(Debug)]
 pub(crate) enum InstalledInput {
     /// The system is read, or could not be.
@@ -83,7 +81,6 @@ pub(crate) enum InstalledInput {
     Sort(Sort),
     /// Mark each orphan to remove it.
     MarkOrphans,
-    /// Show the details of a package.
     Open(PackageKey),
 }
 
@@ -96,16 +93,13 @@ pub(crate) struct Found {
     orphans_unknown: Option<String>,
 }
 
-/// The widgets the screen changes.
 #[derive(Debug)]
 pub(crate) struct InstalledWidgets {
-    /// The states of the screen.
     states: States,
     /// The text filter.
     entry: gtk::SearchEntry,
     /// The kind filter, whose toggles show their counts.
     toggles: adw::ToggleGroup,
-    /// Why the orphans cannot be found.
     orphans_unknown: gtk::Label,
     /// The button that marks each orphan to remove it.
     mark_orphans: gtk::Button,
@@ -125,7 +119,7 @@ impl Component for Installed {
     type Init = ();
     type Root = gtk::Box;
     type Widgets = InstalledWidgets;
-    type CommandOutput = Found;
+    type CommandOutput = (u64, Found);
 
     fn init_root() -> Self::Root {
         gtk::Box::new(gtk::Orientation::Vertical, 0)
@@ -217,6 +211,7 @@ impl Component for Installed {
         ComponentParts {
             model: Self {
                 system: None,
+                reads: Reads::default(),
                 list,
                 pane,
                 entries: Vec::new(),
@@ -239,9 +234,13 @@ impl Component for Installed {
                 widgets.states.loading();
                 self.pane.reload(&system);
                 self.system = Some(Arc::clone(&system));
-                sender.spawn_oneshot_command(move || find(&system));
+                let read = self.reads.start();
+                sender.spawn_oneshot_command(move || (read, find(&system)));
             }
-            InstalledInput::Loaded(Err(reason)) => widgets.states.unreadable(&reason),
+            InstalledInput::Loaded(Err(reason)) => {
+                self.reads.forget();
+                widgets.states.unreadable(&reason);
+            }
             InstalledInput::Filter(text) => self.list.set_text(&text),
             InstalledInput::Reason(reason) => {
                 self.reason = reason;
@@ -270,10 +269,13 @@ impl Component for Installed {
     fn update_cmd_with_view(
         &mut self,
         widgets: &mut Self::Widgets,
-        found: Self::CommandOutput,
+        (read, found): Self::CommandOutput,
         _sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
+        if !self.reads.is_last(read) {
+            return;
+        }
         if found.entries.is_empty() {
             widgets.states.empty(&tr!("gui-installed-none"), None);
             return;
@@ -298,7 +300,6 @@ impl Component for Installed {
 }
 
 impl Installed {
-    /// The name of each orphan.
     fn orphans(&self) -> Vec<String> {
         self.entries
             .iter()
@@ -325,11 +326,9 @@ pub(crate) struct Kinds {
     pub(crate) explicit: usize,
     /// The packages in no configured repository.
     pub(crate) foreign: usize,
-    /// The orphans.
     pub(crate) orphans: usize,
     /// The installed size of the orphans together, in bytes.
     pub(crate) orphans_size: u64,
-    /// Why the orphans cannot be found, when they cannot.
     pub(crate) orphans_unknown: Option<String>,
 }
 
@@ -338,7 +337,6 @@ pub(crate) fn kinds(system: &System) -> Kinds {
     count(&find(system))
 }
 
-/// The packages of `found`, counted by kind.
 fn count(found: &Found) -> Kinds {
     let count =
         |reason: Reason| found.entries.iter().filter(|entry| reason.keeps(&entry.row)).count();

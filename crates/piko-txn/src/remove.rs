@@ -30,7 +30,11 @@ pub(crate) enum RemovalSkipReason {
     /// Only a directory reaches this variant. `unlink_file` keeps a directory the new package
     /// also ships (`remove.c:487`), rather than removing it and letting extraction recreate it.
     ReplacementShipsIt,
-    /// Nothing is at the path.
+    /// The package lists a directory here, and something else is on disk.
+    ///
+    /// No package put it there: extraction never writes a link or a file for a directory. It is
+    /// the user's, most often a link to a directory on another disk.
+    NotTheListedDirectory,
     NotPresent,
 }
 
@@ -39,6 +43,11 @@ pub(crate) enum RemovalSkipReason {
 pub(crate) enum RemovalDisposition {
     /// Delete it.
     Unlink,
+    /// Leave it for the extraction that follows, which replaces it with one rename.
+    ///
+    /// The caller deletes it after the extraction when the extraction did not write it, as for a
+    /// `NoExtract` path.
+    LeaveToReplacement,
     /// Rename it to `<path>.pacsave`, rotating any existing ones first.
     ///
     /// See [`pacsave_rotation`].
@@ -57,6 +66,8 @@ pub(crate) enum RemovalDisposition {
 pub(crate) struct RemovalContext<'a> {
     /// What is at the path, from an `lstat`.
     pub existing: Existing,
+    /// Whether the package lists the path as a directory, with a trailing `/`.
+    pub listed_as_directory: bool,
     /// Whether the path matches a `NoUpgrade` pattern.
     pub no_upgrade: bool,
     /// Whether the transaction's `skip_remove` list names it.
@@ -65,11 +76,15 @@ pub(crate) struct RemovalContext<'a> {
     pub replacement_keeps_it: bool,
     /// Whether a replacement package ships this path exactly as spelled.
     ///
-    /// Only consulted for a directory. That is the only case libalpm consults it for. A *file*
-    /// both versions ship is deliberately unlinked here and written again by the extraction
-    /// that follows. A directory is kept instead, so its mode and ownership are not destroyed
-    /// and recreated for nothing.
+    /// libalpm consults it only for a directory, which is kept so that its mode and ownership
+    /// are not destroyed and recreated for nothing. A *file* both versions ship is unlinked
+    /// here and written again by the extraction that follows, unless
+    /// [`Self::replace_in_place`] is set.
     pub replacement_ships_it: bool,
+    /// Whether a file the replacement also ships stays until its new version takes its place.
+    ///
+    /// Set for a package the system needs to start. See [`crate::restart::needed_to_start`].
+    pub replace_in_place: bool,
     /// The hash the package being removed recorded for this path, if it is a backup file.
     pub old_backup_hash: Option<&'a str>,
     /// The hash of what is on disk now, or `None` if it could not be computed.
@@ -113,10 +128,17 @@ pub(crate) fn decide_removal(context: &RemovalContext<'_>) -> RemovalDisposition
                 RemovalDisposition::RemoveDirectoryIfEmpty
             }
         }
+        Existing::Other if context.listed_as_directory => {
+            RemovalDisposition::Skip(RemovalSkipReason::NotTheListedDirectory)
+        }
         Existing::Other => {
             let Some(recorded) = context.old_backup_hash else {
                 // Not a backup file: nothing to preserve.
-                return RemovalDisposition::Unlink;
+                return if context.replace_in_place && context.replacement_ships_it {
+                    RemovalDisposition::LeaveToReplacement
+                } else {
+                    RemovalDisposition::Unlink
+                };
             };
             if context.no_save {
                 return RemovalDisposition::Unlink;
@@ -200,10 +222,12 @@ mod tests {
     fn context(existing: Existing) -> RemovalContext<'static> {
         RemovalContext {
             existing,
+            listed_as_directory: existing == Existing::Directory,
             no_upgrade: false,
             in_skip_remove: false,
             replacement_keeps_it: false,
             replacement_ships_it: false,
+            replace_in_place: false,
             old_backup_hash: None,
             local_hash: None,
             no_save: false,
@@ -251,7 +275,7 @@ mod tests {
         );
     }
 
-    /// But a *file* both versions ship is unlinked. libalpm's `should_skip_file`
+    /// But a *file* both versions ship is unlinked, in a package the system can start without. libalpm's `should_skip_file`
     /// (`remove.c:589`) tests the replacement's backup list, not its file list. So the old
     /// copy goes, and the extraction that follows writes the new one.
     #[test]
@@ -259,6 +283,35 @@ mod tests {
         let mut ctx = context(Existing::Other);
         ctx.replacement_ships_it = true;
         assert_eq!(decide_removal(&ctx), RemovalDisposition::Unlink);
+    }
+
+    /// In a package the system needs to start, the old copy stays until the new one takes its
+    /// place. A file the new version drops goes as usual, and so does a backup file, which has
+    /// rules of its own.
+    #[test]
+    fn a_file_replaced_in_place_is_left_to_the_extraction() {
+        let mut ctx = context(Existing::Other);
+        ctx.replace_in_place = true;
+        assert_eq!(decide_removal(&ctx), RemovalDisposition::Unlink);
+
+        ctx.replacement_ships_it = true;
+        assert_eq!(decide_removal(&ctx), RemovalDisposition::LeaveToReplacement);
+
+        ctx.old_backup_hash = Some("abc");
+        ctx.local_hash = Some("abc");
+        assert_eq!(decide_removal(&ctx), RemovalDisposition::Unlink);
+    }
+
+    /// The package lists a directory, and the user put a link or a file there. It is not the
+    /// package's to remove.
+    #[test]
+    fn what_stands_for_a_listed_directory_is_left_alone() {
+        let mut ctx = context(Existing::Other);
+        ctx.listed_as_directory = true;
+        assert_eq!(
+            decide_removal(&ctx),
+            RemovalDisposition::Skip(RemovalSkipReason::NotTheListedDirectory)
+        );
     }
 
     /// An unmodified config file has nothing worth preserving, so it is deleted. A `.pacsave`

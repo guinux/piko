@@ -48,10 +48,6 @@ pub fn ask(
 }
 
 /// Reports the questions a non-interactive run answered with libalpm's default.
-///
-/// `piko plan` never asks, and neither does `--noconfirm`. A preview that blocks on stdin is
-/// worse than one that states its assumption. Saying so keeps the plan honest. It is one of
-/// several valid plans, and `piko install` is where the choice is made.
 pub fn report_defaults(universe: &Universe<'_>, report: &AmbiguityReport) {
     if report.is_empty() {
         return;

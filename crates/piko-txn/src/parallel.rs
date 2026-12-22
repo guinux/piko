@@ -20,7 +20,8 @@ use std::sync::{
 /// `done` runs on the calling thread once for each item that finishes, in the order the items
 /// finish. So a caller whose progress callback is not `Send` can still report progress.
 ///
-/// With one thread, or with at most one item, no thread is started.
+/// With one thread, or with at most one item, no thread is started. When the system refuses a
+/// thread, the ones that started do the work, and the calling thread does it when none did.
 ///
 /// # Errors
 ///
@@ -38,13 +39,7 @@ where
 {
     let threads = threads.min(items.len());
     if threads <= 1 {
-        let mut values = Vec::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
-            let value = work(item).map_err(|error| (index, error))?;
-            done();
-            values.push(value);
-        }
-        return Ok(values);
+        return map_here(items, work, done);
     }
 
     let next = AtomicUsize::new(0);
@@ -53,12 +48,13 @@ where
     let mut slots: Vec<Option<Result<R, E>>> =
         std::iter::repeat_with(|| None).take(items.len()).collect();
 
-    std::thread::scope(|scope| {
+    let started = std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
+        let mut started = false;
         for _ in 0..threads {
             let sender = sender.clone();
             let (next, lowest_failure, work) = (&next, &lowest_failure, &work);
-            scope.spawn(move || {
+            let worker = move || {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(index) else { break };
@@ -73,7 +69,13 @@ where
                         break;
                     }
                 }
-            });
+            };
+            // `Scope::spawn` panics when the system refuses a thread. The next one would be
+            // refused too.
+            if std::thread::Builder::new().spawn_scoped(scope, worker).is_err() {
+                break;
+            }
+            started = true;
         }
         // The loop below ends when the last worker drops its sender.
         drop(sender);
@@ -83,7 +85,11 @@ where
                 *slot = Some(result);
             }
         }
+        started
     });
+    if !started {
+        return map_here(items, work, done);
+    }
 
     // An empty slot is an item that no worker started. A worker skips an item only above an
     // index that already failed, and the lowest index to fail is always processed. So the scan
@@ -95,6 +101,21 @@ where
             Some(Err(error)) => return Err((index, error)),
             None => break,
         }
+    }
+    Ok(values)
+}
+
+/// [`map_ordered`] on the calling thread alone.
+fn map_here<T, R, E>(
+    items: &[T],
+    work: impl Fn(&T) -> Result<R, E>,
+    mut done: impl FnMut(),
+) -> Result<Vec<R>, (usize, E)> {
+    let mut values = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let value = work(item).map_err(|error| (index, error))?;
+        done();
+        values.push(value);
     }
     Ok(values)
 }
@@ -145,6 +166,24 @@ mod tests {
             );
             assert_eq!(outcome.unwrap_err(), (17, 17), "with {threads} threads");
         }
+    }
+
+    /// The calling thread does all the work when the system refuses every other one.
+    #[test]
+    fn a_refused_thread_leaves_the_work_to_the_calling_one() {
+        if !crate::refused_threads::active(
+            "parallel::tests::a_refused_thread_leaves_the_work_to_the_calling_one",
+        ) {
+            return;
+        }
+        let items: Vec<u64> = (0..16).collect();
+        let mut finished = 0_usize;
+        let done = || finished = finished.saturating_add(1);
+        let values = map_ordered(&items, 4, |&item| Ok::<_, ()>(item), done).unwrap();
+        assert_eq!((values, finished), (items.clone(), items.len()));
+
+        let failing = |&item: &u64| if item < 5 { Ok(item) } else { Err(item) };
+        assert_eq!(map_ordered(&items, 4, failing, || {}), Err((5, 5)));
     }
 
     #[test]

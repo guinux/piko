@@ -19,6 +19,7 @@ use crate::transaction::client::{
 use crate::transaction::plan::{Change, Line, Reason, Summary};
 use crate::transaction::progress::{Stage, State, Tracker};
 use crate::transaction::{TransactionInput, ask as ask_for};
+use crate::widgets::{boxed_list, clear};
 
 /// The widest the content of a page grows, in pixels.
 const CONTENT_WIDTH: i32 = 880;
@@ -46,7 +47,6 @@ mod page {
 /// The row of one stage of the commit.
 #[derive(Debug)]
 struct StageRow {
-    /// The stage.
     stage: Stage,
     /// The row, whose subtitle says where the stage is.
     row: adw::ActionRow,
@@ -72,31 +72,21 @@ struct DatabaseRow {
 pub(crate) struct Outcome<'a> {
     /// One of `piko_dbus::outcome`.
     pub(crate) outcome: &'a str,
-    /// What the user asked for.
     pub(crate) request: &'a Request,
-    /// The plan in groups.
     pub(crate) summary: &'a Summary,
     /// The plan, if the service sent one.
     pub(crate) planned: Option<&'a Planned>,
-    /// How many hooks ran.
     pub(crate) hooks: u64,
-    /// Each notice, with its level, rendered.
     pub(crate) notices: &'a [(String, String)],
-    /// What each database of a refresh became.
     pub(crate) refreshed: &'a [(String, String)],
-    /// Each scriptlet that failed: its package, its function and what it printed.
     pub(crate) failed_scriptlets: &'a [(String, String, Vec<String>)],
-    /// How long the commit took.
     pub(crate) duration: Option<Duration>,
-    /// The paths that refused the commit, and how many there are.
     pub(crate) conflicts: (&'a [Conflict], u64),
     /// Whether the request can be tried again with a pattern for each of those paths.
     pub(crate) overwrite: bool,
     /// Whether the removal can be planned again with the packages that need a target.
     pub(crate) cascade: bool,
-    /// The `.pacnew` and `.pacsave` files the commit left, absolute.
     pub(crate) left: &'a [String],
-    /// The installed packages that call for a restart.
     pub(crate) restart: &'a [String],
 }
 
@@ -112,7 +102,6 @@ pub(crate) struct Ending {
     pub(crate) succeeded: bool,
 }
 
-/// The pages of the transaction dialog, and the widgets they change.
 #[derive(Debug)]
 pub(crate) struct Pages {
     /// The pages under their header bar.
@@ -137,9 +126,7 @@ pub(crate) struct Pages {
     bar: gtk::ProgressBar,
     /// The row of the plan, done before the commit.
     resolved: adw::ActionRow,
-    /// The row of each stage.
     stages: Vec<StageRow>,
-    /// The log of the commit.
     log: gtk::TextBuffer,
     /// The cancel button of the commit.
     progress_cancel: gtk::Button,
@@ -148,9 +135,7 @@ pub(crate) struct Pages {
     /// The buttons that hide the window while the transaction runs on its own: on the
     /// progress page, and on the refresh page.
     background: [gtk::Button; 2],
-    /// The databases of a refresh.
     databases: gtk::ListBox,
-    /// The row of each database.
     database_rows: RefCell<Vec<DatabaseRow>>,
     /// The content of the end page, built for each end.
     end: gtk::Box,
@@ -158,7 +143,6 @@ pub(crate) struct Pages {
     optional_box: RefCell<Option<gtk::Box>>,
     /// What the service said about the transaction, as the report button copies it.
     report: RefCell<String>,
-    /// The inputs of the dialog.
     input: Sender<TransactionInput>,
 }
 
@@ -177,27 +161,7 @@ impl Pages {
         waiting.set_paintable(Some(&adw::SpinnerPaintable::new(Some(&waiting))));
         stack.add_named(&waiting, Some(page::WAITING));
 
-        let plan = column();
-        let cancel = gtk::Button::builder().label(tr!("gui-transaction-cancel")).build();
-        let sent = input.clone();
-        cancel.connect_clicked(move |_| sent.emit(TransactionInput::Cancel));
-        let apply = pill(&tr!("gui-plan-install-apply"), &["suggested-action"]);
-        let sent = input.clone();
-        apply.connect_clicked(move |_| sent.emit(TransactionInput::Apply));
-        let bar = gtk::Box::builder()
-            .spacing(12)
-            .halign(gtk::Align::End)
-            .margin_top(12)
-            .margin_bottom(12)
-            .margin_start(24)
-            .margin_end(24)
-            .build();
-        bar.append(&cancel);
-        bar.append(&apply);
-        let plan_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        plan_page.append(&scrolled(&plan));
-        plan_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        plan_page.append(&bar);
+        let (plan_page, plan, apply) = plan_page(input);
         stack.add_named(&plan_page, Some(page::PLAN));
 
         let progress_title =
@@ -252,20 +216,7 @@ impl Pages {
         progress.append(&cancel_row);
         stack.add_named(&scrolled(&progress), Some(page::PROGRESS));
 
-        let databases = boxed_list();
-        let refresh_cancel = pill(&tr!("gui-transaction-cancel"), &[]);
-        let sent = input.clone();
-        refresh_cancel.connect_clicked(move |_| sent.emit(TransactionInput::Cancel));
-        let refresh_background = background_button(input);
-        refresh_background.add_css_class("pill");
-        let refresh_buttons = gtk::Box::builder().spacing(12).halign(gtk::Align::Start).build();
-        refresh_buttons.append(&refresh_cancel);
-        refresh_buttons.append(&refresh_background);
-        let refresh = column();
-        refresh.append(&heading_box(&tr!("gui-refresh-title"), &tr!("gui-refresh-detail")));
-        refresh.append(&databases);
-        refresh.append(&note(&tr!("gui-refresh-note")));
-        refresh.append(&refresh_buttons);
+        let (refresh, databases, refresh_background) = refresh_page(input);
         stack.add_named(&scrolled(&refresh), Some(page::REFRESH));
 
         let end = column();
@@ -351,6 +302,16 @@ impl Pages {
         self.waiting.set_description(Some(&tr!("gui-transaction-planning")));
     }
 
+    /// Says how far the copy of the package files is, before the plan.
+    pub(crate) fn copying(&self, progress: &Progress) {
+        let description = tr!(
+            "gui-transaction-copying",
+            done = i18n::size(progress.done),
+            total = i18n::size(progress.total)
+        );
+        self.waiting.set_description(Some(&description));
+    }
+
     /// Shows `planned`, in the groups of `summary`, with the warnings of `notices`.
     /// `differs` says that the plan of an update shows because it is not the list of updates the
     /// user saw. `recursive` is the state of the switch that plans a removal again
@@ -432,6 +393,12 @@ impl Pages {
             let warnings = section(&tr!("gui-plan-warnings"), None);
             warnings.append(&list);
             self.plan.append(&warnings);
+        }
+        let notes = rows_of(notices, piko_dbus::level::NOTE, "dialog-information-symbolic");
+        if let Some(list) = notes {
+            let notes = section(&tr!("gui-plan-notes"), None);
+            notes.append(&list);
+            self.plan.append(&notes);
         }
         if !planned.held.is_empty() {
             let list = boxed_list();
@@ -553,7 +520,6 @@ impl Pages {
         self.log(&tr!("gui-log-scriptlet", package = printable(package), kind = printable(kind)));
     }
 
-    /// Says in the log that a scriptlet failed.
     pub(crate) fn log_scriptlet_failed(&self, scriptlet: &Scriptlet) {
         self.log(&tr!(
             "gui-log-scriptlet-failed",
@@ -644,84 +610,8 @@ impl Pages {
         clear(&self.end);
         self.optional_box.replace(None);
         self.report.replace(report(outcome.notices));
-        let first_error = outcome
-            .notices
-            .iter()
-            .find(|(level, _)| level == piko_dbus::level::ERROR)
-            .map(|(_, text)| text.clone());
         let refresh = matches!(outcome.request, Request::Refresh { .. });
-        let (icon, style, heading, detail, succeeded) = match outcome.outcome {
-            piko_dbus::outcome::COMMITTED if refresh => (
-                "object-select-symbolic",
-                "success",
-                tr!("gui-end-refreshed"),
-                tr!("gui-end-refreshed-detail", count = outcome.refreshed.len()),
-                true,
-            ),
-            piko_dbus::outcome::COMMITTED => (
-                "object-select-symbolic",
-                "success",
-                committed_title(outcome.request),
-                tr!(
-                    "gui-end-summary",
-                    install = outcome.summary.install.len(),
-                    upgrade = outcome.summary.upgrade.len(),
-                    reinstall = outcome.summary.reinstall.len(),
-                    remove = outcome.summary.remove.len(),
-                    hooks = outcome.hooks
-                ),
-                true,
-            ),
-            piko_dbus::outcome::NOTHING_TO_DO => (
-                "object-select-symbolic",
-                "success",
-                tr!("gui-end-nothing"),
-                tr!("gui-end-nothing-detail"),
-                true,
-            ),
-            piko_dbus::outcome::REFUSED => (
-                "dialog-error-symbolic",
-                "error",
-                first_error.unwrap_or_else(|| tr!("gui-end-refused")),
-                tr!("gui-end-refused-detail"),
-                false,
-            ),
-            piko_dbus::outcome::UNCHANGED => (
-                "dialog-error-symbolic",
-                "error",
-                tr!("gui-end-unchanged"),
-                tr!("gui-end-unchanged-detail"),
-                false,
-            ),
-            piko_dbus::outcome::CANCELLED => (
-                "dialog-warning-symbolic",
-                "warning",
-                tr!("gui-end-cancelled"),
-                tr!("gui-end-cancelled-detail"),
-                false,
-            ),
-            piko_dbus::outcome::PART_WAY => (
-                "dialog-error-symbolic",
-                "error",
-                tr!("gui-end-part-way"),
-                tr!("gui-end-part-way-detail"),
-                false,
-            ),
-            piko_dbus::outcome::INCOMPLETE => (
-                "dialog-warning-symbolic",
-                "warning",
-                tr!("gui-end-incomplete"),
-                tr!("gui-end-incomplete-detail"),
-                false,
-            ),
-            other => (
-                "dialog-question-symbolic",
-                "dim-label",
-                tr!("gui-end-other", outcome = printable(other)),
-                String::new(),
-                false,
-            ),
-        };
+        let (icon, style, heading, detail, succeeded) = headline(outcome);
         self.end.append(&hero(icon, style, &heading, &detail));
         if !outcome.restart.is_empty() {
             self.end.append(&restart(outcome.restart));
@@ -734,110 +624,23 @@ impl Pages {
             ));
         }
 
-        let mut facts = Vec::new();
-        if outcome.outcome == piko_dbus::outcome::COMMITTED && !refresh {
-            if let Some(duration) = outcome.duration {
-                facts.push((tr!("gui-end-duration"), duration_text(duration)));
-            }
-            if let Some(planned) = outcome.planned.filter(|planned| planned.download > 0) {
-                facts.push((tr!("gui-end-downloaded"), i18n::size(planned.download)));
-            }
-            if let Some(change) = outcome.summary.disk {
-                facts.push((tr!("gui-end-disk"), disk(change)));
-            }
-        }
-        if !facts.is_empty() {
-            let list = boxed_list();
-            for (key, value) in facts {
-                let row = adw::ActionRow::builder().use_markup(false).title(key).build();
-                row.add_suffix(
-                    &gtk::Label::builder().label(value).css_classes(["numeric"]).build(),
-                );
-                list.append(&row);
-            }
-            self.end.append(&list);
+        if let Some(facts) = facts(outcome) {
+            self.end.append(&facts);
         }
         if !outcome.left.is_empty() {
             self.end.append(&self.left(outcome.left));
         }
         if !outcome.refreshed.is_empty() {
-            let list = boxed_list();
-            for (file, result) in outcome.refreshed {
-                let (text, style) = refreshed_text(result);
-                let row = adw::ActionRow::builder()
-                    .use_markup(false)
-                    .title(printable(repository_of(file)))
-                    .build();
-                let state = gtk::Label::builder()
-                    .label(text)
-                    .css_classes([style])
-                    .wrap(true)
-                    .justify(gtk::Justification::Right)
-                    .build();
-                row.add_suffix(&state);
-                list.append(&row);
-            }
-            let databases = section(&tr!("gui-end-databases"), None);
-            databases.append(&list);
-            self.end.append(&databases);
+            self.end.append(&databases(outcome.refreshed));
         }
-        // The first error is the title of a refusal; the others are listed.
-        let skip_first = outcome.outcome == piko_dbus::outcome::REFUSED;
-        let errors_list = rows_of(
-            &outcome
-                .notices
-                .iter()
-                .filter(|(level, _)| level == piko_dbus::level::ERROR)
-                .skip(usize::from(skip_first))
-                .cloned()
-                .collect::<Vec<_>>(),
-            piko_dbus::level::ERROR,
-            "dialog-error-symbolic",
-        );
-        for (list, heading) in [
-            (errors_list, tr!("gui-end-errors")),
-            (
-                rows_of(outcome.notices, piko_dbus::level::FACT, "dialog-information-symbolic"),
-                tr!("gui-end-facts"),
-            ),
-            (
-                rows_of(outcome.notices, piko_dbus::level::REMEDY, "go-next-symbolic"),
-                tr!("gui-end-remedies"),
-            ),
-            (
-                rows_of(outcome.notices, piko_dbus::level::WARNING, "dialog-warning-symbolic"),
-                tr!("gui-end-warnings"),
-            ),
-        ] {
-            if let Some(list) = list {
-                let section = section(&heading, None);
-                section.append(&list);
-                self.end.append(&section);
-            }
+        for section in notice_sections(outcome) {
+            self.end.append(&section);
         }
         if outcome.cascade {
             self.end.append(&self.cascade());
         }
         if !outcome.failed_scriptlets.is_empty() {
-            let list = boxed_list();
-            for (package, kind, lines) in outcome.failed_scriptlets {
-                let row = adw::ActionRow::builder()
-                    .use_markup(false)
-                    .title(tr!(
-                        "gui-log-scriptlet-failed",
-                        package = printable(package),
-                        kind = printable(kind)
-                    ))
-                    .subtitle(
-                        lines.iter().map(|line| printable(line)).collect::<Vec<_>>().join("\n"),
-                    )
-                    .build();
-                row.add_prefix(&accessible::icon("dialog-warning-symbolic"));
-                list.append(&row);
-            }
-            let scriptlets = section(&tr!("gui-end-scriptlets"), None);
-            scriptlets.append(&list);
-            self.end.append(&scriptlets);
+            self.end.append(&scriptlets(outcome.failed_scriptlets));
         }
         if outcome.outcome == piko_dbus::outcome::COMMITTED
             && matches!(outcome.request, Request::Install(_))
@@ -853,13 +656,22 @@ impl Pages {
             self.end.append(&log_expander(&self.log));
         }
 
+        let history = outcome.outcome == piko_dbus::outcome::COMMITTED && !refresh;
+        self.end.append(&self.end_buttons(succeeded, history));
+        self.show(page::END);
+        Ending { body: notification_body(outcome.outcome, detail), heading, succeeded }
+    }
+
+    /// The buttons of the end page: to close it, and to show the history when `history` says so
+    /// and the transaction succeeded, or to copy the report when it did not.
+    fn end_buttons(&self, succeeded: bool, history: bool) -> gtk::Box {
         let buttons = gtk::Box::builder().spacing(12).build();
         if succeeded {
             let done = pill(&tr!("gui-end-done"), &["suggested-action"]);
             let sent = self.input.clone();
             done.connect_clicked(move |_| sent.emit(TransactionInput::Close));
             buttons.append(&done);
-            if outcome.outcome == piko_dbus::outcome::COMMITTED && !refresh {
+            if history {
                 let history = gtk::Button::builder()
                     .label(tr!("gui-end-history"))
                     .css_classes(["flat"])
@@ -879,9 +691,7 @@ impl Pages {
             buttons.append(&close);
             buttons.append(&copy);
         }
-        self.end.append(&buttons);
-        self.show(page::END);
-        Ending { body: notification_body(outcome.outcome, detail), heading, succeeded }
+        buttons
     }
 
     /// The configuration files the commit left to examine, each with a button that shows it on
@@ -1067,7 +877,7 @@ impl Pages {
                     install.set_sensitive(false);
                     install.set_tooltip_text(Some(held));
                 }
-                let name = each.target.clone();
+                let name = each.target;
                 install.connect_clicked(move |_| ask_for(Request::Install(vec![name.clone()])));
                 row.add_suffix(&install);
                 list.append(&row);
@@ -1125,7 +935,6 @@ fn committed_title(request: &Request) -> String {
     }
 }
 
-/// The name of the file at `path`.
 fn file_name(path: &Path) -> String {
     printable(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())
 }
@@ -1285,6 +1094,250 @@ pub(crate) fn locked(
         }
     });
     dialog.present(Some(parent));
+}
+
+/// The plan page, with the column the plan fills and the button that applies it.
+fn plan_page(input: &Sender<TransactionInput>) -> (gtk::Box, gtk::Box, gtk::Button) {
+    let plan = column();
+    let cancel = gtk::Button::builder().label(tr!("gui-transaction-cancel")).build();
+    let sent = input.clone();
+    cancel.connect_clicked(move |_| sent.emit(TransactionInput::Cancel));
+    let apply = pill(&tr!("gui-plan-install-apply"), &["suggested-action"]);
+    let sent = input.clone();
+    apply.connect_clicked(move |_| sent.emit(TransactionInput::Apply));
+    let bar = gtk::Box::builder()
+        .spacing(12)
+        .halign(gtk::Align::End)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(24)
+        .margin_end(24)
+        .build();
+    bar.append(&cancel);
+    bar.append(&apply);
+    let plan_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    plan_page.append(&scrolled(&plan));
+    plan_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    plan_page.append(&bar);
+    (plan_page, plan, apply)
+}
+
+/// The refresh page, with the list of the databases and the button that sends the window to the
+/// background.
+fn refresh_page(input: &Sender<TransactionInput>) -> (gtk::Box, gtk::ListBox, gtk::Button) {
+    let databases = boxed_list();
+    let refresh_cancel = pill(&tr!("gui-transaction-cancel"), &[]);
+    let sent = input.clone();
+    refresh_cancel.connect_clicked(move |_| sent.emit(TransactionInput::Cancel));
+    let refresh_background = background_button(input);
+    refresh_background.add_css_class("pill");
+    let refresh_buttons = gtk::Box::builder().spacing(12).halign(gtk::Align::Start).build();
+    refresh_buttons.append(&refresh_cancel);
+    refresh_buttons.append(&refresh_background);
+    let refresh = column();
+    refresh.append(&heading_box(&tr!("gui-refresh-title"), &tr!("gui-refresh-detail")));
+    refresh.append(&databases);
+    refresh.append(&note(&tr!("gui-refresh-note")));
+    refresh.append(&refresh_buttons);
+    (refresh, databases, refresh_background)
+}
+
+/// The top of the end page of `outcome`: its icon, the style class of the icon, its title, the
+/// sentence under it, and whether the transaction did what the user asked.
+fn headline(outcome: &Outcome<'_>) -> (&'static str, &'static str, String, String, bool) {
+    let first_error = outcome
+        .notices
+        .iter()
+        .find(|(level, _)| level == piko_dbus::level::ERROR)
+        .map(|(_, text)| text.clone());
+    let refresh = matches!(outcome.request, Request::Refresh { .. });
+    match outcome.outcome {
+        piko_dbus::outcome::COMMITTED if refresh => (
+            "object-select-symbolic",
+            "success",
+            tr!("gui-end-refreshed"),
+            tr!("gui-end-refreshed-detail", count = outcome.refreshed.len()),
+            true,
+        ),
+        piko_dbus::outcome::COMMITTED => (
+            "object-select-symbolic",
+            "success",
+            committed_title(outcome.request),
+            tr!(
+                "gui-end-summary",
+                install = outcome.summary.install.len(),
+                upgrade = outcome.summary.upgrade.len(),
+                reinstall = outcome.summary.reinstall.len(),
+                remove = outcome.summary.remove.len(),
+                hooks = outcome.hooks
+            ),
+            true,
+        ),
+        piko_dbus::outcome::NOTHING_TO_DO => (
+            "object-select-symbolic",
+            "success",
+            tr!("gui-end-nothing"),
+            tr!("gui-end-nothing-detail"),
+            true,
+        ),
+        piko_dbus::outcome::REFUSED => (
+            "dialog-error-symbolic",
+            "error",
+            first_error.unwrap_or_else(|| tr!("gui-end-refused")),
+            tr!("gui-end-refused-detail"),
+            false,
+        ),
+        piko_dbus::outcome::UNCHANGED => (
+            "dialog-error-symbolic",
+            "error",
+            tr!("gui-end-unchanged"),
+            tr!("gui-end-unchanged-detail"),
+            false,
+        ),
+        piko_dbus::outcome::CANCELLED => (
+            "dialog-warning-symbolic",
+            "warning",
+            tr!("gui-end-cancelled"),
+            tr!("gui-end-cancelled-detail"),
+            false,
+        ),
+        piko_dbus::outcome::PART_WAY => (
+            "dialog-error-symbolic",
+            "error",
+            tr!("gui-end-part-way"),
+            tr!("gui-end-part-way-detail"),
+            false,
+        ),
+        piko_dbus::outcome::INCOMPLETE => (
+            "dialog-warning-symbolic",
+            "warning",
+            tr!("gui-end-incomplete"),
+            tr!("gui-end-incomplete-detail"),
+            false,
+        ),
+        other => (
+            "dialog-question-symbolic",
+            "dim-label",
+            tr!("gui-end-other", outcome = printable(other)),
+            String::new(),
+            false,
+        ),
+    }
+}
+
+/// What a commit took: its duration, its download and its change of disk use. `None` for a
+/// refresh, and for a transaction that committed nothing.
+fn facts(outcome: &Outcome<'_>) -> Option<gtk::ListBox> {
+    let refresh = matches!(outcome.request, Request::Refresh { .. });
+    let mut facts = Vec::new();
+    if outcome.outcome == piko_dbus::outcome::COMMITTED && !refresh {
+        if let Some(duration) = outcome.duration {
+            facts.push((tr!("gui-end-duration"), duration_text(duration)));
+        }
+        if let Some(planned) = outcome.planned.filter(|planned| planned.download > 0) {
+            facts.push((tr!("gui-end-downloaded"), i18n::size(planned.download)));
+        }
+        if let Some(change) = outcome.summary.disk {
+            facts.push((tr!("gui-end-disk"), disk(change)));
+        }
+    }
+    if facts.is_empty() {
+        return None;
+    }
+    let list = boxed_list();
+    for (key, value) in facts {
+        let row = adw::ActionRow::builder().use_markup(false).title(key).build();
+        row.add_suffix(&gtk::Label::builder().label(value).css_classes(["numeric"]).build());
+        list.append(&row);
+    }
+    Some(list)
+}
+
+fn databases(refreshed: &[(String, String)]) -> gtk::Box {
+    let list = boxed_list();
+    for (file, result) in refreshed {
+        let (text, style) = refreshed_text(result);
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(printable(repository_of(file)))
+            .build();
+        let state = gtk::Label::builder()
+            .label(text)
+            .css_classes([style])
+            .wrap(true)
+            .justify(gtk::Justification::Right)
+            .build();
+        row.add_suffix(&state);
+        list.append(&row);
+    }
+    let databases = section(&tr!("gui-end-databases"), None);
+    databases.append(&list);
+    databases
+}
+
+/// A section for each level of notice that `outcome` has: the errors, the facts, the remedies,
+/// the warnings and the notes.
+fn notice_sections(outcome: &Outcome<'_>) -> Vec<gtk::Box> {
+    // The first error is the title of a refusal; the others are listed.
+    let skip_first = outcome.outcome == piko_dbus::outcome::REFUSED;
+    let errors_list = rows_of(
+        &outcome
+            .notices
+            .iter()
+            .filter(|(level, _)| level == piko_dbus::level::ERROR)
+            .skip(usize::from(skip_first))
+            .cloned()
+            .collect::<Vec<_>>(),
+        piko_dbus::level::ERROR,
+        "dialog-error-symbolic",
+    );
+    [
+        (errors_list, tr!("gui-end-errors")),
+        (
+            rows_of(outcome.notices, piko_dbus::level::FACT, "dialog-information-symbolic"),
+            tr!("gui-end-facts"),
+        ),
+        (
+            rows_of(outcome.notices, piko_dbus::level::REMEDY, "go-next-symbolic"),
+            tr!("gui-end-remedies"),
+        ),
+        (
+            rows_of(outcome.notices, piko_dbus::level::WARNING, "dialog-warning-symbolic"),
+            tr!("gui-end-warnings"),
+        ),
+        (
+            rows_of(outcome.notices, piko_dbus::level::NOTE, "dialog-information-symbolic"),
+            tr!("gui-end-notes"),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(list, heading)| {
+        let list = list?;
+        let section = section(&heading, None);
+        section.append(&list);
+        Some(section)
+    })
+    .collect()
+}
+
+fn scriptlets(failed: &[(String, String, Vec<String>)]) -> gtk::Box {
+    let list = boxed_list();
+    for (package, kind, lines) in failed {
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(tr!(
+                "gui-log-scriptlet-failed",
+                package = printable(package),
+                kind = printable(kind)
+            ))
+            .subtitle(lines.iter().map(|line| printable(line)).collect::<Vec<_>>().join("\n"))
+            .build();
+        row.add_prefix(&accessible::icon("dialog-warning-symbolic"));
+        list.append(&row);
+    }
+    let scriptlets = section(&tr!("gui-end-scriptlets"), None);
+    scriptlets.append(&list);
+    scriptlets
 }
 
 /// Each notice of `level`, as rows with `icon`, or `None` when there is none.
@@ -1449,7 +1502,6 @@ fn refreshed_text(result: &str) -> (String, &'static str) {
     }
 }
 
-/// The title of the row of `stage`.
 fn stage_title(stage: Stage) -> String {
     match stage {
         Stage::Download => tr!("gui-stage-download"),
@@ -1461,7 +1513,6 @@ fn stage_title(stage: Stage) -> String {
     }
 }
 
-/// What the row of `stage` says, in `state`.
 fn stage_detail(stage: Stage, state: State, tracker: &Tracker, download: u64) -> String {
     match state {
         State::Pending => return tr!("gui-stage-pending"),
@@ -1568,7 +1619,6 @@ fn state_icon(state: State) -> gtk::Image {
     icon
 }
 
-/// Shows `state` on `icon`.
 fn set_state_icon(icon: &gtk::Image, state: State) {
     let (name, style) = match state {
         State::Done => ("object-select-symbolic", "success"),
@@ -1745,14 +1795,6 @@ fn restart(packages: &[String]) -> gtk::ListBox {
     list
 }
 
-/// A list drawn as a card.
-fn boxed_list() -> gtk::ListBox {
-    gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build()
-}
-
 /// A rounded button with `label`.
 fn pill(label: &str, classes: &[&str]) -> gtk::Button {
     let button = gtk::Button::builder().label(label).halign(gtk::Align::Center).build();
@@ -1763,7 +1805,6 @@ fn pill(label: &str, classes: &[&str]) -> gtk::Button {
     button
 }
 
-/// The column of a page.
 fn column() -> gtk::Box {
     gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -1783,13 +1824,6 @@ fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
         .vexpand(true)
         .child(&clamp)
         .build()
-}
-
-/// Removes every child of `container`.
-fn clear(container: &gtk::Box) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
 }
 
 #[cfg(test)]

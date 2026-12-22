@@ -5,13 +5,8 @@
 //! frontend runs as an ordinary user and calls it. polkit decides, per action, whether that
 //! caller may change the system.
 //!
-//! # What this version does
-//!
-//! It installs packages, from the repositories and from package files a caller passes by
-//! descriptor, removes installed packages, upgrades the system, and refreshes the repository
-//! databases, one transaction at a time, each with its own object. Each method takes the
-//! boolean options `piko_dbus::option` lists for it. The service exits after a minute with no
-//! transaction.
+//! One transaction runs at a time, each with its own object. The service exits after a minute
+//! with no transaction and no call.
 //!
 //! # Security
 //!
@@ -69,7 +64,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let service = Service::new(Config::system());
-    match zbus::block_on(serve(service)) {
+    let served = zbus::block_on(serve(Arc::clone(&service)));
+    // However serving ended, the transaction that runs stops between two steps before the
+    // process exits. Returning from `main` would end its thread wherever it is, in the middle of
+    // a package.
+    service.shut_down();
+    service.wait_until_idle();
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("piko-daemon: {error}");
@@ -90,12 +91,12 @@ fn exec_helper() -> Option<ExitCode> {
     Some(ExitCode::FAILURE)
 }
 
-/// Serves the service on the system bus, until it has been idle long enough to exit or a
-/// terminate request has stopped it.
+/// Serves the service on the system bus, until it has been idle long enough to exit, a
+/// terminate request has stopped it, or the bus has closed.
 async fn serve(service: Arc<Service>) -> zbus::Result<()> {
     let connection = zbus::connection::Builder::system().build().await?;
-    let authority = Authority::polkit(&connection).await?;
-    let departures = start(&service, &connection, authority).await?;
+    let authority = Arc::new(Authority::polkit(&connection).await?);
+    let departures = start(&service, &connection, Arc::clone(&authority)).await?;
 
     let terminate = Arc::clone(&service);
     let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])?;
@@ -118,7 +119,8 @@ async fn serve(service: Arc<Service>) -> zbus::Result<()> {
         std::process::exit(0);
     })?;
 
-    watch_departures(&service, departures).await;
+    watch_departures(&service, &authority, departures).await;
+    // The bus has closed: no caller can reach the service, or be told anything more.
     Ok(())
 }
 
@@ -131,7 +133,7 @@ async fn serve(service: Arc<Service>) -> zbus::Result<()> {
 async fn start(
     service: &Arc<Service>,
     connection: &zbus::Connection,
-    authority: Authority,
+    authority: Arc<Authority>,
 ) -> zbus::Result<NameOwnerChangedStream> {
     connection
         .object_server()
@@ -145,13 +147,23 @@ async fn start(
     Ok(departures)
 }
 
-/// Cancels the transaction of each caller that leaves the bus, for as long as the bus runs.
-async fn watch_departures(service: &Service, mut departures: NameOwnerChangedStream) {
+/// Cancels the transaction of each caller that leaves the bus, and withdraws the polkit checks
+/// about that caller, for as long as the bus runs.
+///
+/// Nobody is left to read the answer of such a check, so the authentication dialog it opened is
+/// closed rather than left on the user's screen.
+async fn watch_departures(
+    service: &Service,
+    authority: &Authority,
+    mut departures: NameOwnerChangedStream,
+) {
     while let Some(signal) =
         std::future::poll_fn(|context| Pin::new(&mut departures).poll_next(context)).await
     {
         if let Ok(args) = signal.args() {
-            service.owner_left(args.name().as_str());
+            let name = args.name().as_str();
+            service.owner_left(name);
+            authority.cancel_caller(name).await;
         }
     }
 }

@@ -14,7 +14,6 @@ use piko_i18n::{Catalog, Language, Localize, Message, Placeables};
 /// The messages of this crate, in every language.
 const SOURCES: &[(Language, &str)] = piko_i18n::translations!("gui.ftl");
 
-/// The catalog of this process, built on first use.
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 /// A catalog in `language`: the library messages, then this crate's.
@@ -31,7 +30,6 @@ fn language() -> Language {
     if cfg!(test) { Language::English } else { Language::from_env() }
 }
 
-/// The catalog of this process.
 fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(|| build(language()))
 }

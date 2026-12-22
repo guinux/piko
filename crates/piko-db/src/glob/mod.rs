@@ -134,10 +134,8 @@ mod tests {
         }
     }
 
-    /// The two spellings that *do* admit a metacharacter, both in a version position. They
-    /// parse, so this records where the name-grammar argument stops. Neither resolves to a
-    /// package, which is why reading them as patterns steals nothing. A version comparison is
-    /// refused when it carries a metacharacter. A soname matches no package name.
+    /// The two spellings that do parse with a metacharacter, both in a version position. Neither
+    /// resolves to a package.
     #[test]
     fn a_metacharacter_survives_only_in_a_version_position() {
         for target in ["foo>=1*", "foo=1.*", "lib:libfoo.so.*"] {

@@ -1,98 +1,25 @@
-//! Resource limits applied while reading a local database.
+//! Resource limits applied while reading databases, archives and system files.
 //!
-//! Every file in an alpm-db entry is read fully into memory before being parsed. This is how
-//! piko's readers and the `alpm-mtree` crate work; none offers a streaming API. A database
-//! directory is therefore an untrusted input that can dictate an allocation, so each read is
-//! bounded.
+//! Every file is read into memory before it is parsed: neither piko's readers nor the `alpm-mtree`
+//! crate offers a streaming API. So a database directory is an untrusted input that can dictate an
+//! allocation, and each read is bounded.
 //!
-//! The local-database defaults are derived from measurements of a real 1166-package Arch
-//! installation and leave roughly three orders of magnitude of headroom:
+//! Each default comes from a measurement of a real Arch installation, which the field's
+//! documentation gives. The headroom differs with the source:
 //!
-//! | file    | largest observed | default limit |
-//! |---------|------------------|---------------|
-//! | `desc`  | 4 KiB            | 1 MiB         |
-//! | `files` | 2.0 MiB          | 16 MiB        |
-//! | `mtree` | 833 KiB (gzip)   | 16 MiB gzip / 256 MiB inflated |
+//! - A factor of 8 to 256 for the files of a local entry. A `files` limit below 2 MiB, which looks
+//!   reasonable, would refuse a real package (`code`).
+//! - A factor of 5 to 7 for the size of a repository archive. More would allow archives that are no
+//!   plausible database.
+//! - A factor of several hundred for a small system file, which costs little even at its limit.
 //!
-//! A `files` limit below 2 MiB would reject a real package (`code`). This is why the caps
-//! are set well above "what looks reasonable".
+//! # A byte bound does not bound what a parse builds
 //!
-//! The repository-database defaults are sized differently. A real `extra.files` archive
-//! measures 50 MB compressed and 581 MB inflated. So the local database's "three orders of
-//! magnitude" headroom rule does not transfer. Applying it here would allow multi-gigabyte
-//! archives that are not a plausible repository database. These leave a smaller, deliberate
-//! headroom instead:
-//!
-//! | archive                     | largest observed        | default limit |
-//! |------------------------------|-------------------------|---------------|
-//! | compressed (`repo_compressed_bytes`) | 50 MB (`extra.files`)   | 256 MiB |
-//! | inflated (`repo_inflated_bytes`)     | 581 MB (`extra.files`)  | `u32::MAX` (~4 GiB) |
-//! | one archive member (`repo_entry_bytes`) | 12.7 MB (largest `files`) | 64 MiB |
-//! | packages (`repo_max_packages`)       | 14 885 (`extra`)        | 1 << 20 |
-//!
-//! A byte bound does not bound what a parse builds from those bytes. A relation line of two
-//! bytes (`a` and a newline) becomes an 88-byte `RelationOrSoname` plus its own allocation. So
-//! a `desc` member at the 64 MiB member bound parses into 3.7 GiB, measured, from an archive of
-//! 59 KiB. The compressed bound cannot catch this, because a repetitive member compresses at
-//! more than 1000:1. The entries a parse builds are therefore counted too, across the whole
-//! archive, and a file list's length is checked before its parse:
-//!
-//! | count                                   | largest observed               | default limit |
-//! |------------------------------------------|--------------------------------|---------------|
-//! | relation entries (`repo_max_relations`) | 86 910 (`extra`)               | 1 << 21 |
-//! | file-list paths (`repo_max_paths`)      | 7 720 161 (`extra.files`)      | 1 << 25 |
-//! | one member's lines (`repo_entry_paths`) | 140 183 (`gstreamer-docs`)     | 1 << 20 |
-//!
-//! `pacman.conf` (and every file it `Include`s) is small system configuration, not
-//! attacker-influenced package data. Its limit is sized generously rather than tightly:
-//!
-//! | file                        | observed        | default limit |
-//! |------------------------------|-----------------|---------------|
-//! | `pacman_conf_bytes`          | 2.8 KB (`/etc/pacman.conf`) | 1 MiB |
-//!
-//! A `.hook` file shares that grammar but not that provenance. Every package may ship one into
-//! the system hook directory, so the population is larger and less curated. It is still tiny:
-//! the largest of the 45 installed on this machine is 638 bytes. The bound is generous for the
-//! same reason `pacman_conf_bytes` is:
-//!
-//! | file                        | largest observed        | default limit |
-//! |------------------------------|-------------------------|---------------|
-//! | `hook_bytes`                 | 638 B                   | 1 MiB |
-//!
-//! The kernel's mount table is host state rather than package data, and is read once per
-//! disk-space check. It is bounded anyway, because its size is not a property of this
-//! machine. A container host can publish thousands of mounts into a namespace.
-//!
-//! | file                        | observed                | default limit |
-//! |------------------------------|-------------------------|---------------|
-//! | `mount_table_bytes`          | 2.7 KB (29 mounts)      | 4 MiB |
-//!
-//! A transaction journal, `<dbpath>/piko-journal`, is piko's own file, and runs to about 110
-//! bytes per step. It is bounded like every other read, since it is read precisely when
-//! something went wrong.
-//!
-//! | file                        | observed                | default limit |
-//! |------------------------------|-------------------------|---------------|
-//! | `journal_bytes`              | ~110 B per step         | 16 MiB |
-//!
-//! A keyring's trust list, `<name>-trusted` or `<name>-revoked` beside `<name>.gpg`, decides
-//! which keys root trusts. It holds one fingerprint per line.
-//!
-//! | file                        | largest observed              | default limit |
-//! |------------------------------|-------------------------------|---------------|
-//! | `keyring_list_bytes`         | 1.5 KB (`archlinux-revoked`)  | 1 MiB |
-//!
-//! A time zone file, `/etc/localtime` or the file `TZ` names, decides the offset every date
-//! is shown in.
-//!
-//! | file                        | largest observed              | default limit |
-//! |------------------------------|-------------------------------|---------------|
-//! | `time_zone_bytes`            | 3.6 KB (`America/Nuuk`)       | 1 MiB |
-//!
-//! Diagnostics are bounded separately (`max_diagnostics`, default 4096). They are the one
-//! part of an open whose size is attacker-controlled *without* the package count growing. A
-//! directory of a million badly-named entries yields no packages at all. So neither
-//! `max_entries` nor `repo_max_packages` bounds them.
+//! A relation line of two bytes (`a` and a newline) becomes an 88-byte `RelationOrSoname` plus its
+//! own allocation. So a `desc` member at the 64 MiB member bound parses into 3.7 GiB, from an
+//! archive of 59 KiB. The entries a parse builds are therefore counted too, across the whole
+//! archive ([`Limits::repo_max_relations`], [`Limits::repo_max_paths`]), and the length of a file
+//! list is checked before its parse ([`Limits::repo_entry_paths`]).
 
 use std::fmt;
 
@@ -132,11 +59,6 @@ pub enum Limit {
     /// that one.
     Hook,
     /// The maximum size of the kernel's mount table.
-    ///
-    /// Separate from [`Self::PacmanConf`] and [`Self::Hook`] for the reason those two are
-    /// separate from each other: the provenance differs. No user and no package writes this
-    /// file. The kernel generates it, and its length is the number of mounts in this
-    /// namespace.
     MountTable,
     /// The maximum size of a transaction journal.
     Journal,
@@ -193,11 +115,12 @@ impl fmt::Display for Limit {
 // bound, and `#[non_exhaustive]` forbids it outside this crate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
-    /// Maximum size in bytes of a `desc` file.
+    /// Maximum size in bytes of a `desc` file. The largest observed is 4 KiB.
     pub desc_bytes: u64,
-    /// Maximum size in bytes of a `files` file.
+    /// Maximum size in bytes of a `files` file. The largest observed is 2.0 MiB (`code`).
     pub files_bytes: u64,
-    /// Maximum on-disk size in bytes of an `mtree` file, before decompression.
+    /// Maximum on-disk size in bytes of an `mtree` file, before decompression. The largest
+    /// observed is 833 KiB.
     pub mtree_compressed_bytes: u64,
     /// Maximum size in bytes of an `mtree` file after decompression.
     ///
@@ -221,16 +144,14 @@ pub struct Limits {
     /// Maximum number of diagnostics a single open may collect, after which further ones are
     /// counted but not stored.
     ///
-    /// Diagnostics are the one part of an open whose size an attacker controls without the
-    /// package count growing with it. A directory of a million badly-named entries produces
-    /// a million diagnostics and zero packages, so [`Limits::max_entries`] and
-    /// [`Limits::repo_max_packages`] do not bound them. Exceeding this is deliberately *not*
-    /// an error. A database that is otherwise readable must stay readable. So the overflow
-    /// is reported as a count (`diagnostics_dropped`) rather than by failing the open.
+    /// A directory of a million badly-named entries yields a million diagnostics and no package, so
+    /// [`Limits::max_entries`] and [`Limits::repo_max_packages`] do not bound them. Exceeding this
+    /// is *not* an error: a database that is otherwise readable stays readable, and the overflow is
+    /// reported as a count (`diagnostics_dropped`).
     pub max_diagnostics: usize,
     /// Maximum on-disk (compressed) size in bytes of a repository database archive.
     ///
-    /// Checked before decompression begins.
+    /// Checked before decompression begins. The largest observed is `extra.files`, at 50 MB.
     pub repo_compressed_bytes: u64,
     /// Maximum total size in bytes of a repository database archive after decompression.
     ///
@@ -241,10 +162,10 @@ pub struct Limits {
     /// Defaults to exactly [`u32::MAX`]. The files arena indexes paths with `u32` offsets
     /// into a single `String` (measured 538 MiB against ~800 MiB for `Vec<PathBuf>` on
     /// `extra`). So this is also the hard ceiling that arithmetic can address, not just a
-    /// size policy.
+    /// size policy. The largest observed is `extra.files`, at 581 MB.
     pub repo_inflated_bytes: u64,
     /// Maximum size in bytes of a single member (`desc` or `files`) inside a repository
-    /// archive.
+    /// archive. The largest observed is the `files` of `gstreamer-docs`, at 12.7 MB.
     pub repo_entry_bytes: u64,
     /// Maximum size in bytes of one tar extension header inside a repository archive: a GNU
     /// long name, a GNU long link name, or a PAX record list.
@@ -262,6 +183,7 @@ pub struct Limits {
     /// Exceeding this is a hard error, for the same reason as [`Limits::max_entries`]. It is
     /// detected **during** the archive walk rather than after it. The bound exists to stop
     /// the allocation, so it must fire before every `desc` in an oversized archive is parsed.
+    /// The largest observed is `extra`, with 14 885 packages.
     pub repo_max_packages: usize,
     /// Maximum number of relation entries a repository database archive may carry, across all
     /// its packages.
@@ -308,19 +230,22 @@ pub struct Limits {
     /// (`gstreamer-docs`). The default leaves a headroom of 7 and bounds that parse to about
     /// 16 MiB, plus the set of paths its checks build.
     pub repo_entry_paths: usize,
-    /// Maximum size in bytes of a `pacman.conf` file, or any file it `Include`s.
+    /// Maximum size in bytes of a `pacman.conf` file, or any file it `Include`s. A stock
+    /// `/etc/pacman.conf` is 2.8 KB.
     pub pacman_conf_bytes: u64,
-    /// Maximum size in bytes of an alpm `.hook` file.
+    /// Maximum size in bytes of an alpm `.hook` file. The largest of 45 installed ones is 638
+    /// bytes.
     pub hook_bytes: u64,
     /// Maximum size in bytes of the kernel's mount table.
     ///
     /// The table is read once per disk-space check, to decide which filesystem each path a
     /// transaction writes belongs to. Its length is the number of mounts in this namespace,
-    /// which this machine does not control: a container host can publish thousands.
+    /// which this machine does not control: a container host can publish thousands. 29
+    /// mounts take 2.7 KB.
     pub mount_table_bytes: u64,
     /// Maximum size in bytes of a transaction journal, `<dbpath>/piko-journal`.
     ///
-    /// 16 MiB holds a journal of well over a hundred thousand steps.
+    /// A step takes about 110 bytes, so 16 MiB holds well over a hundred thousand steps.
     pub journal_bytes: u64,
     /// Maximum size in bytes of a keyring's trust list, `<name>-trusted` or `<name>-revoked`.
     ///
@@ -371,29 +296,39 @@ pub struct Limits {
     /// Enforced while clauses are emitted, not afterwards. An encoding crafted to explode is
     /// stopped, not merely reported once complete.
     pub solve_max_clauses: usize,
+    /// Maximum number of packages one planning pass may look up for the dependencies and the
+    /// conflicts.
+    ///
+    /// A dependency is compared with each package of its name and each `%PROVIDES%` entry of that
+    /// name. Each package that satisfies it becomes a literal of one clause. So
+    /// [`Limits::solve_max_clauses`] does not bound this work, nor the memory it takes: a
+    /// repository of 16 000 packages that all provide and all need one name gives 16 000 clauses
+    /// of 16 000 literals each, which is 1 GiB and more than a minute.
+    ///
+    /// Counted before each lookup, so a lookup past the bound does not run.
+    ///
+    /// Measured on the machine this was developed against: a request for all 15 624 packages of
+    /// `core` and `extra` at once needs fewer than 131 072 lookups, so the default leaves a factor
+    /// of 16.
+    pub solve_max_lookups: usize,
     /// Maximum number of package names one glob target may expand to.
     ///
     /// A pattern rewrites one command-line target into the names it selects. Without a bound,
     /// `piko install '*'` would hand the encoder every package a repository carries.
     ///
-    /// Checked while the names accumulate, not once the scan has finished. So an oversized
-    /// pattern costs one comparison per candidate rather than a full expansion and a solve.
-    /// The refusal therefore carries no total. Counting the matches is the work the bound
-    /// declines to do.
+    /// Checked while the names accumulate, not once the scan has finished. So an oversized pattern
+    /// costs one comparison per candidate rather than a full expansion and a solve, and the refusal
+    /// carries no total.
     ///
-    /// Neither [`Limits::solve_max_solvables`] nor [`Limits::solve_max_clauses`] stands in
-    /// for this. The first bounds the universe rather than the request. The second fires only
-    /// once the targets are in hand and their reachable cone is computed.
+    /// Neither [`Limits::solve_max_solvables`] nor [`Limits::solve_max_clauses`] stands in for
+    /// this. The first bounds the universe rather than the request. The second fires only once the
+    /// targets are in hand and their reachable cone is computed.
     ///
-    /// Measured on the machine this was developed against: 1243 installed packages, and
-    /// 15 252 across `core` and `extra`. The largest `%GROUPS%` group holds 283 members
-    /// (`pro-audio`, then `kde-applications` at 194 and `tesseract-data` at 128). So the
-    /// default clears the widest legitimate single expansion, a whole group, with room to
-    /// spare. It still refuses `python-*` (2099 in the repositories) and `*` on any real
-    /// system.
+    /// The default clears the largest `%GROUPS%` group, `pro-audio` with 283 members, and refuses
+    /// `python-*`, which names 2099 packages.
     ///
-    /// A count, so like [`Limits::solve_max_solvables`] it is reported through its own error
-    /// rather than through [`Limit`], which enumerates only the size bounds.
+    /// A count, so like [`Limits::solve_max_solvables`] it is reported through its own error rather
+    /// than through [`Limit`], which enumerates only the size bounds.
     pub glob_max_expansion: usize,
     /// Maximum number of supporting facts one explanation prints.
     ///
@@ -460,6 +395,7 @@ impl Default for Limits {
             solve_max_solvables: 1 << 21,
             solve_max_conflicts: 1 << 20,
             solve_max_clauses: 1 << 24,
+            solve_max_lookups: 1 << 21,
             glob_max_expansion: 512,
             explain_max_facts: 64,
             explain_max_probes: 64,

@@ -115,12 +115,10 @@ impl LocalDesc {
         errors.into_iter().flatten().map(ToString::to_string).collect()
     }
 
-    /// `%NAME%`.
     pub(crate) const fn name(&self) -> &Name {
         &self.name
     }
 
-    /// `%VERSION%`.
     pub(crate) const fn version(&self) -> &FullVersion {
         &self.version
     }
@@ -132,9 +130,9 @@ fn xdata(index: &Index<'_>) -> Result<Option<ExtraData>, DescFieldError> {
         return Ok(None);
     }
     let entries = index.list("XDATA", typed::<ExtraDataEntry>("XDATA"))?;
-    ExtraData::try_from(entries.into_vec()).map(Some).map_err(|source| {
-        DescFieldError::InvalidEntry { section: "XDATA", value: String::new(), source }
-    })
+    ExtraData::try_from(entries.into_vec())
+        .map(Some)
+        .map_err(|source| DescFieldError::invalid_entry("XDATA", "", source))
 }
 
 /// Read-only access to a local `desc` file.

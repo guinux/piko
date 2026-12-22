@@ -3,21 +3,90 @@
 use std::process::ExitCode;
 
 use piko_db::{
-    solve::Ambiguity, solve::Diagnosis, solve::Expansion, solve::ExpansionFailure, solve::Fidelity,
-    solve::GroupChoice, solve::GroupTarget, solve::IgnoredChange, solve::IgnoredTarget,
-    solve::IgnoredUpgrade, solve::InstallFailure, solve::InstallQuestions, solve::PackageCache,
-    solve::Plan, solve::PlanDiagnostic, solve::PlanExplanation, solve::ResolutionNotes,
-    solve::Side, solve::SolvableId, solve::TargetResolutionFailure, solve::Universe,
-    solve::describe_cause, solve::describe_steps,
+    solve::Ambiguity, solve::BlockedReplacement, solve::Diagnosis, solve::Expansion,
+    solve::ExpansionFailure, solve::Fidelity, solve::GroupChoice, solve::GroupTarget,
+    solve::IgnoredChange, solve::IgnoredTarget, solve::IgnoredUpgrade, solve::InstallFailure,
+    solve::InstallQuestions, solve::Origin, solve::PackageCache, solve::Plan,
+    solve::PlanDiagnostic, solve::PlanExplanation, solve::ResolutionNotes, solve::Side,
+    solve::SolvableId, solve::TargetResolutionFailure, solve::Universe, solve::describe_cause,
+    solve::describe_steps,
 };
 
 use piko_txn::session::{
     Catalog, InstallRequest, RemovalRequest, Settings, prepare_install, prepare_removal,
 };
 
+use piko_db::{resolve::IgnoreList, solve::NoCache};
+use piko_txn::CacheDirSource;
+
+use crate::cli::Cli;
+use crate::context::{
+    ConfigCache, open_all_repos, open_local_db, require_pacman_config, resolve_root_dir,
+    transaction_settings,
+};
+use crate::error::Error;
 use crate::i18n::{localized, print_error, print_note, print_warning, tr};
 use crate::output::{emit, report};
 use crate::style::ChangeKind;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    /// The packages, groups or files named.
+    pub targets: &'a [String],
+    /// A removal or an install, with its flags.
+    pub mode: Mode,
+    pub format: Format,
+    /// `--explain`: say why each step is in the plan.
+    pub explain: bool,
+    /// `--max-age`, in days, for the warning about an old database under `--sysupgrade`.
+    pub max_age: u64,
+}
+
+/// Runs `piko plan`: opens what a preview reads, then prints the plan [`plan`] builds.
+///
+/// A request with no target and no `--sysupgrade` is refused before anything is opened: it has
+/// nothing to plan, and the repositories cost seconds to read.
+///
+/// # Errors
+///
+/// [`Error`] when the configuration or the local database cannot be read.
+pub fn run(
+    cli: &Cli,
+    config: &ConfigCache,
+    request: Request<'_>,
+    zone: piko_txn::history::LocalZone,
+    out: &mut impl std::io::Write,
+) -> Result<ExitCode, Error> {
+    let Request { targets, mode, format, explain, max_age } = request;
+    let sysupgrade = matches!(mode, Mode::Install { sysupgrade: true, .. });
+    if targets.is_empty() && !sysupgrade {
+        print_error!("main-no-targets");
+        return Ok(ExitCode::FAILURE);
+    }
+    let parsed = require_pacman_config(cli, config)?;
+    // A preview writes into no root. The root only places the hook directories and the log,
+    // which a preview never reads.
+    let settings = transaction_settings(cli, parsed, &resolve_root_dir(cli, config), &[]);
+    let local = open_local_db(cli, config)?;
+    let opened = open_all_repos(cli, config)?;
+    if sysupgrade {
+        crate::cmd::freshness::report_stale_repos(opened.iter().map(|(_, db)| db), max_age, zone);
+    }
+    let ignores = IgnoreList::new(&settings.ignore_pkg, &settings.ignore_group);
+    // A plan's download size reports what `piko install` would really fetch. So this command
+    // needs the same `CacheDir` list that `install` uses. That list is never empty, so
+    // `CacheDirSource::new` cannot fail here. `NoCache` is the honest fallback; it is not a
+    // reason to refuse to plan.
+    let cache = CacheDirSource::new(settings.cache_dirs.clone()).ok();
+    let cache: &dyn PackageCache = match &cache {
+        Some(cache) => cache,
+        None => &NoCache,
+    };
+    let registered: Vec<_> = parsed.registered_repositories().cloned().collect();
+    let repos: Vec<_> = opened.iter().map(|(usage, db)| (*usage, db)).collect();
+    let catalog = Catalog { local: &local, repos: &repos, ignores: &ignores, configs: &registered };
+    Ok(plan(catalog, &settings, targets, mode, format, cache, explain, out))
+}
 
 /// How the step list is rendered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,7 +109,6 @@ pub enum Mode {
         /// `-uu`: accept a repository version older than the installed one.
         downgrade: bool,
     },
-    /// Remove the targets.
     Remove {
         /// `-s`: also remove dependencies nothing needs any more.
         recursive: bool,
@@ -210,14 +278,37 @@ pub(crate) fn print_ignored_upgrades(universe: &Universe<'_>, ignored: &[Ignored
     }
 }
 
+/// Warns about every replacement `-u` left out because the transaction already holds another
+/// package of that name.
+///
+/// This is the `cannot replace %s by %s` of libalpm (`sync.c:173`). It also names the repository
+/// of the replacement and the package that stands in its place, because the two have one name.
+pub(crate) fn print_blocked_replacements(universe: &Universe<'_>, blocked: &[BlockedReplacement]) {
+    for entry in blocked {
+        let (Some(installed), Some(replacement), Some(held)) = (
+            universe.get(entry.installed),
+            universe.get(entry.replacement),
+            universe.get(entry.held),
+        ) else {
+            continue;
+        };
+        let Origin::Repository(index) = replacement.origin() else { continue };
+        let Some(repository) = universe.repository_name(index) else { continue };
+        print_warning!(
+            "plan-blocked-replacement",
+            old = format!("{}-{}", installed.name(), installed.version()),
+            new = format!("{}-{}", replacement.name(), replacement.version()),
+            repository = repository.to_string(),
+            held = format!("{}-{}", held.name(), held.version())
+        );
+    }
+}
+
 /// Prints one "ignoring package …" warning, in the terms libalpm prints it.
 ///
-/// This is the single place any of the three wordings is written. `piko update` reaches it
-/// through [`print_ignored_upgrades`]. `piko check-updates` reaches it with the same pair,
-/// read straight off an `Update`. A package held back is the same event whichever command
-/// noticed it, so the two must not describe it in two ways. Taking plain name/version pairs
-/// rather than a [`Universe`] is what lets the second caller in. `check-updates` builds no
-/// universe.
+/// A package held back is the same event whichever command noticed it, so this is the single place
+/// the wordings are written. It takes plain name/version pairs rather than a [`Universe`], because
+/// `check-updates` builds none.
 pub(crate) fn print_ignored_change(
     installed: (&str, &str),
     available: (&str, &str),
@@ -293,10 +384,9 @@ impl InstallQuestions for Preview {
     fn resolved(&mut self, universe: &Universe<'_>, notes: &ResolutionNotes<'_>) {
         print_expansions(notes.expansions);
         print_ignored_targets(notes.ignored);
-        // A group target is taken whole here. The reason is the one that answers a provider
-        // question with its default: a preview never asks.
         crate::cmd::group::report_defaults(universe, notes.groups);
         print_ignored_upgrades(universe, notes.ignored_upgrades);
+        print_blocked_replacements(universe, notes.blocked_replacements);
     }
 
     fn groups(&mut self, _: &Universe<'_>, _: &[GroupTarget]) -> Option<Vec<GroupChoice>> {
@@ -418,12 +508,11 @@ fn print_broken_dependencies(universe: &Universe<'_>, built: &Plan, reach: Reach
     }
 }
 
-/// Quotes one of `package`'s `%DEPENDS%` entries, the way the solver named it.
+/// Quotes one of `package`'s `%DEPENDS%` entries, the way the solver named it: a requirement
+/// travels as a `(package, index)` pair.
 ///
-/// A requirement travels as a `(package, index)` pair rather than as rendered text. So every
-/// report that quotes one resolves it here: divergences, broken dependencies, and the
-/// provider question in `cmd::provider`. `?` stands in for an entry that cannot be read,
-/// which is the same `%DEPENDS%` failure `PlanDiagnostic::DependsUnreadable` reports.
+/// `?` stands in for an entry that cannot be read, which is the same `%DEPENDS%` failure
+/// `PlanDiagnostic::DependsUnreadable` reports.
 pub(crate) fn relation_of(
     universe: &Universe<'_>,
     package: SolvableId,
@@ -504,18 +593,15 @@ fn read_file_targets(
 /// Plans a transaction over `targets`, printing what would change.
 ///
 /// The plan is [`piko_txn::session::prepare_install`]'s or
-/// [`piko_txn::session::prepare_removal`]'s, the same functions `piko install` and
-/// `piko remove` plan through. So what this prints is what they do.
+/// [`piko_txn::session::prepare_removal`]'s, the same functions `piko install` and `piko remove`
+/// plan through. So what this prints is what they do.
 ///
-/// `cache` decides only what the download size reports, not what the plan does. It is the
-/// caller's `CacheDir` list, not [`NoCache`](piko_db::solve::NoCache), so `piko plan foo` and
-/// `piko install foo` report the same number for the same plan. This parameter exists to
-/// prevent the two commands from disagreeing.
+/// `cache` decides only what the download size reports, not what the plan does. It is the caller's
+/// `CacheDir` list, not [`NoCache`], so that `piko install` reports the same size.
 ///
-/// A target naming a package **file** is read and planned exactly as `piko install` reads it,
-/// so this previews a `pacman -U` too. A target naming a **URL** is refused instead.
-/// Previewing it would mean downloading it, and a command whose whole purpose is to change
-/// nothing must not reach the network.
+/// A target naming a package **file** is read and planned exactly as `piko install` reads it, so
+/// this previews a `pacman -U` too. A target naming a **URL** is refused: a command whose whole
+/// purpose is to change nothing must not download it.
 #[expect(
     clippy::too_many_arguments,
     reason = "each parameter names one concern the caller must decide, the same justification \
@@ -601,10 +687,7 @@ pub fn plan(
             }
         };
 
-    // A preview never asks. Blocking on stdin would make `--names` unusable in a pipe, and
-    // `pacman.c` forces `noconfirm` for its own `--print` runs. Stating the assumption keeps
-    // the plan honest. It is one of several valid plans, and `piko install` is where the
-    // choice is actually made. On stderr, so `--names` stays diffable against `pacman -Sp`.
+    // On stderr, so `--names` stays diffable against `pacman -Sp`.
     crate::cmd::provider::report_defaults(&prepared.universe, &prepared.plan.defaulted);
 
     // `piko install` refuses these when it builds the transaction, before it downloads anything.
@@ -921,8 +1004,6 @@ pub(crate) fn print_steps(
 ) -> ExitCode {
     if format == Format::Names {
         for step in built.steps() {
-            // For an install this is what `pacman -Sp` prints. For a removal it is what
-            // `pacman -R --print` prints. Each is that subcommand's own oracle.
             let name = universe
                 .get(step.subject())
                 .map_or_else(|| tr!("cli-unknown"), |package| package.name().to_string());
@@ -971,10 +1052,9 @@ pub(crate) fn print_steps(
         .map(|(kind, count)| kind.style().apply_to(self::tally(kind, count)).to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    // The download clause is dropped entirely when nothing has to be fetched, instead of
-    // printed as "0 B". `Plan::assemble` receives the caller's cache directories, so a zero
-    // here is a fact about this machine: every candidate is already downloaded. Announcing a
-    // transfer of nothing made piko look like it re-fetched what it already had.
+    // The download clause is dropped when nothing has to be fetched, instead of printed as "0 B".
+    // `Plan::assemble` receives the cache directories, so a zero means that every candidate is
+    // already downloaded.
     let download = if built.download_size() == 0 {
         String::new()
     } else {

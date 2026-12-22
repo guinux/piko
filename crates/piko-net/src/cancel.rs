@@ -9,12 +9,9 @@ use std::sync::{
 ///
 /// Cheap to [`Clone`] — every clone shares the same underlying flag.
 ///
-/// `AtomicFile` unlinks an uncommitted temporary on `Drop`, but that only runs when the process
-/// unwinds normally. The OS's default `SIGINT` disposition does not unwind. This type is the seam
-/// a caller (typically a signal handler) uses to ask a download to stop cleanly instead.
-/// `refresh`'s bounded streaming loop checks it once per chunk. So a request lands within one
-/// 64 KiB read, not only between whole files. A size bound is enforced the same way, as the
-/// stream goes rather than after it finishes.
+/// `AtomicFile` unlinks an uncommitted temporary on `Drop`, but the OS's default `SIGINT`
+/// disposition does not unwind. This type is the seam a caller (typically a signal handler) uses to
+/// ask a download to stop cleanly instead. A download checks it at least once per 64 KiB.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 

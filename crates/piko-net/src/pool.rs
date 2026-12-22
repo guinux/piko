@@ -32,7 +32,6 @@ use crate::cancel::Cancel;
 pub(crate) struct Job<'a, T> {
     /// The item's position in `items` — the slot its result lands in.
     pub(crate) index: usize,
-    /// The item itself.
     pub(crate) item: &'a T,
     /// Which worker claimed it, counted from zero. What mirror spreading keys off.
     pub(crate) worker: usize,
@@ -56,6 +55,9 @@ pub(crate) struct Job<'a, T> {
 /// With `workers <= 1`, nothing is spawned. Everything runs inline on the calling thread. This
 /// is the path `ParallelDownloads = 1` takes. It is why that setting behaves exactly as a
 /// serial downloader does.
+///
+/// When the system refuses a thread, the run goes on with the workers it has. The calling thread
+/// is one of them, so every item still runs.
 pub(crate) fn run<T, R>(
     items: &[T],
     schedule: &[usize],
@@ -97,7 +99,13 @@ where
             // The caller's own thread is worker 0, so only the others are spawned.
             for worker in 1..workers {
                 let drain = &drain;
-                scope.spawn(move || drain(worker));
+                // `Scope::spawn` panics when the system refuses a thread. The next one would be
+                // refused too.
+                let started =
+                    std::thread::Builder::new().spawn_scoped(scope, move || drain(worker));
+                if started.is_err() {
+                    break;
+                }
             }
             drain(0);
         });
@@ -204,6 +212,20 @@ mod tests {
         let cancel = Cancel::new();
         let out = run(&items, &schedule, 4, &cancel, |job| job.worker, || usize::MAX);
         assert!(out.iter().all(|worker| *worker < 4));
+    }
+
+    /// The calling thread does all the work when the system refuses every other one.
+    #[test]
+    fn a_refused_thread_leaves_every_item_to_the_others() {
+        if !crate::refused_threads::active(
+            "pool::tests::a_refused_thread_leaves_every_item_to_the_others",
+        ) {
+            return;
+        }
+        let items: Vec<usize> = (0..16).collect();
+        let cancel = Cancel::new();
+        let out = run(&items, &items, 4, &cancel, |job| *job.item, || usize::MAX);
+        assert_eq!(out, items);
     }
 
     #[test]

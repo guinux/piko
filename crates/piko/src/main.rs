@@ -1,11 +1,6 @@
 //! The `piko` command line interface.
 //!
-//! This file only dispatches commands. Argument definitions live in `cli`. Database opening lives
-//! in `context`. Failures live in `error`. Value rendering lives in `output`. Each subcommand
-//! family has its own module under `cmd`.
-//!
-//! Each arm uses `?` instead of a hand-written `match`. `error::Error` covers all three of the
-//! CLI's failure sources — see that module.
+//! This file only dispatches commands. Each subcommand family has its own module under `cmd`.
 
 mod cli;
 mod cmd;
@@ -26,15 +21,12 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory as _, FromArgMatches as _};
 use piko_db::resolve::IgnoreList;
-use piko_db::solve::{NoCache, PackageCache};
-use piko_txn::CacheDirSource;
 
 use crate::cli::{Cli, Command};
 use crate::context::{
-    ConfigCache, cache_dirs, ignore_lists, open_all_repos, open_local_db, open_newest_repos,
-    open_repo_by_name, open_repo_db, open_repos_for_packages, parse_repo_arg, path_patterns,
-    recording, recording_into, require_pacman_config, resolve_dbpath, resolve_gpg_dir,
-    resolve_log_file, resolve_root_dir, transaction_settings,
+    ConfigCache, cache_dirs, open_all_repos, open_local_db, open_named_repo,
+    open_repos_for_packages, path_patterns, recording, recording_into, require_pacman_config,
+    resolve_dbpath, resolve_gpg_dir, resolve_log_file, resolve_root_dir, transaction_settings,
 };
 use crate::error::Error;
 use crate::output::report;
@@ -96,9 +88,6 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    // This parses the config at most once per run, no matter how many steps below ask for
-    // it. Resolving the database path and listing configured repositories both read the same
-    // file.
     let config = ConfigCache::default();
 
     let code = match &cli.command {
@@ -118,9 +107,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 // select the side a package listing reads. Neither means the installed set.
                 match (repo, repos) {
                     (Some(name), _) => {
-                        let repo = parse_repo_arg(name)?;
-                        let dbpath = resolve_dbpath(cli, &config);
-                        let db = open_repo_by_name(&dbpath, &repo, cli, &config)?;
+                        let db = open_named_repo(cli, &config, name)?;
                         cmd::list::repo_groups([&db], names, *with_members, *quiet, &mut out)
                     }
                     (None, true) => {
@@ -152,13 +139,8 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             } else {
                 match repo {
                     Some(name) => {
-                        let repo = parse_repo_arg(name)?;
-                        let dbpath = resolve_dbpath(cli, &config);
-                        cmd::list::repo(
-                            &open_repo_by_name(&dbpath, &repo, cli, &config)?,
-                            *quiet,
-                            &mut out,
-                        )
+                        let db = open_named_repo(cli, &config, name)?;
+                        cmd::list::repo(&db, *quiet, &mut out)
                     }
                     None if *repos => cmd::list::repo_names(
                         require_pacman_config(cli, &config)?,
@@ -171,14 +153,8 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
         }
         Command::Files { packages, installed, repo, quiet } => match repo {
             Some(name) => {
-                let repo = parse_repo_arg(name)?;
-                let dbpath = resolve_dbpath(cli, &config);
-                cmd::files::files_repo(
-                    &open_repo_by_name(&dbpath, &repo, cli, &config)?,
-                    packages,
-                    *quiet,
-                    &mut out,
-                )
+                let db = open_named_repo(cli, &config, name)?;
+                cmd::files::files_repo(&db, packages, *quiet, &mut out)
             }
             None if *installed => cmd::files::files_installed(
                 &open_local_db(cli, &config)?,
@@ -188,8 +164,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             ),
             None => {
                 let local = open_local_db(cli, &config)?;
-                let missing: Vec<String> =
-                    packages.iter().filter(|name| local.get_str(name).is_none()).cloned().collect();
+                let missing = not_installed(&local, packages);
                 let dbs = open_repos_for_packages(cli, &config, &missing)?;
                 cmd::files::files_installed_then_repos(&local, &dbs, packages, *quiet, &mut out)
             }
@@ -200,14 +175,8 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
         }
         Command::Info { packages, installed, repo } => match repo {
             Some(name) => {
-                let repo = parse_repo_arg(name)?;
-                let dbpath = resolve_dbpath(cli, &config);
-                cmd::info::repo(
-                    &open_repo_by_name(&dbpath, &repo, cli, &config)?,
-                    packages,
-                    zone,
-                    &mut out,
-                )
+                let db = open_named_repo(cli, &config, name)?;
+                cmd::info::repo(&db, packages, zone, &mut out)
             }
             None if *installed => {
                 let local = open_local_db(cli, &config)?;
@@ -216,8 +185,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             }
             None => {
                 let local = open_local_db(cli, &config)?;
-                let missing: Vec<String> =
-                    packages.iter().filter(|name| local.get_str(name).is_none()).cloned().collect();
+                let missing = not_installed(&local, packages);
                 let dbs = info_repositories(cli, &config, packages, &missing)?;
                 cmd::info::installed_then_repos(&local, &dbs, packages, zone, &mut out)
             }
@@ -242,11 +210,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 cmd::search::installed(&open_local_db(cli, &config)?, terms, *quiet, &mut out)
             } else {
                 let dbs: Vec<piko_db::repo::RepoDatabase> = match repo {
-                    Some(repo) => {
-                        let repo = parse_repo_arg(repo)?;
-                        let dbpath = resolve_dbpath(cli, &config);
-                        vec![open_repo_by_name(&dbpath, &repo, cli, &config)?]
-                    }
+                    Some(repo) => vec![open_named_repo(cli, &config, repo)?],
                     // `alpm_db_search` finds nothing in a repository whose `Usage` does not
                     // include `Search` (`db.c:447`). `--repo` names its repository on purpose,
                     // as `pacman -Sl <repo>` does, so it is not filtered.
@@ -273,91 +237,18 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 }
             }
         }
-        Command::CheckUpdates { repo_paths, norefresh, quiet, max_age } => {
-            use cmd::updates::Source;
-
-            let local = open_local_db(cli, &config)?;
-            let source = cmd::updates::source(cli, repo_paths, *norefresh);
-            // Archives the user names are not the ones a refresh keeps, so no refresh dates
-            // them.
-            let mut refreshed = None;
-            let mut complete = true;
-            let mut copies = Vec::new();
-            let repos = match source {
-                Source::Archives => {
-                    let mut repos = Vec::with_capacity(repo_paths.len());
-                    for path in repo_paths {
-                        repos.push(open_repo_db(path)?);
-                    }
-                    repos
-                }
-                Source::Databases => {
-                    refreshed = piko_txn::history::last_refresh(
-                        &resolve_log_file(cli, &config),
-                        &resolve_dbpath(cli, &config),
-                    );
-                    open_all_repos(cli, &config)?.into_iter().map(|(_, db)| db).collect()
-                }
-                Source::Copies { refresh } => {
-                    let parsed = require_pacman_config(cli, &config)?;
-                    let mut check = piko_txn::session::UpdateCheck::of_user();
-                    if refresh {
-                        let (cancel, _mode) = crate::signal::install_cancel_handler();
-                        let freshness = freshness_policy(false, *max_age);
-                        complete = match cmd::updates::download(
-                            parsed,
-                            check.as_ref(),
-                            freshness,
-                            *quiet,
-                            &cancel,
-                            zone,
-                        ) {
-                            Ok(complete) => complete,
-                            Err(code) => return Ok(code),
-                        };
-                    } else {
-                        check = cmd::updates::readable(check);
-                        let log_file = resolve_log_file(cli, &config);
-                        let dbpath = resolve_dbpath(cli, &config);
-                        refreshed = match &check {
-                            Some(check) => check.last_refresh(&log_file, &dbpath),
-                            None => piko_txn::history::last_refresh(&log_file, &dbpath),
-                        };
-                    }
-                    let opened = open_newest_repos(cli, &config, check.as_ref())?;
-                    copies = opened.copies;
-                    opened.databases
-                }
-            };
-            // The refresh already judged the age of each database, and named each repository it
-            // could not check.
-            if source != (Source::Copies { refresh: true }) {
-                // A frozen database makes this command answer "no updates" and nothing else. That
-                // is exactly the harm an old database does, so it is said on stderr.
-                report_stale_repos(repos.iter(), *max_age, zone);
-                if let Some(refreshed) = &refreshed {
-                    cmd::freshness::report_unchecked(refreshed);
-                }
-            }
-            let mut provenance = Vec::new();
-            if let Some(refreshed) = &refreshed {
-                let now = std::time::SystemTime::now();
-                provenance.push(cmd::freshness::render_last_refresh(refreshed, now, zone));
-            }
-            // After a download, a newer copy is the expected case, and says nothing.
-            if source == (Source::Copies { refresh: false }) && !copies.is_empty() {
-                provenance.push(crate::i18n::tr!(
-                    "updates-copies-used",
-                    count = copies.len(),
-                    names = copies.join(", ")
-                ));
-            }
-            let (ignore_pkg, ignore_group) = ignore_lists(cli, &config);
-            let ignores = IgnoreList::new(&ignore_pkg, &ignore_group);
-            let code =
-                cmd::sync::check_updates(&local, &repos, &ignores, *quiet, &provenance, &mut out);
-            if complete { code } else { ExitCode::FAILURE }
-        }
+        Command::CheckUpdates { repo_paths, norefresh, quiet, max_age } => cmd::updates::run(
+            cli,
+            &config,
+            cmd::updates::Options {
+                archives: repo_paths,
+                norefresh: *norefresh,
+                quiet: *quiet,
+                max_age: *max_age,
+                zone,
+            },
+            &mut out,
+        )?,
         Command::Resolve { target } => {
             let parsed = require_pacman_config(cli, &config)?;
             let opened = open_all_repos(cli, &config)?;
@@ -376,21 +267,6 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             downgrade,
             max_age,
         } => {
-            let parsed = require_pacman_config(cli, &config)?;
-            // A preview writes into no root. The root only places the hook directories and the
-            // log, which a preview never reads.
-            let settings = transaction_settings(cli, parsed, &resolve_root_dir(cli, &config), &[]);
-            let local = open_local_db(cli, &config)?;
-            let opened = open_all_repos(cli, &config)?;
-            if *sysupgrade {
-                report_stale_repos(opened.iter().map(|(_, db)| db), *max_age, zone);
-            }
-            let ignores = IgnoreList::new(&settings.ignore_pkg, &settings.ignore_group);
-            let format = if *names { cmd::plan::Format::Names } else { cmd::plan::Format::Full };
-            if targets.is_empty() && !*sysupgrade {
-                crate::i18n::print_error!("main-no-targets");
-                return Ok(ExitCode::FAILURE);
-            }
             let mode = if *remove {
                 cmd::plan::Mode::Remove { recursive: *recursive, cascade: *cascade }
             } else {
@@ -400,24 +276,10 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     downgrade: *downgrade,
                 }
             };
-            // A plan's download size reports what `piko install` would really fetch. So this
-            // command needs the same `CacheDir` list that `install` uses. That list is never
-            // empty, so `CacheDirSource::new` cannot fail here. `NoCache` is the honest
-            // fallback; it is not a reason to refuse to plan.
-            let cache = CacheDirSource::new(settings.cache_dirs.clone()).ok();
-            let cache: &dyn PackageCache = match &cache {
-                Some(cache) => cache,
-                None => &NoCache,
-            };
-            let registered: Vec<_> = parsed.registered_repositories().cloned().collect();
-            let repos: Vec<_> = opened.iter().map(|(usage, db)| (*usage, db)).collect();
-            let catalog = piko_txn::session::Catalog {
-                local: &local,
-                repos: &repos,
-                ignores: &ignores,
-                configs: &registered,
-            };
-            cmd::plan::plan(catalog, &settings, targets, mode, format, cache, *explain, &mut out)
+            let format = if *names { cmd::plan::Format::Names } else { cmd::plan::Format::Full };
+            let request =
+                cmd::plan::Request { targets, mode, format, explain: *explain, max_age: *max_age };
+            cmd::plan::run(cli, &config, request, zone, &mut out)?
         }
         Command::Why { package } => cmd::why::why(&open_local_db(cli, &config)?, package, &mut out),
         Command::Install {
@@ -518,10 +380,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             let settings = transaction_settings(cli, parsed, &root, hookdir);
             let dbpath = resolve_dbpath(cli, &config);
             let record = recording_into(settings.log_file.clone(), &dbpath, zone);
-            cmd::txn::note(
-                &record,
-                &format!("Running '{}'", record.command.as_deref().unwrap_or("piko")),
-            );
+            cmd::txn::note_running(&record);
             cmd::txn::remove(
                 &root,
                 &dbpath,
@@ -550,11 +409,8 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             // configuration synchronizes nothing, and must not record that it did.
             let parsed = require_pacman_config(cli, &config)?;
             let record = recording(cli, &config, &resolve_dbpath(cli, &config), zone);
-            cmd::txn::note(
-                &record,
-                &format!("Running '{}'", record.command.as_deref().unwrap_or("piko")),
-            );
-            let (cancel, _mode) = crate::signal::install_cancel_handler();
+            cmd::txn::note_running(&record);
+            let (cancel, _mode) = crate::signal::install_cancel_handler()?;
             cmd::refresh::refresh(
                 parsed,
                 &resolve_dbpath(cli, &config),
@@ -562,7 +418,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 cmd::refresh::Options {
                     force: *force,
                     files: *files,
-                    freshness: freshness_policy(*accept_older, *max_age),
+                    freshness: cmd::freshness::policy(*accept_older, *max_age),
                 },
                 &cancel,
                 zone,
@@ -575,7 +431,8 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     .filter(|path| *path != Path::new(cli::DEFAULT_CONFIG_PATH)),
                 dbpath: cli.dbpath.as_deref(),
             };
-            cmd::txn::report(&resolve_dbpath(cli, &config), flags, &mut out)
+            let dbpath = resolve_dbpath(cli, &config);
+            cmd::txn::report(&dbpath, flags, context::configured_hook_dirs(cli, &config), &mut out)
         }
         Command::History { last, package, since, until, all, quiet } => cmd::history::history(
             &resolve_log_file(cli, &config),
@@ -667,12 +524,11 @@ const fn reason_policy(as_deps: bool, as_explicit: bool) -> piko_txn::ReasonPoli
 
 /// The arguments `piko install` and `piko update` pass to [`sync`].
 ///
-/// The two subcommands differ in exactly four fields. `install` honors `--asdeps` and
-/// `--asexplicit`, and never refreshes. `update` overrides no install reason, always runs a
-/// sysupgrade pass, refreshes by default, and can force that refresh. Every other flag
-/// matches in name, meaning, and default. This struct gathers them so [`sync`] keeps a
-/// readable signature, the same idiom
-/// `cmd::txn::InstallOptions` and `piko_txn::session::Catalog` use one layer down.
+/// `install` honors `--asdeps` and `--asexplicit`, and never refreshes. `update` overrides no
+/// install reason, always runs a sysupgrade pass, and refreshes by default, with its own flags
+/// for that refresh. Every other flag matches in name, meaning, and default. This struct gathers
+/// them so [`sync`] keeps a readable signature, the same idiom `cmd::txn::InstallOptions` and
+/// `piko_txn::session::Catalog` use one layer down.
 ///
 /// `cli.rs` keeps two separate sets of clap fields on purpose. The flags match, but the help
 /// text does not. `install` documents each flag in full, and `update` restates it in one
@@ -707,12 +563,15 @@ struct SyncArgs<'a> {
     noscriptlet: bool,
     /// `--hookdir`, replacing the configured list when non-empty.
     hookdir: &'a [PathBuf],
-    /// `--noconfirm`.
     noconfirm: bool,
     /// `-w`/`--downloadonly`.
     download_only: bool,
     /// The time zone every timestamp is rendered in, read in `main`.
     zone: piko_txn::history::LocalZone,
+}
+
+fn not_installed(local: &piko_db::local::LocalDatabase, packages: &[String]) -> Vec<String> {
+    packages.iter().filter(|name| local.get_str(name).is_none()).cloned().collect()
 }
 
 /// The repositories `piko info` opens for `packages`: enough of them to name the repository of
@@ -737,50 +596,13 @@ fn info_repositories(
     }
 }
 
-/// The freshness policy for a refresh, from `--accept-older` and `--max-age`, at the current
-/// time.
-fn freshness_policy(accept_older: bool, max_age_days: u64) -> piko_net::FreshnessPolicy {
-    piko_net::FreshnessPolicy::new(std::time::SystemTime::now())
-        .with_accept_older(accept_older)
-        .with_max_age(cmd::freshness::max_age(max_age_days))
-}
-
-/// Warns about each database in `repos` that is older than `--max-age`, or dated in the future.
-fn report_stale_repos<'a>(
-    repos: impl IntoIterator<Item = &'a piko_db::repo::RepoDatabase>,
-    max_age_days: u64,
-    zone: piko_txn::history::LocalZone,
-) {
-    let dated: Vec<_> = repos.into_iter().map(|db| (db.name(), db.publication())).collect();
-    cmd::freshness::report_stale(
-        dated,
-        std::time::SystemTime::now(),
-        cmd::freshness::max_age(max_age_days),
-        zone,
-    );
-}
-
-/// Runs `piko install` or `piko update`. It gathers everything either needs from the
-/// configuration, then makes the one call that plans and commits.
+/// Runs `piko install` or `piko update`. It gathers everything either needs from the configuration,
+/// then makes the one call that plans and commits.
 ///
-/// `piko update` is `piko install` with a sysupgrade pass and no `--asdeps`. One function
-/// serves both for that reason. Written separately, the two dispatch arms are byte-identical
-/// over 55 lines apart from those two fields. That match is the same tell that put
-/// `Request::with_sysupgrade` in a library crate. `piko plan -u` and `piko update` build that
-/// request byte-identically at two call sites. Two call sites quietly agreeing on the same
-/// block belongs in a library crate, not duplicated in the CLI.
-///
-/// Nothing here decides anything a second frontend would have to reimplement. The plan, the
-/// verification policy, and the download set all belong to `piko_txn::plan` and
-/// `cmd::txn::install`. This function only assembles CLI-shaped inputs, which is why it stays
-/// in the binary.
-///
-/// `update`'s pre-refresh step lives here too, since it decides what `open_all_repos` below
-/// reads rather than what `cmd::txn::install` does with it. Only this path installs the
-/// signal handler ahead of the confirmation prompt. It threads the same `Cancel` into
-/// `InstallOptions::pre_cancel`, so the refresh and the transaction that follows share one
-/// registration. A second one would receive every signal the first does. See `crate::signal`
-/// for the Ctrl+C trade-off this makes at the confirmation prompt.
+/// `update`'s pre-refresh step lives here, since it decides what `open_all_repos` below reads. Only
+/// this path installs the signal handler ahead of the confirmation prompt. It threads the same
+/// `Cancel` into `InstallOptions::pre_cancel`, so the refresh and the transaction that follows
+/// share one registration.
 fn sync(
     cli: &Cli,
     config: &ConfigCache,
@@ -794,16 +616,16 @@ fn sync(
     let record = recording_into(settings.log_file.clone(), &dbpath, args.zone);
     // pacman's frontend logs the same two lines, in the same order and at the same points
     // (`Running '…'` at startup, `starting full system upgrade` for `-u`).
-    cmd::txn::note(&record, &format!("Running '{}'", record.command.as_deref().unwrap_or("piko")));
+    cmd::txn::note_running(&record);
     if args.sysupgrade.is_some() {
         cmd::txn::note(&record, "starting full system upgrade");
     }
     let pre_cancel = if args.refresh {
-        let (cancel, mode) = crate::signal::install_cancel_handler();
+        let (cancel, mode) = crate::signal::install_cancel_handler()?;
         let options = cmd::refresh::Options {
             force: args.force,
             files: false,
-            freshness: freshness_policy(args.accept_older, args.max_age),
+            freshness: cmd::freshness::policy(args.accept_older, args.max_age),
         };
         let code =
             cmd::refresh::refresh(parsed, &dbpath, &[], options, &cancel, args.zone, &record);
@@ -818,7 +640,11 @@ fn sync(
     // The refresh above already reported each database's age, after asking other mirrors. With
     // `--norefresh`, the plan rests on whatever is on disk, and only an age can be reported.
     if !args.refresh && args.sysupgrade.is_some() {
-        report_stale_repos(opened.iter().map(|(_, db)| db), args.max_age, args.zone);
+        cmd::freshness::report_stale_repos(
+            opened.iter().map(|(_, db)| db),
+            args.max_age,
+            args.zone,
+        );
     }
     let ignores = IgnoreList::new(&settings.ignore_pkg, &settings.ignore_group);
     let registered: Vec<_> = parsed.registered_repositories().cloned().collect();

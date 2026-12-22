@@ -1,21 +1,12 @@
 //! The error type every subcommand dispatch path propagates.
 //!
-//! The CLI fails in four ways no library crate has a type for. A `pacman.conf` that a
-//! subcommand about the configuration cannot fall back from. A repository name typed wrong on
-//! the command line. A repository archive whose signature the configured `SigLevel`
-//! refuses. And a user that is not root, running a command that changes the system.
-//!
-//! None of those is a `piko_db::Error`. Borrowing that enum to carry them costs the CLI twice
-//! over. Every helper returning a different type needs a hand-written `match` instead of `?`.
-//! And a signature verdict has to be disguised as [`piko_db::Error::Io`]. That reports a
-//! rejected `core.db` as "failed to open", although the archive opened fine.
-//!
-//! One enum with a `From` for each avoids both costs. [`crate::main`]'s dispatch is `?`
-//! throughout, and a rejection says what it is.
+//! The CLI has failures of its own, which no library crate has a type for. One enum with a `From`
+//! for each source keeps [`crate::main`]'s dispatch at `?` throughout, and a rejection says what it
+//! is: a refused `core.db` does not read as an I/O error.
 //!
 //! Rendering is [`crate::output::report`]'s job. It prints this and then walks
-//! [`std::error::Error::source`]. That is why the variants that wrap another error keep it as
-//! a `#[source]` rather than folding it into their own message.
+//! [`std::error::Error::source`]. That is why the variants that wrap another error keep it as a
+//! `#[source]` rather than folding it into their own message.
 
 use std::path::PathBuf;
 
@@ -70,4 +61,10 @@ pub enum Error {
         /// The flags that name paths the user can own instead, in the language of the user.
         flags: String,
     },
+
+    /// The handler that stops a download or a commit cleanly on a signal could not start.
+    ///
+    /// The command stops, see [`crate::signal::install_cancel_handler`].
+    #[error("{}", crate::i18n::tr!("error-signal-handler"))]
+    SignalHandler(#[source] std::io::Error),
 }

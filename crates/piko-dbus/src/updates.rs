@@ -35,6 +35,15 @@ pub const CHECK_TIMER: &str = "piko-updates-check.timer";
 /// graphical frontend, which can withdraw it.
 pub const NOTIFICATION: &str = "updates";
 
+/// The application ID of the graphical frontend, `piko-gui`: the name it owns on the session
+/// bus, and the name of its desktop file. The program starts it, and sends its notifications in
+/// its name.
+pub const FRONTEND: &str = "org.manjaro.Piko";
+
+/// The action of the graphical frontend that shows its window and the available updates. A click
+/// on the icon or on the notification starts it.
+pub const SHOW_UPDATES: &str = "show-updates";
+
 /// One available update: the package name, the installed version and the available one.
 pub type UpdateEntry = (String, String, String);
 

@@ -25,7 +25,6 @@ const TAB: &str = "  ";
 #[derive(Debug)]
 pub struct Formatter;
 
-/// `text` in `style`.
 fn styled(style: &Style, text: impl std::fmt::Display) -> String {
     format!("{style}{text}{style:#}")
 }

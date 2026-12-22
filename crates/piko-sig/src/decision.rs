@@ -24,7 +24,7 @@ pub enum Status {
     /// Good, but the signing key has since expired.
     ///
     /// Deliberately distinct from [`Status::Valid`] so it can be reported differently while
-    /// being judged identically. See the module docs.
+    /// being judged identically. See [`decide`].
     KeyExpired,
     /// The signature itself carried an expiry date that has passed.
     SigExpired,
@@ -60,6 +60,17 @@ pub enum Status {
         /// The key's length in bits.
         bits: usize,
     },
+    /// The signature verifies, and the subkey that made it is strong enough, but the primary key
+    /// above that subkey is too weak to trust. The limits are those of [`Status::WeakKey`].
+    ///
+    /// The primary key certifies its subkeys. Whoever breaks it can add a signing subkey of their
+    /// own, and GnuPG gives that subkey the validity of the whole key.
+    WeakPrimaryKey {
+        /// The primary key's algorithm, as GnuPG spells it.
+        algorithm: &'static str,
+        /// The primary key's length in bits.
+        bits: usize,
+    },
     /// The signature does not verify.
     Invalid,
 }
@@ -91,6 +102,12 @@ pub struct SignatureOutcome {
     pub trust: Trust,
     /// The signing key's fingerprint, when GnuPG reported one.
     pub fingerprint: Option<String>,
+    /// The primary user ID of the signing key, when the keyring holds the key.
+    ///
+    /// The owner of the key wrote it, so it proves nothing: it helps a user recognize the key, and
+    /// the fingerprint names it. It is escaped by [`fn@piko_db::printable`], so a message can show
+    /// it as it is.
+    pub signer: Option<Box<str>>,
     /// When the signature was made, as the signature itself records it.
     ///
     /// This time is inside the signed data, so nobody without the key can change it. That makes
@@ -182,6 +199,9 @@ impl Policy {
 }
 
 /// Why a file was refused.
+///
+/// A refusal that turns on who made the signature names the owner of the key in `signer`. One over
+/// a weak digest or a weak key does not: the fingerprint and the algorithm are what matter there.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Rejection {
@@ -191,16 +211,22 @@ pub enum Rejection {
     MarginalTrust {
         /// The key, when known.
         fingerprint: Option<String>,
+        /// Who the key belongs to. See [`SignatureOutcome::signer`].
+        signer: Option<Box<str>>,
     },
     /// The signing key's trust has not been established.
     UnknownTrust {
         /// The key, when known.
         fingerprint: Option<String>,
+        /// Who the key belongs to. See [`SignatureOutcome::signer`].
+        signer: Option<Box<str>>,
     },
     /// The signing key is explicitly distrusted.
     NeverTrust {
         /// The key, when known.
         fingerprint: Option<String>,
+        /// Who the key belongs to. See [`SignatureOutcome::signer`].
+        signer: Option<Box<str>>,
     },
     /// The signature carried an expiry date that has passed.
     SignatureExpired,
@@ -213,11 +239,15 @@ pub enum Rejection {
     KeyDisabled {
         /// The key.
         fingerprint: Option<String>,
+        /// Who the key belongs to. See [`SignatureOutcome::signer`].
+        signer: Option<Box<str>>,
     },
     /// The signing key has been revoked.
     KeyRevoked {
         /// The key.
         fingerprint: Option<String>,
+        /// Who the key belongs to. See [`SignatureOutcome::signer`].
+        signer: Option<Box<str>>,
     },
     /// The signature is made over a digest too weak to trust. See [`Status::WeakDigest`].
     WeakDigest {
@@ -233,6 +263,15 @@ pub enum Rejection {
         /// The key's algorithm, as GnuPG spells it.
         algorithm: &'static str,
         /// The key's length in bits.
+        bits: usize,
+    },
+    /// The primary key of the signing key is too weak to trust. See [`Status::WeakPrimaryKey`].
+    WeakPrimaryKey {
+        /// The signing key, not its primary key.
+        fingerprint: Option<String>,
+        /// The primary key's algorithm, as GnuPG spells it.
+        algorithm: &'static str,
+        /// The primary key's length in bits.
         bits: usize,
     },
     /// The signature does not verify.
@@ -252,6 +291,9 @@ impl std::fmt::Display for Status {
             Self::WeakKey { algorithm, bits } => {
                 write!(f, "weak signing key, {bits}-bit {algorithm}")
             }
+            Self::WeakPrimaryKey { algorithm, bits } => {
+                write!(f, "weak primary key, {bits}-bit {algorithm}")
+            }
             Self::Invalid => f.write_str("invalid"),
         }
     }
@@ -270,44 +312,75 @@ impl std::fmt::Display for Trust {
 
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        /// Renders a key for a message, or a stand-in when GnuPG named none.
-        fn key(fingerprint: Option<&String>) -> &str {
-            fingerprint.map_or("an unnamed key", |value| value.as_str())
+        /// Renders a key for a message, with its owner when the keyring names one, or a stand-in
+        /// when GnuPG named no key.
+        fn key(fingerprint: Option<&String>, signer: Option<&str>) -> String {
+            match (fingerprint, signer) {
+                (None, _) => "an unnamed key".to_owned(),
+                (Some(fingerprint), None) => fingerprint.clone(),
+                (Some(fingerprint), Some(signer)) => format!("{fingerprint} ({signer})"),
+            }
         }
         match self {
             Self::MissingRequired => f.write_str("it is not signed"),
-            Self::MarginalTrust { fingerprint } => {
+            Self::MarginalTrust { fingerprint, signer } => {
                 write!(
                     f,
                     "the signature from {} is only marginally trusted",
-                    key(fingerprint.as_ref())
+                    key(fingerprint.as_ref(), signer.as_deref())
                 )
             }
-            Self::UnknownTrust { fingerprint } => {
-                write!(f, "the signature from {} is of unknown trust", key(fingerprint.as_ref()))
+            Self::UnknownTrust { fingerprint, signer } => {
+                write!(
+                    f,
+                    "the signature from {} is of unknown trust",
+                    key(fingerprint.as_ref(), signer.as_deref())
+                )
             }
-            Self::NeverTrust { fingerprint } => {
-                write!(f, "the signature from {} must never be trusted", key(fingerprint.as_ref()))
+            Self::NeverTrust { fingerprint, signer } => {
+                write!(
+                    f,
+                    "the signature from {} must never be trusted",
+                    key(fingerprint.as_ref(), signer.as_deref())
+                )
             }
             Self::SignatureExpired => f.write_str("the signature has expired"),
             Self::KeyUnknown { fingerprint } => {
-                write!(f, "the signing key {} is not in the keyring", key(fingerprint.as_ref()))
+                write!(
+                    f,
+                    "the signing key {} is not in the keyring",
+                    key(fingerprint.as_ref(), None)
+                )
             }
-            Self::KeyDisabled { fingerprint } => {
-                write!(f, "the signing key {} is disabled", key(fingerprint.as_ref()))
+            Self::KeyDisabled { fingerprint, signer } => {
+                write!(
+                    f,
+                    "the signing key {} is disabled",
+                    key(fingerprint.as_ref(), signer.as_deref())
+                )
             }
-            Self::KeyRevoked { fingerprint } => {
-                write!(f, "the signing key {} has been revoked", key(fingerprint.as_ref()))
+            Self::KeyRevoked { fingerprint, signer } => {
+                write!(
+                    f,
+                    "the signing key {} has been revoked",
+                    key(fingerprint.as_ref(), signer.as_deref())
+                )
             }
             Self::WeakDigest { fingerprint, algorithm } => write!(
                 f,
                 "the signature from {} uses the weak digest {algorithm}",
-                key(fingerprint.as_ref())
+                key(fingerprint.as_ref(), None)
             ),
             Self::WeakKey { fingerprint, algorithm, bits } => write!(
                 f,
                 "the signing key {} is a {bits}-bit {algorithm} key, which is too weak",
-                key(fingerprint.as_ref())
+                key(fingerprint.as_ref(), None)
+            ),
+            Self::WeakPrimaryKey { fingerprint, algorithm, bits } => write!(
+                f,
+                "the signing key {} belongs to a {bits}-bit {algorithm} primary key, which is too \
+                 weak",
+                key(fingerprint.as_ref(), None)
             ),
             Self::Invalid => f.write_str("the signature is invalid"),
         }
@@ -369,21 +442,22 @@ pub fn decide(signatures: &[SignatureOutcome], policy: Policy) -> Verdict {
 
     for signature in signatures {
         let fingerprint = signature.fingerprint.clone();
+        let signer = signature.signer.clone();
         match signature.status {
-            // An expired key still made a good signature at the time. So it is judged on
-            // trust alone, exactly as `signing.c:830` does by falling through.
+            // A signature from an expired key is judged on trust alone, as `signing.c:830`
+            // does by falling through.
             Status::Valid | Status::KeyExpired => match signature.trust {
                 Trust::Full => {}
                 Trust::Marginal if policy.marginal_ok => {}
                 Trust::Unknown if policy.unknown_ok => {}
                 Trust::Marginal => {
-                    return Verdict::Rejected(Rejection::MarginalTrust { fingerprint });
+                    return Verdict::Rejected(Rejection::MarginalTrust { fingerprint, signer });
                 }
                 Trust::Unknown => {
-                    return Verdict::Rejected(Rejection::UnknownTrust { fingerprint });
+                    return Verdict::Rejected(Rejection::UnknownTrust { fingerprint, signer });
                 }
                 Trust::Never => {
-                    return Verdict::Rejected(Rejection::NeverTrust { fingerprint });
+                    return Verdict::Rejected(Rejection::NeverTrust { fingerprint, signer });
                 }
             },
             Status::SigExpired => return Verdict::Rejected(Rejection::SignatureExpired),
@@ -391,16 +465,23 @@ pub fn decide(signatures: &[SignatureOutcome], policy: Policy) -> Verdict {
                 return Verdict::Rejected(Rejection::KeyUnknown { fingerprint });
             }
             Status::KeyDisabled => {
-                return Verdict::Rejected(Rejection::KeyDisabled { fingerprint });
+                return Verdict::Rejected(Rejection::KeyDisabled { fingerprint, signer });
             }
             Status::KeyRevoked => {
-                return Verdict::Rejected(Rejection::KeyRevoked { fingerprint });
+                return Verdict::Rejected(Rejection::KeyRevoked { fingerprint, signer });
             }
             Status::WeakDigest { algorithm } => {
                 return Verdict::Rejected(Rejection::WeakDigest { fingerprint, algorithm });
             }
             Status::WeakKey { algorithm, bits } => {
                 return Verdict::Rejected(Rejection::WeakKey { fingerprint, algorithm, bits });
+            }
+            Status::WeakPrimaryKey { algorithm, bits } => {
+                return Verdict::Rejected(Rejection::WeakPrimaryKey {
+                    fingerprint,
+                    algorithm,
+                    bits,
+                });
             }
             Status::Invalid => return Verdict::Rejected(Rejection::Invalid),
         }
@@ -420,6 +501,7 @@ mod tests {
             status,
             trust: Trust::Full,
             fingerprint: None,
+            signer: None,
             created: UNIX_EPOCH.checked_add(Duration::from_secs(seconds)),
         }
     }
@@ -441,7 +523,13 @@ mod tests {
         Policy { check: true, optional: false, marginal_ok: false, unknown_ok: false };
 
     fn signature(status: Status, trust: Trust) -> SignatureOutcome {
-        SignatureOutcome { status, trust, fingerprint: Some("ABC123".to_owned()), created: None }
+        SignatureOutcome {
+            status,
+            trust,
+            fingerprint: Some("ABC123".to_owned()),
+            signer: Some("A B <a@example.invalid>".into()),
+            created: None,
+        }
     }
 
     /// A weak digest refuses the file whatever the trust and the policy, and names the digest.
@@ -475,6 +563,24 @@ mod tests {
                 Verdict::Rejected(Rejection::WeakKey {
                     fingerprint: Some("ABC123".to_owned()),
                     algorithm: "DSA",
+                    bits: 1024,
+                })
+            );
+        }
+        assert_eq!(newest_creation(&[made_at(weak, 9)]), None);
+    }
+
+    /// A weak primary key is as fatal as a weak signing key, whatever the trust.
+    #[test]
+    fn a_weak_primary_key_is_refused_whatever_the_trust() {
+        let weak = Status::WeakPrimaryKey { algorithm: "RSA", bits: 1024 };
+        let trust_all = Policy { marginal_ok: true, unknown_ok: true, ..REQUIRED_TRUSTED };
+        for policy in [REQUIRED_TRUSTED, trust_all, Policy { optional: true, ..trust_all }] {
+            assert_eq!(
+                decide(&[signature(weak, Trust::Full)], policy),
+                Verdict::Rejected(Rejection::WeakPrimaryKey {
+                    fingerprint: Some("ABC123".to_owned()),
+                    algorithm: "RSA",
                     bits: 1024,
                 })
             );

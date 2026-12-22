@@ -13,16 +13,17 @@
 //!
 //! # The interface
 //!
-//! One object, [`MANAGER_PATH`], serves [`MANAGER_INTERFACE`]. Each method that changes the
-//! system takes its targets and an `a{sv}` dictionary of options, checks them, asks polkit, and
-//! answers with the path of a new transaction object. `Install`, `Remove` and `Upgrade` ask for
+//! One object, [`MANAGER_PATH`], serves [`MANAGER_INTERFACE`]. Each method that changes the system
+//! takes its targets and an `a{sv}` dictionary of options, checks them, asks polkit, and answers
+//! with the path of a new transaction object. `Install`, `Remove` and `Upgrade` ask for
 //! [`action::PLAN`] alone, which an active session gets with no password, so a caller shows the
-//! plan before the user types one. `Commit` asks for the action of the change. `InstallFiles`
-//! and the `refresh` option write as root before the plan, so they ask for their action at once. A dictionary lets a later version add an
-//! option without a new method signature. The service refuses a key it does not know, and a
-//! value of another type than the key takes, so a caller never believes an option applied when
-//! it did not. Each key is a boolean, apart from `overwrite`, a list of patterns that asks
-//! polkit for its own action. [`option`] lists the keys of each method.
+//! plan before the user types one. `Commit` asks for the action of the change. `InstallFiles` and
+//! the `refresh` option write as root before the plan, so they ask for their action at once. A
+//! dictionary lets a later version add an option without a new method signature. The service
+//! refuses a key it does not know, and a value of another type than the key takes, so a caller
+//! never believes an option applied when it did not. Each key is a boolean, apart from `overwrite`,
+//! a list of patterns that asks polkit for its own action. [`option`] lists the keys of each
+//! method.
 //!
 //! `InstallFiles` installs package files, as `pacman -U`. The caller opens each file and passes
 //! its descriptor, never a path: the service reads what the caller could read, and nothing
@@ -52,8 +53,7 @@
 //!    is then removed.
 //!
 //! A refused plan ends with `Finished` too. When the same request with other options can
-//! succeed, `RetryWith` names those options first: a `Remove` that installed packages refuse
-//! names [`option::CASCADE`].
+//! succeed, `RetryWith` names those options first.
 //!
 //! `Cancel` stops the transaction at any step. A caller that leaves the bus cancels it too. One
 //! transaction runs at a time: a second request is answered with [`Error::Busy`].
@@ -68,8 +68,7 @@
 //! other two for [`action::MERGE`].
 //!
 //! `ListKeys` lists the keys of the signature keyring, each with where its trust comes from
-//! ([`origin`]). It reads public keys only, and asks polkit for [`action::LIST_KEYS`], which an
-//! active session gets with no password: the listing runs GnuPG as root.
+//! ([`origin`]). It reads public keys only, and asks polkit for [`action::LIST_KEYS`].
 //!
 //! # The available updates
 //!
@@ -80,7 +79,9 @@
 //!
 //! Every sentence the service sends is a [`piko_i18n::Message`]: an identifier of the piko
 //! catalog and its arguments. The frontend renders it in the language of its user. On the wire
-//! it is a [`WireMessage`]; [`decode_message`] reads it back.
+//! it is a [`WireMessage`]; [`decode_message`] reads it back. A message holds at most
+//! [`MAX_NODES`] nodes: [`encode_message`] cuts a longer one, and its last nested message is the
+//! text [`CUT`].
 //!
 //! # Stability
 //!
@@ -94,10 +95,12 @@ pub mod updates;
 
 use std::collections::HashMap;
 
-use zbus::{OwnedObjectPath, Variant, proxy};
+use serde::{Deserialize, Serialize};
+use zbus::{OwnedObjectPath, Type, Variant, proxy};
 
 pub use message::{
-    MAX_NODES, WireArg, WireMessage, WireNode, decode as decode_message, encode as encode_message,
+    CUT, MAX_NODES, WireArg, WireMessage, WireNode, decode as decode_message,
+    encode as encode_message,
 };
 
 /// The well-known name the service owns on the system bus.
@@ -124,6 +127,14 @@ pub const ERROR_PREFIX: &str = "org.manjaro.Piko1.Error";
 /// A bound on what the caller sends, checked before polkit is asked. A request that the service
 /// refuses anyway must not make a user type a password first.
 pub const MAX_TARGETS: usize = 4096;
+
+/// The most bytes the path of a pending file can hold, in `ReadPending` and `ResolvePending`:
+/// Linux's `PATH_MAX`.
+pub const MAX_PATH_LEN: usize = 4096;
+
+/// The most `ReadPending` calls that run at once. A read sends up to three times
+/// [`MAX_PENDING_BYTES`]; one more is [`Error::Busy`].
+pub const MAX_READS: usize = 4;
 
 /// The most bytes one target can hold.
 ///
@@ -378,34 +389,94 @@ pub mod trust {
     pub const ULTIMATE: &str = "ultimate";
 }
 
-/// One key of `ListKeys`: its fingerprint, its user IDs, where its trust comes from
-/// ([`origin`]), the distribution keyring that origin names (empty when it names none), its
-/// validity and its ownertrust ([`trust`]), the algorithm of its primary key (`ed25519`), when
-/// it was created and when it expires in seconds since the Unix epoch (0 when unknown, or when
-/// it never expires), and whether it is disabled, revoked and expired.
-pub type KeyEntry =
-    (String, Vec<String>, String, String, String, String, String, i64, i64, bool, bool, bool);
+/// One key of `ListKeys`. On the wire, the struct of its fields in this order:
+/// `(sassssssxxbbb)`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct KeyEntry {
+    /// The fingerprint of its primary key.
+    pub fingerprint: String,
+    /// Its user IDs, the primary one first.
+    pub user_ids: Vec<String>,
+    /// Where its trust comes from: one of [`origin`].
+    pub origin: String,
+    /// The distribution keyring that `origin` names, or an empty string.
+    pub keyring: String,
+    /// The validity GnuPG computes for it: one of [`trust`].
+    pub validity: String,
+    /// Its ownertrust: one of [`trust`].
+    pub owner_trust: String,
+    /// The algorithm of its primary key, such as `ed25519`.
+    pub algorithm: String,
+    /// When it was created, in seconds since the Unix epoch, or 0 when unknown.
+    pub created: i64,
+    /// When it expires, in seconds since the Unix epoch, or 0 when unknown or never.
+    pub expires: i64,
+    /// Whether it is disabled.
+    pub disabled: bool,
+    /// Whether it is revoked.
+    pub revoked: bool,
+    /// Whether it has expired.
+    pub expired: bool,
+}
 
 /// The answer of `ListKeys`: why the keyring cannot be read (an empty message when it can), the
 /// keyring directory, its keys, and the problems met while reading the distribution keyrings.
 pub type KeyList = (WireMessage, String, Vec<KeyEntry>, Vec<WireMessage>);
 
-/// One step of `PlanDetails`: what it does ([`change`]), the package name, the version it
-/// installs or removes, the installed version a change replaces (empty otherwise), the bytes
-/// still to download, the installed size of the incoming or removed version, the installed size
-/// of the version a change replaces (0 otherwise), why it is in the plan ([`cause`]), and the
-/// package that cause names (empty when it names none).
-pub type StepEntry = (String, String, String, String, u64, u64, u64, String, String);
+/// One step of `PlanDetails`. On the wire, the struct of its fields in this order:
+/// `(sssstttss)`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct StepEntry {
+    /// What the step does: one of [`change`].
+    pub change: String,
+    /// The package name.
+    pub name: String,
+    /// The version it installs or removes.
+    pub version: String,
+    /// The installed version a change replaces, or an empty string.
+    pub from: String,
+    /// The bytes still to download.
+    pub download: u64,
+    /// The installed size of the incoming or removed version.
+    pub installed_size: u64,
+    /// The installed size of the version a change replaces, or 0.
+    pub replaced_size: u64,
+    /// Why it is in the plan: one of [`cause`], or an empty string when the service cannot tell.
+    pub cause: String,
+    /// The package `cause` names, or an empty string.
+    pub cause_package: String,
+}
 
-/// One path of `FileConflicts`: the package that ships it, the path without its leading `/`,
-/// what is in the way ([`blocker`]), and the package or the directory it names (empty when it
-/// names none).
-pub type ConflictEntry = (String, String, String, String);
+/// One path of `FileConflicts`. On the wire, the struct of its fields in this order: `(ssss)`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct ConflictEntry {
+    /// The package that ships the path.
+    pub package: String,
+    /// The path, without its leading `/`.
+    pub path: String,
+    /// What is in the way: one of [`blocker`].
+    pub blocker: String,
+    /// The package or the directory `blocker` names, or an empty string.
+    pub other: String,
+}
 
-/// One pending file of `ListPending`: its path, the installed file it belongs to, its kind
-/// (`pacnew`, `pacsave`, `pacsave.N`), the installed package whose `%BACKUP%` lists the file, that
-/// package's version, and how the two files compare ([`verdict`]). Both paths are absolute.
-pub type PendingEntry = (String, String, String, String, String, String);
+/// One pending file of `ListPending`. On the wire, the struct of its fields in this order:
+/// `(ssssss)`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct PendingEntry {
+    /// Its absolute path.
+    pub pacfile: String,
+    /// The absolute path of the installed file it belongs to.
+    pub target: String,
+    /// Its kind: `pacnew`, `pacsave` or `pacsave.N`.
+    pub kind: String,
+    /// The installed package whose `%BACKUP%` lists the file.
+    pub package: String,
+    /// That package's version.
+    pub version: String,
+    /// How the two files compare: one of [`verdict`].
+    pub verdict: String,
+}
 
 /// The answer of `ReadPending`: why the files cannot be read (an empty message when they can),
 /// then whether the installed file is there and its bytes, the pending file's bytes, and
@@ -426,6 +497,9 @@ pub mod level {
     pub const ERROR: &str = "error";
     /// Something the user should read. The transaction goes on.
     pub const WARNING: &str = "warning";
+    /// Something the user may want to know, and nothing is wrong: a mirror that is behind,
+    /// which a refresh passed over for the next one. The transaction goes on.
+    pub const NOTE: &str = "note";
     /// A fact that supports the error before it.
     pub const FACT: &str = "fact";
     /// A change that would leave the refused request solvable.
@@ -441,6 +515,10 @@ pub mod phase {
     /// a signal with an empty subject carries the bytes of every download so far, and the
     /// plan's download size.
     pub const DOWNLOAD: &str = "download";
+    /// The package files `InstallFiles` passed are copied, before the plan. The subject is
+    /// empty, and the numbers count bytes: those copied so far, and those of every file. Sent at
+    /// most ten times a second, and once when the last byte is copied.
+    pub const COPY: &str = "copy";
     /// The packages are checked: signatures, checksums and contents. The numbers count
     /// packages.
     pub const VERIFY: &str = "verify";
@@ -472,15 +550,16 @@ pub mod outcome {
     /// changed.
     pub const DECLINED: &str = "declined";
     /// The transaction was refused before it changed anything: its plan, the lock, its
-    /// verification, or its staging. A `Notice` of level `error` says why.
+    /// verification, or its staging. A `Notice` of level `error` says why, apart from a fault
+    /// of the service itself, which its journal records.
     pub const REFUSED: &str = "refused";
     /// The commit started, and stopped before its first step. Nothing changed.
     pub const UNCHANGED: &str = "unchanged";
     /// The caller cancelled, and the commit stopped between two steps. The journal names the
     /// steps that ran; `piko report` shows them.
     pub const CANCELLED: &str = "cancelled";
-    /// The commit failed part way. The journal names the steps that ran; `piko report` says
-    /// what is left to do.
+    /// The commit failed part way, or the service failed during the commit. The journal names
+    /// the steps that ran; `piko report` says what is left to do.
     pub const PART_WAY: &str = "part-way";
     /// A database could not be refreshed: see its `DatabaseRefreshed`. The others were. An
     /// `Install` or `Upgrade` with the `refresh` option stops there, as `pacman -Syu` does.
@@ -506,8 +585,6 @@ pub enum Error {
     Dismissed(String),
     /// The arguments are refused before anything else is done. The message says which one.
     InvalidArguments(String),
-    /// The method exists, but this version of the service does not carry it out yet.
-    NotImplemented(String),
     /// Another transaction runs. Only one runs at a time.
     Busy(String),
     /// The transaction is not at the step this method belongs to: `Commit` before `Planned`,
@@ -662,8 +739,8 @@ pub trait Transaction {
     fn pending_left(&self, paths: Vec<String>) -> zbus::Result<()>;
 
     /// The installed packages that call for a restart, in step order: an update of the running
-    /// kernel, CPU microcode, `glibc` or `systemd`. The running system keeps the old version of each until it
-    /// restarts. Sent before [`finished`], and only when the list is not empty.
+    /// kernel, CPU microcode, `glibc` or `systemd`. The running system keeps the old version of
+    /// each until it restarts. Sent before [`finished`], and only when the list is not empty.
     ///
     /// [`finished`]: TransactionProxy::receive_finished
     #[zbus(signal)]
@@ -690,7 +767,11 @@ pub trait Transaction {
     fn hook_line(&self, hook: String, line: String) -> zbus::Result<()>;
 
     /// One database of a refresh is done. `file` is its file name, such as `core.db`, and
-    /// `result` one of [`refreshed`].
+    /// `result` one of [`refreshed`]. A `warning` [`notice`] before it says what the refresh of
+    /// that database learned that the user must read, such as a server whose newer database was
+    /// refused for its signature.
+    ///
+    /// [`notice`]: TransactionProxy::receive_notice
     #[zbus(signal)]
     fn database_refreshed(&self, file: String, result: String) -> zbus::Result<()>;
 
@@ -722,14 +803,58 @@ mod tests {
         }
     }
 
+    /// Each struct of the interface has the signature of the tuple it stands for, so a client
+    /// built against either reads the other.
+    #[test]
+    fn each_struct_has_the_signature_of_its_tuple() {
+        type Key = (
+            String,
+            Vec<String>,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            bool,
+            bool,
+            bool,
+        );
+        type Step = (String, String, String, String, u64, u64, u64, String, String);
+        type Four = (String, String, String, String);
+        type Six = (String, String, String, String, String, String);
+        assert_eq!(KeyEntry::SIGNATURE, Key::SIGNATURE);
+        assert_eq!(StepEntry::SIGNATURE, Step::SIGNATURE);
+        assert_eq!(ConflictEntry::SIGNATURE, Four::SIGNATURE);
+        assert_eq!(PendingEntry::SIGNATURE, Six::SIGNATURE);
+        assert_eq!(KeyEntry::SIGNATURE.to_string(), "(sassssssxxbbb)");
+    }
+
+    /// The attributes of the proxies, which a macro needs as literals, name what the constants
+    /// name.
+    #[test]
+    fn the_proxies_name_what_the_constants_name() {
+        use zbus::proxy::Defaults;
+
+        fn name(value: &Option<impl ToString>) -> Option<String> {
+            value.as_ref().map(ToString::to_string)
+        }
+        assert_eq!(name(ManagerProxy::INTERFACE), Some(MANAGER_INTERFACE.to_owned()));
+        assert_eq!(name(ManagerProxy::DESTINATION), Some(BUS_NAME.to_owned()));
+        assert_eq!(name(ManagerProxy::PATH), Some(MANAGER_PATH.to_owned()));
+        assert_eq!(name(TransactionProxy::INTERFACE), Some(TRANSACTION_INTERFACE.to_owned()));
+        assert_eq!(name(TransactionProxy::DESTINATION), Some(BUS_NAME.to_owned()));
+        assert_eq!(name(updates::UpdatesProxy::INTERFACE), Some(updates::INTERFACE.to_owned()));
+        assert_eq!(name(updates::UpdatesProxy::DESTINATION), Some(updates::BUS_NAME.to_owned()));
+        assert_eq!(name(updates::UpdatesProxy::PATH), Some(updates::PATH.to_owned()));
+    }
+
     /// The error names follow the prefix the documentation states.
     #[test]
     fn an_error_is_named_under_the_prefix() {
-        let error = Error::NotImplemented("Install".to_owned());
-        assert_eq!(
-            zbus::DBusError::name(&error).as_str(),
-            format!("{ERROR_PREFIX}.NotImplemented")
-        );
+        let error = Error::Busy("another transaction runs".to_owned());
+        assert_eq!(zbus::DBusError::name(&error).as_str(), format!("{ERROR_PREFIX}.Busy"));
         let error = Error::Dismissed(action::INSTALL.to_owned());
         assert_eq!(zbus::DBusError::name(&error).as_str(), format!("{ERROR_PREFIX}.Dismissed"));
     }

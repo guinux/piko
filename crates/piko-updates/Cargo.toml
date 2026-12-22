@@ -27,4 +27,6 @@ zbus = { workspace = true, features = ["proxy", "service"] }
 
 [dev-dependencies]
 piko-db = { workspace = true, features = ["fixture"] }
+# The name of the lock file, which the watch on the databases reads.
+piko-db-write.workspace = true
 tempfile.workspace = true

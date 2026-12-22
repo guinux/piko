@@ -61,6 +61,9 @@ impl Localize for RecordError {
                     .arg("keyword", keyword.as_str())
                     .arg("line", line.to_string())
             }
+            Self::CarriageReturn { line } => {
+                Message::new("dbw-record-carriage-return").arg("line", line.to_string())
+            }
             Self::InvalidKeyword { keyword } => {
                 Message::new("dbw-record-invalid-keyword").arg("keyword", format!("{keyword:?}"))
             }
@@ -118,6 +121,7 @@ mod tests {
         let mut records = vec![
             RecordError::ValueOutsideSection { line: 1, content: "x".to_owned() },
             RecordError::DuplicateSection { keyword: "NAME".to_owned(), line: 5 },
+            RecordError::CarriageReturn { line: 4 },
             RecordError::InvalidKeyword { keyword: "a%b".to_owned() },
         ];
         records.extend(
