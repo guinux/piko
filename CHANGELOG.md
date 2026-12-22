@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `piko-gui` opens at the size it had when it closed, and maximized if it was.
 - `piko` has a manual page for each command, in English: `man piko`, `man piko-install`,
   `man piko-key-init`.
 - bash, fish and zsh complete the commands and the options of `piko`, and the names of packages

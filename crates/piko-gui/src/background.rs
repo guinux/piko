@@ -18,6 +18,7 @@ use relm4::{adw, gtk};
 
 use crate::i18n::tr;
 use crate::transaction::pages::Ending;
+use crate::window_size;
 
 /// The identifier of the notification of a transaction: the end of a transaction replaces the
 /// notification of the one before.
@@ -81,6 +82,7 @@ const fn after_end(visible: bool, active: bool) -> After {
 pub(crate) fn install(window: &adw::ApplicationWindow, unattended: &Unattended) {
     let running = unattended.clone();
     window.connect_close_request(move |window| {
+        window_size::save(window);
         if running.get() {
             confirm(window, &running);
             gtk::glib::Propagation::Stop
@@ -186,6 +188,7 @@ pub(crate) fn hide(window: &adw::ApplicationWindow, unattended: &Unattended) {
     // The transaction can end before the user answers. A hidden window would then wait for an
     // end that already came, so the window goes at once. A close request would only close the
     // dialog of the end.
+    window_size::save(window);
     if unattended.get() {
         window.set_visible(false);
     } else {

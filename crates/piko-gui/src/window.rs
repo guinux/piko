@@ -32,6 +32,7 @@ use crate::system::{self, Loaded, Reads, System};
 use crate::transaction::client::Request;
 use crate::transaction::{self, TransactionDialog, TransactionInput, TransactionOutput};
 use crate::widgets::boxed_list;
+use crate::window_size;
 
 /// The screen the window opens on.
 const FIRST: Screen = Screen::Home;
@@ -187,10 +188,12 @@ impl Component for Window {
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::IconTheme::for_display(&display).add_resource_path(crate::ICONS);
         }
+        let size = window_size::restore();
         adw::ApplicationWindow::builder()
             .title("piko")
-            .default_width(1280)
-            .default_height(800)
+            .default_width(size.width)
+            .default_height(size.height)
+            .maximized(size.maximized)
             .width_request(360)
             .height_request(480)
             .build()

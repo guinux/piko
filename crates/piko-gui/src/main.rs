@@ -26,6 +26,7 @@ mod transaction;
 mod update_check;
 mod widgets;
 mod window;
+mod window_size;
 
 /// The application ID: the name the desktop knows this program by, and the name it owns on
 /// the session bus. The service owns `org.manjaro.Piko1` on the system bus, so the two never
