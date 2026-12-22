@@ -11,7 +11,7 @@
 use crate::{
     Error, Result,
     local::{database::LocalDatabase, package::LocalPackage},
-    repo::{RepoDatabase, RepoPackage},
+    repo::{RepoDatabase, RepoName, RepoPackage},
     resolve::{IgnoreList, IgnoreReason},
 };
 
@@ -22,6 +22,7 @@ use crate::{
 pub struct Update<'a> {
     installed: &'a LocalPackage,
     available: &'a RepoPackage,
+    repository: &'a RepoName,
 }
 
 impl<'a> Update<'a> {
@@ -35,6 +36,12 @@ impl<'a> Update<'a> {
     #[must_use]
     pub const fn available(&self) -> &'a RepoPackage {
         self.available
+    }
+
+    /// The repository that has the newer version.
+    #[must_use]
+    pub const fn repository(&self) -> &'a RepoName {
+        self.repository
     }
 }
 
@@ -66,8 +73,13 @@ pub(crate) fn check_updates<'a>(
     local
         .iter()
         .filter_map(|installed| {
-            let available = repos.iter().find_map(|repo| repo.get(installed.name()))?;
-            (available.version() > installed.version()).then_some(Update { installed, available })
+            let (available, repository) =
+                repos.iter().find_map(|repo| Some((repo.get(installed.name())?, repo.name())))?;
+            (available.version() > installed.version()).then_some(Update {
+                installed,
+                available,
+                repository,
+            })
         })
         .collect()
 }

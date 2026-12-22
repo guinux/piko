@@ -32,6 +32,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and of the databases. The service sends each one as a `Notice`.
 - `InstallFiles` sends `Progress` of the phases `copy` and `sync`, and `piko-gui` shows them.
 - For a frontend:
+  - `piko_db::solve::StepDetail` has `repository`, and `piko_db::updates::Update` has
+    `repository`;
   - `piko_txn::merge::Merged` has `context`, the shared lines around a block, and
     `resolved_blocks`, the lines the merge writes for each block;
   - `piko_txn::PackageSource::prefetch_with` and `piko_net::Refresher::fetch_packages_with`
@@ -51,6 +53,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `piko check-updates`, `piko plan` and the plan shown before a transaction name the repository of
+  each package, after its version. A script that reads the last word of a line of
+  `piko check-updates` must read the fourth one.
 - The menu of `piko merge` says what each answer does to the two files, and names
   `(C)hoose at each conflict`: piko asks about the conflicts alone. The letters are the same.
 - `piko check-updates` refreshes copies of the databases in `~/.cache/piko/updates` before it

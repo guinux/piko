@@ -12,7 +12,7 @@ use crate::output::{emit, report};
 
 /// Prints every installed package with a newer version available in `repos`, then a summary.
 ///
-/// Mirrors `pacman -Qu`: `name old -> new`, one per line, in the order
+/// `name old -> new`, as `pacman -Qu` prints it, then the repository, one per line, in the order
 /// [`LocalDatabase::check_updates`] returns (sorted by name). Old and new versions align into
 /// a column across the whole listing, computed in one pass before anything prints. That is the
 /// same two-pass shape `cmd::plan::print_steps` uses.
@@ -81,15 +81,22 @@ pub fn check_updates(
         .max()
         .unwrap_or(0);
 
+    let new_width = updates
+        .iter()
+        .map(|update| update.available().version().to_string().len())
+        .max()
+        .unwrap_or(0);
+
     for update in &updates {
         let name = update.installed().name().to_string();
         let old = update.installed().version().to_string();
         let new = update.available().version().to_string();
         emit!(
             out,
-            "{name:name_width$} {} -> {}",
+            "{name:name_width$} {} -> {}  {}",
             console::style(format!("{old:<version_width$}")).dim(),
-            console::Style::new().blue().apply_to(new)
+            console::Style::new().blue().apply_to(format!("{new:<new_width$}")),
+            console::style(update.repository()).dim()
         );
     }
 
@@ -214,6 +221,21 @@ mod tests {
         );
         assert!(lines.iter().any(|line| line.starts_with("bash 5.2-1 -> 5.3-1")));
         assert_eq!(lines.last().unwrap(), "1 update available", "the summary counts what is left");
+    }
+
+    /// Each row ends with the repository of its new version, after the four words of
+    /// `pacman -Qu`, which a script can go on reading.
+    #[test]
+    fn each_update_names_its_repository_after_the_versions() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("bash", "5.2-1"))
+            .installed(PackageSpec::new("wine", "9-1"))
+            .repo("core", [PackageSpec::new("bash", "5.3-1")])
+            .repo("multilib", [PackageSpec::new("wine", "10-1"), PackageSpec::new("bash", "6-1")])
+            .build();
+        let lines = lines(&scenario, &[], &[], false);
+        let rows: Vec<&str> = lines.iter().take(2).map(String::as_str).collect();
+        assert_eq!(rows, ["bash 5.2-1 -> 5.3-1 core", "wine 9-1 -> 10-1 multilib"]);
     }
 
     /// Without the directive nothing is withheld, so the same fixture lists both rows. This is

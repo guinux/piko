@@ -7,7 +7,8 @@
 
 use crate::solve::plan::pending_download;
 use crate::solve::{
-    Cause, Change, PackageCache, Plan, PlanExplanation, RemovalCause, SolvableId, Step, Universe,
+    Cause, Change, Origin, PackageCache, Plan, PlanExplanation, RemovalCause, SolvableId, Step,
+    Universe,
 };
 
 /// What one step does to the system.
@@ -42,6 +43,8 @@ pub struct StepDetail {
     pub version: String,
     /// The installed version a change replaces. `None` for an install and a removal.
     pub from: Option<String>,
+    /// The repository the package comes from. `None` for a package file, and for a removal.
+    pub repository: Option<String>,
     /// The bytes still to download for this step: 0 when the package is already in the cache,
     /// for a package file, and for a removal.
     pub download: u64,
@@ -95,6 +98,12 @@ pub fn describe_steps(
                 name: subject.name().to_string(),
                 version: subject.version().to_string(),
                 from: from.as_ref().map(|from| from.version().to_string()),
+                repository: match subject.origin() {
+                    Origin::Repository(index) => {
+                        universe.repository_name(index).map(ToString::to_string)
+                    }
+                    Origin::Installed | Origin::File(_) => None,
+                },
                 download,
                 installed_size: subject.installed_size(),
                 replaced_size: from.as_ref().map_or(0, |from| from.installed_size()),
@@ -166,6 +175,7 @@ mod tests {
         let lib = steps.iter().find(|step| step.name == "lib").unwrap();
         assert_eq!(lib.kind, StepKind::Upgrade);
         assert_eq!((lib.from.as_deref(), lib.version.as_str()), (Some("1.0.0-1"), "2.0.0-1"));
+        assert_eq!(lib.repository.as_deref(), Some("core"));
         assert_eq!((lib.download, lib.installed_size, lib.replaced_size), (30, 300, 100));
         assert!(matches!(lib.cause, Some(Cause::Required { .. })));
         assert_eq!(lib.cause_package.as_deref(), Some("app"));

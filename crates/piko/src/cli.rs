@@ -319,7 +319,7 @@ pub enum Command {
     /// Check installed packages for updates.
     ///
     /// Mirrors `pacman -Qu`: prints `name old -> new` for every installed package with a
-    /// strictly newer version available. For a package present in more than one repository,
+    /// strictly newer version available, then the repository that has it. For a package present in more than one repository,
     /// the earliest-listed one wins. A package installed but absent from every repository
     /// (e.g. built locally or installed from a foreign source) is skipped.
     ///
@@ -411,7 +411,8 @@ pub enum Command {
     /// `%CONFLICTS%` and `%REPLACES%`, and prints the resulting package set. Nothing is
     /// downloaded, extracted, or written. This command only plans.
     ///
-    /// Each package that has to be downloaded shows its download size after its version.
+    /// Each package shows its repository after its version, then its download size when it has to
+    /// be downloaded.
     ///
     /// The plan reproduces pacman's own resolution whenever pacman succeeds. pacman fails on one
     /// case piko does not: a first-choice provider that turns out to conflict. There the solver

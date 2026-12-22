@@ -887,6 +887,8 @@ struct Row {
     name: String,
     version: String,
     new_version: Option<String>,
+    /// The repository the package comes from. Empty for a removal and a package file.
+    repository: String,
     /// What the step downloads, already rendered. Empty when it downloads nothing: a removal,
     /// a package file, or a package already in the cache.
     download: String,
@@ -920,7 +922,15 @@ fn rows(
                 0 => String::new(),
                 bytes => crate::output::human_size(bytes),
             };
-            Row { kind: step.kind.into(), name: step.name, version, new_version, download, cause }
+            Row {
+                kind: step.kind.into(),
+                name: step.name,
+                version,
+                new_version,
+                repository: step.repository.unwrap_or_default(),
+                download,
+                cause,
+            }
         })
         .collect()
 }
@@ -947,6 +957,8 @@ struct Widths {
     version: usize,
     /// The longest new version. 0 when the plan changes no installed package.
     new_version: usize,
+    /// The longest repository name.
+    repository: usize,
     /// The longest download size. The column is right-aligned, so the units line up.
     download: usize,
 }
@@ -959,26 +971,35 @@ impl Widths {
             widths.version = widths.version.max(row.version.len());
             widths.new_version =
                 widths.new_version.max(row.new_version.as_ref().map_or(0, String::len));
+            widths.repository = widths.repository.max(row.repository.len());
             widths.download = widths.download.max(console::measure_text_width(&row.download));
         }
         widths
     }
 
-    /// The download column of `row`, with the padding that brings it past the longest pair of
-    /// versions. Empty when the step downloads nothing, so the line ends at its version.
-    fn download_cell(&self, row: &Row) -> String {
+    /// The repository and the download columns of `row`, with the padding that brings them past
+    /// the longest pair of versions. The line ends at its last value, with no trailing space.
+    fn origin_cells(&self, row: &Row) -> String {
         const ARROW: usize = " -> ".len();
-        if row.download.is_empty() {
+        if row.repository.is_empty() && row.download.is_empty() {
             return String::new();
         }
         let widest = if self.new_version == 0 { 0 } else { ARROW.saturating_add(self.new_version) };
         let taken = row.new_version.as_ref().map_or(0, |new| ARROW.saturating_add(new.len()));
-        let padding = widest
-            .saturating_sub(taken)
-            .saturating_add(self.download)
-            .saturating_sub(console::measure_text_width(&row.download))
-            .saturating_add(2);
-        format!("{}{}", " ".repeat(padding), console::style(&row.download).dim())
+        let mut cells = " ".repeat(widest.saturating_sub(taken).saturating_add(2));
+        cells.push_str(&console::style(&row.repository).dim().to_string());
+        if !row.download.is_empty() {
+            let gap = if self.repository == 0 { 0 } else { 2 };
+            let padding = self
+                .repository
+                .saturating_sub(row.repository.len())
+                .saturating_add(gap)
+                .saturating_add(self.download)
+                .saturating_sub(console::measure_text_width(&row.download));
+            cells.push_str(&" ".repeat(padding));
+            cells.push_str(&console::style(&row.download).dim().to_string());
+        }
+        cells
     }
 }
 
@@ -1021,7 +1042,7 @@ pub(crate) fn print_steps(
     for row in &listing {
         let Row { kind, name, version, new_version, cause, .. } = row;
         tally.bump(*kind);
-        let download = widths.download_cell(row);
+        let origin = widths.origin_cells(row);
         // Padded before styling, not after. A `StyledObject` writes its ANSI codes straight
         // through `write!`, not `Formatter::pad`. So an outer `{:width$}` around a styled value
         // pads the wrong thing, or silently does not pad at all. Padding the plain string first
@@ -1029,13 +1050,13 @@ pub(crate) fn print_steps(
         match new_version {
             None => emit!(
                 out,
-                "{} {name:name_width$} {}{download}",
+                "{} {name:name_width$} {}{origin}",
                 prefix(*kind),
                 kind.style().apply_to(format!("{version:<version_width$}"))
             ),
             Some(new) => emit!(
                 out,
-                "{} {name:name_width$} {} -> {}{download}",
+                "{} {name:name_width$} {} -> {}{origin}",
                 prefix(*kind),
                 console::style(format!("{version:<version_width$}")).dim(),
                 kind.style().apply_to(new)
@@ -1093,6 +1114,7 @@ mod tests {
             name: name.to_owned(),
             version: "1-1".to_owned(),
             new_version: None,
+            repository: String::new(),
             download: String::new(),
             cause: Vec::new(),
         }
@@ -1149,17 +1171,44 @@ mod tests {
             .iter()
             .map(|row| {
                 let versions = row.new_version.as_ref().map_or(0, |new| " -> ".len() + new.len());
-                versions + console::measure_text_width(&widths.download_cell(row))
+                versions + console::measure_text_width(&widths.origin_cells(row))
             })
             .collect();
         assert_eq!(ends, [19, 19, 19]);
-        assert_eq!(widths.download_cell(&sized(Some("2-1"), "")), "");
+        assert_eq!(widths.origin_cells(&sized(Some("2-1"), "")), "");
 
         // With no change in the plan, the column follows the one version.
         let install = [sized(None, "9 B")];
         assert_eq!(
-            console::strip_ansi_codes(&Widths::of(&install).download_cell(&install[0])),
+            console::strip_ansi_codes(&Widths::of(&install).origin_cells(&install[0])),
             "  9 B"
+        );
+    }
+
+    /// The repository follows the versions in a column of its own, before the size. A step with a
+    /// repository and no download ends at the repository.
+    #[test]
+    fn the_repository_is_a_column_between_the_versions_and_the_size() {
+        let from = |new: &str, repository: &str, download: &str| Row {
+            new_version: Some(new.to_owned()),
+            repository: repository.to_owned(),
+            download: download.to_owned(),
+            ..row(ChangeKind::Upgrade, "app")
+        };
+        let rows = [
+            from("10-1", "core", "9 B"),
+            from("2-1", "multilib", "10 B"),
+            from("2-1", "extra", ""),
+            from("2-1", "", "8 B"),
+        ];
+        let widths = Widths::of(&rows);
+        let cells: Vec<String> = rows
+            .iter()
+            .map(|row| console::strip_ansi_codes(&widths.origin_cells(row)).into_owned())
+            .collect();
+        assert_eq!(
+            cells,
+            ["  core       9 B", "   multilib  10 B", "   extra", "              8 B"]
         );
     }
 
