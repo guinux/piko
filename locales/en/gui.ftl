@@ -49,6 +49,14 @@ gui-refresh = Refresh the repositories
 gui-home-see-updates = See the updates
 gui-home-attention = Needs attention
 gui-home-transaction = The last transaction did not complete
+gui-home-problems = { $count ->
+    [one] One problem found while reading the system
+   *[other] { $count } problems found while reading the system
+}
+gui-home-problems-more = { $count ->
+    [one] and one more
+   *[other] and { $count } more
+}
 gui-home-databases = Repository databases to check
 gui-home-unreadable = { $count ->
     [one] One repository cannot be opened
@@ -132,16 +140,20 @@ gui-updates-refreshed = { $days ->
    *[other] The repositories were last refreshed on { $date }, { $days } days ago, by { $tool }.
 }
 gui-updates-refresh-failed = { $count ->
-    [one] The last refresh could not check { $names }. Its updates can be missing.
-   *[other] The last refresh could not check { $names }. Their updates can be missing.
+    [one] The last refresh could not check the { $names } repository. Updates from it can be missing from the list.
+   *[other] The last refresh could not check the { $names } repositories. Updates from them can be missing from the list.
 }
+
+# The menu that sorts a list of packages.
+gui-sort = Sort
+gui-sort-name = Name
+gui-sort-size = Size
+gui-sort-date = Install date
+gui-sort-installed = Installed first
+gui-sort-repository = Repository
 
 # The installed screen.
 gui-installed-filter = Filter the installed packages
-gui-installed-sort = Sort
-gui-installed-sort-name = Name
-gui-installed-sort-size = Size
-gui-installed-sort-date = Install date
 gui-installed-mark-orphans = { $count ->
     [one] Remove the orphan
    *[other] Remove the { $count } orphans
@@ -211,7 +223,7 @@ gui-held-back-package = Ignored by IgnorePkg = { $pattern }
 gui-held-back-group = Ignored by IgnoreGroup = { $pattern }
 gui-held-back-group-via = Ignored by IgnoreGroup = { $pattern }, through its group { $group }
 gui-held-back-other = Ignored by { $reason }
-gui-held-back-usage = No repository allows installing it (Usage)
+gui-held-back-usage = The Usage directive of the repositories that hold it does not allow installing it
 gui-held-back-missing = No repository provides it
 
 # The history screen.
@@ -261,7 +273,7 @@ gui-history-interrupted-detail = The process stopped before the end of the trans
 gui-history-changes = Changes
 gui-history-command = Command
 gui-history-hooks = Hooks
-gui-history-left = Files left
+gui-history-left = .pacnew and .pacsave files left
 gui-change-installed = installed
 gui-change-reinstalled = reinstalled
 gui-change-upgraded = upgraded
@@ -278,7 +290,7 @@ gui-details-close = Close the details
 gui-details-why = Why is it installed?
 gui-why-required-by = Required by
 gui-why-optional-for = Optional for
-gui-why-only-required-by = Required only by packages nothing keeps:
+gui-why-only-required-by = Required only by packages that no explicitly installed package needs:
 gui-why-nothing = Nothing requires it
 gui-reason-explicit = Installed explicitly
 gui-reason-dependency = Installed as a dependency
@@ -307,7 +319,7 @@ gui-search-count = { $count ->
 
 # The details of a package: header, tabs and sections.
 gui-details-none = Select a package
-gui-details-gone = This package is no longer in its database
+gui-details-gone = This package is no longer in the database it was in
 gui-details-website = Website
 gui-details-install = Install
 gui-details-remove = Remove
@@ -362,6 +374,7 @@ gui-shortcut-install-files = Install package files
 gui-shortcut-close = Close the window
 gui-shortcut-quit = Quit
 gui-shortcut-mark = Mark the selected package
+gui-shortcut-mark-range = Mark every package from the last one marked (also Shift and a click)
 gui-shortcut-apply = Apply the selection
 gui-shortcut-back = Go back in the details
 gui-files-title = Install package files
@@ -372,6 +385,7 @@ gui-files-filter = Package files
 gui-transaction-title = Transaction
 gui-transaction-authorizing = The service asks for your authorization.
 gui-transaction-planning = The service plans the transaction.
+gui-transaction-copying = The service copies the package files: { $done } of { $total }.
 gui-transaction-cancel = Cancel
 gui-transaction-background = Continue in the background
 gui-transaction-cancelling = Cancelling the transaction…
@@ -424,6 +438,7 @@ gui-plan-disk-grows = +{ $size }
 gui-plan-disk-shrinks = −{ $size }
 gui-plan-disk-same = No change
 gui-plan-upgrade-review = This update differs from the list of updates. Check it before you apply it.
+gui-plan-notes = Notes
 gui-plan-warnings = Warnings
 gui-plan-held-title = { $count ->
     [one] The plan removes { $count } package that HoldPkg protects
@@ -474,6 +489,10 @@ gui-progress-installing = Installing { $name }
 gui-progress-upgrading = Updating { $name }
 gui-progress-reinstalling = Reinstalling { $name }
 gui-progress-removing = Removing { $name }
+gui-progress-syncing = { $count ->
+    [one] Writing { $count } package to the disk
+   *[other] Writing { $count } packages to the disk
+}
 gui-progress-download-detail = { $done } of { $total } · { $percent } %
 gui-progress-step-detail = { $done } of { $total } · { $percent } %
 gui-progress-steps = Steps
@@ -521,7 +540,7 @@ gui-refresh-downloading-size = Downloading · { $size }
 gui-refresh-checking = Checking
 gui-refresh-updated = Updated
 gui-refresh-up-to-date = Up to date
-gui-refresh-kept = Kept as it was
+gui-refresh-kept = Current database kept: those of the servers are older
 gui-refresh-failed = Failed
 
 # The end of a transaction.
@@ -578,6 +597,7 @@ gui-end-errors = Errors
 gui-end-facts = Details
 gui-end-remedies = What to do
 gui-end-warnings = Warnings
+gui-end-notes = Notes
 gui-end-scriptlets = Scriptlets that failed
 gui-end-optional = Optional dependencies of { $name }
 gui-end-done = Done
@@ -701,7 +721,9 @@ gui-merge-detail-binary = These files are not text. Keep one or the other as a w
 gui-merge-detail-identical = Both files hold the same bytes. Removing the pending file loses nothing.
 gui-merge-detail-pacnew = { $file } is the version of { $package } { $version }.
 gui-merge-detail-pacsave = { $file } is your former version, saved by { $package } { $version }.
+gui-merge-detail-protected = This file holds data of this system that no package has, so Piko never replaces it. Make the changes you want by hand, with vipw or vigr for the accounts and the groups.
 gui-merge-too-many = { $count } differences are too many to show here. Keep one file as a whole, or merge them with piko merge.
+gui-merge-too-many-protected = { $count } differences are too many to show here.
 gui-merge-tally-conflicts = { $count ->
     [one] conflict to settle
    *[other] conflicts to settle
@@ -718,6 +740,7 @@ gui-merge-tally-differences = { $count ->
     [one] difference to settle
    *[other] differences to settle
 }
+gui-merge-side-base = original version
 gui-merge-side-ours = your version
 gui-merge-side-theirs = new version
 gui-merge-side-installed = installed version
@@ -803,6 +826,10 @@ gui-conflicts-confirm-detail = { $count ->
 }
 gui-cascade = Remove the packages that need them
 gui-cascade-detail = The plan lists them before anything is removed.
-gui-cascade-button = Plan with them
+gui-cascade-button = Include them in the plan
 gui-merge-choose = Choose a file
 gui-merge-choose-detail = A package shipped a new version of a configuration file you changed. Choose a file to compare the two versions and decide what to keep. Reading the two files asks for an administrator password.
+
+# One problem a read of the system went past. $database is the name of a database, such as core
+# or local. $problem is a db-diagnostic message.
+gui-system-problem = { $database }: { $problem }

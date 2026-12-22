@@ -49,6 +49,14 @@ gui-refresh = Rafraîchir les dépôts
 gui-home-see-updates = Voir les mises à jour
 gui-home-attention = À traiter
 gui-home-transaction = La dernière transaction ne s'est pas terminée
+gui-home-problems = { $count ->
+    [one] Un problème trouvé en lisant le système
+   *[other] { $count } problèmes trouvés en lisant le système
+}
+gui-home-problems-more = { $count ->
+    [one] et un autre
+   *[other] et { $count } autres
+}
 gui-home-databases = Bases de dépôts à vérifier
 gui-home-unreadable = { $count ->
     [one] Un dépôt ne peut pas être ouvert
@@ -134,16 +142,20 @@ gui-updates-refreshed = { $days ->
    *[other] Dernier rafraîchissement des dépôts : le { $date }, il y a { $days } jours, par { $tool }.
 }
 gui-updates-refresh-failed = { $count ->
-    [one] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Ses mises à jour peuvent manquer.
-   *[other] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Leurs mises à jour peuvent manquer.
+    [one] Le dernier rafraîchissement n'a pas pu vérifier le dépôt { $names }. Des mises à jour de ce dépôt peuvent manquer dans la liste.
+   *[other] Le dernier rafraîchissement n'a pas pu vérifier les dépôts { $names }. Des mises à jour de ces dépôts peuvent manquer dans la liste.
 }
+
+# Le menu qui trie une liste de paquets.
+gui-sort = Trier
+gui-sort-name = Nom
+gui-sort-size = Taille
+gui-sort-date = Date d'installation
+gui-sort-installed = Installés d'abord
+gui-sort-repository = Dépôt
 
 # L'écran des paquets installés.
 gui-installed-filter = Filtrer les paquets installés
-gui-installed-sort = Trier
-gui-installed-sort-name = Nom
-gui-installed-sort-size = Taille
-gui-installed-sort-date = Date d'installation
 gui-installed-mark-orphans = { $count ->
     [one] Supprimer l'orphelin
    *[other] Supprimer les { $count } orphelins
@@ -225,7 +237,7 @@ gui-held-back-package = Ignoré par IgnorePkg = { $pattern }
 gui-held-back-group = Ignoré par IgnoreGroup = { $pattern }
 gui-held-back-group-via = Ignoré par IgnoreGroup = { $pattern }, par son groupe { $group }
 gui-held-back-other = Ignoré par { $reason }
-gui-held-back-usage = Aucun dépôt ne permet de l'installer (Usage)
+gui-held-back-usage = La directive Usage des dépôts qui le contiennent ne permet pas de l'installer
 gui-held-back-missing = Aucun dépôt ne le fournit
 
 # L'écran de l'historique.
@@ -284,7 +296,7 @@ gui-history-interrupted-detail = Le processus s'est arrêté avant la fin de la 
 gui-history-changes = Changements
 gui-history-command = Commande
 gui-history-hooks = Hooks
-gui-history-left = Fichiers laissés
+gui-history-left = Fichiers .pacnew et .pacsave laissés
 gui-change-installed = installé
 gui-change-reinstalled = réinstallé
 gui-change-upgraded = mis à niveau
@@ -301,7 +313,7 @@ gui-details-close = Fermer les détails
 gui-details-why = Pourquoi est-il installé{"\u00A0"}?
 gui-why-required-by = Requis par
 gui-why-optional-for = Optionnel pour
-gui-why-only-required-by = Requis seulement par des paquets que rien ne retient{"\u00A0"}:
+gui-why-only-required-by = Requis seulement par des paquets dont aucun paquet installé explicitement n'a besoin{"\u00A0"}:
 gui-why-nothing = Rien ne le requiert
 gui-reason-explicit = Installé explicitement
 gui-reason-dependency = Installé comme dépendance
@@ -330,7 +342,7 @@ gui-search-count = { $count ->
 
 # La fiche d'un paquet : en-tête, onglets et sections.
 gui-details-none = Sélectionnez un paquet
-gui-details-gone = Ce paquet n'est plus dans sa base
+gui-details-gone = Ce paquet n'est plus dans la base de données où il se trouvait
 gui-details-website = Site web
 gui-details-install = Installer
 gui-details-remove = Supprimer
@@ -385,6 +397,7 @@ gui-shortcut-install-files = Installer des fichiers de paquets
 gui-shortcut-close = Fermer la fenêtre
 gui-shortcut-quit = Quitter
 gui-shortcut-mark = Marquer le paquet sélectionné
+gui-shortcut-mark-range = Marquer tous les paquets depuis le dernier marqué (aussi Maj et un clic)
 gui-shortcut-apply = Appliquer la sélection
 gui-shortcut-back = Revenir en arrière dans les détails
 gui-files-title = Installer des fichiers de paquets
@@ -395,6 +408,7 @@ gui-files-filter = Fichiers de paquets
 gui-transaction-title = Transaction
 gui-transaction-authorizing = Le service demande votre autorisation.
 gui-transaction-planning = Le service prépare la transaction.
+gui-transaction-copying = Le service copie les fichiers de paquet : { $done } sur { $total }.
 gui-transaction-cancel = Annuler
 gui-transaction-background = Continuer en arrière-plan
 gui-transaction-cancelling = Annulation de la transaction…
@@ -447,6 +461,7 @@ gui-plan-disk-grows = +{ $size }
 gui-plan-disk-shrinks = −{ $size }
 gui-plan-disk-same = Inchangé
 gui-plan-upgrade-review = Cette mise à jour diffère de la liste affichée. Vérifiez-la avant de l'appliquer.
+gui-plan-notes = Remarques
 gui-plan-warnings = Avertissements
 gui-plan-held-title = { $count ->
     [one] Le plan supprime { $count } paquet que HoldPkg protège
@@ -497,6 +512,10 @@ gui-progress-installing = Installation de { $name }
 gui-progress-upgrading = Mise à niveau de { $name }
 gui-progress-reinstalling = Réinstallation de { $name }
 gui-progress-removing = Suppression de { $name }
+gui-progress-syncing = { $count ->
+    [one] Écriture de { $count } paquet sur le disque
+   *[other] Écriture de { $count } paquets sur le disque
+}
 gui-progress-download-detail = { $done } sur { $total } · { $percent }{" "}%
 gui-progress-step-detail = { $done } sur { $total } · { $percent }{" "}%
 gui-progress-steps = Étapes
@@ -544,7 +563,7 @@ gui-refresh-downloading-size = Téléchargement · { $size }
 gui-refresh-checking = Vérification
 gui-refresh-updated = Mis à jour
 gui-refresh-up-to-date = À jour
-gui-refresh-kept = Inchangé
+gui-refresh-kept = Base actuelle gardée{"\u00A0"}: celles des serveurs sont plus anciennes
 gui-refresh-failed = Échec
 
 # La fin d'une transaction.
@@ -602,6 +621,7 @@ gui-end-errors = Erreurs
 gui-end-facts = Détails
 gui-end-remedies = Que faire{" "}?
 gui-end-warnings = Avertissements
+gui-end-notes = Remarques
 gui-end-scriptlets = Scriptlets en échec
 gui-end-optional = Dépendances optionnelles de { $name }
 gui-end-done = Terminé
@@ -725,7 +745,9 @@ gui-merge-detail-binary = Ces fichiers ne sont pas du texte. Gardez l'un ou l'au
 gui-merge-detail-identical = Les deux fichiers ont le même contenu. Supprimer le fichier en attente ne perd rien.
 gui-merge-detail-pacnew = { $file } est la version de { $package } { $version }.
 gui-merge-detail-pacsave = { $file } est votre ancienne version, sauvegardée par { $package } { $version }.
+gui-merge-detail-protected = Ce fichier contient des données de ce système qu'aucun paquet ne possède, donc Piko ne le remplace jamais. Faites à la main les modifications que vous voulez, avec vipw ou vigr pour les comptes et les groupes.
 gui-merge-too-many = { $count } différences sont trop nombreuses pour être affichées ici. Gardez un fichier en entier, ou fusionnez-les avec piko merge.
+gui-merge-too-many-protected = { $count } différences sont trop nombreuses pour être affichées ici.
 gui-merge-tally-conflicts = { $count ->
     [one] conflit à trancher
    *[other] conflits à trancher
@@ -742,6 +764,7 @@ gui-merge-tally-differences = { $count ->
     [one] différence à trancher
    *[other] différences à trancher
 }
+gui-merge-side-base = version d'origine
 gui-merge-side-ours = votre version
 gui-merge-side-theirs = nouvelle version
 gui-merge-side-installed = version installée
@@ -827,6 +850,10 @@ gui-conflicts-confirm-detail = { $count ->
 }
 gui-cascade = Supprimer les paquets qui en dépendent
 gui-cascade-detail = Le plan les liste avant toute suppression.
-gui-cascade-button = Planifier avec eux
+gui-cascade-button = Inclure ces paquets dans le plan
 gui-merge-choose = Choisissez un fichier
 gui-merge-choose-detail = Un paquet a livré une nouvelle version d'un fichier de configuration que vous avez modifié. Choisissez un fichier pour comparer les deux versions et décider quoi garder. Lire les deux fichiers demande une authentification administrateur.
+
+# One problem a read of the system went past. $database is the name of a database, such as core
+# or local. $problem is a db-diagnostic message.
+gui-system-problem = { $database }{"\u00A0"}: { $problem }

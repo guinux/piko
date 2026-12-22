@@ -34,7 +34,7 @@ help-list-long-about =
 
     `-e/--explicit`, `-o/--orphans` et `-m/--foreign` remplacent chacun la liste des paquets installés par un autre filtre{" "}: respectivement `pacman -Qe`, `-Qdt` et `-Qm`. Chacun est refusé avec `--repos`, avec `--repo` et avec les autres.
 
-    `-g/--groups` liste des groupes plutôt que des paquets. C'est le seul filtre qui lit l'un ou l'autre côté. Il lit les paquets installés par défaut (`pacman -Qg`). Avec `--repos`, il lit chaque dépôt configuré, et avec `--repo <NAME>` ce seul dépôt (`pacman -Sg`).
+    `-g/--groups` liste des groupes plutôt que des paquets. C'est le seul filtre qui peut lire soit les paquets installés, soit les dépôts. Il lit les paquets installés par défaut (`pacman -Qg`). Avec `--repos`, il lit chaque dépôt configuré, et avec `--repo <NAME>` ce seul dépôt (`pacman -Sg`).
 help-list-arg-installed =
     Liste les paquets installés. C'est le comportement par défaut sans `--repos` ni `--repo`
 help-list-arg-repos =
@@ -62,7 +62,7 @@ help-files-about =
 help-files-long-about =
     Liste les fichiers que possèdent un ou plusieurs paquets.
 
-    Affiche `"{"{"}package{"}"} /{"{"}path{"}"}"` pour chaque fichier de chaque paquet nommé, un par ligne. `--quiet` retire le nom du paquet et n'affiche que `"/{"{"}path{"}"}"`. Cela diffère de la convention de `list`, qui affiche les noms seuls. Une liste de fichiers n'a pas de nom auquel se réduire, puisque le mode silencieux retire lui-même le nom du paquet. Un nom introuvable, ou dont la liste de fichiers est illisible, est signalé sur stderr. Les autres sont quand même traités. Le code de sortie n'est un échec que si quelque chose manquait ou était illisible.
+    Affiche `"{"{"}package{"}"} /{"{"}path{"}"}"` pour chaque fichier de chaque paquet nommé, un par ligne. `--quiet` retire le nom du paquet et n'affiche que `"/{"{"}path{"}"}"`. Cela diffère de la convention de `list`, qui affiche les noms seuls. Ici, c'est le chemin qui est utile, donc `--quiet` retire le nom du paquet. Un nom introuvable, ou dont la liste de fichiers est illisible, est signalé sur stderr. Les autres sont quand même traités. Le code de sortie n'est un échec que si quelque chose manquait ou était illisible.
 
     Sans `--installed` ni `--repo`, chaque nom est d'abord cherché parmi les paquets installés. Il est ensuite cherché dans les dépôts configurés, dans l'ordre du fichier (la priorité). `--installed` limite la recherche aux paquets installés. `--repo <NAME>` cherche à la place les paquets nommés dans l'archive `.files` de ce seul dépôt. Cette archive est parcourue une fois pour tous, plutôt qu'une fois par paquet.
 help-files-arg-packages =
@@ -80,7 +80,7 @@ help-owns-long-about =
 
     Affiche `"{"{"}path{"}"} appartient à {"{"}package{"}"} {"{"}version{"}"}"` pour chaque chemin donné. `--quiet` n'affiche que le nom du paquet. C'est l'inverse de `files`, et la commande lit les mêmes données `files`, dans l'autre sens. Elle lit une fois la liste de fichiers de chaque paquet installé, quel que soit le nombre de chemins nommés.
 
-    Un chemin relatif est résolu depuis le répertoire de travail. Une cible sans `/` qui n'existe pas telle quelle est cherchée dans `$PATH`, donc `owns vim` nomme le paquet qui fournit le `vim` du chemin. L'existence est le seul critère{" "}: une entrée plus tôt dans `$PATH` l'emporte, même là où un shell la sauterait.
+    Un chemin relatif est résolu depuis le répertoire de travail. Une cible sans `/` qui n'existe pas telle quelle est cherchée dans `$PATH`, donc `owns vim` nomme le paquet qui fournit le `vim` trouvé dans `$PATH`. L'existence est le seul critère{" "}: une entrée plus tôt dans `$PATH` l'emporte, même là où un shell la sauterait.
 
     Chaque composant sauf le dernier est résolu à travers ses liens symboliques. Le dernier ne l'est jamais. Donc `owns /usr/bin/vi` nomme le paquet qui fournit ce lien symbolique, pas celui qui fournit sa cible. Les deux sont des entrées de la liste de fichiers d'un paquet.
 
@@ -128,7 +128,7 @@ help-search-long-about =
 
     `--installed` ne cherche que parmi les paquets installés, et n'ouvre aucun dépôt. `--repos` ne cherche que dans les dépôts configurés. Il affiche chaque correspondance, installée ou non, classée sur l'ensemble des dépôts. Un même nom présent dans deux dépôts suit l'ordre du fichier (la priorité).
 
-    `--repo` limite la recherche à un seul dépôt nommé, par exemple `core`, et implique `--repos`. Un dépôt précis est en soi une demande limitée aux dépôts. Sinon, la ligne d'un paquet installé serait la même quel que soit le dépôt nommé. Être installé ne dépend d'aucun dépôt en particulier. Sans `--repo`, chaque dépôt configuré dont le `Usage` comprend `Search` est cherché, dans l'ordre du fichier (la priorité). Il est incompatible avec `--installed`.
+    `--repo` limite la recherche à un seul dépôt nommé, par exemple `core`, et implique `--repos`. Les paquets installés ne sont alors pas cherchés, car ils ne dépendent d'aucun dépôt en particulier. Sans `--repo`, chaque dépôt configuré dont le `Usage` comprend `Search` est cherché, dans l'ordre du fichier (la priorité). Il est incompatible avec `--installed`.
 
     Le code de sortie est non nul quand rien ne correspond, comme pour `pacman -Ss`. Une recherche dont tous les termes sont vides est refusée.
 help-search-arg-terms =
@@ -150,15 +150,25 @@ help-check-updates-about =
 help-check-updates-long-about =
     Cherche des mises à jour pour les paquets installés.
 
-    Comme `pacman -Qu`{" "}: affiche `name old -> new` pour chaque paquet installé dont une version strictement plus récente est disponible. Pour un paquet présent dans plusieurs dépôts, le premier listé l'emporte. Un paquet installé mais absent de tous les dépôts (par exemple construit localement ou installé depuis une source étrangère) est sauté.
+    Comme `pacman -Qu`{" "}: affiche `name old -> new` pour chaque paquet installé dont une version strictement plus récente est disponible, puis le dépôt qui l'a. Pour un paquet présent dans plusieurs dépôts, le premier listé l'emporte. Un paquet installé mais absent de tous les dépôts (par exemple construit localement ou installé depuis une source étrangère) est sauté.
 
-    Sans chemin d'archive de dépôt, la commande résout les dépôts depuis le pacman.conf lu. Elle prend `<dbpath>/sync/<name>.db` pour chaque dépôt configuré, dans l'ordre où ils apparaissent dans le fichier. Cet ordre est la priorité des dépôts. Un dépôt configuré sans base synchronisée sur le disque est sauté avec un avertissement, plutôt que de faire échouer toute la vérification. Tous les dépôts configurés n'ont pas besoin d'avoir été synchronisés.
+    La commande télécharge d'abord chaque base dont un serveur a une version plus récente, dans des copies qui vous appartiennent, sous `~/.cache/piko/updates`, comme `checkupdates`. Les bases du système ne changent pas, et aucune transaction ne lit une copie. La commande n'a donc pas besoin de root, et ne peut pas exposer le système à une mise à jour partielle. Le timer de `piko-updates` télécharge les mêmes copies.
+
+    Chaque dépôt est comparé avec la plus récente de la copie et de la base du système, dans l'ordre du pacman.conf. Cet ordre est la priorité des dépôts. `--norefresh` ne télécharge rien, et compare avec ce qui est déjà sur le disque. Un dépôt sans aucune base est sauté avec un avertissement.
+
+    Avec `--dbpath` ou `--config`, la commande ne lit que les bases ainsi désignées. Elle ne télécharge rien et ne lit aucune copie, car les copies sont celles du système en cours. Avec des chemins d'archives de dépôt, elle ne lit que ces archives.
+
+    Root a ses propres copies. Il refuse un répertoire de cache qu'un autre utilisateur pourrait modifier, comme `sudo -E` peut lui en donner un.
+
+    Un dépôt qui n'a pas pu être vérifié n'arrête pas les autres. Les mises à jour sont quand même listées, et le code de sortie est un échec.
 
     Se termine par un résumé d'une ligne (le nombre de mises à jour disponibles), sauf avec `--quiet`. `--quiet` n'affiche que le nom de chaque paquet, un par ligne, comme le `--quiet` de `list` et de `search`.
 
-    Après le résumé, une ligne dit quand les dépôts ont été rafraîchis pour la dernière fois, et par quel outil. Cette commande ne rafraîchit rien elle-même. Un avertissement nomme chaque dépôt que le dernier rafraîchissement n'a pas pu vérifier, quand piko l'a lancé.
+    Quand rien n'a été téléchargé, une ligne après le résumé dit quand les dépôts ont été rafraîchis pour la dernière fois, et par quel outil. Une autre nomme les copies plus récentes que les bases du système. Un avertissement nomme chaque dépôt que le dernier rafraîchissement n'a pas pu vérifier, quand piko l'a lancé.
 help-check-updates-arg-repo_paths =
     Chemins des archives de dépôt, par ordre de priorité. S'ils manquent, résolus depuis le pacman.conf lu
+help-check-updates-arg-norefresh =
+    Ne télécharge rien. Compare avec les bases déjà sur le disque
 help-check-updates-arg-quiet =
     N'affiche que le nom du paquet installé, un par ligne — sans couleur, sans version, sans flèche, sans résumé
 help-check-updates-arg-max_age =
@@ -188,7 +198,7 @@ help-plan-long-about =
 
     Résout chaque dépendance, de proche en proche, dans les dépôts configurés, applique `%CONFLICTS%` et `%REPLACES%`, et affiche l'ensemble de paquets obtenu. Rien n'est téléchargé, extrait ni écrit. Cette commande ne fait que planifier.
 
-    Chaque paquet à télécharger montre sa taille de téléchargement après sa version.
+    Chaque paquet montre son dépôt après sa version, puis sa taille de téléchargement s'il doit être téléchargé.
 
     Le plan reproduit la résolution de pacman chaque fois que pacman réussit. pacman échoue dans un cas où piko n'échoue pas{" "}: un fournisseur choisi en premier qui se révèle en conflit. Le solveur revient alors en arrière et le signale, plutôt que d'abandonner.
 help-plan-arg-targets =
@@ -236,7 +246,7 @@ help-why-about =
 help-why-long-about =
     Explique pourquoi un paquet installé est présent.
 
-    Parcourt en largeur le graphe des dépendances inverses et affiche la plus courte chaîne d'un paquet installé explicitement jusqu'à la cible. `pacman -Qi` donne une liste «{" "}Required By{" "}», qui répond à «{" "}qu'est-ce qui casserait{" "}?{" "}» plutôt qu'à «{" "}pourquoi est-il là{" "}?{" "}». Suivre cette liste à la main sur plusieurs niveaux, c'est la question à laquelle cette commande répond directement.
+    Parcourt en largeur le graphe des dépendances inverses et affiche la plus courte chaîne d'un paquet installé explicitement jusqu'à la cible. `pacman -Qi` donne une liste «{" "}Required By{" "}», qui répond à «{" "}qu'est-ce qui casserait{" "}?{" "}» plutôt qu'à «{" "}pourquoi est-il là{" "}?{" "}». Cette commande évite de suivre cette liste à la main sur plusieurs niveaux.
 help-why-arg-package =
     Le nom du paquet installé
 help-install-about =
@@ -280,7 +290,7 @@ help-install-arg-asexplicit =
 help-install-arg-asexplicit-long =
     Enregistre chaque paquet installé comme installé explicitement plutôt que comme dépendance.
 
-    L'option de pacman du même nom, l'inverse de `--asdeps`. Elle couvre toute la transaction. Elle remplace aussi la raison qu'un paquet mis à jour portait déjà. Une dépendance installée avec elle n'est pas candidate comme orpheline pour `piko list --orphans`.
+    L'option de pacman du même nom, l'inverse de `--asdeps`. Elle couvre toute la transaction. Elle remplace aussi la raison qu'un paquet mis à jour portait déjà. Une dépendance installée avec cette option n'apparaît jamais dans `piko list --orphans`.
 help-install-arg-overwrite =
     Écrase les fichiers qu'un autre paquet possède, pour les chemins qui correspondent à ces motifs glob
 help-install-arg-overwrite-long =
@@ -374,7 +384,7 @@ help-remove-long-about =
 
     Une cible nomme un paquet installé, ou un groupe, qui prend chacun de ses membres installés. Un paquet l'emporte sur un groupe du même nom.
 
-    L'ensemble des paquets supprimés est décidé par le même planificateur que celui qu'affiche `piko plan -R`. Cette commande en est donc un aperçu exact. Supprimer un paquet dont autre chose dépend encore est refusé. `-c` supprime en cascade à la place. `-s` retire aussi les dépendances dont plus rien n'a besoin.
+    L'ensemble des paquets supprimés est décidé par le même planificateur que pour `piko plan -R`. `piko plan -R` est donc l'aperçu exact de ce que cette commande supprime. Supprimer un paquet dont autre chose dépend encore est refusé. `-c` supprime en cascade à la place. `-s` retire aussi les dépendances dont plus rien n'a besoin.
 help-remove-arg-root =
     D'où supprimer. Utilisez `/` pour le système en cours
 help-remove-arg-packages =
@@ -480,9 +490,11 @@ help-merge-about =
 help-merge-long-about =
     Règle les fichiers .pacnew et .pacsave laissés par les transactions.
 
-    Une transaction qui rencontre un fichier de configuration que vous avez modifié garde les deux copies. La version du paquet est posée à côté de la vôtre sous le nom `<path>.pacnew`, ou la vôtre est gardée sous le nom `<path>.pacsave` quand le paquet disparaît. La commande trouve chacun de ces fichiers et propose une décision par fichier{" "}: voir la différence, fusionner à trois voies avec une construction plus ancienne d'un répertoire de cache, choisir un côté pour chaque modification, le sauter, le supprimer, ou écraser le fichier installé avec lui. C'est l'équivalent de pacdiff.
+    Une transaction qui rencontre un fichier de configuration que vous avez modifié garde les deux copies. La version du paquet est posée à côté de la vôtre sous le nom `<path>.pacnew`, ou la vôtre est gardée sous le nom `<path>.pacsave` quand le paquet disparaît. La commande trouve chacun de ces fichiers et propose une décision par fichier{" "}: voir la différence, fusionner à trois voies avec une construction plus ancienne d'un répertoire de cache, choisir un côté pour chaque conflit, le sauter, le supprimer, ou écraser le fichier installé avec lui. C'est l'équivalent de pacdiff.
 
-    Pour choisir chaque modification, piko fusionne lui-même les deux fichiers, ligne par ligne, sans programme. Il reprend une modification qu'un seul côté a faite, et demande quel côté garder pour chaque conflit. Sans construction plus ancienne dans un répertoire de cache, chaque différence est un conflit, et une fusion se fait aussi de cette façon.
+    Pour vous interroger sur chaque conflit, piko fusionne lui-même les deux fichiers, ligne par ligne, sans programme. Il reprend une modification qu'un seul côté a faite, et demande quel côté garder pour chaque conflit. Sans construction plus ancienne dans un répertoire de cache, chaque différence est un conflit, et une fusion se fait aussi de cette façon.
+
+    Certains fichiers contiennent des données propres à ce système, comme ses comptes et ses montages. Ce sont /etc/passwd, /etc/shadow, /etc/group, /etc/gshadow, /etc/subuid, /etc/subgid, /etc/fstab et /etc/crypttab. piko ne les remplace jamais, parce que la version du paquet ne contient ni vos comptes ni vos montages. La commande propose de voir la différence et de supprimer le fichier en attente. Faites à la main les modifications que vous voulez.
 
     Les fichiers en attente sont trouvés par les entrées %BACKUP% des paquets installés, donc chacun arrive avec le paquet qui l'a déclaré.
 
@@ -502,7 +514,7 @@ help-merge-arg-diffprog-long =
 
     Le programme par défaut affiche la différence et rend la main, donc la question est reposée juste après. Indiquez un éditeur, comme `vim -d`, pour modifier les fichiers dedans.
 
-    Découpé sur les espaces, `'` et `"` regroupant une suite de caractères. Aucun shell ne s'exécute, donc rien n'est développé{" "}; une valeur qui en demande un doit le nommer, comme dans `sh -c ...`.
+    La valeur est découpée aux espaces{" "}; `'` et `"` gardent ensemble un texte qui en contient. Aucun shell ne s'exécute, donc rien n'est développé{" "}; si la valeur a besoin d'un shell, elle doit l'appeler, comme dans `sh -c ...`.
 help-merge-arg-mergeprog =
     Le programme qui fusionne trois fichiers. Par défaut, $MERGEPROG, puis `diff3 -m`
 help-merge-arg-mergeprog-long =
@@ -516,9 +528,9 @@ help-merge-arg-threeway-long =
 
     Cette option passe trois chemins à --diffprog, il lui faut donc un programme qui en lit trois. `diff` en prend deux{" "}; `vim -d` en prend trois.
 help-merge-arg-paths =
-    Ne règle que ces chemins, au lieu de tout ce qui est en attente. Le fichier installé comme le fichier en attente désigne une paire
+    Ne règle que ces chemins, au lieu de tout ce qui est en attente. Donnez le fichier installé ou le fichier en attente{" "}: l'un ou l'autre désigne la paire
 help-merge-arg-paths-long =
-    Ne règle que ces chemins, au lieu de tout ce qui est en attente. Le fichier installé comme le fichier en attente désigne une paire.
+    Ne règle que ces chemins, au lieu de tout ce qui est en attente. Donnez le fichier installé ou le fichier en attente{" "}: l'un ou l'autre désigne la paire.
 
     Un chemin est pris tel que --output l'affiche, ou comme un chemin dans --root. Un chemin qui ne désigne aucun fichier en attente est une erreur.
 help-conf-about =

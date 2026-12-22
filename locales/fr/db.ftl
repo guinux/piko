@@ -28,6 +28,7 @@ db-error-too-many-entry-paths = le membre files de { $entry } dans { $path } a p
 ## Planification.
 
 db-error-too-many-solvables = la planification examinerait plus de { $max } paquets candidats
+db-error-too-many-lookups = la planification examinerait plus de { $max } paquets pour les dépendances et les conflits
 db-error-too-many-clauses = la planification produirait plus de { $max } clauses
 db-error-solve-budget-exhausted = la résolution des dépendances a abandonné après { $max } conflits
 db-error-solve-inconsistent = la résolution des dépendances a produit une sélection qui viole la clause { $clause }{"\u00A0"}; ceci est un bogue
@@ -44,6 +45,7 @@ db-error-archive-name = { $path } n'est pas nommé <repo>.db ou <repo>.files
 db-error-unsupported-compression = { $path } utilise { $format }{"\u00A0"}; piko ne lit que les archives gzip, zstd, xz et non compressées
 db-error-files-unavailable = { $repo } n'a pas d'archive { $repo }.files à côté{"\u00A0"}; les listes de fichiers sont indisponibles
 db-error-repo-desc-unparsable = { $entry }{"\u00A0"}: impossible de lire desc
+db-error-repo-files-unparsable = { $name }{"\u00A0"}: échec de la lecture de la liste de fichiers dans l'archive .files
 db-error-files-missing = { $name } n'est pas présent dans l'archive .files
 db-error-files-version-skew = { $name } est en { $db_version } dans la base mais en { $files_version } dans l'archive .files{"\u00A0"}; refus de fournir la liste de fichiers d'une autre construction
 db-error-foreign-package = { $name } n'a pas été ouvert avec cette base
@@ -100,3 +102,33 @@ db-compression-lz4 = la compression lz4
 db-compression-lzip = la compression lzip
 db-compression-lzop = la compression lzop
 db-compression-unrecognized = un format non reconnu
+
+## What a read of the system found and went past. A name or a path is quoted as it is. $reason
+## is English text.
+
+db-diagnostic-non-utf8-entry = l'entrée de base { $name } n'est pas en UTF-8 valide, elle est ignorée
+db-diagnostic-invalid-entry-name = nom invalide pour l'entrée de base { $name }{"\u00A0"}: { $reason }
+db-diagnostic-symlinked-entry = l'entrée de base { $name } est un lien symbolique, elle est ignorée
+db-diagnostic-duplicate-entry = entrée de base en double pour { $name }{"\u00A0"}: { $kept } est gardée, { $ignored } est ignorée
+db-diagnostic-non-utf8-member = le membre d'archive { $path } n'est pas en UTF-8 valide
+db-diagnostic-unexpected-member = le membre d'archive { $path } n'est pas une entrée <nom>-<version>/desc ou /files
+db-diagnostic-invalid-member-name = nom d'entrée invalide dans le membre d'archive { $path }{"\u00A0"}: { $reason }
+db-diagnostic-irregular-member = le membre d'archive { $path } n'est pas un fichier ordinaire, il est ignoré
+db-diagnostic-duplicate-member = le membre d'archive { $path } apparaît plusieurs fois{"\u00A0"}; seul le premier a été lu
+db-diagnostic-invalid-desc = { $entry }{"\u00A0"}: impossible de lire desc, le paquet est écarté{"\u00A0"}: { $reason }
+db-diagnostic-invalid-files = { $entry }{"\u00A0"}: impossible de lire files{"\u00A0"}: { $reason }
+db-diagnostic-unknown-section = { $entry }{"\u00A0"}: section inconnue %{ $section }% à la ligne { $line }
+db-diagnostic-duplicate-package = paquet { $name } en double dans l'archive{"\u00A0"}: { $kept } est gardé, { $ignored } est ignoré
+db-problems-not-shown =
+    { $count ->
+        [one] { $count } autre problème non affiché
+       *[other] { $count } autres problèmes non affichés
+    }
+
+## What pacman.conf holds that piko goes past.
+
+db-config-unknown-directive = { $path } ligne { $line }{"\u00A0"}: directive '{ $key }' de la section '{ $section }' non reconnue
+# $reason is a db-unregistered message.
+db-repository-unused = le dépôt [{ $name }] n'est pas utilisé{"\u00A0"}: { $reason }
+db-unregistered-reserved = le nom est réservé à la base locale
+db-unregistered-duplicate = une section précédente a le même nom

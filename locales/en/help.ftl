@@ -34,7 +34,7 @@ help-list-long-about =
 
     `-e/--explicit`, `-o/--orphans` and `-m/--foreign` each replace the plain installed listing with a different filter: `pacman -Qe`/`-Qdt`/`-Qm` respectively. Each is rejected together with `--repos`, `--repo`, and with the others.
 
-    `-g/--groups` lists groups rather than packages. It is the one filter that reads either side. It lists installed packages by default (`pacman -Qg`). With `--repos` it reads every configured repository, and with `--repo <NAME>` just that one (`pacman -Sg`).
+    `-g/--groups` lists groups rather than packages. It is the one filter that can read either the installed packages or the repositories. It lists installed packages by default (`pacman -Qg`). With `--repos` it reads every configured repository, and with `--repo <NAME>` just that one (`pacman -Sg`).
 help-list-arg-installed =
     List installed packages. This is the default when neither `--repos` nor `--repo` is given
 help-list-arg-repos =
@@ -62,7 +62,7 @@ help-files-about =
 help-files-long-about =
     List the files one or more packages own.
 
-    Prints `"{"{"}package{"}"} /{"{"}path{"}"}"` for every file each named package owns, one per line. `--quiet` drops the package-name prefix and prints just `"/{"{"}path{"}"}"`. That differs from `list`'s quiet convention, which prints bare names. A files listing has no name to reduce to, since quiet mode removes the package prefix itself. A name that cannot be found, or whose file list cannot be read, is reported to stderr. The rest are still processed. The exit code is a failure only once something was missing or unreadable.
+    Prints `"{"{"}package{"}"} /{"{"}path{"}"}"` for every file each named package owns, one per line. `--quiet` drops the package-name prefix and prints just `"/{"{"}path{"}"}"`. That differs from `list`'s quiet convention, which prints bare names. Here the path is what matters, so `--quiet` removes the package name. A name that cannot be found, or whose file list cannot be read, is reported to stderr. The rest are still processed. The exit code is a failure only once something was missing or unreadable.
 
     With neither `--installed` nor `--repo`, each name is looked up among installed packages first. It is then looked up in the configured repositories, in file (priority) order. `--installed` restricts the lookup to installed packages only. `--repo <NAME>` looks the named packages up in that one repository's `.files` archive instead. That archive is walked once for all of them, rather than once per package.
 help-files-arg-packages =
@@ -80,7 +80,7 @@ help-owns-long-about =
 
     Prints `"{"{"}path{"}"} is owned by {"{"}package{"}"} {"{"}version{"}"}"` for each path given. `--quiet` prints the package name alone. This is the inverse of `files`, and it reads the same `files` data, from the other direction. It reads every installed package's file list once, however many paths are named.
 
-    A relative path resolves against the working directory. A target that holds no `/` and does not exist as given is looked up in `$PATH`, so `owns vim` names the package shipping the `vim` on the path. Existence is the whole test there: an entry earlier in `$PATH` wins even where a shell would pass it over.
+    A relative path resolves against the working directory. A target that holds no `/` and does not exist as given is looked up in `$PATH`, so `owns vim` names the package shipping the `vim` found in `$PATH`. Existence is the whole test there: an entry earlier in `$PATH` wins even where a shell would pass it over.
 
     This resolves every component but the last through its symlinks. It never resolves the last one. So `owns /usr/bin/vi` names the package shipping that symlink, not the package shipping what it points at. Both are entries in a package's file list.
 
@@ -128,7 +128,7 @@ help-search-long-about =
 
     `--installed` searches only installed packages, and opens no repository at all. `--repos` searches only the configured repositories. It prints every match regardless of install status, ranked across the repositories. One name that two repositories hold follows their file (priority) order.
 
-    `--repo` restricts the search to a single named repository, e.g. `core`, and implies `--repos`. A specific repository is itself a repos-only request. Otherwise a package's `[Installed]` line would show up identically whichever repository was named. Being installed has nothing to do with any one repository. Every configured repository whose `Usage` includes `Search` is searched, in file (priority) order, when `--repo` is omitted. It conflicts with `--installed`.
+    `--repo` restricts the search to a single named repository, e.g. `core`, and implies `--repos`. Installed packages are then not searched, because they belong to no repository in particular. Every configured repository whose `Usage` includes `Search` is searched, in file (priority) order, when `--repo` is omitted. It conflicts with `--installed`.
 
     The exit code is non-zero when nothing matches, as for `pacman -Ss`. A search whose every term is blank is refused.
 help-search-arg-terms =
@@ -150,15 +150,25 @@ help-check-updates-about =
 help-check-updates-long-about =
     Check installed packages for updates.
 
-    Mirrors `pacman -Qu`: prints `name old -> new` for every installed package with a strictly newer version available. For a package present in more than one repository, the earliest-listed one wins. A package installed but absent from every repository (e.g. built locally or installed from a foreign source) is skipped.
+    Mirrors `pacman -Qu`: prints `name old -> new` for every installed package with a strictly newer version available, then the repository that has it. For a package present in more than one repository, the earliest-listed one wins. A package installed but absent from every repository (e.g. built locally or installed from a foreign source) is skipped.
 
-    With no repository archive paths given, this resolves repositories from the parsed pacman.conf instead. It takes `<dbpath>/sync/<name>.db` for every configured repository, in the order they appear in the file. That order is repository priority. A configured repository with no synced database on disk is skipped with a warning, rather than fail the whole check. Not every configured repository needs to have been synced.
+    It first downloads each database a server has newer, into copies of your own below `~/.cache/piko/updates`, as `checkupdates` does. The databases of the system do not change, and no transaction reads a copy. So this command needs no root, and cannot leave the system open to a partial upgrade. The timer of `piko-updates` downloads the same copies.
+
+    Each repository is compared with the newer of the copy and the system's database, in the order of pacman.conf. That order is repository priority. `--norefresh` downloads nothing, and compares with what is already on disk. A repository with no database at all is skipped with a warning.
+
+    With `--dbpath` or `--config`, this reads only the databases they name. It downloads nothing and reads no copy, because the copies belong to the running system. With repository archive paths, it reads only those archives.
+
+    Root has copies of its own. It refuses a cache directory that another user could change, as `sudo -E` can give it.
+
+    A repository that could not be checked does not stop the others. The updates are still listed, and the exit code is a failure.
 
     Ends with a one-line summary ("N update(s) available"), unless `--quiet` is given. `--quiet` prints just each package's name, one per line, matching `list`/`search`'s `--quiet` convention.
 
-    After the summary, a line says when the repositories were last refreshed, and by which tool. This command refreshes nothing itself. A warning names each repository that the last refresh could not check, when piko ran that refresh.
+    When nothing was downloaded, a line after the summary says when the repositories were last refreshed, and by which tool. Another one names the copies that are newer than the system's databases. A warning names each repository that the last refresh could not check, when piko ran that refresh.
 help-check-updates-arg-repo_paths =
     Repository archive paths, in priority order. When omitted, resolved from the parsed pacman.conf instead
+help-check-updates-arg-norefresh =
+    Download nothing. Compare with the databases already on disk
 help-check-updates-arg-quiet =
     Print only the installed package's name, one per line — no color, no version, no arrow, no summary
 help-check-updates-arg-max_age =
@@ -188,7 +198,7 @@ help-plan-long-about =
 
     Resolves every dependency transitively across the configured repositories, applies `%CONFLICTS%` and `%REPLACES%`, and prints the resulting package set. Nothing is downloaded, extracted, or written. This command only plans.
 
-    Each package that has to be downloaded shows its download size after its version.
+    Each package shows its repository after its version, then its download size when it has to be downloaded.
 
     The plan reproduces pacman's own resolution whenever pacman succeeds. pacman fails on one case piko does not: a first-choice provider that turns out to conflict. There the solver backs out and reports that it did, rather than give up.
 help-plan-arg-targets =
@@ -236,7 +246,7 @@ help-why-about =
 help-why-long-about =
     Explain why an installed package is present.
 
-    Walks the reverse-dependency graph breadth-first and prints the shortest chain from an explicitly-installed package down to the target. `pacman -Qi` reports a "Required By" list, which answers "what would break" rather than "why is this here". Following that list by hand across several levels is the question this command answers directly.
+    Walks the reverse-dependency graph breadth-first and prints the shortest chain from an explicitly-installed package down to the target. `pacman -Qi` reports a "Required By" list, which answers "what would break" rather than "why is this here". This command saves following that list by hand across several levels.
 help-why-arg-package =
     The installed package name
 help-install-about =
@@ -280,7 +290,7 @@ help-install-arg-asexplicit =
 help-install-arg-asexplicit-long =
     Record every installed package as explicitly installed rather than as a dependency.
 
-    pacman's flag of the same name, and `--asdeps` reversed. It covers the whole transaction. It also overrides the reason an upgraded package already carried. A dependency installed under it is not an orphan candidate for `piko list --orphans`.
+    pacman's flag of the same name, and `--asdeps` reversed. It covers the whole transaction. It also overrides the reason an upgraded package already carried. A dependency installed with this flag never appears in `piko list --orphans`.
 help-install-arg-overwrite =
     Overwrite files another package owns, for paths matching these glob patterns
 help-install-arg-overwrite-long =
@@ -480,9 +490,11 @@ help-merge-about =
 help-merge-long-about =
     Resolve the .pacnew and .pacsave files transactions left behind.
 
-    A transaction that meets a configuration file you edited keeps both copies. The package's version lands beside yours as `<path>.pacnew`, or yours is kept as `<path>.pacsave` when the package goes away. This finds every such file and offers one decision per file: view the difference, merge three ways against an older build in a cache directory, choose a side for each change, skip it, remove it, or overwrite the installed file with it. It is pacdiff's counterpart.
+    A transaction that meets a configuration file you edited keeps both copies. The package's version lands beside yours as `<path>.pacnew`, or yours is kept as `<path>.pacsave` when the package goes away. This finds every such file and offers one decision per file: view the difference, merge three ways against an older build in a cache directory, choose a side for each conflict, skip it, remove it, or overwrite the installed file with it. It is pacdiff's counterpart.
 
-    To choose each change, piko merges the two files itself, line by line, with no program. It takes a change that only one side made, and asks which side to keep for each conflict. With no older build in a cache directory, each difference is a conflict, and a merge is done this way too.
+    To ask about each conflict, piko merges the two files itself, line by line, with no program. It takes a change that only one side made, and asks which side to keep for each conflict. With no older build in a cache directory, each difference is a conflict, and a merge is done this way too.
+
+    Some files hold data only this system has: /etc/passwd, /etc/shadow, /etc/group, /etc/gshadow, /etc/subuid, /etc/subgid, /etc/fstab and /etc/crypttab. piko never writes over them, because the package's version has no account and no mount of yours. It offers to view the difference, and to remove the pending file. Make the changes you want by hand.
 
     The pending files are found through the %BACKUP% entries of the installed packages, so each one arrives with the package that declared it.
 
@@ -502,7 +514,7 @@ help-merge-arg-diffprog-long =
 
     The default prints the difference and returns, so the question is asked again straight after. Set an editor, such as `vim -d`, to edit the files there instead.
 
-    Split on whitespace, with `'` and `"` quoting a run. No shell runs, so nothing is expanded; a value that needs one must name it, as in `sh -c ...`.
+    The value is split on whitespace; `'` and `"` keep together a text that contains some. No shell runs, so nothing is expanded; a value that needs a shell must call it, as in `sh -c ...`.
 help-merge-arg-mergeprog =
     The program that merges three files. Defaults to $MERGEPROG, then `diff3 -m`
 help-merge-arg-mergeprog-long =
@@ -516,9 +528,9 @@ help-merge-arg-threeway-long =
 
     This hands --diffprog three paths, so it needs a program that reads three. `diff` takes two; `vim -d` takes three.
 help-merge-arg-paths =
-    Resolve only these paths, instead of everything pending. Either the installed file or the pending one names a pair
+    Resolve only these paths, instead of everything pending. Give the installed file or the pending one: either names the pair
 help-merge-arg-paths-long =
-    Resolve only these paths, instead of everything pending. Either the installed file or the pending one names a pair.
+    Resolve only these paths, instead of everything pending. Give the installed file or the pending one: either names the pair.
 
     A path is taken as --output prints it, or as a path inside --root. A path that names no pending file is an error.
 help-conf-about =

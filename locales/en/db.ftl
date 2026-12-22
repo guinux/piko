@@ -29,6 +29,7 @@ db-error-too-many-entry-paths = the files member of { $entry } in { $path } has 
 ## Planning.
 
 db-error-too-many-solvables = planning would consider more than { $max } candidate packages
+db-error-too-many-lookups = planning would look up more than { $max } packages for the dependencies and conflicts
 db-error-too-many-clauses = planning would emit more than { $max } clauses
 db-error-solve-budget-exhausted = dependency solving gave up after { $max } conflicts
 db-error-solve-inconsistent = dependency solving produced a selection that breaks clause { $clause }; this is a bug
@@ -45,6 +46,7 @@ db-error-archive-name = { $path } is not named <repo>.db or <repo>.files
 db-error-unsupported-compression = { $path } uses { $format }; piko reads gzip, zstd, xz and uncompressed archives only
 db-error-files-unavailable = { $repo } has no { $repo }.files sibling archive; file lists are unavailable
 db-error-repo-desc-unparsable = { $entry }: failed to read desc
+db-error-repo-files-unparsable = { $name }: failed to read the file list in the .files archive
 db-error-files-missing = { $name } is not present in the .files archive
 db-error-files-version-skew = { $name } is at { $db_version } in the database but { $files_version } in the .files archive; refusing to serve a file list from a different build
 db-error-foreign-package = { $name } was not opened as part of this database
@@ -101,3 +103,33 @@ db-compression-lz4 = lz4 compression
 db-compression-lzip = lzip compression
 db-compression-lzop = lzop compression
 db-compression-unrecognized = an unrecognized format
+
+## What a read of the system found and went past. A name or a path is quoted as it is. $reason
+## is English text.
+
+db-diagnostic-non-utf8-entry = database entry { $name } is not valid UTF-8, ignoring it
+db-diagnostic-invalid-entry-name = invalid name for database entry { $name }: { $reason }
+db-diagnostic-symlinked-entry = database entry { $name } is a symlink, ignoring it
+db-diagnostic-duplicate-entry = duplicated database entry for { $name }: keeping { $kept }, ignoring { $ignored }
+db-diagnostic-non-utf8-member = archive member { $path } is not valid UTF-8
+db-diagnostic-unexpected-member = archive member { $path } is not a <name>-<version>/desc or /files entry
+db-diagnostic-invalid-member-name = invalid entry name in archive member { $path }: { $reason }
+db-diagnostic-irregular-member = archive member { $path } is not a regular file, ignoring it
+db-diagnostic-duplicate-member = archive member { $path } appears more than once; only the first was read
+db-diagnostic-invalid-desc = { $entry }: failed to parse desc, dropping the package: { $reason }
+db-diagnostic-invalid-files = { $entry }: failed to parse files: { $reason }
+db-diagnostic-unknown-section = { $entry }: unknown section %{ $section }% on line { $line }
+db-diagnostic-duplicate-package = duplicated package { $name } in archive: keeping { $kept }, ignoring { $ignored }
+db-problems-not-shown =
+    { $count ->
+        [one] 1 further problem not shown
+       *[other] { $count } further problems not shown
+    }
+
+## What pacman.conf holds that piko goes past.
+
+db-config-unknown-directive = { $path } line { $line }: directive '{ $key }' in section '{ $section }' not recognized
+# $reason is a db-unregistered message.
+db-repository-unused = repository [{ $name }] is not used: { $reason }
+db-unregistered-reserved = the name is reserved for the local database
+db-unregistered-duplicate = an earlier section has the same name

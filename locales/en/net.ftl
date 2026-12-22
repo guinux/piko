@@ -22,6 +22,8 @@ net-error-empty-download = the download of { $file } was empty (nothing was writ
 net-error-signature-rejected = the downloaded { $file } was rejected: { $reason } (the existing database is unchanged)
 # $reason is a net-uncheckable message or a sig-error message.
 net-error-signature-uncheckable = cannot check the signature of the downloaded { $file }: { $reason }
+# $reason is what a server, the HTTP client or the download helper said, in English.
+net-error-request = failed to download { $url }: { $reason }
 net-error-io-download = failed to download { $path }
 net-error-io-create = failed to create { $path }
 net-error-io-read-download = failed to read the download of { $path }
@@ -40,3 +42,48 @@ net-uncheckable-no-keyring = the policy requires a signature but no keyring was 
 net-join-lines =
     { $head }
     {"  "}{ $tail }
+
+# A freshness note. $reason is a net-error-signature-rejected or net-error-signature-uncheckable
+# message.
+net-note-probe-refused = Piko looked for a newer { $file } on { $server }, because the one it has is old, and did not install it: { $reason }. Piko keeps the { $file } it has, and asks no other server.
+
+# A host that failed too many times. The run does not ask it again.
+net-host-skipped = too many errors from { $host }, skipping it for the rest of this run
+
+# A freshness note: what a refresh learned about how recent a database is. $file is the file
+# name, such as core.db. $date is a date the program wrote. $candidate, $installed, $replaced and
+# $publication are net-publication messages. $age, $ahead and $limit are net-age messages.
+net-note-behind = The { $file } of { $server } is older than the one Piko already has (last modified { $date }). Piko tried the next server.
+net-note-lost-signature = Piko refused the { $file } from { $server }. It has no valid signature, and the one Piko already has is signed ({ $installed }). A mirror can do this to hold back updates.
+net-note-refused-older = Piko refused the signed { $file } from { $server } ({ $candidate }). It is older than the one Piko already has ({ $installed }). A mirror can do this to hold back updates.
+net-note-older = The { $file } of { $server } ({ $candidate }) is older than the one Piko already has ({ $installed }). Piko tried the next server.
+net-note-accepted-older = Piko installed an older { $file } from { $server } ({ $candidate }, the previous one { $replaced }), because older databases are accepted.
+# $checked is net-no-other-server or net-other-servers.
+net-note-stale = { $file } is { $age } old ({ $publication }). { $checked } A mirror may be out of date, or may hold back updates. The limit is { $limit }.
+net-note-future-baseline = The { $file } that Piko already has is dated { $ahead } in the future ({ $publication }) and is not signed. Piko did not use that date to refuse an older { $file }. Check the system clock.
+net-note-future = { $file } is dated { $ahead } in the future ({ $publication }). Check the system clock.
+net-note-kept = No server has a { $file } as new as the one Piko already has ({ $installed }). Piko keeps that one.
+net-publication-signed = signed { $date }
+net-publication-published = published { $date }
+net-publication-undated = undated
+net-no-other-server = No other server was available to check it against.
+net-other-servers =
+    { $count ->
+        [one] 1 other server has nothing newer.
+       *[other] { $count } other servers have nothing newer.
+    }
+net-age-days =
+    { $count ->
+        [one] 1 day
+       *[other] { $count } days
+    }
+net-age-hours =
+    { $count ->
+        [one] 1 hour
+       *[other] { $count } hours
+    }
+net-age-minutes =
+    { $count ->
+        [one] 1 minute
+       *[other] { $count } minutes
+    }

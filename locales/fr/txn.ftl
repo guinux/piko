@@ -38,6 +38,9 @@ txn-error-file-conflicts =
 txn-error-unreadable-entry = l'entrée installée { $entry } est illisible{" "}: { $reason }
 txn-error-hook-aborted = la transaction a été arrêtée par le hook { $hook }, qui définit AbortOnFail{" "}: il { $reason }{ $output }
 txn-error-hooks-unusable = la transaction n'a pas commencé, car les hooks PreTransaction n'ont pas tous pu être lus{" "}:{ $problems }
+txn-error-not-recorded = { $error }{" "}; les paquets précédents n'ont pas tous pu être enregistrés comme installés{" "}: { $record }
+txn-error-merge-cut-short = { $path } est abîmé{" "}: { $reason }{" "}; le fichier fusionné est entier dans { $copy }
+txn-error-journal-not-removed = { $error }{" "}; rien n'a été modifié, mais le journal est toujours là{" "}: { $journal }
 txn-error-cancelled =
     la transaction a été annulée après { $completed ->
         [one] { $completed } étape
@@ -48,7 +51,7 @@ txn-error-signature-uncheckable = impossible de vérifier la signature de { $pac
 txn-error-checksum-mismatch = { $package }{" "}: son SHA-256 est { $found }, mais la base de données du dépôt publie { $published }{ $discarded }
 txn-error-local-database-unreadable = impossible d'ouvrir la base locale { $path }
 txn-error-disk-space =
-    la transaction ne tient pas{" "}:
+    espace disque insuffisant pour la transaction{" "}:
     {"  "}{ $list }
 txn-error-mount-table-unreadable = la table des montages { $path } est inutilisable{" "}: { $reason }
 txn-error-no-writable-cache-dir = aucun répertoire de cache configuré n'est accessible en écriture ({ $rejected })
@@ -56,11 +59,12 @@ txn-error-plan-stale = { $name } a changé depuis le plan{" "}: le plan prévoi
 txn-error-plan-stale-nothing-installed = { $name } a changé depuis le plan{" "}: le plan prévoit { $planned }, et rien n'est installé{" "}; refaites le plan
 txn-stale-not-installed = qu'il ne soit pas installé
 txn-error-unusable-source = { $path } n'est pas une source de paquets utilisable{" "}: { $reason }
+txn-error-protected-file = { $path } contient des données de ce système qu'aucun paquet ne possède, donc piko ne le remplace jamais
 txn-error-plan-inconsistent = le plan nomme un paquet que l'univers ne connaît pas (id { $id }) — c'est un bogue
 txn-error-not-a-removal = le plan de suppression contient une étape qui n'est pas une suppression
 txn-error-no-repository-candidate = { $name } n'a aucun candidat de dépôt à installer — c'est un bogue
 txn-error-repository-package-unreadable = impossible de lire { $name } depuis son dépôt
-txn-error-wrong-architecture = non construit pour { $configured }{" "}: { $packages }
+txn-error-wrong-architecture = ces paquets ne sont pas construits pour l'architecture { $configured }{" "}: { $packages }
 txn-error-duplicate-target = { $package } est nommé deux fois{" "}: { $first } et { $second }
 txn-error-invalid-package-url = impossible de télécharger { $url }{" "}: { $reason }
 txn-error-url-not-loaded = impossible de lire { $url } sans le télécharger
@@ -157,3 +161,41 @@ txn-merge-uncomparable = { $path } ne peut pas être comparé{"\u00A0"}: { $reas
 txn-merge-outside-root = { $path } ne peut pas être résolu dans la racine{"\u00A0"}: { $reason }
 txn-merge-unlistable = { $path } ne peut pas être listé{"\u00A0"}: { $reason }
 txn-merge-unusable-number = { $path } ne porte pas de numéro de .pacsave utilisable
+
+# Ce dont une transaction terminée avertit.
+txn-scriptlet-truncated = la sortie du scriptlet de { $package } a été tronquée
+txn-hook-truncated = la sortie du hook { $hook } a été tronquée
+txn-hook-failed = hook { $hook }{"\u00A0"}: { $reason }
+
+# What the disk-space estimate could not measure. The transaction is still checked, on what
+# was measured. $reason is the error of the system, in English.
+txn-space-mount-point-unknown = impossible de déterminer le point de montage de { $path }
+txn-space-mount-unreadable = impossible de lire les informations du système de fichiers de { $path }{"\u00A0"}: { $reason }
+txn-space-file-unreadable = impossible de lire les informations du fichier { $path }
+
+# What a .PKGINFO holds that the install reads past. $package is the name of the package.
+# $key is a key of the file, quoted. $reason is English text.
+txn-package-problem = { $package }{"\u00A0"}: { $problem }
+txn-pkginfo-invalid-field = { $error }{"\u00A0"}; elle est enregistrée telle qu'elle est écrite
+txn-pkginfo-missing-key = la clé { $key } manque
+txn-pkginfo-unknown-key = clé inconnue { $key } à la ligne { $line }
+txn-pkginfo-unknown-keys-dropped =
+    { $count ->
+        [one] { $count } autre ligne de clé inconnue
+       *[other] { $count } autres lignes de clé inconnue
+    }
+txn-pkginfo-malformed = la ligne { $line } n'est pas de la forme `clé = valeur`
+txn-pkginfo-missing = { $key } manque
+txn-pkginfo-duplicate = { $key } apparaît deux fois
+txn-pkginfo-invalid = { $key }{"\u00A0"}: { $value } n'est pas valide{"\u00A0"}: { $reason }
+
+# A record that could not be written. The transaction is not changed. $reason is English text.
+txn-record-log = impossible d'écrire le journal des transactions dans { $path }{"\u00A0"}: { $reason }
+txn-record-store = impossible d'écrire l'historique des transactions dans { $path }{"\u00A0"}: { $reason }
+txn-record-sync = impossible d'écrire l'enregistrement des bases rafraîchies dans { $path }{"\u00A0"}: { $reason }
+
+# The cache directory a download goes into did not exist, and was created.
+txn-creating-cache = le cache { $path } n'existe pas, création...
+
+# A previous transaction left its journal, and refuses every transaction.
+txn-remedy-unfinished = Une transaction précédente ne s'est pas terminée{"\u00A0"}; lancez `piko report` pour la voir

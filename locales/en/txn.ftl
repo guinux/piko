@@ -47,6 +47,10 @@ txn-error-hook-aborted = the transaction was stopped by the hook { $hook }, whic
 # $problems is each problem on a line of its own.
 txn-error-hooks-unusable = the transaction was not started, because the PreTransaction hooks could not all be read:{ $problems }
 txn-error-cancelled = the transaction was cancelled after { $completed } of { $total } steps
+# $error is the message of what stopped the transaction, and $record of what failed next.
+txn-error-not-recorded = { $error }; the packages before it could not all be recorded as installed: { $record }
+txn-error-merge-cut-short = { $path } is damaged: { $reason }; the merged file is whole in { $copy }
+txn-error-journal-not-removed = { $error }; nothing changed, but the journal is still there: { $journal }
 # $reason is a sig-rejection message or txn-refusal-not-base64, and $discarded is a
 # txn-discarded message.
 txn-error-signature-rejected = { $package }: { $reason }{ $discarded }
@@ -57,7 +61,7 @@ txn-error-checksum-mismatch = { $package }: its SHA-256 is { $found }, but the r
 txn-error-local-database-unreadable = the local database at { $path } cannot be opened
 # $list is one filesystem per line.
 txn-error-disk-space =
-    the transaction does not fit:
+    not enough disk space for the transaction:
     {"  "}{ $list }
 txn-error-mount-table-unreadable = the mount table at { $path } cannot be used: { $reason }
 txn-error-no-writable-cache-dir = no configured cache directory can be written into ({ $rejected })
@@ -66,12 +70,13 @@ txn-error-plan-stale = { $name } changed since the plan: the plan expects { $pla
 txn-error-plan-stale-nothing-installed = { $name } changed since the plan: the plan expects { $planned }, and nothing is installed; plan again
 txn-stale-not-installed = it not to be installed
 txn-error-unusable-source = { $path } is not a usable package source: { $reason }
+txn-error-protected-file = { $path } holds data of this system that no package has, so piko never replaces it
 txn-error-plan-inconsistent = the plan names a package the universe does not know (id { $id }) — this is a bug
 txn-error-not-a-removal = the removal plan contains a step that is not a removal
 txn-error-no-repository-candidate = { $name } has no repository candidate to install from — this is a bug
 txn-error-repository-package-unreadable = { $name } could not be read from its repository
 # $packages is a list of "name (architecture)", separated by commas.
-txn-error-wrong-architecture = not built for { $configured }: { $packages }
+txn-error-wrong-architecture = these packages are not built for the { $configured } architecture: { $packages }
 txn-error-duplicate-target = { $package } is named twice: { $first } and { $second }
 txn-error-invalid-package-url = cannot fetch { $url }: { $reason }
 txn-error-url-not-loaded = cannot read { $url } without downloading it
@@ -187,3 +192,37 @@ txn-merge-uncomparable = { $path } cannot be compared: { $reason }
 txn-merge-outside-root = { $path } cannot be resolved inside the root: { $reason }
 txn-merge-unlistable = { $path } cannot be listed: { $reason }
 txn-merge-unusable-number = { $path } does not carry a usable .pacsave number
+
+# What a committed transaction warns about. $reason is English text the library wrote.
+txn-scriptlet-truncated = { $package }'s scriptlet output was truncated
+txn-hook-truncated = hook { $hook }'s output was truncated
+txn-hook-failed = hook { $hook } { $reason }
+
+# What the disk-space estimate could not measure. The transaction is still checked, on what
+# was measured. $reason is the error of the system, in English.
+txn-space-mount-point-unknown = could not determine the mount point for { $path }
+txn-space-mount-unreadable = could not read filesystem information for { $path }: { $reason }
+txn-space-file-unreadable = could not read file information for { $path }
+
+# What a .PKGINFO holds that the install reads past. $package is the name of the package.
+# $key is a key of the file, quoted. $reason is English text.
+txn-package-problem = { $package }: { $problem }
+txn-pkginfo-invalid-field = { $error }; it is recorded as written
+txn-pkginfo-missing-key = key { $key } is missing
+txn-pkginfo-unknown-key = unknown key { $key } on line { $line }
+txn-pkginfo-unknown-keys-dropped = { $count } further unknown key line(s)
+txn-pkginfo-malformed = line { $line } is not `key = value`
+txn-pkginfo-missing = { $key } is missing
+txn-pkginfo-duplicate = { $key } appears twice
+txn-pkginfo-invalid = { $key }: { $value } is not valid: { $reason }
+
+# A record that could not be written. The transaction is not changed. $reason is English text.
+txn-record-log = cannot write the transaction log at { $path }: { $reason }
+txn-record-store = cannot write the transaction history at { $path }: { $reason }
+txn-record-sync = cannot write the record of the refreshed databases at { $path }: { $reason }
+
+# The cache directory a download goes into did not exist, and was created.
+txn-creating-cache = no { $path } cache exists, creating...
+
+# A previous transaction left its journal, and refuses every transaction.
+txn-remedy-unfinished = A previous transaction did not finish; run `piko report` to see it

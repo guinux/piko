@@ -51,6 +51,7 @@ plan-pattern-versioned-note = un motif ne s'étend qu'à des noms{"\u00A0"}; nom
 plan-ignoring-upgrade = { $name }{"\u00A0"}: mise à jour ignorée ({ $old } => { $new })
 plan-ignoring-downgrade = { $name }{"\u00A0"}: rétrogradation ignorée ({ $old } => { $new })
 plan-ignoring-replacement = remplacement de paquet ignoré ({ $old } => { $new })
+plan-blocked-replacement = impossible de remplacer { $old } par { $new } du dépôt { $repository }{"\u00A0"}: { $held } est déjà dans la transaction
 plan-lost-file-candidate = Erreur interne{"\u00A0"}: l'univers a perdu un candidat de fichier de paquet
 
 ## Motifs glob. $pattern est le motif tel que l'utilisateur l'a tapé.
@@ -129,7 +130,6 @@ main-no-targets = aucune cible (utilisez --sysupgrade pour tout mettre à jour)
 
 ## Lecture de la configuration et ouverture des bases.
 
-context-repository-unused = le dépôt [{ $name }] n'est pas utilisé{"\u00A0"}: { $reason }
 context-config-fallback = impossible de lire { $config } ({ $reason }){"\u00A0"}; { $fallback } est utilisé à la place
 context-repository-skipped = dépôt { $name } ignoré{"\u00A0"}: { $reason }
 context-config-unavailable = impossible de lire { $path }{"\u00A0"}: { $reason }
@@ -139,6 +139,7 @@ context-config-unavailable = impossible de lire { $path }{"\u00A0"}: { $reason }
 error-invalid-repo-name = { $name } n'est pas un nom de dépôt valide
 error-signature-rejected = la signature de { $archive } a été refusée{"\u00A0"}: { $reason }
 error-not-root = piko { $command } doit être lancé en root pour modifier { $path }. Lancez-le en root, ou utilisez { $flags } pour désigner des chemins qui vous appartiennent
+error-signal-handler = impossible de démarrer le gestionnaire de signaux
 
 ## La grille de piko info. Les étiquettes sont alignées sur la plus longue de la langue.
 
@@ -184,6 +185,9 @@ signal-interrupted = Interrompu
 signal-terminated = Terminé sur demande
 signal-forcing-exit = Arrêt toujours en cours -- sortie forcée
 signal-stopping = Arrêt en cours (appuyez de nouveau sur Ctrl+C pour forcer la sortie)...
+signal-stopping-commit =
+    Arrêt dès que les paquets en cours sont écrits sur le disque et enregistrés...
+    Un second Ctrl+C quitte aussitôt et les laisse à moitié appliqués{"\u00A0"}: `piko report` dit alors comment les réparer.
 signal-stopping-terminate = Arrêt en cours{"\u00A0"}: demande d'arrêt reçue...
 
 ## Recherches de paquets communes à plusieurs commandes.
@@ -213,7 +217,8 @@ check-defects-not-shown =
         [one] { $count } autre défaut du fichier files
        *[other] { $count } autres défauts du fichier files
     }
-check-no-mtree = { $package }{"\u00A0"}: pas de fichier mtree
+check-no-mtree = { $package }{"\u00A0"}: fichiers non vérifiés, car le paquet n'a pas de fichier mtree
+check-mode = permissions différentes{"\u00A0"}: { $disk } sur le disque, { $package } dans le paquet
 check-altered =
     { $package }{"\u00A0"}: { $total ->
         [one] { $total } fichier au total
@@ -265,7 +270,7 @@ provider-default = { $package } dépend de { $relation }{"\u00A0"}: { $taken } a
 
 ## Suppression.
 
-removal-held = { $name } est désigné comme HoldPkg
+removal-held = { $name } est protégé par la directive HoldPkg de pacman.conf
 removal-held-unattended = un HoldPkg figure parmi les cibles, et cette exécution ne peut pas demander de confirmation
 removal-held-prompt = Un HoldPkg figure parmi les cibles. Voulez-vous continuer{"\u00A0"}? [o/N]
 removal-cascade-hint = ajoutez -c pour supprimer aussi les paquets qui en dépendent
@@ -341,24 +346,33 @@ sync-updates-available =
 sync-no-repository = aucun dépôt configuré n'a pu être ouvert{"\u00A0"}; voir les avertissements ci-dessus
 sync-ignored-candidate = { $package } dans { $repository } ({ $reason })
 
+## piko check-updates, et les copies des bases qu'il télécharge pour l'utilisateur.
+
+updates-no-cache-directory = ni XDG_CACHE_HOME ni HOME ne désigne un répertoire pour les copies des bases. Définissez l'une des deux, ou donnez --norefresh
+updates-check-running = une autre recherche de mises à jour est en cours. Attendez qu'elle se termine, ou donnez --norefresh
+updates-cannot-prepare = impossible de préparer { $path }{"\u00A0"}: { $reason }
+updates-not-as-root = piko check-updates n'a pas besoin de root. Lancez-le avec votre propre compte, ou donnez --norefresh
+# $reason est le message db-error-untrusted, ou une erreur de lecture du répertoire.
+updates-copies-ignored = piko n'utilise pas les copies en cache des bases, seulement les bases du système{"\u00A0"}: { $reason }
+# $names est une liste de dépôts, séparés par des virgules.
+updates-copies-used =
+    { $count ->
+        [one] Piko a utilisé sa copie en cache de la base { $names }, plus récente que celle du système.
+       *[other] Piko a utilisé ses copies en cache des bases { $names }, plus récentes que celles du système.
+    }
+
 ## Fraîcheur des bases de dépôts. $file est un nom de fichier, comme core.db.
 
-fresh-behind = { $server } est plus ancien que le { $file } installé (dernière modification { $date }). Piko a essayé le serveur suivant.
-fresh-lost-signature = Piko a refusé le { $file } de { $server }. Il n'a pas de signature valide, et celui qui est installé est signé ({ $installed }). Un miroir peut faire cela pour retenir des mises à jour.
-fresh-refused-older = Piko a refusé un { $file } signé de { $server } plus ancien que celui qui est installé ({ $candidate }, installé { $installed }). Un miroir peut faire cela pour retenir des mises à jour.
-fresh-older = { $server } a un { $file } plus ancien que celui qui est installé ({ $candidate }, installé { $installed }). Piko a essayé le serveur suivant.
 fresh-accepted-older = Piko a installé un { $file } plus ancien depuis { $server } ({ $candidate }, le précédent { $replaced }), car vous avez donné --accept-older.
 fresh-stale = { $file } date de { $age } ({ $publication }). { $checked } Un miroir peut ne pas être à jour, ou retenir des mises à jour. La limite est de { $limit } (--max-age).
-fresh-future-baseline = Le { $file } installé est daté de { $ahead } dans le futur ({ $publication }) et n'est pas signé. Piko n'a pas utilisé cette date pour refuser un { $file } plus ancien. Vérifiez l'horloge du système.
-fresh-kept = Aucun serveur n'a de { $file } aussi récent que celui qui est installé ({ $installed }). Piko garde la base installée.
 fresh-stale-local = { $file } date de { $age } ({ $publication }). La limite est de { $limit } (--max-age). Lancez 'piko refresh' pour chercher une version plus récente sur les miroirs.
 fresh-future = { $file } est daté de { $ahead } dans le futur ({ $publication }). Vérifiez l'horloge du système.
 fresh-last-refresh = Dernier rafraîchissement{"\u00A0"}: { $date } (il y a { $age }), par { $tool }.
 fresh-last-refresh-undated = Dernier rafraîchissement{"\u00A0"}: { $date }, par { $tool }.
 fresh-unchecked =
     { $count ->
-        [one] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Ses mises à jour peuvent manquer. Lancez 'piko refresh' pour le vérifier à nouveau.
-       *[other] Le dernier rafraîchissement n'a pas pu vérifier { $names }. Leurs mises à jour peuvent manquer. Lancez 'piko refresh' pour les vérifier à nouveau.
+        [one] Le dernier rafraîchissement n'a pas pu vérifier le dépôt { $names }. Des mises à jour de ce dépôt peuvent manquer dans la liste. Lancez 'piko refresh' pour le vérifier à nouveau.
+       *[other] Le dernier rafraîchissement n'a pas pu vérifier les dépôts { $names }. Des mises à jour de ces dépôts peuvent manquer dans la liste. Lancez 'piko refresh' pour les vérifier à nouveau.
     }
 fresh-signed = signé le { $date }
 fresh-published = publié le { $date }
@@ -387,12 +401,12 @@ fresh-minutes =
 
 ## piko refresh.
 
-refresh-keyring-needed = le SigLevel d'un dépôt exige une signature, donc la mise à jour ne peut pas continuer sans trousseau utilisable
+refresh-keyring-needed = le SigLevel d'un dépôt exige une signature, donc le rafraîchissement des dépôts ne peut pas continuer sans trousseau utilisable
 refresh-row = Synchronisation de { $repository }
 refresh-up-to-date = { $repository } (à jour)
-refresh-kept = { $repository } (gardée{"\u00A0"}: pas de base plus récente)
+refresh-kept = { $repository } (base actuelle gardée{"\u00A0"}: celles des serveurs sont plus anciennes)
 refresh-unknown-repository = { $repository } n'est pas un dépôt configuré
-refresh-not-synced = { $repository } n'est pas mis à jour{"\u00A0"}: son Usage n'inclut pas Sync
+refresh-not-synced = le dépôt { $repository } n'a pas été rafraîchi{"\u00A0"}: sa directive Usage, dans pacman.conf, n'inclut pas Sync
 
 ## piko history.
 
@@ -416,6 +430,7 @@ history-unfinished-unreadable = une transaction inachevée est enregistrée, mai
 ## piko key.
 
 key-generated = Nouvelle clé maîtresse de signature générée dans { $path }
+key-replaced = Nouvelle clé maîtresse de signature générée dans { $path }{"\u00A0"}: l'ancienne n'est plus de confiance. Lancez `piko key populate`, puis `piko key lsign-key` pour chaque clé que vous avez ajoutée
 key-expiry-removed = Date d'expiration de la clé maîtresse retirée dans { $path }
 key-already-initialized = { $path } est déjà initialisé
 key-no-keyrings = Aucun trousseau trouvé sous { $path }
@@ -460,20 +475,22 @@ merge-run-hint = Lancez 'piko merge' pour les traiter.
 merge-unreadable = { $pacfile }{"\u00A0"}: ignoré, il est illisible
 merge-no-current = { $path } ignoré, il n'a pas de version actuelle avec laquelle fusionner
 merge-identical-removed = { $pacfile }{"\u00A0"}: supprimé, il contient les mêmes octets que { $target }
-merge-changed-since = { $pacfile }{"\u00A0"}: gardé, il a changé depuis l'analyse
+merge-changed-since = { $pacfile }{"\u00A0"}: gardé, car il a été modifié depuis que piko l'a comparé
 merge-target-missing = { $target } n'existe pas. Supprimer { $pacfile }{"\u00A0"}? [o/N]
 merge-differ = { $target } et { $pacfile } diffèrent ({ $package }).
-merge-menu = (V) voir, (M) fusionner, (C) choisir chaque modification, (S) passer, (R) supprimer le { $label }, (O) écraser avec le { $label }, (Q) quitter{"\u00A0"}:
+merge-protected = { $target } contient des données de ce système qu'aucun paquet ne possède, donc piko ne le remplace jamais. Faites à la main les modifications que vous voulez, avec vipw ou vigr pour les comptes et les groupes.
+merge-menu = (V) voir, (M) fusionner, (C) trancher chaque conflit, (S) passer pour l'instant, (R) supprimer le { $label } et garder le fichier installé, (O) remplacer le fichier installé par le { $label }, (Q) quitter{"\u00A0"}:
+merge-menu-protected = (V) voir, (S) passer pour l'instant, (R) supprimer le { $label } et garder le fichier installé, (Q) quitter{"\u00A0"}:
 merge-write-failed = impossible d'écrire { $path }{"\u00A0"}: { $error }
 merge-clean = Fusion sans conflit.
 merge-conflicts = Fusion avec conflits. Relisez-les avant de garder le résultat.
 merge-keep-prompt = Garder le fichier fusionné{"\u00A0"}? [o/N]
 merge-read-back-failed = impossible de relire { $path }{"\u00A0"}: { $error }
-merge-no-policy = Aucune politique de signature ne peut vérifier une version en cache, il n'y a donc pas de base pour la fusion.
+merge-no-policy = Aucune politique de signature ne peut vérifier une version en cache, il n'y a donc pas de version d'origine pour servir de base à la fusion.
 merge-base-refused = { $path } n'est pas utilisé comme base{"\u00A0"}: { $reason }
-merge-no-base = Aucune version signée en cache de { $package } antérieure à { $version } n'a été trouvée, il n'y a donc pas de base pour la fusion.
-merge-not-shipped = { $package } ne contient pas { $path }, il n'y a donc pas de base pour la fusion.
-merge-no-base-unknown = Il n'y a pas de base pour la fusion.
+merge-no-base = Aucune version signée en cache de { $package } antérieure à { $version } n'a été trouvée, il n'y a donc pas de version d'origine pour servir de base à la fusion.
+merge-not-shipped = { $package } ne contient pas { $path }, il n'y a donc pas de version d'origine pour servir de base à la fusion.
+merge-no-base-unknown = Piko n'a pas trouvé la version d'origine du fichier, qui sert de base à la fusion.
 merge-scratch-failed = impossible d'utiliser un répertoire temporaire{"\u00A0"}: { $error }
 merge-not-regular = ce n'est pas un fichier ordinaire
 merge-too-large = plus grand que { $max } octets
@@ -495,6 +512,8 @@ merge-conflict-heading = Conflit { $number } sur { $count }, à la ligne { $line
 merge-side-installed = Fichier installé{"\u00A0"}:
 merge-side-base = Base{"\u00A0"}:
 merge-side-pending = { $label }{"\u00A0"}:
+merge-side-before = Lignes avant{"\u00A0"}:
+merge-side-after = Lignes après{"\u00A0"}:
 merge-side-empty = (aucune ligne)
 merge-side-prompt = (K) garder les lignes installées, (T) prendre les lignes du { $label }, (Q) quitter cette fusion{"\u00A0"}:
 
@@ -504,7 +523,6 @@ txn-resolving = Résolution des dépendances
 txn-nothing-to-do = Rien à faire
 txn-fetching = Récupération de { $url }
 txn-ambiguous-target = { $name } désigne à la fois un fichier ici et un paquet d'un dépôt{"\u00A0"}; le fichier est installé (écrivez ./{ $name } pour ne plus voir ce message, ou déplacez le fichier pour installer le paquet)
-txn-creating-cache = le cache { $path } n'existe pas, création...
 txn-removing-packages =
     { $count ->
         [one] Suppression de { $count } paquet{"\u00A0"}:
@@ -512,26 +530,22 @@ txn-removing-packages =
     }
 txn-prompt-remove = Voulez-vous supprimer ces paquets{"\u00A0"}? [O/n]
 txn-not-a-removal = ceci est un bogue{"\u00A0"}; lancez `piko plan -R` pour voir le plan
-txn-previous-unfinished = Une transaction précédente ne s'est pas terminée{"\u00A0"}; lancez `piko report` pour la voir
 # $options est une ou plusieurs options `--overwrite <chemin>`, à copier telles quelles.
 txn-overwrite-hint =
     pour écraser ces fichiers et aucun autre, assurez-vous que rien n'en a besoin, puis relancez la même commande avec{"\u00A0"}:
     {"  "}{ $options }
-txn-scriptlet-truncated = la sortie du scriptlet de { $package } a été tronquée
 txn-scriptlet-failed = scriptlet { $kind } de { $package }{"\u00A0"}: { $outcome }
-txn-hook-truncated = la sortie du hook { $hook } a été tronquée
-txn-hook-failed = hook { $hook }{"\u00A0"}: { $reason }
 txn-prompt-download = Procéder au téléchargement{"\u00A0"}? [O/n]
 txn-prompt-install = Procéder à l'installation{"\u00A0"}? [O/n]
 txn-nothing-changed = rien n'a été modifié{"\u00A0"}; aucune étape de la transaction n'a été exécutée
-txn-cancelled-recorded = les étapes exécutées sont enregistrées{"\u00A0"}; lancez `piko report` pour les voir, puis relancez pour terminer
+txn-cancelled-recorded = les étapes exécutées sont enregistrées{"\u00A0"}; lancez `piko report` pour les voir, ainsi que les commandes qui terminent la transaction
 txn-stopped-part-way = la transaction s'est arrêtée en cours de route{"\u00A0"}; lancez `piko report` pour voir ce qui a été appliqué
 
 ## piko report : une transaction inachevée.
 
 report-none = Aucune transaction inachevée n'est enregistrée
 report-never-started = Une transaction a été enregistrée mais n'a jamais commencé{"\u00A0"}; le système n'a pas changé
-report-remove-journal = Supprimez le journal pour l'effacer{"\u00A0"}:
+report-remove-journal = Pour effacer cette transaction inachevée, supprimez son journal{"\u00A0"}:
 report-cannot-undo-remove = Les étapes appliquées ne peuvent pas être annulées. Supprimez le journal{"\u00A0"}:
 report-run-again = Puis relancez l'opération
 report-finish = Les étapes appliquées ne peuvent pas être annulées. Pour terminer la transaction, lancez dans l'ordre{"\u00A0"}:
@@ -542,13 +556,13 @@ report-reason = Raison{"\u00A0"}:  { $reason }
 report-unreadable-help =
     piko refuse toute transaction tant que le journal est présent. Le système
     peut être partiellement modifié. Lisez le journal, et vérifiez les paquets qu'il nomme.
-report-then-remove-it = Puis supprimez-le{"\u00A0"}:
-report-then-remove-them = Puis supprimez-les{"\u00A0"}:
+report-then-remove-it = Supprimez ensuite le journal{"\u00A0"}:
+report-then-remove-them = Supprimez ensuite le journal et le verrou{"\u00A0"}:
 report-interrupted = Une transaction inachevée a été interrompue
 report-root = Racine{"\u00A0"}: { $path }
 report-dbpath = DBPath{"\u00A0"}: { $path }
 report-progress = { $completed } étapes terminées sur { $total }
-report-all-completed = Toutes les étapes sont terminées{"\u00A0"}; seul le journal est resté
+report-all-completed = Toutes les étapes sont terminées{"\u00A0"}; la transaction s'est arrêtée après la dernière
 report-not-applied = Non appliqué{"\u00A0"}:
 report-install = Installer { $package }
 report-remove = Supprimer { $package }
@@ -556,8 +570,11 @@ report-cut-installs =
     L'interruption a pu couper les premières installations en cours de route. Certains de leurs
     fichiers sont alors sur le disque sans paquet qui les possède. `--overwrite '*'` s'applique
     à ces paquets seulement, et leur permet de remplacer ces fichiers.
+report-missed-hooks =
+    Ces hooks s'exécutent après la dernière étape, et la transaction s'est arrêtée avant qu'ils
+    soient tous terminés. Les dernières commandes réinstallent les paquets qui les demandent{"\u00A0"}:
 report-lock-present = Le verrou de la base { $path } est toujours présent.
-report-lock-held = Un piko ou un pacman en cours d'exécution le détient aussi{"\u00A0"}: supprimez-le seulement si aucun ne tourne.
+report-lock-held = Ce verrou peut appartenir à un piko ou à un pacman en cours d'exécution. Ne le supprimez que si aucun des deux ne tourne.
 
 ## Autres messages d'une transaction.
 
@@ -577,7 +594,6 @@ plan-url-not-loaded = impossible de planifier { $url }{"\u00A0"}: prévisualiser
 progress-downloading = Téléchargement
 progress-downloading-names = Téléchargement de { $names }
 progress-downloading-more = Téléchargement de { $names } (+{ $rest })
-progress-host-skipped = trop d'erreurs de { $host }, il est ignoré jusqu'à la fin de cette exécution
 progress-downloading-packages = Téléchargement des paquets
 progress-verifying-signatures = Vérification des signatures
 progress-verifying-packages = Vérification des paquets
@@ -586,13 +602,14 @@ progress-checking-space = Vérification de l'espace disque disponible
 progress-updating = Mise à jour de { $package }
 progress-installing = Installation de { $package }
 progress-removing = Suppression de { $package }
-progress-scriptlet = Exécution du script { $kind }
+progress-scriptlet = Exécution du script { $kind } de { $package }
 progress-syncing =
     { $count ->
         [one] Écriture de { $count } paquet sur le disque
        *[other] Écriture de { $count } paquets sur le disque
     }
 progress-unhashed = impossible de calculer l'empreinte de { $path }
+progress-directory-mode = les permissions du répertoire { $path } diffèrent{"\u00A0"}: { $disk } sur le disque, { $package } dans le paquet
 progress-pacnew = Installé sous { $path } -- à fusionner
 progress-pacsave = { $path } sauvegardé en .pacsave
 
