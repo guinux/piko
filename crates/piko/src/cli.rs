@@ -841,11 +841,11 @@ pub enum Command {
     /// version lands beside yours as `<path>.pacnew`, or yours is kept as `<path>.pacsave` when
     /// the package goes away. This finds every such file and offers one decision per file: view
     /// the difference, merge three ways against an older build in a cache directory, choose a
-    /// side for each change, skip it, remove it, or overwrite the installed file with it. It is
+    /// side for each conflict, skip it, remove it, or overwrite the installed file with it. It is
     /// pacdiff's counterpart.
     ///
-    /// To choose each change, piko merges the two files itself, line by line, with no program.
-    /// It takes a change that only one side made, and asks which side to keep for each
+    /// To ask about each conflict, piko merges the two files itself, line by line, with no
+    /// program. It takes a change that only one side made, and asks which side to keep for each
     /// conflict. With no older build in a cache directory, each difference is a conflict, and
     /// a merge is done this way too.
     ///

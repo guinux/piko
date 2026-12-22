@@ -45,7 +45,10 @@ pub use self::base::{BaseCandidate, BaseLookup, BaseSearch};
 pub use self::{
     action::{Action, Outcome, Pair, apply, is_identical, read_pair, remove_if_identical},
     base::{BaseCheck, BaseContents, BaseLimits, base_contents, find_base},
-    lines::{Block, DIFF_DEADLINE, MAX_DIFFERENCES, Merged, Side, Tally, as_text, merge_lines},
+    lines::{
+        Block, CONTEXT_LINES, Context, DIFF_DEADLINE, MAX_DIFFERENCES, Merged, Side, Tally,
+        as_text, merge_lines,
+    },
     program::{
         DEFAULT_DIFFPROG, DEFAULT_MERGEPROG, Invocation, parse_program, review_diff,
         three_way_diff, three_way_merge, two_way_diff,

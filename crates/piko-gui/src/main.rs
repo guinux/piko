@@ -53,6 +53,11 @@ const STYLE: &str = "
 .count-badge.warning { color: var(--warning-fg-color); background-color: var(--warning-bg-color); }
 statuspage.success-icon .icon { color: var(--success-color); opacity: 1; }
 .tile { padding: 14px 16px; }
+.merged-lines { padding: 0 6px; }
+.merged-lines label { line-height: 1.5em; }
+.merged-lines.success { background-color: alpha(var(--success-bg-color), 0.15); }
+.merged-lines.accent { background-color: alpha(var(--accent-bg-color), 0.15); }
+.merged-lines.neutral { background-color: alpha(currentColor, 0.08); }
 .status-card { padding: 14px 16px; border-radius: 12px; }
 .status-card.status-error { background-color: alpha(var(--error-bg-color), 0.15); }
 .status-card.status-warning { background-color: alpha(var(--warning-bg-color), 0.15); }

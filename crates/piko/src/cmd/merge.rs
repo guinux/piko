@@ -547,7 +547,7 @@ fn ask_sides(
     let target = piko_db::printable_path(&root.join(&entry.target));
     let prompt = format!("{} ", crate::i18n::tr!("merge-side-prompt", label = label.as_str()));
     let mut sides = Vec::with_capacity(count);
-    for (block, line) in merged.blocks.iter().zip(merged.first_lines()) {
+    for (index, (block, line)) in merged.blocks.iter().zip(merged.first_lines()).enumerate() {
         let merge::Block::Conflict { base, ours, theirs } = block else {
             continue;
         };
@@ -559,12 +559,20 @@ fn ask_sides(
             target = target.as_str()
         );
         let _ = writeln!(out, "\n{heading}");
+        // The lines around the conflict say which section and which comment it belongs to.
+        let context = merged.context(index);
+        if !context.before.is_empty() {
+            self::show_side(&crate::i18n::tr!("merge-side-before"), context.before, out);
+        }
         self::show_side(&crate::i18n::tr!("merge-side-installed"), ours, out);
         if merged.three_way {
             self::show_side(&crate::i18n::tr!("merge-side-base"), base, out);
         }
         let pending = crate::i18n::tr!("merge-side-pending", label = label.as_str());
         self::show_side(&pending, theirs, out);
+        if !context.after.is_empty() {
+            self::show_side(&crate::i18n::tr!("merge-side-after"), context.after, out);
+        }
         match choose(out, &prompt, &['k', 't', 'q'], 2) {
             0 => sides.push(Side::Ours),
             1 => sides.push(Side::Theirs),
@@ -574,7 +582,7 @@ fn ask_sides(
     Some(sides)
 }
 
-/// Prints the lines one side holds for a conflict, under `heading`.
+/// Prints the lines one side holds for a conflict, or the lines around it, under `heading`.
 fn show_side(heading: &str, lines: &str, out: &mut impl Write) {
     let _ = writeln!(out, "  {heading}");
     if lines.is_empty() {

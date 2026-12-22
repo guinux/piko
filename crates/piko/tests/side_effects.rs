@@ -3210,6 +3210,26 @@ fn merge_choose_asks_a_side_for_a_conflict() {
     assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"key = two\n");
 }
 
+/// A conflict is shown between the lines the two files share around it, which name its section.
+#[test]
+fn merge_choose_shows_the_lines_around_a_conflict() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "[server]\n# how many\nkey = one\n[client]\n");
+    std::fs::write(
+        sandbox.path("root/etc/foo.conf"),
+        b"[server]\n# how many\nkey = mine\n[client]\n",
+    )
+    .unwrap();
+    sandbox.install_with_backup("2.0.0-1", "[server]\n# how many\nkey = two\n[client]\n");
+
+    let seen = text(&sandbox.run_merge(&[], Some("c\nq\nq\n")));
+
+    let before =
+        "  Lines before:\n    [server]\n    # how many\n  Installed file:\n    key = mine\n";
+    assert!(seen.contains(before), "{seen}");
+    assert!(seen.contains("    key = two\n  Lines after:\n    [client]\n"), "{seen}");
+}
+
 /// With no cached build, `(M)erge` has no base for `$MERGEPROG`, so the pair is merged in piko
 /// and each difference is a conflict.
 #[test]

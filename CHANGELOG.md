@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `piko merge` and `piko-gui` show up to three lines around each conflict of a `.pacnew`, which name
+  its section or its comment. `piko-gui` shows the lines of the original version in each conflict
+  too.
+- "Show the resulting file" in `piko-gui` numbers the lines, and colors those that your version or
+  the package changed.
 - `piko check-updates --norefresh` compares with the databases already on disk, the copies of
   the last check included when they are newer, and downloads nothing.
 - `piko report` names the hooks that an interrupted transaction did not reach, and the commands
@@ -20,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and of the databases. The service sends each one as a `Notice`.
 - `InstallFiles` sends `Progress` of the phases `copy` and `sync`, and `piko-gui` shows them.
 - For a frontend:
+  - `piko_txn::merge::Merged` has `context`, the shared lines around a block, and
+    `resolved_blocks`, the lines the merge writes for each block;
   - `piko_txn::PackageSource::prefetch_with` and `piko_net::Refresher::fetch_packages_with`
     announce each package on hand during the downloads;
   - `piko_txn::session::UpdateCheck` has `refresh_with`, `last_refresh` and `usable`;
@@ -37,6 +44,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The menu of `piko merge` says what each answer does to the two files, and names
+  `(C)hoose at each conflict`: piko asks about the conflicts alone. The letters are the same.
 - `piko check-updates` refreshes copies of the databases in `~/.cache/piko/updates` before it
   compares. It needs no root and never changes the databases of the system. A script that must
   not use the network passes `--norefresh`. It fails when it could not check a repository, after

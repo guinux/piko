@@ -9,7 +9,7 @@
 
 use piko_db::{printable, printable_lines};
 use piko_dbus::{PendingContents, PendingEntry, WireMessage, decode_message, resolution, verdict};
-use piko_txn::merge::{Block, MAX_DIFFERENCES, Merged, Side, Tally, as_text, merge_lines};
+use piko_txn::merge::{Block, Context, MAX_DIFFERENCES, Merged, Side, Tally, as_text, merge_lines};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
@@ -230,7 +230,7 @@ pub(crate) struct MergeWidgets {
     /// The choice of the merge, which choosing a side of a conflict selects.
     merge_check: Option<gtk::CheckButton>,
     /// The file the merge writes, as the sides chosen make it.
-    preview: Option<gtk::Label>,
+    preview: Option<gtk::Box>,
 }
 
 impl Component for Merge {
@@ -630,10 +630,14 @@ impl Merge {
                 let choices = offers.merge.then_some(self.choices.as_slice());
                 append_comparison(&widgets.detail, entry, merged, choices, sender);
                 if offers.merge {
-                    let preview = code("", None);
+                    let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    let scroll = gtk::ScrolledWindow::builder()
+                        .vscrollbar_policy(gtk::PolicyType::Never)
+                        .child(&preview)
+                        .build();
                     let expander = gtk::Expander::builder()
                         .label(tr!("gui-merge-preview"))
-                        .child(&card(&preview))
+                        .child(&card(&scroll))
                         .build();
                     widgets.detail.append(&expander);
                     widgets.preview = Some(preview);
@@ -651,17 +655,12 @@ impl Merge {
         let total = self.choices.len();
         let decided = self.choices.iter().flatten().count();
         if let (Some(preview), Some(merged)) = (&widgets.preview, merged) {
-            match sides(&self.choices).and_then(|sides| merged.resolve(&sides)) {
-                Some(contents) => {
-                    preview.set_label(&printable_lines(
-                        contents.strip_suffix('\n').unwrap_or(&contents),
-                    ));
-                    preview.remove_css_class("dim-label");
-                }
+            clear(preview);
+            match sides(&self.choices).and_then(|sides| preview_runs(merged, &sides)) {
+                Some(runs) => append_preview(preview, &runs),
                 None => {
                     let left = total.saturating_sub(decided);
-                    preview.set_label(&tr!("gui-merge-preview-pending", count = left));
-                    preview.add_css_class("dim-label");
+                    preview.append(&note(&tr!("gui-merge-preview-pending", count = left)));
                 }
             }
         }
@@ -892,18 +891,23 @@ fn append_comparison(
         container.append(&heading);
     }
     let changes = boxed_list();
-    for (block, line) in merged.blocks.iter().zip(lines) {
+    for (index, (block, line)) in merged.blocks.iter().zip(lines).enumerate() {
         match block {
-            Block::Conflict { ours, theirs, .. } => {
-                let card = conflict_card(
-                    conflict,
+            Block::Conflict { base, ours, theirs } => {
+                let shown = Conflict {
+                    index: conflict,
                     line,
+                    context: merged.context(index),
+                    base: merged.three_way.then_some(base),
+                    ours: (ours, &ours_label),
+                    theirs: (theirs, &theirs_label),
+                };
+                let card = conflict_card(
+                    &shown,
                     choices.map_or(Choice::Fixed, |choices| {
                         Choice::Open(choices.get(conflict).copied().flatten())
                     }),
-                    (ours, &ours_label),
-                    (theirs, &theirs_label),
-                    sender,
+                    sender.input_sender(),
                 );
                 container.append(&card);
                 conflict = conflict.saturating_add(1);
@@ -958,15 +962,30 @@ enum Choice {
     Open(Option<Side>),
 }
 
-/// A conflict: the two sides, and the side `choice` says the user chose.
-fn conflict_card(
+/// One conflict, as its card shows it.
+struct Conflict<'a> {
+    /// Its position among the conflicts.
     index: usize,
+    /// The line it starts at in the installed file.
     line: usize,
+    /// The lines around it.
+    context: Context<'a>,
+    /// The lines of the original version, when there is one.
+    base: Option<&'a str>,
+    /// The lines of the installed file, and the name of that side.
+    ours: (&'a str, &'a str),
+    /// The lines of the pending file, and the name of that side.
+    theirs: (&'a str, &'a str),
+}
+
+/// A conflict between the lines around it: the original version, the two sides, and the side
+/// `choice` says the user chose.
+fn conflict_card(
+    conflict: &Conflict<'_>,
     choice: Choice,
-    ours: (&str, &str),
-    theirs: (&str, &str),
-    sender: &ComponentSender<Merge>,
+    input: &relm4::Sender<MergeInput>,
 ) -> gtk::Box {
+    let &Conflict { index, line, context, base, ours, theirs } = conflict;
     let card =
         gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["card"]).build();
     let header = gtk::Box::builder()
@@ -989,16 +1008,22 @@ fn conflict_card(
             .build(),
     );
     card.append(&header);
+    if !context.before.is_empty() {
+        let row = conflict_row();
+        row.append(&code(context.before, Some("dim-label")));
+        card.append(&row);
+    }
+    if let Some(base) = base {
+        card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let row = conflict_row();
+        row.append(&code(base, Some("dim-label")));
+        row.append(&side_label(&tr!("gui-merge-side-base")));
+        card.append(&row);
+    }
     let mut group: Option<gtk::CheckButton> = None;
     for (side, (lines, label)) in [(Side::Ours, ours), (Side::Theirs, theirs)] {
         card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let row = gtk::Box::builder()
-            .spacing(12)
-            .margin_top(8)
-            .margin_bottom(8)
-            .margin_start(14)
-            .margin_end(14)
-            .build();
+        let row = conflict_row();
         if let Choice::Open(chosen) = choice {
             let check = gtk::CheckButton::builder()
                 .active(chosen == Some(side))
@@ -1006,7 +1031,7 @@ fn conflict_card(
                 .build();
             check.set_group(group.as_ref());
             group.get_or_insert_with(|| check.clone());
-            let input = sender.input_sender().clone();
+            let input = input.clone();
             check.connect_toggled(move |check| {
                 if check.is_active() {
                     input.emit(MergeInput::Choose(index, side));
@@ -1015,16 +1040,123 @@ fn conflict_card(
             row.append(&check);
         }
         row.append(&code(lines, None));
-        row.append(
-            &gtk::Label::builder()
-                .label(label)
-                .valign(gtk::Align::Center)
-                .css_classes(["dim-label", "caption"])
-                .build(),
-        );
+        row.append(&side_label(label));
+        card.append(&row);
+    }
+    if !context.after.is_empty() {
+        card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let row = conflict_row();
+        row.append(&code(context.after, Some("dim-label")));
         card.append(&row);
     }
     card
+}
+
+/// An empty row of the card of a conflict.
+fn conflict_row() -> gtk::Box {
+    gtk::Box::builder()
+        .spacing(12)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(14)
+        .margin_end(14)
+        .build()
+}
+
+/// The name of the version a row of a conflict shows.
+fn side_label(label: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(label)
+        .valign(gtk::Align::Center)
+        .css_classes(["dim-label", "caption"])
+        .build()
+}
+
+/// The side whose change a run of lines of the merged file holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Origin {
+    /// The two files share the lines.
+    Shared,
+    /// The installed file.
+    Ours,
+    /// The pending file.
+    Theirs,
+    /// Both files made the same change.
+    Both,
+}
+
+/// One run of lines of the merged file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Run<'a> {
+    /// The line it starts at in the merged file, counting from 1.
+    first: usize,
+    lines: &'a str,
+    origin: Origin,
+}
+
+/// The merged file, one run for each block that leaves lines in it. `None` when `sides` does
+/// not hold one side for each conflict.
+fn preview_runs<'a>(merged: &'a Merged, sides: &[Side]) -> Option<Vec<Run<'a>>> {
+    let resolved = merged.resolved_blocks(sides)?;
+    let mut sides = sides.iter();
+    let mut first = 1_usize;
+    let mut runs = Vec::with_capacity(resolved.len());
+    for (block, lines) in merged.blocks.iter().zip(resolved) {
+        let origin = match block {
+            Block::Ours { .. } => Origin::Ours,
+            Block::Theirs { .. } => Origin::Theirs,
+            Block::Both { .. } => Origin::Both,
+            Block::Conflict { .. } => match sides.next()? {
+                Side::Ours => Origin::Ours,
+                Side::Theirs => Origin::Theirs,
+            },
+            _ => Origin::Shared,
+        };
+        if lines.is_empty() {
+            continue;
+        }
+        runs.push(Run { first, lines, origin });
+        first = first.saturating_add(lines.lines().count());
+    }
+    Some(runs)
+}
+
+/// Shows the merged file: the number of each line, and a background on the lines a side changed,
+/// in the color of the badge that names the side.
+///
+/// A run is one row, so the number of widgets follows the differences, not the lines. No line
+/// wraps, which keeps each number beside its line.
+fn append_preview(container: &gtk::Box, runs: &[Run<'_>]) {
+    let last = runs.last().map_or(1, |run| run.first.saturating_add(run.lines.lines().count()));
+    let digits = i32::try_from(last.to_string().len()).unwrap_or(i32::MAX);
+    for run in runs {
+        let numbers: Vec<String> =
+            (run.first..).zip(run.lines.lines()).map(|(number, _)| number.to_string()).collect();
+        let row = gtk::Box::builder().spacing(12).css_classes(["merged-lines"]).build();
+        let (style, source) = match run.origin {
+            Origin::Shared => (None, None),
+            Origin::Ours => (Some("success"), Some(tr!("gui-merge-from-you"))),
+            Origin::Theirs => (Some("accent"), Some(tr!("gui-merge-from-package"))),
+            Origin::Both => (Some("neutral"), Some(tr!("gui-merge-from-both"))),
+        };
+        if let Some(style) = style {
+            row.add_css_class(style);
+        }
+        row.set_tooltip_text(source.as_deref());
+        row.append(
+            &gtk::Label::builder()
+                .label(numbers.join("\n"))
+                .xalign(1.0)
+                .justify(gtk::Justification::Right)
+                .width_chars(digits)
+                .css_classes(["monospace", "dim-label"])
+                .build(),
+        );
+        let lines = code(run.lines, None);
+        lines.set_wrap(false);
+        row.append(&lines);
+        container.append(&row);
+    }
 }
 
 /// A change the merge takes on its own: the lines before, and the lines after.
@@ -1264,6 +1396,30 @@ mod tests {
         assert!(can_apply(Some(resolution::MERGE), &[]));
         assert_eq!(sides(&[Some(Side::Theirs)]), Some(vec![Side::Theirs]));
         assert_eq!(sides(&[Some(Side::Theirs), None]), None);
+    }
+
+    /// The preview numbers the lines of the merged file, not those of the installed one, and a
+    /// conflict takes the color of the side chosen for it.
+    #[test]
+    fn the_preview_numbers_the_merged_lines_and_names_the_side_of_each() {
+        let merged = merge_lines(
+            Some("a\nb\nc\nd\ne\nf\ng\n"),
+            "a\nc\nd\ne\nF\ng\n",
+            "a\nb\nc\nD\nD\ne\nX\ng\n",
+        );
+        let run = |first, lines, origin| Run { first, lines, origin };
+        assert_eq!(
+            preview_runs(&merged, &[Side::Theirs]),
+            Some(vec![
+                run(1, "a\n", Origin::Shared),
+                run(2, "c\n", Origin::Shared),
+                run(3, "D\nD\n", Origin::Theirs),
+                run(5, "e\n", Origin::Shared),
+                run(6, "X\n", Origin::Theirs),
+                run(7, "g\n", Origin::Shared),
+            ])
+        );
+        assert_eq!(preview_runs(&merged, &[]), None);
     }
 
     /// The screen recommends removing an identical file, and the merge only when a base tells

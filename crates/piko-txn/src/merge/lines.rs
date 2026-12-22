@@ -35,6 +35,9 @@ pub const DIFF_DEADLINE: Duration = Duration::from_secs(2);
 /// by a program. Past this, a side per conflict is no longer a review a user can follow.
 pub const MAX_DIFFERENCES: usize = 200;
 
+/// The most shared lines [`Merged::context`] gives on each side of a block.
+pub const CONTEXT_LINES: usize = 3;
+
 /// One run of lines of a merged file. Each text holds whole lines, with their line ends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -93,6 +96,16 @@ pub struct Merged {
     pub blocks: Vec<Block>,
     /// Whether a base was given, so that a change is told from a conflict.
     pub three_way: bool,
+}
+
+/// The lines around a block that the two files share. Each text holds whole lines.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Context<'a> {
+    /// The lines just before the block. Empty at the start of the files.
+    pub before: &'a str,
+    /// The lines just after the block. Empty at the end of the files.
+    pub after: &'a str,
 }
 
 /// How many blocks of each kind a merge holds.
@@ -168,14 +181,39 @@ impl Merged {
             .collect()
     }
 
+    /// The lines around the block at `index`, at most [`CONTEXT_LINES`] on each side.
+    ///
+    /// They stop at the next difference, so every line is in the merged file whatever side each
+    /// conflict takes.
+    #[must_use]
+    pub fn context(&self, index: usize) -> Context<'_> {
+        let shared = |index: Option<usize>| match index.and_then(|index| self.blocks.get(index)) {
+            Some(Block::Same { lines }) => lines.as_str(),
+            _ => "",
+        };
+        Context {
+            before: last_lines(shared(index.checked_sub(1))),
+            after: first_lines(shared(index.checked_add(1))),
+        }
+    }
+
     /// The merged contents: each block as the merge takes it, and each conflict as `choices`
     /// says, in order.
     ///
     /// `None` when `choices` does not hold exactly one side per conflict.
     #[must_use]
     pub fn resolve(&self, choices: &[Side]) -> Option<String> {
+        self.resolved_blocks(choices).map(|blocks| blocks.concat())
+    }
+
+    /// The lines [`Merged::resolve`] writes for each block, in block order. A block whose lines
+    /// the merge deletes gives an empty text.
+    ///
+    /// `None` when `choices` does not hold exactly one side per conflict.
+    #[must_use]
+    pub fn resolved_blocks(&self, choices: &[Side]) -> Option<Vec<&str>> {
         let mut choices = choices.iter();
-        let mut contents = String::new();
+        let mut resolved = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
             let lines = match block {
                 Block::Same { lines } | Block::Both { lines, .. } => lines,
@@ -186,10 +224,22 @@ impl Merged {
                     Side::Theirs => theirs,
                 },
             };
-            contents.push_str(lines);
+            resolved.push(lines.as_str());
         }
-        choices.next().is_none().then_some(contents)
+        choices.next().is_none().then_some(resolved)
     }
+}
+
+/// The first [`CONTEXT_LINES`] lines of `text`.
+fn first_lines(text: &str) -> &str {
+    let length = text.split_inclusive('\n').take(CONTEXT_LINES).map(str::len).sum();
+    text.get(..length).unwrap_or(text)
+}
+
+/// The last [`CONTEXT_LINES`] lines of `text`.
+fn last_lines(text: &str) -> &str {
+    let length: usize = text.split_inclusive('\n').rev().take(CONTEXT_LINES).map(str::len).sum();
+    text.get(text.len().saturating_sub(length)..).unwrap_or(text)
 }
 
 /// `contents` as text, when it is one: valid UTF-8, with no NUL byte.
@@ -445,6 +495,31 @@ mod tests {
         assert_eq!(merged.first_lines(), [1, 2, 3, 4]);
         assert_eq!(merged.tally(), Tally { conflicts: 0, theirs: 1, ours: 1, both: 0 });
         assert_eq!(merged.differences(), 2);
+    }
+
+    /// The context of a conflict is what the two files share around it: at most `CONTEXT_LINES`
+    /// lines, none past the next difference, and none at an end of the files.
+    #[test]
+    fn the_context_of_a_block_stops_at_the_bound_and_at_the_next_difference() {
+        let ours = "1\n2\n3\n4\nA\n5\nB\n6";
+        let theirs = "1\n2\n3\n4\nX\n5\nY\n6";
+        let merged = merge_lines(None, ours, theirs);
+        assert_eq!(merged.blocks.len(), 5);
+        assert_eq!(merged.context(1), Context { before: "2\n3\n4\n", after: "5\n" });
+        assert_eq!(merged.context(3), Context { before: "5\n", after: "6" });
+        let whole = merge_lines(None, "a\n", "b\n");
+        assert_eq!(whole.context(0), Context::default());
+        assert_eq!(whole.context(9), Context::default());
+    }
+
+    /// Each block gives the lines the merge writes for it, so a frontend can say where each line
+    /// of the result comes from.
+    #[test]
+    fn each_block_gives_the_lines_the_merge_writes_for_it() {
+        let merged = merge_lines(Some("a\nb\nc\nd\ne\n"), "a\nc\nD\ne\n", "a\nb\nc\nX\ne\n");
+        let resolved = merged.resolved_blocks(&[Side::Theirs]).unwrap();
+        assert_eq!(resolved, ["a\n", "", "c\n", "X\n", "e\n"]);
+        assert_eq!(merged.resolved_blocks(&[]), None, "one side per conflict");
     }
 
     /// A pair with more than `MAX_DIFFERENCES` differences is not reviewed block by block.
