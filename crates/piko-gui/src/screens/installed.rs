@@ -14,11 +14,11 @@ use piko_db::solve::{Universe, UniverseOptions, orphans};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
-use crate::accessible;
 use crate::i18n::{self, tr};
 use crate::package_list::{Badge, PackageKey, PackageList, PackageRow, Reason};
 use crate::selection::{self, Kind};
 use crate::side_pane::SidePane;
+use crate::sort;
 use crate::states::States;
 use crate::system::{Loaded, Reads, System};
 
@@ -49,9 +49,6 @@ pub(crate) enum Sort {
     /// The latest install first. The end of a row shows the date.
     Date,
 }
-
-/// The sorts, in the order of the menu.
-const SORTS: [Sort; 3] = [Sort::Name, Sort::Size, Sort::Date];
 
 /// One installed package, with what sorts it.
 #[derive(Clone, Debug)]
@@ -159,18 +156,15 @@ impl Component for Installed {
             let reason = REASONS.iter().find(|(name, _)| active.as_deref() == Some(*name));
             input.emit(InstalledInput::Reason(reason.map_or(Reason::All, |(_, reason)| *reason)));
         });
-        let sort = gtk::DropDown::from_strings(&[
-            &tr!("gui-installed-sort-name"),
-            &tr!("gui-installed-sort-size"),
-            &tr!("gui-installed-sort-date"),
-        ]);
-        sort.set_valign(gtk::Align::Center);
-        accessible::name(&sort, &tr!("gui-installed-sort"));
         let input = sender.input_sender().clone();
-        sort.connect_selected_notify(move |sort| {
-            let chosen = usize::try_from(sort.selected()).ok().and_then(|index| SORTS.get(index));
-            input.emit(InstalledInput::Sort(chosen.copied().unwrap_or_default()));
-        });
+        let sort = sort::menu(
+            [
+                (tr!("gui-sort-name"), Sort::Name),
+                (tr!("gui-sort-size"), Sort::Size),
+                (tr!("gui-sort-date"), Sort::Date),
+            ],
+            move |sort| input.emit(InstalledInput::Sort(sort)),
+        );
         let mark_orphans = gtk::Button::builder()
             .valign(gtk::Align::Center)
             .visible(false)

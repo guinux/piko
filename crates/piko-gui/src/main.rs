@@ -20,6 +20,7 @@ mod service;
 mod shortcuts;
 mod side_pane;
 mod sidebar;
+mod sort;
 mod states;
 mod system;
 mod transaction;

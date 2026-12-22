@@ -1,4 +1,5 @@
-//! The repositories screen: each repository `pacman.conf` registers, and the packages of one.
+//! The repositories screen: each repository `pacman.conf` registers, and the packages of one,
+//! sorted by name, by installed size, or with the installed ones first.
 
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use crate::accessible;
 use crate::i18n::{self, tr};
 use crate::package_list::{Badge, PackageKey, PackageList, PackageRow};
 use crate::side_pane::SidePane;
+use crate::sort::{self, Sort, Sortable};
 use crate::states::States;
 use crate::system::{Loaded, System};
 
@@ -17,6 +19,9 @@ use crate::system::{Loaded, System};
 const LIST: &str = "list";
 /// The name of the page that lists the packages of one repository.
 const PACKAGES: &str = "packages";
+
+/// The sorts of the packages, in the order of the menu.
+const SORTS: [Sort; 3] = [Sort::Name, Sort::Size, Sort::Installed];
 
 #[derive(Debug)]
 pub(crate) struct Repositories {
@@ -28,6 +33,10 @@ pub(crate) struct Repositories {
     generation: u64,
     /// The packages of the repository that is open.
     list: PackageList,
+    /// Those packages, as read last, in name order.
+    packages: Vec<Sortable>,
+    /// The order of the rows, which stays from one repository to the next.
+    sort: Sort,
     /// Those packages, beside the details of the selected one.
     pane: SidePane,
 }
@@ -36,7 +45,7 @@ pub(crate) struct Repositories {
 #[derive(Debug)]
 pub(crate) struct Listed {
     generation: u64,
-    rows: Vec<PackageRow>,
+    packages: Vec<Sortable>,
 }
 
 #[derive(Debug)]
@@ -49,6 +58,8 @@ pub(crate) enum RepositoriesInput {
     Back,
     /// Keep the packages that hold this text.
     Filter(String),
+    /// Sort the packages this way.
+    Sort(Sort),
     Open(PackageKey),
 }
 
@@ -94,8 +105,10 @@ impl Component for Repositories {
         let page = adw::PreferencesPage::new();
         page.add(&group);
 
-        let bar = gtk::Box::builder()
-            .spacing(12)
+        // The filter and the sort go under the name when the window is too narrow for the three.
+        let bar = adw::WrapBox::builder()
+            .child_spacing(12)
+            .line_spacing(8)
             .margin_top(12)
             .margin_bottom(6)
             .margin_start(12)
@@ -114,7 +127,7 @@ impl Component for Repositories {
         heading.append(&subtitle);
         let entry = gtk::SearchEntry::builder()
             .placeholder_text(tr!("gui-repositories-filter"))
-            .hexpand(true)
+            .width_request(260)
             .build();
         let input = sender.input_sender().clone();
         entry.connect_search_changed(move |entry| {
@@ -125,9 +138,16 @@ impl Component for Repositories {
         entry.connect_activate(move |_| {
             packages.grab_focus();
         });
-        bar.append(&back);
-        bar.append(&heading);
+        let input = sender.input_sender().clone();
+        let sort = sort::menu(SORTS.map(|sort| (sort.label(), sort)), move |sort| {
+            input.emit(RepositoriesInput::Sort(sort));
+        });
+        let name = gtk::Box::builder().spacing(12).build();
+        name.append(&back);
+        name.append(&heading);
+        bar.append(&name);
         bar.append(&entry);
+        bar.append(&sort);
         let packages = States::new(list.widget(), "package-x-generic-symbolic");
         let browse = gtk::Box::new(gtk::Orientation::Vertical, 0);
         browse.append(&bar);
@@ -151,7 +171,15 @@ impl Component for Repositories {
             packages,
         };
         ComponentParts {
-            model: Self { system: None, open: None, generation: 0, list, pane },
+            model: Self {
+                system: None,
+                open: None,
+                generation: 0,
+                list,
+                packages: Vec::new(),
+                sort: Sort::Name,
+                pane,
+            },
             widgets,
         }
     }
@@ -211,6 +239,10 @@ impl Component for Repositories {
                 widgets.pages.set_visible_child_name(LIST);
             }
             RepositoriesInput::Filter(text) => self.list.set_text(&text),
+            RepositoriesInput::Sort(sort) => {
+                self.sort = sort;
+                self.list.set_rows(sort::rows(&self.packages, sort));
+            }
             RepositoriesInput::Open(key) => {
                 if let Some(system) = &self.system {
                     self.pane.show(system, key);
@@ -229,12 +261,13 @@ impl Component for Repositories {
         if listed.generation != self.generation {
             return;
         }
-        let rows = listed.rows;
-        widgets.subtitle.set_label(&tr!("gui-repositories-packages", count = rows.len()));
-        if rows.is_empty() {
+        self.packages = listed.packages;
+        let count = self.packages.len();
+        widgets.subtitle.set_label(&tr!("gui-repositories-packages", count = count));
+        if self.packages.is_empty() {
             widgets.packages.empty(&tr!("gui-repositories-empty"), None);
         } else {
-            self.list.set_rows(rows);
+            self.list.set_rows(sort::rows(&self.packages, self.sort));
             widgets.packages.content();
         }
     }
@@ -246,7 +279,10 @@ impl Repositories {
         let Some(system) = self.system.clone() else { return };
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        sender.spawn_oneshot_command(move || Listed { generation, rows: rows(&system, index) });
+        sender.spawn_oneshot_command(move || Listed {
+            generation,
+            packages: packages(&system, index),
+        });
     }
 }
 
@@ -283,16 +319,16 @@ fn fill(
     rows
 }
 
-/// A row for each package of the repository at `index`, in name order, each marked when it is
-/// installed.
-fn rows(system: &System, index: usize) -> Vec<PackageRow> {
+/// Each package of the repository at `index`, in name order, marked when it is installed.
+fn packages(system: &System, index: usize) -> Vec<Sortable> {
     let Some(database) = system.database(index) else { return Vec::new() };
     let installable = system.installable();
-    let mut rows: Vec<PackageRow> = database
+    let mut packages: Vec<Sortable> = database
         .iter()
         .map(|package| {
             let installed = system.local.get(package.name()).is_some();
-            PackageRow {
+            let size = package.installed_size();
+            let row = PackageRow {
                 order: 0,
                 key: PackageKey::Repository(index, package.name().to_string()),
                 name: package.name().to_string(),
@@ -301,7 +337,7 @@ fn rows(system: &System, index: usize) -> Vec<PackageRow> {
                     .desc()
                     .map(|desc| printable(desc.description()))
                     .unwrap_or_default(),
-                detail: i18n::size(package.installed_size()),
+                detail: i18n::size(size),
                 badge: installed
                     .then(|| Badge { text: tr!("gui-badge-installed"), style: "success" }),
                 explicit: None,
@@ -310,11 +346,12 @@ fn rows(system: &System, index: usize) -> Vec<PackageRow> {
                 installed,
                 repository: Some(index),
                 held: if installed { None } else { installable.held(package.name()) },
-            }
+            };
+            Sortable { row, size }
         })
         .collect();
-    rows.sort_by(|left, right| left.name.cmp(&right.name));
-    rows.into_iter().enumerate().map(|(order, row)| PackageRow { order, ..row }).collect()
+    packages.sort_by(|left, right| left.row.name.cmp(&right.row.name));
+    packages
 }
 
 #[cfg(test)]
@@ -332,7 +369,7 @@ mod tests {
             .enumerate()
             .find_map(|(index, each)| each.database.as_ref().ok().map(|db| (index, db)))
             .unwrap();
-        let rows = rows(&system, index);
+        let rows = sort::rows(&packages(&system, index), Sort::Name);
         assert_eq!(rows.len(), database.len());
         assert!(
             rows.windows(2)

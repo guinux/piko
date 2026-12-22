@@ -1,8 +1,8 @@
 //! The groups screen: each group the packages of the repositories carry, and the members of one.
 //!
 //! The groups are `piko_db::groups::repo_group_index`, the index `pacman -Sg` lists. The screen
-//! only shows it: a group comes in name order, and its members in name order, a package that
-//! two repositories carry once for each, in priority order.
+//! only shows it: a group comes in name order, and its members in name order until the user
+//! chooses another sort, a package that two repositories carry once for each, in priority order.
 //!
 //! The buttons of a group mark its members one by one, as the check boxes do: "Install the
 //! group" each member that is not installed and that `pacman.conf` does not hold back
@@ -26,6 +26,7 @@ use crate::i18n::tr;
 use crate::package_list::{Badge, PackageKey, PackageList, PackageRow};
 use crate::selection::{self, Kind};
 use crate::side_pane::SidePane;
+use crate::sort::{self, Sort, Sortable};
 use crate::states::States;
 use crate::system::{Installable, Loaded, Reads, System};
 use crate::widgets::boxed_list;
@@ -34,6 +35,9 @@ use crate::widgets::boxed_list;
 const LIST: &str = "list";
 /// The name of the page that lists the members of one group.
 const MEMBERS: &str = "members";
+
+/// The sorts of the members, in the order of the menu.
+const SORTS: [Sort; 4] = [Sort::Name, Sort::Size, Sort::Installed, Sort::Repository];
 
 /// A group, as the screen shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,8 +57,8 @@ pub(crate) struct Group {
     to_remove: Vec<String>,
     /// The repositories that carry a member, in priority order, separated by commas.
     repositories: String,
-    /// A row for each member, in the order of the index.
-    members: Vec<PackageRow>,
+    /// Each member, in the order of the index.
+    members: Vec<Sortable>,
 }
 
 #[derive(Debug)]
@@ -68,6 +72,8 @@ pub(crate) struct Groups {
     open: Option<String>,
     /// The members of the group that is open.
     list: PackageList,
+    /// The order of the members, which stays from one group to the next.
+    sort: Sort,
     /// Those members, beside the details of the selected one.
     pane: SidePane,
 }
@@ -87,6 +93,8 @@ pub(crate) enum GroupsInput {
     FilterGroups(String),
     /// Keep the members that hold this text.
     Filter(String),
+    /// Sort the members this way.
+    Sort(Sort),
     Open(PackageKey),
     /// Mark the members of the open group to install.
     InstallGroup,
@@ -163,6 +171,7 @@ impl Component for Groups {
                 groups: Vec::new(),
                 open: None,
                 list,
+                sort: Sort::Name,
                 pane,
             },
             widgets,
@@ -199,7 +208,7 @@ impl Component for Groups {
                 self.open = Some(group.key.clone());
                 self.pane.hide();
                 widgets.entry.set_text("");
-                show_members(&mut self.list, widgets, group);
+                show_members(&mut self.list, widgets, group, self.sort);
                 widgets.pages.set_visible_child_name(MEMBERS);
             }
             GroupsInput::Show(name) => {
@@ -208,7 +217,7 @@ impl Component for Groups {
                 widgets.entry.set_text("");
                 match self.groups.iter().find(|group| group.key == name) {
                     Some(group) => {
-                        show_members(&mut self.list, widgets, group);
+                        show_members(&mut self.list, widgets, group, self.sort);
                         widgets.pages.set_visible_child_name(MEMBERS);
                     }
                     // Before the groups are read, the group shows once they are. A group no
@@ -231,6 +240,11 @@ impl Component for Groups {
                 widgets.rows.invalidate_filter();
             }
             GroupsInput::Filter(text) => self.list.set_text(&text),
+            GroupsInput::Sort(sort) => {
+                self.sort = sort;
+                let rows = self.open_group().map(|group| sort::rows(&group.members, sort));
+                self.list.set_rows(rows.unwrap_or_default());
+            }
             GroupsInput::Open(key) => {
                 if let Some(system) = &self.system {
                     self.pane.show(system, key);
@@ -265,7 +279,7 @@ impl Component for Groups {
         let open = self.open.as_ref().and_then(|key| groups.iter().find(|each| each.key == *key));
         match open {
             Some(group) => {
-                show_members(&mut self.list, widgets, group);
+                show_members(&mut self.list, widgets, group, self.sort);
                 widgets.pages.set_visible_child_name(MEMBERS);
             }
             None => {
@@ -300,6 +314,8 @@ fn group_page(
 ) -> (adw::PreferencesPage, gtk::ListBox, Rc<RefCell<String>>, gtk::SearchEntry) {
     let entry = gtk::SearchEntry::builder()
         .placeholder_text(tr!("gui-groups-filter"))
+        .width_request(260)
+        .halign(gtk::Align::Start)
         .margin_bottom(12)
         .build();
     let input = sender.input_sender().clone();
@@ -354,8 +370,10 @@ struct MembersPage {
 }
 
 fn members_page(list: &PackageList, sender: &ComponentSender<Groups>) -> MembersPage {
-    let bar = gtk::Box::builder()
-        .spacing(12)
+    // The filter and the sort go under the name when the window is too narrow for the three.
+    let bar = adw::WrapBox::builder()
+        .child_spacing(12)
+        .line_spacing(8)
         .margin_top(12)
         .margin_bottom(6)
         .margin_start(12)
@@ -373,7 +391,7 @@ fn members_page(list: &PackageList, sender: &ComponentSender<Groups>) -> Members
     heading.append(&subtitle);
     let entry = gtk::SearchEntry::builder()
         .placeholder_text(tr!("gui-groups-members-filter"))
-        .hexpand(true)
+        .width_request(260)
         .build();
     let input = sender.input_sender().clone();
     entry.connect_search_changed(move |entry| {
@@ -398,14 +416,22 @@ fn members_page(list: &PackageList, sender: &ComponentSender<Groups>) -> Members
         .build();
     let input = sender.input_sender().clone();
     remove.connect_clicked(move |_| input.emit(GroupsInput::RemoveGroup));
-    bar.append(&back);
-    bar.append(&heading);
+    let input = sender.input_sender().clone();
+    let sort = sort::menu(SORTS.map(|sort| (sort.label(), sort)), move |sort| {
+        input.emit(GroupsInput::Sort(sort));
+    });
+    let name = gtk::Box::builder().spacing(12).build();
+    name.append(&back);
+    name.append(&heading);
+    bar.append(&name);
     bar.append(&entry);
-    // The buttons have a line of their own: beside the filter, they would make the page wider
-    // than a collapsed window.
-    let actions = gtk::Box::builder()
-        .spacing(12)
-        .halign(gtk::Align::End)
+    bar.append(&sort);
+    // The buttons have a line of their own, which wraps so the page is never wider than a
+    // collapsed window.
+    let actions = adw::WrapBox::builder()
+        .child_spacing(12)
+        .line_spacing(8)
+        .align(1.0)
         .margin_bottom(6)
         .margin_start(12)
         .margin_end(18)
@@ -419,8 +445,8 @@ fn members_page(list: &PackageList, sender: &ComponentSender<Groups>) -> Members
     MembersPage { widget, title, subtitle, entry, install, remove }
 }
 
-/// Shows the members of `group` in `list`, and its name and counts above them.
-fn show_members(list: &mut PackageList, widgets: &GroupsWidgets, group: &Group) {
+/// Shows the members of `group` in `list`, sorted by `sort`, and its name and counts above them.
+fn show_members(list: &mut PackageList, widgets: &GroupsWidgets, group: &Group, sort: Sort) {
     widgets.title.set_label(&group.title);
     let subtitle = if group.held == 0 {
         tr!("gui-groups-members", count = group.packages, installed = group.installed)
@@ -448,7 +474,7 @@ fn show_members(list: &mut PackageList, widgets: &GroupsWidgets, group: &Group) 
     };
     widgets.remove.set_sensitive(!group.to_remove.is_empty());
     widgets.remove.set_tooltip_text(Some(&remove));
-    list.set_rows(group.members.clone());
+    list.set_rows(sort::rows(&group.members, sort));
 }
 
 fn fill(rows: &gtk::ListBox, groups: &[Group], sender: &ComponentSender<Groups>) {
@@ -504,11 +530,11 @@ fn find(
         let Some(repository) = repository_of(repositories, package) else { continue };
         let name = package.name().to_string();
         // The index sorts the members by name, so the packages of one name follow each other.
-        let repeated = group.members.last().is_some_and(|last| last.name == name);
+        let repeated = group.members.last().is_some_and(|last| last.row.name == name);
         let installed = local.get(package.name()).is_some();
         // A name resolves the same way from each copy, so the first copy answers for both.
         let held = match group.members.last().filter(|_| repeated) {
-            Some(last) => last.held.clone(),
+            Some(last) => last.row.held.clone(),
             None if installed => None,
             None => installable.held(package.name()),
         };
@@ -526,7 +552,7 @@ fn find(
         let order = group.members.len();
         let repository_name =
             repositories.get(repository).copied().flatten().map(|db| db.name().to_string());
-        group.members.push(PackageRow {
+        let row = PackageRow {
             order,
             key: PackageKey::Repository(repository, name.clone()),
             name,
@@ -543,11 +569,12 @@ fn find(
             installed,
             repository: Some(repository),
             held,
-        });
+        };
+        group.members.push(Sortable { row, size: package.installed_size() });
     }
     for group in &mut groups {
         let mut carriers: Vec<usize> =
-            group.members.iter().filter_map(|member| member.repository).collect();
+            group.members.iter().filter_map(|member| member.row.repository).collect();
         carriers.sort_unstable();
         carriers.dedup();
         group.repositories = carriers
@@ -591,7 +618,7 @@ mod tests {
     }
 
     fn names(group: &Group) -> Vec<(&str, Option<usize>)> {
-        group.members.iter().map(|row| (row.name.as_str(), row.repository)).collect()
+        group.members.iter().map(|each| (each.row.name.as_str(), each.row.repository)).collect()
     }
 
     #[test]
@@ -618,8 +645,8 @@ mod tests {
         let shells = groups.last().unwrap();
         assert_eq!(names(shells), [("bash", Some(0)), ("zsh", Some(0))]);
         assert_eq!((shells.packages, shells.installed), (2, 1));
-        assert!(shells.members.first().unwrap().installed);
-        let orders: Vec<usize> = shells.members.iter().map(|row| row.order).collect();
+        assert!(shells.members.first().unwrap().row.installed);
+        let orders: Vec<usize> = shells.members.iter().map(|each| each.row.order).collect();
         assert_eq!(orders, [0, 1]);
     }
 
@@ -679,8 +706,11 @@ mod tests {
         assert_eq!(shells.to_install, ["zsh"]);
         assert_eq!(shells.to_remove, ["bash"]);
         assert_eq!((shells.packages, shells.installed, shells.held), (3, 1, 1));
-        let held: Vec<(&str, bool)> =
-            shells.members.iter().map(|row| (row.name.as_str(), row.held.is_some())).collect();
+        let held: Vec<(&str, bool)> = shells
+            .members
+            .iter()
+            .map(|each| (each.row.name.as_str(), each.row.held.is_some()))
+            .collect();
         assert_eq!(held, [("bash", false), ("fish", true), ("zsh", false), ("zsh", false)]);
     }
 
@@ -700,12 +730,13 @@ mod tests {
         for group in &groups {
             assert!(
                 group.members.windows(2).all(|pair| {
-                    pair.first().map(|row| &row.name) <= pair.last().map(|row| &row.name)
+                    pair.first().map(|each| &each.row.name)
+                        <= pair.last().map(|each| &each.row.name)
                 }),
                 "{} is not in name order",
                 group.key
             );
-            assert!(group.members.iter().all(|row| row.repository.is_some()));
+            assert!(group.members.iter().all(|each| each.row.repository.is_some()));
             assert!(group.installed <= group.packages);
         }
     }
