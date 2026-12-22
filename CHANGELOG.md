@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `piko` has a manual page for each command, in English: `man piko`, `man piko-install`,
+  `man piko-key-init`.
+- bash, fish and zsh complete the commands and the options of `piko`, and the names of packages
+  and repositories.
+- For a package of piko: `just destdir=<dir> install` puts the manual pages and the completions
+  in place. A package that copies the files itself runs `just piko-assets` after the build, and
+  installs what it writes below `target/share`.
 - `piko merge` and `piko-gui` show up to three lines around each conflict of a `.pacnew`, which name
   its section or its comment. `piko-gui` shows the lines of the original version in each conflict
   too.

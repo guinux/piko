@@ -1,7 +1,7 @@
 # Tasks that the cargo commands do not cover. Run `just --list` to see them.
 #
-# `install` installs the `piko` command to /usr/bin. Its messages are compiled into it, so it
-# needs no other file. The daemon recipes install `piko-daemon` and its system files where a package puts them. Use
+# `install` installs the `piko` command to /usr/bin, its manual pages and its shell completions.
+# Its messages are compiled into it. The daemon recipes install `piko-daemon` and its system files where a package puts them. Use
 # them on a test machine: the service runs as root and changes the system.
 # The updates recipes install `piko-updates`, which runs as the user, and its user units.
 # The gui recipes install `piko-gui`, its desktop file and its icons. Its messages are compiled
@@ -12,6 +12,8 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # The directory the system files go below. Empty: the running system, through sudo. A package
 # build sets it to its staging directory, and needs no sudo.
 destdir := ""
+# The same directory for a recipe that changes its working directory.
+absolute_destdir := if destdir == "" { "" } else { absolute_path(destdir) }
 sudo := if destdir == "" { "sudo" } else { "" }
 
 data := "crates/piko-daemon/data"
@@ -40,16 +42,38 @@ install: build _piko-copy _daemon-copy _updates-copy _gui-copy
 piko-build *args:
     cargo build --release {{args}} -p piko
 
-# Installs the `piko` command to /usr/bin.
+# Installs the `piko` command, its manual pages and its shell completions.
 piko-install: piko-build _piko-copy
 
-# Copies the built `piko` command. The recipes above build it first.
-_piko-copy:
+# The built `piko` command prints each file. With `LC_ALL=C`, the machine that builds does not change
+# the files.
+# Writes the manual pages and the shell completions below target/share.
+piko-assets:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    piko=target/release/piko
+    share=target/share
+    rm -rf "$share"
+    mkdir -p "$share"/{bash-completion/completions,fish/vendor_completions.d,zsh/site-functions,man/man8}
+    LC_ALL=C "$piko" __generate bash > "$share/bash-completion/completions/piko"
+    LC_ALL=C "$piko" __generate fish > "$share/fish/vendor_completions.d/piko.fish"
+    LC_ALL=C "$piko" __generate zsh > "$share/zsh/site-functions/_piko"
+    for page in $(LC_ALL=C "$piko" __generate pages); do
+        LC_ALL=C "$piko" __generate page "$page" > "$share/man/man8/$page.8"
+    done
+
+# Copies the built `piko` command and its files. The recipes above build it first.
+_piko-copy: piko-assets
     {{sudo}} install -Dm755 target/release/piko {{destdir}}/usr/bin/piko
+    cd target/share && find . -type f -exec {{sudo}} install -Dm644 {} {{absolute_destdir}}/usr/share/{} \;
 
 # Removes what `piko-install` installed.
 piko-uninstall:
-    sudo rm -f /usr/bin/piko
+    sudo rm -f /usr/bin/piko \
+        /usr/share/bash-completion/completions/piko \
+        /usr/share/fish/vendor_completions.d/piko.fish \
+        /usr/share/zsh/site-functions/_piko \
+        /usr/share/man/man8/piko.8* /usr/share/man/man8/piko-*.8*
 
 # Removes the `piko` command, the service, the check for updates and the graphical frontend.
 uninstall: piko-uninstall updates-uninstall daemon-uninstall gui-uninstall

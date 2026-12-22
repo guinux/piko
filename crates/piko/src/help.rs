@@ -43,7 +43,13 @@ pub fn localize(command: Command, language: Language) -> Command {
     if language == Language::English {
         return command;
     }
-    let mut command = replace(command, "");
+    rewrite(command, language)
+}
+
+/// [`localize`], for English too: a manual page takes the aliases and the default values from
+/// the texts, where `--help` has them from clap.
+pub fn rewrite(command: Command, language: Language) -> Command {
+    let mut command = if language == Language::English { command } else { replace(command, "") };
     command.build();
     clap_words(command)
 }

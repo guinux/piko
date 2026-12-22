@@ -6,6 +6,7 @@ mod cli;
 mod cmd;
 mod context;
 mod error;
+mod generate;
 mod help;
 mod i18n;
 mod output;
@@ -41,6 +42,11 @@ fn main() -> ExitCode {
     }
     // The download helper, for the same reason. See `piko_net::Sandbox`.
     if let Some(code) = piko_net::run_helper_if_requested() {
+        return code;
+    }
+
+    // The completions and the manual pages, for a package. Nothing the user runs.
+    if let Some(code) = generate::run_if_requested() {
         return code;
     }
 

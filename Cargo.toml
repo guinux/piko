@@ -109,6 +109,9 @@ time = "0.3"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 # `string`: the help headings and the aliases a translated --help sets are built at run time.
 clap = { version = "4", features = ["derive", "string", "wrap_help"] }
+# The shell completions and the manual pages, generated from the clap definition of the CLI.
+clap_complete = "4"
+clap_mangen = "0.3"
 tempfile = "3"
 # CLI-only progress bar/spinner for downloads and transaction steps
 indicatif = "0.18"

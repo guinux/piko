@@ -517,14 +517,22 @@ mod tests {
     /// command ended.
     #[test]
     fn an_interrupt_reaches_the_group_of_the_command_that_runs() {
+        use std::io::BufRead as _;
         use std::os::unix::process::CommandExt as _;
 
         interrupt();
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "/bin/sleep 60; exit 0"])
+        // A shell starts a background job with `SIGINT` ignored, and a child inherits that from
+        // `cargo test &`. The signal is lost until `env` restores it, so the test waits for the
+        // shell to say that it runs.
+        let mut child = std::process::Command::new("/usr/bin/env")
+            .args(["--default-signal=INT", "/bin/sh", "-c", "echo; /bin/sleep 60; exit 0"])
             .process_group(0)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        assert_eq!(ready, "\n");
         let running = Running::new(&child);
 
         interrupt();
