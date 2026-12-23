@@ -272,6 +272,7 @@ gui-history-title-removal = { $others ->
    *[other] Supprimer { $name } et { $others } autres paquets
 }
 gui-history-title-other = Aucun paquet modifié
+gui-history-title-undo = Retour en arrière
 gui-history-installed = { $count ->
     [one] 1 installé
    *[other] { $count } installés
@@ -279,6 +280,10 @@ gui-history-installed = { $count ->
 gui-history-upgraded = { $count ->
     [one] 1 mis à niveau
    *[other] { $count } mis à niveau
+}
+gui-history-downgraded = { $count ->
+    [one] 1 rétrogradé
+   *[other] { $count } rétrogradés
 }
 gui-history-removed = { $count ->
     [one] 1 supprimé
@@ -297,6 +302,10 @@ gui-history-changes = Changements
 gui-history-command = Commande
 gui-history-hooks = Hooks
 gui-history-left = Fichiers .pacnew et .pacsave laissés
+gui-history-undone = Défaite
+gui-history-undo = Revenir en arrière…
+gui-history-undo-refused = Impossible de revenir avant cette transaction{"\u00A0"}: { $reason }.
+gui-history-undo-later = Pour revenir avant cette transaction, défaites d'abord les plus récentes.
 gui-change-installed = installé
 gui-change-reinstalled = réinstallé
 gui-change-upgraded = mis à niveau
@@ -432,6 +441,7 @@ gui-request-remove = { $count ->
    *[other] Supprimer { $count } paquets
 }
 gui-request-upgrade = Mettre à jour le système
+gui-request-undo = Revenir avant la dernière transaction
 
 # Le plan à valider.
 gui-plan-summary = { $install ->
@@ -442,7 +452,11 @@ gui-plan-summary = { $install ->
     [0] rien à mettre à niveau
     [one] { $upgrade } paquet à mettre à niveau
    *[other] { $upgrade } paquets à mettre à niveau
-}, { $reinstall ->
+}, { $downgrade ->
+    [0] {""}
+    [one] { $downgrade } paquet à rétrograder, {""}
+   *[other] { $downgrade } paquets à rétrograder, {""}
+}{ $reinstall ->
     [0] {""}
     [one] { $reinstall } paquet à réinstaller, {""}
    *[other] { $reinstall } paquets à réinstaller, {""}
@@ -453,6 +467,7 @@ gui-plan-summary = { $install ->
 }
 gui-plan-tile-install = À installer
 gui-plan-tile-upgrade = À mettre à niveau
+gui-plan-tile-downgrade = À rétrograder
 gui-plan-tile-reinstall = À réinstaller
 gui-plan-tile-remove = À supprimer
 gui-plan-tile-download = À télécharger
@@ -469,6 +484,7 @@ gui-plan-held-title = { $count ->
 }
 gui-plan-install = À installer
 gui-plan-upgrade = À mettre à niveau
+gui-plan-downgrade = À rétrograder
 gui-plan-reinstall = À réinstaller
 gui-plan-remove = À supprimer
 gui-plan-group = { $count ->
@@ -493,6 +509,7 @@ gui-plan-reason-unneeded = n'est plus nécessaire
 gui-plan-reason-blocking = empêche la demande d'aboutir
 gui-plan-install-apply = Appliquer
 gui-plan-upgrade-apply = Mettre à jour
+gui-plan-undo-apply = Revenir en arrière
 gui-plan-remove-apply = Supprimer
 gui-held-confirm-title = { $count ->
     [one] Supprimer un paquet protégé{" "}?
@@ -510,6 +527,7 @@ gui-progress-disk-space = Vérification de l'espace disque
 gui-progress-hooks = Exécution des hooks
 gui-progress-installing = Installation de { $name }
 gui-progress-upgrading = Mise à niveau de { $name }
+gui-progress-downgrading = Rétrogradation de { $name }
 gui-progress-reinstalling = Réinstallation de { $name }
 gui-progress-removing = Suppression de { $name }
 gui-progress-syncing = { $count ->
@@ -578,6 +596,7 @@ gui-end-removed = { $count ->
    *[other] { $count } paquets sont supprimés
 }
 gui-end-upgraded = Le système est à jour
+gui-end-undone = La transaction est défaite
 gui-end-refreshed = Les dépôts sont rafraîchis
 gui-end-refreshed-detail = { $count ->
     [one] { $count } dépôt vérifié.
@@ -589,7 +608,11 @@ gui-end-summary = { $install ->
 }, { $upgrade ->
     [one] { $upgrade } mis à niveau
    *[other] { $upgrade } mis à niveau
-}, { $reinstall ->
+}, { $downgrade ->
+    [0] {""}
+    [one] { $downgrade } rétrogradé, {""}
+   *[other] { $downgrade } rétrogradés, {""}
+}{ $reinstall ->
     [0] {""}
     [one] { $reinstall } réinstallé, {""}
    *[other] { $reinstall } réinstallés, {""}

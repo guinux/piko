@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   transaction goes on.
 - `piko history` marks each transaction that was undone.
 - `piko report` gives `piko undo` to finish an undo that was interrupted.
+- The history of `piko-gui` undoes the last transaction, and marks each one that was undone. It
+  shows the plan, and what does not come back, before it asks for a password.
+- `piko-gui` lists the packages to downgrade apart from the packages to update.
 - The history of piko (`piko-history`) records the architecture and the install reason of each
   package that a transaction replaced or removed. A transaction made before this version has
   neither.
@@ -30,7 +33,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_txn::journal::Journal::begin` takes the id of the transaction that this one undoes, and
     `piko_txn::journal::Record` has it as `undoes`;
   - `piko_txn::session::find_undo` and `piko_txn::session::prepare_undo` plan an undo, and
-    `piko_txn::history::undone` names the transactions that were undone;
+    `piko_txn::history::undone` names the transactions that were undone.
+    `piko_txn::session::next_undo` names the transaction that an undo takes;
+  - the D-Bus service has the method `Undo`, which takes the option `overwrite` and asks polkit for
+    `org.manjaro.Piko1.undo`;
   - `piko_txn::Report` has `destroyed`, `stashed` and `stash_problems`, `piko_txn::Transaction` has
     `stash_problems`, and `piko_txn::session::clear_stash` empties the stash.
 

@@ -9,12 +9,12 @@ use piko_db::local::LocalDatabase;
 use piko_txn::{
     conflict::Overwrite,
     history::{LocalZone, Query},
-    session::{Settings, Undo, UndoFailure, find_undo, prepare_undo},
+    session::{Settings, Undo, find_undo, prepare_undo},
 };
 
 use super::plan::{Format, Reach, print_diagnostics, print_steps};
 use super::txn::{Progress, RunSettings, SideEffects, proceed, report_prepare_failure, run};
-use crate::i18n::{print_note, print_warning, tr};
+use crate::i18n::tr;
 use crate::output::{emit, report as report_error};
 
 /// What the user chose for this run. What `pacman.conf` decides is in [`Settings`].
@@ -164,8 +164,8 @@ fn find(
             })?;
     find_undo(&records, local, root, dbpath, settings).map_err(|failure| {
         report_error(&failure);
-        if matches!(failure, UndoFailure::NotCached { .. }) {
-            print_note!("undo-not-cached-hint");
+        for remedy in failure.remedies() {
+            eprintln!("{}", crate::i18n::note(&crate::i18n::render(&remedy)));
         }
         ExitCode::FAILURE
     })
@@ -184,23 +184,6 @@ fn heading(found: &Undo, zone: LocalZone) -> String {
         }
         None => tr!("undo-heading", when = when),
     }
-}
-
-/// How many files [`listed`] names. An `--overwrite '*'` can release thousands.
-const FILES_SHOWN: usize = 10;
-
-/// The full paths of `files`, the first [`FILES_SHOWN`] of them named.
-fn listed(files: &[std::path::PathBuf], root: &Path) -> String {
-    let mut names: Vec<String> = files
-        .iter()
-        .take(FILES_SHOWN)
-        .map(|path| piko_db::printable_path(&root.join(path)).to_string())
-        .collect();
-    let more = files.len().saturating_sub(FILES_SHOWN);
-    if more > 0 {
-        names.push(tr!("undo-more-files", count = more));
-    }
-    names.join(", ")
 }
 
 /// Deletes the files kept for an undo.
@@ -230,23 +213,12 @@ pub fn clear_stash(dbpath: &Path, noconfirm: bool, out: &mut impl std::io::Write
 /// `out` is flushed first: it is buffered, and the notes speak of the steps it lists.
 fn print_limits(found: &Undo, root: &Path, out: &mut impl std::io::Write) {
     let _ = out.flush();
-    if !found.assumed_explicit.is_empty() {
-        print_warning!("undo-assumed-explicit", packages = found.assumed_explicit.join(", "));
-    }
-    if !found.restored.is_empty() {
-        print_note!("undo-restored", paths = listed(&found.restored, root));
-    }
-    if !found.lost.is_empty() {
-        print_warning!("undo-lost", paths = listed(&found.lost, root));
-    }
-    if found.lost_unnamed {
-        print_warning!("undo-lost-unnamed");
-    }
-    for path in &found.left {
-        print_note!("undo-left", path = piko_db::printable_path(&root.join(path)));
-    }
-    print_note!("undo-limits");
-    if !found.files.is_empty() {
-        print_note!("undo-partial-upgrade");
+    for note in found.notes(root) {
+        let text = crate::i18n::render(&note.message);
+        if note.is_warning {
+            crate::output::warn(text);
+        } else {
+            eprintln!("{}", crate::i18n::note(&text));
+        }
     }
 }

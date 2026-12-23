@@ -222,6 +222,30 @@ txn-undo-not-recorded = la dernière transaction n'est pas décrite dans l'histo
 txn-undo-changed = { $name } a changé après la transaction, et l'historique ne dit pas comment
 txn-undo-not-cached = le cache des paquets ne contient pas { $packages }
 txn-undo-several-architectures = le cache des paquets contient { $package } pour plusieurs architectures{"\u00A0"}: { $architectures }
+txn-undo-remedy-not-cached = une annulation ne télécharge rien{"\u00A0"}; placez ces paquets dans un répertoire de cache pour annuler la transaction
+
+# Before an undo is confirmed. $paths lists the first files, and $more counts the others.
+txn-undo-subject = ceci annule la transaction du { $when }
+# The history has no install reason for these packages. $packages is a list separated by commas.
+txn-undo-assumed-explicit = l'historique ne dit pas pourquoi { $packages } était installé{"\u00A0"}; il revient comme installé explicitement
+txn-undo-restored =
+    ces fichiers reviennent des copies que piko a gardées{"\u00A0"}: { $paths }{ $more ->
+        [0] {""}
+       *[other] {" "}et { $more } de plus
+    }
+txn-undo-lost =
+    la transaction a détruit ces fichiers, et piko n'en a aucune copie{"\u00A0"}; ils ne reviennent pas{"\u00A0"}: { $paths }{ $more ->
+        [0] {""}
+       *[other] {" "}et { $more } de plus
+    }
+txn-undo-lost-unnamed = la transaction pouvait écraser ou supprimer des fichiers sans copie{"\u00A0"}; ils ne reviennent pas
+txn-undo-left =
+    la transaction a laissé ces fichiers, et l'annulation n'y touche pas{"\u00A0"}: { $paths }{ $more ->
+        [0] {""}
+       *[other] {" "}et { $more } de plus
+    }
+txn-undo-limits = ce que les scriptlets ont fait et les données converties par une version plus récente ne reviennent pas
+txn-undo-partial-upgrade = la prochaine mise à jour du système réinstalle les versions plus récentes{"\u00A0"}; d'ici là, un paquet que vous installez peut en avoir besoin
 
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = le cache { $path } n'existe pas, création...

@@ -26,6 +26,7 @@ use piko_i18n::{Localize, Message};
 use piko_net::{Cancel, FreshnessPolicy, Outcome};
 use piko_txn::conflict::Overwrite;
 use piko_txn::file_target::{self, Urls};
+use piko_txn::history::{self, Query};
 use piko_txn::progress::{Event, VerifyEvent};
 use piko_txn::session::{
     self, Catalog, InstallRequest, Left, Observer, Overrides, RefreshObserver, RefreshRequest,
@@ -88,6 +89,8 @@ pub(crate) enum Request {
     Remove { targets: Vec<String>, options: RemovalRequest },
     /// Upgrade every installed package the repositories have moved on from.
     Upgrade { options: UpgradeOptions },
+    /// Undo the newest transaction that is not undone, with the `--overwrite` patterns.
+    Undo { overwrite: Vec<String> },
     /// Download the repository databases again.
     Refresh { options: RefreshOptions },
 }
@@ -106,6 +109,7 @@ impl Request {
                 format!("{HISTORY_COMMAND} remove {}", targets.join(" "))
             }
             Self::Upgrade { .. } => format!("{HISTORY_COMMAND} upgrade"),
+            Self::Undo { .. } => format!("{HISTORY_COMMAND} undo"),
             Self::Refresh { .. } => format!("{HISTORY_COMMAND} refresh"),
         }
     }
@@ -115,6 +119,7 @@ impl Request {
         match self {
             Self::Install { options, .. } => &options.overwrite,
             Self::Upgrade { options } => &options.overwrite,
+            Self::Undo { overwrite } => overwrite,
             Self::Remove { .. } | Self::Refresh { .. } => &[],
         }
     }
@@ -228,6 +233,7 @@ impl Worker {
             Request::Remove { targets, options } => {
                 self.remove(&system, targets, *options, request)
             }
+            Request::Undo { .. } => self.undo(&system, request),
             Request::Refresh { options } => self.refresh(&system, options.force, options.files),
         }
     }
@@ -440,6 +446,56 @@ impl Worker {
         }
         // A removal only frees space, and libalpm checks none for it.
         self.execute(system, removable.transaction, &source, false, request, &[])
+    }
+
+    /// Undoes the newest transaction that is not undone. The plan comes with which transaction it
+    /// is, and what does not come back.
+    fn undo(&self, system: &System, request: &Request) -> &'static str {
+        let settings = &system.settings;
+        let zone = self.service.config.zone;
+        let local = match LocalDatabase::open(system.dbpath.join("local")) {
+            Ok(local) => local,
+            Err(error) => return self.fail(&error),
+        };
+        let store = history::store::path(&system.dbpath);
+        let records = match history::read(Some(&settings.log_file), Some(&store), &Query::default())
+        {
+            Ok(records) => records,
+            Err(problem) => return self.fail(&problem),
+        };
+        let found =
+            match session::find_undo(&records, &local, &system.root, &system.dbpath, settings) {
+                Ok(found) => found,
+                Err(failure) => {
+                    self.fail(&failure);
+                    for remedy in failure.remedies() {
+                        self.emitter.notice(level::REMEDY, &remedy);
+                    }
+                    return outcome::REFUSED;
+                }
+            };
+        let candidates = found.candidates();
+        let prepared = match session::prepare_undo(&local, &found, &candidates, &settings.hold_pkg)
+        {
+            Ok(prepared) => prepared,
+            Err(failure) => return self.refuse(&failure.refusal()),
+        };
+        let ready =
+            prepared.transaction(settings).and_then(|plan| Ok((plan, prepared.source(settings)?)));
+        let (plan, source) = match ready {
+            Ok(ready) => ready,
+            Err(error) => return self.fail(&error),
+        };
+        for note in found.subject(zone).into_iter().chain(found.notes(&system.root)) {
+            let level = if note.is_warning { level::WARNING } else { level::NOTE };
+            self.emitter.notice(level, &note.message);
+        }
+        let details = describe_steps(&prepared.universe, &prepared.plan, None, &NoCache);
+        let disk_change = prepared.plan.installed_size_delta();
+        if !self.confirm(&plan, Some((&details, disk_change)), &prepared.held, 0) {
+            return outcome::DECLINED;
+        }
+        self.execute(system, plan, source.as_ref(), settings.check_space, request, &[])
     }
 
     /// Installs `names` from the repositories and the package files at `files`, as `wanted`
@@ -855,9 +911,8 @@ impl Observer for Signals<'_> {
         }
     }
 
-    /// Sends what the disk-space estimate could not measure, the files destroyed with no copy, and the `.PKGINFO` problems of the
-    /// packages not named before the plan: each part of the check that passed on less than it
-    /// should have read.
+    /// Sends what the disk-space estimate could not measure, the files destroyed with no copy, and
+    /// the `.PKGINFO` problems of the packages not named before the plan.
     fn verified(&mut self, transaction: &Transaction<Verified<'_>>) {
         for problem in transaction.space_problems() {
             self.emitter.notice(level::WARNING, &problem.message());

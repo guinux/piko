@@ -15,8 +15,8 @@
 //!
 //! One object, [`MANAGER_PATH`], serves [`MANAGER_INTERFACE`]. Each method that changes the system
 //! takes its targets and an `a{sv}` dictionary of options, checks them, asks polkit, and answers
-//! with the path of a new transaction object. `Install`, `Remove` and `Upgrade` ask for
-//! [`action::PLAN`] alone, which an active session gets with no password, so a caller shows the
+//! with the path of a new transaction object. `Install`, `Remove`, `Upgrade` and `Undo` ask
+//! for [`action::PLAN`] alone, which an active session gets with no password, so a caller shows the
 //! plan before the user types one. `Commit` asks for the action of the change. `InstallFiles` and
 //! the `refresh` option write as root before the plan, so they ask for their action at once. A
 //! dictionary lets a later version add an option without a new method signature. The service
@@ -30,6 +30,10 @@
 //! else. The service copies each file into a directory only root can write before it reads it,
 //! so the caller cannot change a file between its check and its install. A file carries no
 //! `.sig` this way, so `LocalFileSigLevel` must accept an unsigned package.
+//!
+//! `Undo` undoes the newest transaction that is not undone, as `piko undo`. It takes no target: a
+//! transaction is never skipped. The first `Notice` of its plan says which transaction it undoes,
+//! and the others what does not come back.
 //!
 //! The transaction object serves [`TRANSACTION_INTERFACE`]. Only the caller that created it may
 //! call it, and its signals go to that caller alone. Its life has four steps:
@@ -179,7 +183,7 @@ pub fn is_service_command(command: &str) -> bool {
 ///
 /// `piko-daemon`'s policy file declares each one, with the authentication it requires.
 pub mod action {
-    /// Plan an install, a removal or an upgrade, and show the plan. The policy file grants it to
+    /// Plan an install, a removal, an upgrade or an undo, and show the plan. The policy file grants it to
     /// an active session with no password: the plan reads only what any user may read, and
     /// `Commit` asks for the action of the change. It is still an action, because one
     /// transaction runs at a time, and a user with no session must not hold that place.
@@ -190,6 +194,8 @@ pub mod action {
     pub const REMOVE: &str = "org.manjaro.Piko1.remove";
     /// Upgrade every installed package the repositories have moved on from.
     pub const UPGRADE: &str = "org.manjaro.Piko1.upgrade";
+    /// Undo the last transaction.
+    pub const UNDO: &str = "org.manjaro.Piko1.undo";
     /// Download the repository databases again.
     pub const REFRESH: &str = "org.manjaro.Piko1.refresh";
     /// Write files other packages own, or that no package owns: the `overwrite` option.
@@ -207,8 +213,8 @@ pub mod action {
     pub const LIST_KEYS: &str = "org.manjaro.Piko1.list-keys";
 
     /// Every action, in the order the policy file declares them.
-    pub const ALL: [&str; 9] =
-        [PLAN, INSTALL, REMOVE, UPGRADE, REFRESH, OVERWRITE, LIST_PENDING, MERGE, LIST_KEYS];
+    pub const ALL: [&str; 10] =
+        [PLAN, INSTALL, REMOVE, UPGRADE, UNDO, REFRESH, OVERWRITE, LIST_PENDING, MERGE, LIST_KEYS];
 }
 
 /// The keys of the `a{sv}` options, by method. Each is a boolean (`b`), false when it is
@@ -241,7 +247,7 @@ pub mod option {
     pub const FORCE: &str = "force";
     /// `Refresh`: also download each repository's file lists, as `-Fy`.
     pub const FILES: &str = "files";
-    /// `Install`, `InstallFiles`, `Upgrade`: write a file that is already on the disk, or
+    /// `Install`, `InstallFiles`, `Upgrade`, `Undo`: write a file that is already on the disk, or
     /// that another package of the transaction ships, when its path matches one of these glob
     /// patterns, as `--overwrite`. A pattern names the path without its leading `/`, as
     /// `FileConflicts` spells it, or the full path. polkit is asked for the overwrite action too. A
@@ -254,6 +260,8 @@ pub mod option {
     pub const REMOVE: [&str; 4] = [RECURSIVE, CASCADE, NODEPS, NO_SAVE];
     /// The keys of `Upgrade`.
     pub const UPGRADE: [&str; 3] = [REFRESH, DOWNGRADE, OVERWRITE];
+    /// The keys of `Undo`.
+    pub const UNDO: [&str; 1] = [OVERWRITE];
     /// The keys of `Refresh`.
     pub const REFRESH_KEYS: [&str; 2] = [FORCE, FILES];
 }
@@ -626,6 +634,9 @@ pub trait Manager {
 
     /// Upgrades every installed package the repositories have moved on from.
     fn upgrade(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<OwnedObjectPath>;
+
+    /// Undoes the newest transaction that is not undone, from the package cache alone.
+    fn undo(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<OwnedObjectPath>;
 
     /// Downloads the repository databases again.
     fn refresh(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<OwnedObjectPath>;

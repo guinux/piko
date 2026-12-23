@@ -30,10 +30,13 @@ use piko_db::{EntryName, Limits, config::DbUsage};
 use piko_sig::Policy;
 
 use super::{PrepareFailure, Settings, held};
+use piko_i18n::Message;
+
 use crate::extract::PackageLimits;
 use crate::file_target::{self, FileTarget};
-use crate::history::{Action, CALLER, Record, undone};
+use crate::history::{Action, CALLER, LocalZone, Record, render_timestamp, undone};
 use crate::source::{KeptCache, MAX_CACHE_ENTRIES, cached_packages};
+use crate::stash::with_paths;
 use crate::{Error, PackageOrigins, PackageSource, ReasonPolicy, TransactionPlan};
 
 /// The transaction to undo, and what brings back the packages it replaced or removed.
@@ -75,6 +78,78 @@ impl Undo {
     pub fn candidates(&self) -> Vec<&FilePackage> {
         self.files.iter().map(FileTarget::candidate).collect()
     }
+
+    /// The sentence that names the transaction by its date, for a frontend that shows it beside a
+    /// plan. `None` when the history does not date it.
+    #[must_use]
+    pub fn subject(&self, zone: LocalZone) -> Option<UndoNote> {
+        let when = render_timestamp(self.transaction.started?, zone);
+        Some(UndoNote::note(Message::new("txn-undo-subject").arg("when", when)))
+    }
+
+    /// What the undo does not bring back, and what follows it, to show before it is confirmed.
+    ///
+    /// The paths are joined onto `root`.
+    #[must_use]
+    pub fn notes(&self, root: &Path) -> Vec<UndoNote> {
+        let files = |id, files: &[PathBuf]| with_paths(Message::new(id), files, root);
+        let mut notes = Vec::new();
+        if !self.assumed_explicit.is_empty() {
+            let packages = self.assumed_explicit.join(", ");
+            let message = Message::new("txn-undo-assumed-explicit").arg("packages", packages);
+            notes.push(UndoNote::warning(message));
+        }
+        if !self.restored.is_empty() {
+            notes.push(UndoNote::note(files("txn-undo-restored", &self.restored)));
+        }
+        if !self.lost.is_empty() {
+            notes.push(UndoNote::warning(files("txn-undo-lost", &self.lost)));
+        }
+        if self.lost_unnamed {
+            notes.push(UndoNote::warning(Message::new("txn-undo-lost-unnamed")));
+        }
+        if !self.left.is_empty() {
+            notes.push(UndoNote::note(files("txn-undo-left", &self.left)));
+        }
+        notes.push(UndoNote::note(Message::new("txn-undo-limits")));
+        if !self.files.is_empty() {
+            notes.push(UndoNote::note(Message::new("txn-undo-partial-upgrade")));
+        }
+        notes
+    }
+}
+
+/// One sentence of [`Undo::notes`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct UndoNote {
+    /// Whether something does not come back as it was. Otherwise nothing is wrong.
+    pub is_warning: bool,
+    /// The sentence.
+    pub message: Message,
+}
+
+impl UndoNote {
+    const fn warning(message: Message) -> Self {
+        Self { is_warning: true, message }
+    }
+
+    const fn note(message: Message) -> Self {
+        Self { is_warning: false, message }
+    }
+}
+
+/// The transaction that an undo takes now, and why it cannot be undone when it cannot.
+///
+/// [`next_undo`] returns it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct NextUndo<'a> {
+    /// The transaction.
+    pub transaction: &'a Record,
+    /// Why it cannot be undone. `None` does not promise that it can: only [`find_undo`] looks for
+    /// the packages.
+    pub refused: Option<UndoFailure>,
 }
 
 /// Why no transaction can be undone. Nothing was changed.
@@ -131,6 +206,17 @@ struct Change<'a> {
     after: Option<&'a str>,
 }
 
+/// The newest transaction that is not undone, whoever ran it.
+#[derive(Debug)]
+struct Newest<'a> {
+    record: &'a Record,
+    /// Every record from the transaction on, itself included.
+    since: &'a [Record],
+    /// Whether an undo of it stopped part way.
+    resumed: bool,
+    changes: Vec<Change<'a>>,
+}
+
 /// The transaction to undo.
 #[derive(Debug)]
 struct Selected<'a> {
@@ -175,10 +261,7 @@ fn net_changes<'a>(records: impl Iterator<Item = &'a Record>) -> Vec<Change<'a>>
 /// An undo that stopped part way leaves its transaction to undo. The steps it ran count as part of
 /// that transaction, so the next undo makes only the changes that remain. A killed undo can have
 /// removed a package and not recorded it: `is_installed` tells, and nothing remains to do for it.
-fn select(
-    records: &[Record],
-    is_installed: impl Fn(&str) -> bool,
-) -> Result<Selected<'_>, UndoFailure> {
+fn newest(records: &[Record], is_installed: impl Fn(&str) -> bool) -> Option<Newest<'_>> {
     let undone = undone(records);
     for (index, record) in records.iter().enumerate().rev() {
         let is_undone = record.id.as_deref().is_some_and(|id| undone.contains(id));
@@ -196,15 +279,29 @@ fn select(
         if changes.is_empty() {
             continue;
         }
-        if record.tool != CALLER {
-            return Err(UndoFailure::OtherTool { tool: record.tool.clone() });
-        }
-        let Some(id) = record.id.as_deref().filter(|_| record.detailed) else {
-            return Err(UndoFailure::NotRecorded);
-        };
-        return Ok(Selected { record, id, since, resumed, changes });
+        return Some(Newest { record, since, resumed, changes });
     }
-    Err(UndoFailure::NothingToUndo)
+    None
+}
+
+/// Refuses a transaction that piko did not run, or that the store does not describe.
+fn accept(newest: Newest<'_>) -> Result<Selected<'_>, UndoFailure> {
+    let Newest { record, since, resumed, changes } = newest;
+    if record.tool != CALLER {
+        return Err(UndoFailure::OtherTool { tool: record.tool.clone() });
+    }
+    let Some(id) = record.id.as_deref().filter(|_| record.detailed) else {
+        return Err(UndoFailure::NotRecorded);
+    };
+    Ok(Selected { record, id, since, resumed, changes })
+}
+
+/// The transaction of `records` to undo.
+fn select(
+    records: &[Record],
+    is_installed: impl Fn(&str) -> bool,
+) -> Result<Selected<'_>, UndoFailure> {
+    self::newest(records, is_installed).ok_or(UndoFailure::NothingToUndo).and_then(self::accept)
 }
 
 /// Refuses an installed set that is not the one `selected` left.
@@ -289,6 +386,19 @@ fn cached_files(
         }
     }
     if missing.is_empty() { Ok(files) } else { Err(UndoFailure::NotCached { packages: missing }) }
+}
+
+/// The transaction of `records` that an undo takes now, for a frontend that shows the history.
+/// `None` when there is nothing to undo.
+///
+/// `records` is the whole history, as for [`find_undo`]. This reads no package of the cache.
+#[must_use]
+pub fn next_undo<'a>(records: &'a [Record], local: &LocalDatabase) -> Option<NextUndo<'a>> {
+    let newest = self::newest(records, |name| local.get_str(name).is_some())?;
+    let transaction = newest.record;
+    let refused =
+        self::accept(newest).and_then(|selected| self::check_unchanged(&selected, local)).err();
+    Some(NextUndo { transaction, refused })
 }
 
 /// Finds the transaction to undo in `records`, and the cached packages that undo it.

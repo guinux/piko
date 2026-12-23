@@ -33,6 +33,8 @@ pub(crate) enum Request {
         /// name. The service never gets them: its plan is compared with them.
         listed: BTreeMap<String, String>,
     },
+    /// Undo the last transaction that is not undone.
+    Undo,
     /// Download the repository databases again: those the mirror changed, or every one when
     /// `force` is set, as `pacman -Syy` does.
     Refresh {
@@ -285,7 +287,10 @@ fn signals_of<'a>(
 
 /// Whether `request` takes `overwrite` patterns: the requests that install files.
 pub(crate) const fn overwrites(request: &Request) -> bool {
-    matches!(request, Request::Install(_) | Request::InstallFiles(_) | Request::Upgrade { .. })
+    matches!(
+        request,
+        Request::Install(_) | Request::InstallFiles(_) | Request::Upgrade { .. } | Request::Undo
+    )
 }
 
 /// Calls the method of the manager `request` names, and returns the path of the transaction.
@@ -318,6 +323,7 @@ async fn call(
             }
             manager.upgrade(options).await
         }
+        Request::Undo => manager.undo(options).await,
         Request::Refresh { force } => {
             if *force {
                 options.insert(piko_dbus::option::FORCE, Variant::from(true));

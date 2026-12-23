@@ -258,8 +258,10 @@ gui-history-title-removal = { $others ->
    *[other] Remove { $name } and { $others } other packages
 }
 gui-history-title-other = No package changed
+gui-history-title-undo = Undo of a transaction
 gui-history-installed = { $count } installed
 gui-history-upgraded = { $count } upgraded
+gui-history-downgraded = { $count } downgraded
 gui-history-removed = { $count } removed
 gui-history-no-change = No change
 gui-history-failed-badge = Failed
@@ -274,6 +276,10 @@ gui-history-changes = Changes
 gui-history-command = Command
 gui-history-hooks = Hooks
 gui-history-left = .pacnew and .pacsave files left
+gui-history-undone = Undone
+gui-history-undo = Undo this transaction…
+gui-history-undo-refused = This transaction cannot be undone: { $reason }.
+gui-history-undo-later = To undo this transaction, undo the newer ones first.
 gui-change-installed = installed
 gui-change-reinstalled = reinstalled
 gui-change-upgraded = upgraded
@@ -409,6 +415,7 @@ gui-request-remove = { $count ->
    *[other] Remove { $count } packages
 }
 gui-request-upgrade = Update the system
+gui-request-undo = Undo the last transaction
 
 # The plan to review.
 gui-plan-summary = { $install ->
@@ -419,7 +426,11 @@ gui-plan-summary = { $install ->
     [0] nothing to update
     [one] { $upgrade } package to update
    *[other] { $upgrade } packages to update
-}, { $reinstall ->
+}, { $downgrade ->
+    [0] {""}
+    [one] { $downgrade } package to downgrade, {""}
+   *[other] { $downgrade } packages to downgrade, {""}
+}{ $reinstall ->
     [0] {""}
     [one] { $reinstall } package to reinstall, {""}
    *[other] { $reinstall } packages to reinstall, {""}
@@ -430,6 +441,7 @@ gui-plan-summary = { $install ->
 }
 gui-plan-tile-install = To install
 gui-plan-tile-upgrade = To update
+gui-plan-tile-downgrade = To downgrade
 gui-plan-tile-reinstall = To reinstall
 gui-plan-tile-remove = To remove
 gui-plan-tile-download = To download
@@ -446,6 +458,7 @@ gui-plan-held-title = { $count ->
 }
 gui-plan-install = To install
 gui-plan-upgrade = To update
+gui-plan-downgrade = To downgrade
 gui-plan-reinstall = To reinstall
 gui-plan-remove = To remove
 gui-plan-group = { $count ->
@@ -470,6 +483,7 @@ gui-plan-reason-unneeded = no longer needed
 gui-plan-reason-blocking = in the way of the request
 gui-plan-install-apply = Apply
 gui-plan-upgrade-apply = Update
+gui-plan-undo-apply = Undo
 gui-plan-remove-apply = Remove
 gui-held-confirm-title = { $count ->
     [one] Remove a protected package?
@@ -487,6 +501,7 @@ gui-progress-disk-space = Checking the disk space
 gui-progress-hooks = Running the hooks
 gui-progress-installing = Installing { $name }
 gui-progress-upgrading = Updating { $name }
+gui-progress-downgrading = Downgrading { $name }
 gui-progress-reinstalling = Reinstalling { $name }
 gui-progress-removing = Removing { $name }
 gui-progress-syncing = { $count ->
@@ -555,6 +570,7 @@ gui-end-removed = { $count ->
    *[other] { $count } packages are removed
 }
 gui-end-upgraded = The system is up to date
+gui-end-undone = The transaction is undone
 gui-end-refreshed = The repositories are refreshed
 gui-end-refreshed-detail = { $count ->
     [one] { $count } repository was checked.
@@ -566,7 +582,11 @@ gui-end-summary = { $install ->
 }, { $upgrade ->
     [one] { $upgrade } updated
    *[other] { $upgrade } updated
-}, { $reinstall ->
+}, { $downgrade ->
+    [0] {""}
+    [one] { $downgrade } downgraded, {""}
+   *[other] { $downgrade } downgraded, {""}
+}{ $reinstall ->
     [0] {""}
    *[other] { $reinstall } reinstalled, {""}
 }{ $remove ->

@@ -53,13 +53,15 @@ pub(crate) enum Change {
     Shrinks(u64),
 }
 
-/// The plan, in four groups.
+/// The plan, in groups.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Summary {
     /// The packages installed for the first time.
     pub(crate) install: Vec<Line>,
-    /// The installed packages replaced by another version.
+    /// The installed packages replaced by a newer version.
     pub(crate) upgrade: Vec<Line>,
+    /// The installed packages replaced by an older version.
+    pub(crate) downgrade: Vec<Line>,
     /// The installed packages installed again, at the same version.
     pub(crate) reinstall: Vec<Line>,
     /// The installed packages removed.
@@ -71,25 +73,28 @@ pub(crate) struct Summary {
 /// The plan the service described. Each group is in name order.
 pub(crate) fn summarize(details: &Details) -> Summary {
     let mut summary = Summary::default();
+    // With nothing to download, as in every undo, a column of zeros says nothing.
+    let downloads = details.steps.iter().any(|detail| detail.download > 0);
     for detail in &details.steps {
         let group = match detail.change.as_str() {
             piko_dbus::change::INSTALL => &mut summary.install,
-            piko_dbus::change::UPGRADE | piko_dbus::change::DOWNGRADE => &mut summary.upgrade,
+            piko_dbus::change::UPGRADE => &mut summary.upgrade,
+            piko_dbus::change::DOWNGRADE => &mut summary.downgrade,
             piko_dbus::change::REINSTALL => &mut summary.reinstall,
             piko_dbus::change::REMOVE => &mut summary.remove,
             // A change this version does not know: no group says it rightly.
             _ => continue,
         };
         let size = if detail.change == piko_dbus::change::REMOVE {
-            detail.installed
+            Some(detail.installed)
         } else {
-            detail.download
+            downloads.then_some(detail.download)
         };
         group.push(Line {
             name: printable(&detail.name),
             version: printable(&detail.version),
             from: (!detail.from.is_empty()).then(|| printable(&detail.from)),
-            size: Some(size),
+            size,
             reason: reason(detail),
         });
     }
@@ -185,9 +190,13 @@ pub(crate) fn recursive_switch(request: &Request, asked: &Options) -> Option<boo
 }
 
 fn sort(summary: &mut Summary) {
-    for group in
-        [&mut summary.install, &mut summary.upgrade, &mut summary.reinstall, &mut summary.remove]
-    {
+    for group in [
+        &mut summary.install,
+        &mut summary.upgrade,
+        &mut summary.downgrade,
+        &mut summary.reinstall,
+        &mut summary.remove,
+    ] {
         group.sort_by(|left, right| left.name.cmp(&right.name));
     }
 }
@@ -242,10 +251,11 @@ mod tests {
 
         let names = |lines: &[Line]| lines.iter().map(|line| line.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&summary.install), ["zsh"]);
-        assert_eq!(names(&summary.upgrade), ["awk", "bash"]);
+        assert_eq!(names(&summary.upgrade), ["bash"]);
+        assert_eq!(names(&summary.downgrade), ["awk"]);
         assert_eq!(names(&summary.reinstall), ["less"]);
         assert_eq!(names(&summary.remove), ["nano"]);
-        let bash = summary.upgrade.get(1).unwrap();
+        let bash = summary.upgrade.first().unwrap();
         assert_eq!((bash.from.as_deref(), bash.size), (Some("1-1"), Some(10)));
         assert_eq!(bash.reason, Some(Reason::RequiredBy("zsh".to_owned())));
         let nano = summary.remove.first().unwrap();
@@ -253,6 +263,21 @@ mod tests {
         assert_eq!(nano.reason, Some(Reason::ConflictsWith("vim".to_owned())));
         assert_eq!(summary.install.first().unwrap().reason, None);
         assert_eq!(summary.disk, Some(Change::Shrinks(4)));
+    }
+
+    #[test]
+    fn a_plan_that_downloads_nothing_shows_no_download_size() {
+        let step = |change, name| Detail {
+            download: 0,
+            ..detail(change, name, "", (piko_dbus::cause::REQUESTED, ""))
+        };
+        let steps = vec![
+            step(piko_dbus::change::DOWNGRADE, "bash"),
+            step(piko_dbus::change::REMOVE, "nano"),
+        ];
+        let summary = summarize(&Details { steps, disk_change: 0 });
+        assert_eq!(summary.downgrade.first().unwrap().size, None);
+        assert_eq!(summary.remove.first().unwrap().size, Some(300));
     }
 
     /// An update of the system asked for from a list of `bash` and `zsh`, each to 2-1.
@@ -321,6 +346,7 @@ mod tests {
         assert_eq!(released(&install, &conflicts, 2), ["usr/bin/b\\*r", "usr/bin/foo"]);
         assert!(released(&install, &conflicts, 3).is_empty(), "the list is incomplete");
         assert!(released(&Request::Remove(vec!["bar".to_owned()]), &conflicts, 2).is_empty());
+        assert_eq!(released(&Request::Undo, &conflicts, 2).len(), 2);
         let unreachable = [conflict("usr/sbin/x", piko_dbus::blocker::UNREACHABLE)];
         assert!(released(&install, &unreachable, 1).is_empty());
     }

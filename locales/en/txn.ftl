@@ -249,6 +249,30 @@ txn-undo-not-recorded = the last transaction has no record in the history of thi
 txn-undo-changed = { $name } changed after the transaction, and the history does not say how
 txn-undo-not-cached = the package cache does not hold { $packages }
 txn-undo-several-architectures = the package cache holds { $package } for several architectures: { $architectures }
+txn-undo-remedy-not-cached = an undo downloads nothing; put these packages in a cache directory to undo the transaction
+
+# Before an undo is confirmed. $paths lists the first files, and $more counts the others.
+txn-undo-subject = this undoes the transaction of { $when }
+# The history has no install reason for these packages. $packages is a list separated by commas.
+txn-undo-assumed-explicit = the history does not say why { $packages } was installed; it comes back as explicitly installed
+txn-undo-restored =
+    these files come back from the copies piko kept: { $paths }{ $more ->
+        [0] {""}
+       *[other] , and { $more } more
+    }
+txn-undo-lost =
+    the transaction destroyed these files, and piko has no copy of them; they do not come back: { $paths }{ $more ->
+        [0] {""}
+       *[other] , and { $more } more
+    }
+txn-undo-lost-unnamed = the transaction could overwrite or delete files without a copy; they do not come back
+txn-undo-left =
+    the transaction left these files, and the undo does not change them: { $paths }{ $more ->
+        [0] {""}
+       *[other] , and { $more } more
+    }
+txn-undo-limits = what scriptlets did, and data that a newer version converted, do not come back
+txn-undo-partial-upgrade = the next update of the system installs the newer versions again; before that, a package you install can need them
 
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = no { $path } cache exists, creating...

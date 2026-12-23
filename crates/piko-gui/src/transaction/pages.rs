@@ -331,6 +331,7 @@ impl Pages {
             summary.upgrade.len(),
             summary.reinstall.len(),
             summary.remove.len(),
+            summary.downgrade.len(),
         );
         self.plan.append(&heading_box(
             &title(request),
@@ -338,6 +339,7 @@ impl Pages {
                 "gui-plan-summary",
                 install = counts.0,
                 upgrade = counts.1,
+                downgrade = counts.4,
                 reinstall = counts.2,
                 remove = counts.3
             ),
@@ -357,6 +359,7 @@ impl Pages {
         for (count, label) in [
             (counts.0, tr!("gui-plan-tile-install")),
             (counts.1, tr!("gui-plan-tile-upgrade")),
+            (counts.4, tr!("gui-plan-tile-downgrade")),
             (counts.2, tr!("gui-plan-tile-reinstall")),
             (counts.3, tr!("gui-plan-tile-remove")),
         ] {
@@ -418,6 +421,7 @@ impl Pages {
         for (heading, lines) in [
             (tr!("gui-plan-install"), &summary.install),
             (tr!("gui-plan-upgrade"), &summary.upgrade),
+            (tr!("gui-plan-downgrade"), &summary.downgrade),
             (tr!("gui-plan-reinstall"), &summary.reinstall),
             (tr!("gui-plan-remove"), &summary.remove),
         ] {
@@ -429,6 +433,7 @@ impl Pages {
         let (label, style) = match request {
             Request::Remove(_) => (tr!("gui-plan-remove-apply"), "destructive-action"),
             Request::Upgrade { .. } => (tr!("gui-plan-upgrade-apply"), "suggested-action"),
+            Request::Undo => (tr!("gui-plan-undo-apply"), "suggested-action"),
             _ => (tr!("gui-plan-install-apply"), "suggested-action"),
         };
         self.apply.set_label(&label);
@@ -914,6 +919,7 @@ pub(crate) fn title(request: &Request) -> String {
             _ => tr!("gui-request-install-files", count = paths.len()),
         },
         Request::Upgrade { .. } => tr!("gui-request-upgrade"),
+        Request::Undo => tr!("gui-request-undo"),
         Request::Refresh { .. } => tr!("gui-refresh-title"),
     }
 }
@@ -931,6 +937,7 @@ fn committed_title(request: &Request) -> String {
             _ => tr!("gui-end-removed", count = names.len()),
         },
         Request::Upgrade { .. } => tr!("gui-end-upgraded"),
+        Request::Undo => tr!("gui-end-undone"),
         Request::Refresh { .. } => tr!("gui-end-refreshed"),
     }
 }
@@ -1167,6 +1174,7 @@ fn headline(outcome: &Outcome<'_>) -> (&'static str, &'static str, String, Strin
                 "gui-end-summary",
                 install = outcome.summary.install.len(),
                 upgrade = outcome.summary.upgrade.len(),
+                downgrade = outcome.summary.downgrade.len(),
                 reinstall = outcome.summary.reinstall.len(),
                 remove = outcome.summary.remove.len(),
                 hooks = outcome.hooks
@@ -1566,6 +1574,8 @@ fn step_title(summary: &Summary, subject: &str) -> String {
         tr!("gui-progress-removing", name = name)
     } else if has(&summary.upgrade) {
         tr!("gui-progress-upgrading", name = name)
+    } else if has(&summary.downgrade) {
+        tr!("gui-progress-downgrading", name = name)
     } else if has(&summary.reinstall) {
         tr!("gui-progress-reinstalling", name = name)
     } else {
@@ -1838,21 +1848,26 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_names_a_reinstall_only_when_there_is_one() {
+    fn the_plan_names_a_reinstall_or_a_downgrade_only_when_there_is_one() {
         let plain = |text: String| text.replace(['\u{2068}', '\u{2069}'], "");
-        let summary = |reinstall: usize| {
+        let summary = |reinstall: usize, downgrade: usize| {
             plain(tr!(
                 "gui-plan-summary",
                 install = 0_usize,
                 upgrade = 1_usize,
+                downgrade = downgrade,
                 reinstall = reinstall,
                 remove = 0_usize
             ))
         };
-        assert_eq!(summary(0), "Nothing to install, 1 package to update, nothing to remove.");
+        assert_eq!(summary(0, 0), "Nothing to install, 1 package to update, nothing to remove.");
         assert_eq!(
-            summary(2),
+            summary(2, 0),
             "Nothing to install, 1 package to update, 2 packages to reinstall, nothing to remove."
+        );
+        assert_eq!(
+            summary(0, 1),
+            "Nothing to install, 1 package to update, 1 package to downgrade, nothing to remove."
         );
         assert_eq!(plain(disk(Change::Grows(0))), "No change");
     }

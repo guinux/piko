@@ -494,6 +494,11 @@ fn bar_package() -> tempfile::NamedTempFile {
 
 /// [`bar_package`], with `extra` at the end of its `.PKGINFO`.
 fn bar_package_with(extra: &str) -> tempfile::NamedTempFile {
+    package("bar", "any", extra)
+}
+
+/// A package file for `name` 1.0.0-1 that ships `usr/bin/<name>`.
+fn package(name: &str, architecture: &str, extra: &str) -> tempfile::NamedTempFile {
     let mut builder = tar::Builder::new(Vec::new());
     let mut add = |path: &str, contents: &[u8], directory: bool| {
         let mut header = tar::Header::new_gnu();
@@ -508,14 +513,16 @@ fn bar_package_with(extra: &str) -> tempfile::NamedTempFile {
         header.set_cksum();
         builder.append_data(&mut header, path, contents).unwrap();
     };
-    let pkginfo = "pkgname = bar\npkgbase = bar\npkgver = 1.0.0-1\npkgdesc = An example package\n\
-                   url = https://example.org/\nbuilddate = 1733737242\n\
-                   packager = Foobar McFooface <foobar@mcfooface.org>\nsize = 4\narch = any\n\
-                   license = MIT\n";
+    let pkginfo = format!(
+        "pkgname = {name}\npkgbase = {name}\npkgver = 1.0.0-1\npkgdesc = An example package\n\
+         url = https://example.org/\nbuilddate = 1733737242\n\
+         packager = Foobar McFooface <foobar@mcfooface.org>\nsize = 4\narch = {architecture}\n\
+         license = MIT\n"
+    );
     add(".PKGINFO", format!("{pkginfo}{extra}").as_bytes(), false);
     add("usr/", b"", true);
     add("usr/bin/", b"", true);
-    add("usr/bin/bar", b"bar\n", false);
+    add(&format!("usr/bin/{name}"), format!("{name}\n").as_bytes(), false);
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), builder.into_inner().unwrap()).unwrap();
     file
@@ -1045,4 +1052,81 @@ fn the_pending_files_are_listed_with_the_list_action_alone() {
         let error = manager.read_pending(pacfile).await.unwrap_err();
         assert_eq!(Error::from(error), Error::NotAuthorized(piko_dbus::action::MERGE.to_owned()));
     });
+}
+
+/// Undoes the last transaction of `system`, allowed `actions`: what the service said, by level and
+/// message identifier, and what the plan held.
+fn undo(system: &System, actions: Vec<&'static str>) -> (Vec<(String, String)>, Seen) {
+    let _guard = Guard::new();
+    let (_server, client) = connect_with(Authority::only(actions), service(system.conf()));
+    zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let path = manager.undo(HashMap::new()).await.unwrap();
+        let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        let mut notices = transaction.receive_notice().await.unwrap();
+        let mut planned = transaction.receive_planned().await.unwrap();
+        let mut finished = transaction.receive_finished().await.unwrap();
+        transaction.start().await.unwrap();
+        let ended = std::future::poll_fn(|context| {
+            if let Poll::Ready(signal) = Pin::new(&mut planned).poll_next(context) {
+                return Poll::Ready(Ok(signal.unwrap().args().unwrap().steps));
+            }
+            Pin::new(&mut finished)
+                .poll_next(context)
+                .map(|signal| Err(signal.unwrap().args().unwrap().outcome))
+        })
+        .await;
+        let seen = match ended {
+            Err(outcome) => Seen { steps: Vec::new(), details: None, outcome },
+            Ok(steps) => {
+                let outcome = if transaction.commit().await.is_ok() {
+                    next(&mut finished).await.args().unwrap().outcome
+                } else {
+                    "not authorized".to_owned()
+                };
+                Seen { steps, details: None, outcome }
+            }
+        };
+        let mut said = Vec::new();
+        while let Some(Some(signal)) = futures_now(&mut notices) {
+            let args = signal.args().unwrap();
+            let id = piko_dbus::decode_message(&args.message).unwrap().id().to_owned();
+            said.push((args.level.clone(), id));
+        }
+        (said, seen)
+    })
+}
+
+/// `Commit` asks for the undo action. The plan says which transaction it undoes, and what does
+/// not come back.
+#[test]
+fn an_undo_reverses_the_last_transaction_with_its_own_action() {
+    use piko_dbus::{action, level};
+
+    let system = System::new();
+    let conf = std::fs::read_to_string(system.conf()).unwrap() + "SigLevel = Never\n";
+    std::fs::write(system.conf(), conf).unwrap();
+    let (said, seen) = undo(&system, vec![action::PLAN]);
+    assert_eq!(seen.outcome, outcome::REFUSED);
+    assert_eq!(said, [(level::ERROR.to_owned(), "txn-undo-nothing".to_owned())]);
+
+    let seen = remove_foo(&system, true, HashMap::new());
+    assert_eq!(seen.outcome, outcome::COMMITTED);
+    let (said, seen) = undo(&system, vec![action::PLAN]);
+    assert_eq!(seen.outcome, outcome::REFUSED);
+    let ids: Vec<&str> = said.iter().map(|(_, id)| id.as_str()).collect();
+    assert_eq!(ids, ["txn-undo-not-cached", "txn-undo-remedy-not-cached"]);
+
+    let cached = system.root().join("var/cache/pacman/pkg/foo-1.0.0-1-x86_64.pkg.tar");
+    std::fs::copy(package("foo", "x86_64", "").path(), cached).unwrap();
+    let (said, seen) = undo(&system, vec![action::PLAN, action::REMOVE]);
+    assert_eq!(seen.outcome, "not authorized");
+    assert!(!system.installed());
+    let ids: Vec<&str> = said.iter().map(|(_, id)| id.as_str()).collect();
+    assert_eq!(ids, ["txn-undo-subject", "txn-undo-limits", "txn-undo-partial-upgrade"]);
+    assert_eq!(seen.steps, [(step::INSTALL.to_owned(), "foo".to_owned(), "1.0.0-1".to_owned())]);
+
+    let (_, seen) = undo(&system, vec![action::PLAN, action::UNDO]);
+    assert_eq!(seen.outcome, outcome::COMMITTED);
+    assert!(system.installed());
 }

@@ -5,14 +5,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use piko_db::printable;
-use piko_txn::history::{Action, Outcome, Query, Record};
+use piko_txn::history::{self, Action, Outcome, Query, Record};
+use piko_txn::session;
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::accessible;
-use crate::i18n::tr;
+use crate::i18n::{self, tr};
 use crate::states::States;
 use crate::system::{Loaded, Reads, System};
+use crate::transaction::{self, client::Request};
 use crate::widgets::{boxed_list, clear};
 
 /// How many transactions the screen shows, newest first.
@@ -71,13 +73,13 @@ impl Filter {
     }
 }
 
-/// How many packages a transaction installed, upgraded and removed.
+/// How many packages a transaction installed, upgraded, downgraded and removed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Counts {
     /// Installed or reinstalled.
     installed: usize,
-    /// Upgraded or downgraded.
     upgraded: usize,
+    downgraded: usize,
     removed: usize,
 }
 
@@ -89,17 +91,21 @@ impl Counts {
             installed: count(|action| {
                 matches!(action, Action::Installed { .. } | Action::Reinstalled { .. })
             }),
-            upgraded: count(|action| {
-                matches!(action, Action::Upgraded { .. } | Action::Downgraded { .. })
-            }),
+            upgraded: count(|action| matches!(action, Action::Upgraded { .. })),
+            downgraded: count(|action| matches!(action, Action::Downgraded { .. })),
             removed: count(|action| matches!(action, Action::Removed { .. })),
         }
+    }
+
+    /// The packages that changed version.
+    const fn updated(self) -> usize {
+        self.upgraded.saturating_add(self.downgraded)
     }
 
     /// What the transaction mostly did. An upgrade that pulls in a new dependency is an
     /// update, and an install that upgrades one dependency is an install.
     const fn kind(self) -> Kind {
-        if self.upgraded > 0 && self.upgraded >= self.installed {
+        if self.updated() > 0 && self.updated() >= self.installed {
             Kind::Update
         } else if self.installed > 0 {
             Kind::Install
@@ -193,6 +199,25 @@ pub(crate) struct Entry {
     hooks: Vec<String>,
     /// The `.pacnew` and `.pacsave` files it left.
     left: Vec<String>,
+    /// What the details say about undoing it.
+    undo: Undo,
+}
+
+/// Whether the user can undo a transaction now.
+///
+/// An undo takes the newest transaction that is not undone, and never skips one
+/// (`piko_txn::session::next_undo`), so one transaction alone has the button.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum Undo {
+    /// Nothing to say: it is an undo, it is undone, or it changed no version.
+    #[default]
+    None,
+    /// The next undo takes it.
+    Next,
+    /// The next undo would take it, and cannot, for this reason.
+    Refused(String),
+    /// The newer transactions must be undone first.
+    Later,
 }
 
 impl Entry {
@@ -524,6 +549,26 @@ impl History {
             details.append(&card);
         }
 
+        match &entry.undo {
+            Undo::None => {}
+            Undo::Next => {
+                let button = gtk::Button::builder()
+                    .label(tr!("gui-history-undo"))
+                    .halign(gtk::Align::Start)
+                    .css_classes(["pill"])
+                    .build();
+                button.connect_clicked(|_| transaction::ask(Request::Undo));
+                details.append(&button);
+            }
+            Undo::Refused(reason) => details.append(&label(
+                &tr!("gui-history-undo-refused", reason = reason.as_str()),
+                &["dim-label"],
+            )),
+            Undo::Later => {
+                details.append(&label(&tr!("gui-history-undo-later"), &["dim-label"]));
+            }
+        }
+
         if !entry.changes.is_empty() {
             let list = boxed_list();
             for (name, versions, change, style) in &entry.changes {
@@ -668,26 +713,72 @@ fn filter_label(filter: Filter) -> String {
 
 /// The last [`SHOWN`] transactions of `system`, newest first, as the screen shows them.
 fn read(system: &System) -> Read {
-    match recent(system, SHOWN) {
-        Ok(entries) => Read::Entries(entries),
+    match records(system) {
+        Ok(records) => {
+            let mut entries = newest_entries(&records, SHOWN);
+            let next = session::next_undo(&records, &system.local);
+            for (entry, state) in entries.iter_mut().zip(undo_states(&records, next.as_ref())) {
+                entry.undo = state;
+            }
+            Read::Entries(entries)
+        }
         Err(reason) => Read::Failed(reason),
     }
 }
 
-/// The last `count` transactions of `system`, newest first, or why they cannot be read.
-pub(crate) fn recent(system: &System, count: usize) -> Result<Vec<Entry>, String> {
-    let today = gtk::glib::DateTime::now_local().ok();
-    Ok(records(system, count)?.iter().map(|record| entry(record, today.as_ref())).collect())
+/// What the details say about undoing each of `records`, newest first. `next` is the transaction the
+/// next undo takes.
+fn undo_states<'a>(
+    records: &'a [Record],
+    next: Option<&'a session::NextUndo<'a>>,
+) -> impl Iterator<Item = Undo> + 'a {
+    let undone = history::undone(records);
+    let mut found = false;
+    records.iter().rev().map(move |record| {
+        let Some(next) = next else { return Undo::None };
+        if std::ptr::eq(record, next.transaction) {
+            found = true;
+            return match &next.refused {
+                None => Undo::Next,
+                Some(failure) => Undo::Refused(i18n::localized(failure)),
+            };
+        }
+        // Past a transaction that cannot be undone, no other one can. One that piko did not run or
+        // does not describe never can.
+        let could = found
+            && next.refused.is_none()
+            && record.detailed
+            && record.undoes.is_none()
+            && !record.actions.is_empty()
+            && !record.id.as_deref().is_some_and(|id| undone.contains(id));
+        if could { Undo::Later } else { Undo::None }
+    })
 }
 
-/// The last `count` transactions of `system`, newest first.
-fn records(system: &System, count: usize) -> Result<Vec<Record>, String> {
-    let store = piko_txn::history::store::path(&system.dbpath);
-    let query = Query { last: Some(count), ..Query::default() };
-    let mut records = piko_txn::history::read(Some(&system.log_file), Some(&store), &query)
-        .map_err(|problem| problem.to_string())?;
-    records.reverse();
-    Ok(records)
+/// The last `count` transactions of `system`, newest first, or why they cannot be read.
+pub(crate) fn recent(system: &System, count: usize) -> Result<Vec<Entry>, String> {
+    Ok(newest_entries(&records(system)?, count))
+}
+
+/// The text of the last `count` of `records`, newest first. One that was undone says so.
+fn newest_entries(records: &[Record], count: usize) -> Vec<Entry> {
+    let today = gtk::glib::DateTime::now_local().ok();
+    let undone = history::undone(records);
+    let text = |record: &Record| {
+        let mut entry = entry(record, today.as_ref());
+        if record.id.as_deref().is_some_and(|id| undone.contains(id)) {
+            entry.state = Some((tr!("gui-history-undone"), "purple"));
+        }
+        entry
+    };
+    records.iter().rev().take(count).map(text).collect()
+}
+
+/// Every transaction of `system`, oldest first. The older ones decide what the next undo takes.
+fn records(system: &System) -> Result<Vec<Record>, String> {
+    let store = history::store::path(&system.dbpath);
+    history::read(Some(&system.log_file), Some(&store), &Query::default())
+        .map_err(|problem| problem.to_string())
 }
 
 /// The text of one transaction. `today` names the days of today and yesterday.
@@ -711,7 +802,11 @@ pub(crate) fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Ent
         started: record.started,
         day,
         time,
-        title: title(&record.actions, counts),
+        title: if record.undoes.is_some() {
+            tr!("gui-history-title-undo")
+        } else {
+            title(&record.actions, counts)
+        },
         meta: meta(counts),
         kind: counts.kind(),
         incident: record.outcome != Outcome::Completed,
@@ -728,6 +823,7 @@ pub(crate) fn entry(record: &Record, today: Option<&gtk::glib::DateTime>) -> Ent
             .chain(&record.pacsave)
             .map(|path| printable(&path.display().to_string()))
             .collect(),
+        undo: Undo::None,
     }
 }
 
@@ -818,7 +914,7 @@ fn title(actions: &[Action], counts: Counts) -> String {
                 .unwrap_or_default();
             tr!("gui-history-title-install", name = name, others = others(counts.installed))
         }
-        Kind::Update => tr!("gui-history-title-update", count = counts.upgraded),
+        Kind::Update => tr!("gui-history-title-update", count = counts.updated()),
         Kind::Removal => {
             let name = actions
                 .iter()
@@ -836,6 +932,7 @@ fn meta(counts: Counts) -> String {
     let parts = [
         (counts.installed > 0).then(|| tr!("gui-history-installed", count = counts.installed)),
         (counts.upgraded > 0).then(|| tr!("gui-history-upgraded", count = counts.upgraded)),
+        (counts.downgraded > 0).then(|| tr!("gui-history-downgraded", count = counts.downgraded)),
         (counts.removed > 0).then(|| tr!("gui-history-removed", count = counts.removed)),
     ];
     let parts: Vec<String> = parts.into_iter().flatten().collect();
@@ -875,6 +972,19 @@ mod tests {
 
     fn upgraded(name: &str) -> Action {
         Action::Upgraded { name: name.to_owned(), from: "1-1".to_owned(), to: "2-1".to_owned() }
+    }
+
+    #[test]
+    fn a_downgrade_is_not_counted_as_an_upgrade() {
+        let downgraded = Action::Downgraded {
+            name: "vim".to_owned(),
+            from: "2-1".to_owned(),
+            to: "1-1".to_owned(),
+        };
+        let counts = Counts::of(&[downgraded, upgraded("zsh"), upgraded("bash")]);
+        assert_eq!((counts.upgraded, counts.downgraded), (2, 1));
+        assert_eq!(counts.kind(), Kind::Update);
+        assert_eq!(meta(counts).replace(['\u{2068}', '\u{2069}'], ""), "2 upgraded · 1 downgraded");
     }
 
     fn removed(name: &str) -> Action {
@@ -1006,6 +1116,45 @@ mod tests {
         assert_eq!(tool, "PAMAC");
     }
 
+    /// The button is on the transaction the next undo takes, and nowhere else: a transaction is
+    /// never skipped.
+    #[test]
+    fn only_the_next_transaction_offers_its_undo() {
+        let fixture = piko_db::fixture::DbFixture::new();
+        let local = piko_db::local::LocalDatabase::open(fixture.path()).unwrap();
+        let piko = |id: &str, name: &str| Record {
+            id: Some(id.to_owned()),
+            actions: vec![removed(name)],
+            ..record("PIKO", None)
+        };
+        let undo = Record {
+            undoes: Some("c".to_owned()),
+            actions: vec![installed("zsh"), removed("zsh")],
+            ..piko("d", "zsh")
+        };
+        let mut records = vec![
+            Record { detailed: false, ..record("PACMAN", None) },
+            piko("a", "gedit"),
+            piko("b", "vim"),
+            piko("c", "zsh"),
+            undo,
+        ];
+        let states = |records: &[Record]| {
+            let next = session::next_undo(records, &local);
+            undo_states(records, next.as_ref()).collect::<Vec<_>>()
+        };
+        assert_eq!(states(&records), [Undo::None, Undo::None, Undo::Next, Undo::Later, Undo::None]);
+        let badges: Vec<bool> =
+            newest_entries(&records, SHOWN).iter().map(|entry| entry.state.is_some()).collect();
+        assert_eq!(badges, [false, true, false, false, false]);
+
+        // A transaction of pacman stops every undo, and the details say why.
+        records.push(Record { detailed: false, ..record("PACMAN", None) });
+        let states = states(&records);
+        assert!(matches!(states.first(), Some(Undo::Refused(_))), "{states:?}");
+        assert!(states.iter().skip(1).all(|state| *state == Undo::None), "{states:?}");
+    }
+
     fn entry_like(entry: &Entry) -> Entry {
         Entry {
             started: entry.started,
@@ -1023,6 +1172,7 @@ mod tests {
             command: None,
             hooks: Vec::new(),
             left: Vec::new(),
+            undo: Undo::None,
         }
     }
 
@@ -1030,10 +1180,12 @@ mod tests {
     #[ignore = "reads the system of this machine"]
     fn the_history_is_read_newest_first() {
         let system = System::load().unwrap();
-        let Ok(records) = records(&system, SHOWN) else { panic!("the history cannot be read") };
-        assert!(!records.is_empty());
-        assert!(records.len() <= SHOWN);
-        let starts: Vec<i64> = records.iter().filter_map(|record| record.started).collect();
+        let Read::Entries(entries) = read(&system) else { panic!("the history cannot be read") };
+        assert!(!entries.is_empty());
+        assert!(entries.len() <= SHOWN);
+        let offered = |entry: &&Entry| matches!(entry.undo, Undo::Next | Undo::Refused(_));
+        assert!(entries.iter().filter(offered).count() <= 1);
+        let starts: Vec<i64> = entries.iter().filter_map(|entry| entry.started).collect();
         assert!(starts.windows(2).all(|pair| pair.first() >= pair.last()));
     }
 }

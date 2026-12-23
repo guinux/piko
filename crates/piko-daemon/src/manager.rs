@@ -199,6 +199,20 @@ impl Manager {
         self.create(&header, connection, Request::Upgrade { options }, commit).await
     }
 
+    /// Undoes the newest transaction that is not undone.
+    async fn undo(
+        &self,
+        options: HashMap<String, OwnedVariant>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<OwnedObjectPath, Error> {
+        let _call = self.service.enter()?;
+        let flags = self.admit(&header, &[action::PLAN], None, &options, &option::UNDO).await?;
+        let commit = commit_actions(Some(action::UNDO), &flags);
+        let request = Request::Undo { overwrite: flags.overwrite };
+        self.create(&header, connection, request, commit).await
+    }
+
     /// The `.pacnew` and `.pacsave` files the installed packages left, and the problems met
     /// while looking for them.
     async fn list_pending(

@@ -446,6 +446,18 @@ impl Localize for RecordProblem {
     }
 }
 
+impl UndoFailure {
+    /// What the user can do about this failure, as messages to show after it: none for most.
+    #[must_use]
+    pub fn remedies(&self) -> Vec<Message> {
+        match self {
+            Self::NotCached { .. } => vec![Message::new("txn-undo-remedy-not-cached")],
+            Self::Package(error) => error.remedies(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Localize for UndoFailure {
     fn message(&self) -> Message {
         match self {

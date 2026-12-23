@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
+use piko_i18n::Message;
+
 use crate::error::{IoAction, Result};
 use crate::extract::apply::accepted;
 use crate::extract::archive::{self, Link, LinkKind, Member, PackageLimits};
@@ -459,6 +461,19 @@ fn create_directory(directory: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
     piko_db::fs_util::ensure_trusted_directory(directory).map_err(std::io::Error::other)
+}
+
+/// `message` with the first of `files` in `paths`, joined onto `root`, and how many follow in `more`.
+///
+/// One `--overwrite` pattern can release thousands of files.
+pub(crate) fn with_paths(message: Message, files: &[PathBuf], root: &Path) -> Message {
+    const NAMED: usize = 10;
+    let named: Vec<String> = files
+        .iter()
+        .take(NAMED)
+        .map(|path| piko_db::printable_path(&root.join(path)).to_string())
+        .collect();
+    message.arg("paths", named.join(", ")).arg("more", files.len().saturating_sub(NAMED))
 }
 
 /// The archive of the transaction `id`, or `None` when `id` is not one that piko writes.

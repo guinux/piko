@@ -74,7 +74,9 @@ pub use refresh::{
 };
 pub use repositories::{RepositoryOpening, open_repositories, open_repository};
 pub use settings::{Overrides, Settings, Signing, cache_dirs};
-pub use undo::{PreparedUndo, Undo, UndoFailure, find_undo, prepare_undo};
+pub use undo::{
+    NextUndo, PreparedUndo, Undo, UndoFailure, UndoNote, find_undo, next_undo, prepare_undo,
+};
 
 use crate::progress::{Event, VerifyEvent};
 use crate::{Error, PackageSource, Planned, Report, Transaction, Verified};

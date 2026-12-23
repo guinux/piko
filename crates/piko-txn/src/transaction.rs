@@ -177,22 +177,11 @@ impl Report {
     /// [`Report::warnings`].
     #[must_use]
     pub fn stash_note(&self, root: &Path) -> Option<Message> {
-        const NAMED: usize = 10;
         if self.stashed.is_empty() {
             return None;
         }
-        let named: Vec<String> = self
-            .stashed
-            .iter()
-            .take(NAMED)
-            .map(|path| piko_db::printable_path(&root.join(path)).to_string())
-            .collect();
-        Some(
-            Message::new("txn-stashed")
-                .arg("count", self.stashed.len())
-                .arg("paths", named.join(", "))
-                .arg("more", self.stashed.len().saturating_sub(NAMED)),
-        )
+        let note = Message::new("txn-stashed").arg("count", self.stashed.len());
+        Some(crate::stash::with_paths(note, &self.stashed, root))
     }
 
     /// What the user must read about a transaction, one message per problem, whether it
