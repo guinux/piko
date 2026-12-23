@@ -165,6 +165,17 @@ pub struct Check {
     /// the old owner's removal then deletes it. The file goes missing while the new package's
     /// database entry claims it.
     pub skip_remove: BTreeSet<PathBuf>,
+    /// The files an `--overwrite` pattern alone released, which extraction can replace.
+    pub(crate) overwritten: Vec<Overwritten>,
+}
+
+/// A file on disk that an `--overwrite` pattern released.
+#[derive(Clone, Debug)]
+pub(crate) struct Overwritten {
+    /// The path as the package spells it.
+    pub(crate) path: PathBuf,
+    /// Whether the package declares it a backup file.
+    pub(crate) backup: bool,
 }
 
 impl Check {
@@ -532,6 +543,12 @@ fn check_filesystem(
                 }
             }
 
+            if verdict == Verdict::Resolved(Resolution::Overwritten) {
+                into.overwritten.push(Overwritten {
+                    path: PathBuf::from(spelled),
+                    backup: target.backups.contains(strip_dir(spelled)),
+                });
+            }
             if verdict == Verdict::Conflict {
                 let stripped = strip_dir(spelled).to_owned();
                 into.conflicts.push(FileConflict {

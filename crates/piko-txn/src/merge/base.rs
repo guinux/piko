@@ -26,14 +26,13 @@
 use std::{
     io::Read as _,
     path::{Component, Path, PathBuf},
-    str::FromStr as _,
 };
 
 use alpm_types::{FullVersion, Name, PackageFileName};
 use piko_db::config::SigLevel;
 use piko_sig::{Keyring, Policy, Verdict};
 
-use crate::source::distrust;
+use crate::source::cached_packages;
 use crate::{
     error::{Error, IoAction, Result},
     extract::{
@@ -246,51 +245,13 @@ pub fn find_base(
     limits: &BaseLimits,
     check: &BaseCheck,
 ) -> Result<BaseSearch> {
-    let mut candidates: Vec<BaseCandidate> = Vec::new();
-
-    for directory in directories {
-        if piko_db::fs_util::ensure_trusted_directory(directory).is_err() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            continue;
-        };
-        let mut seen = 0_usize;
-        for entry in entries {
-            seen = seen.saturating_add(1);
-            if seen > limits.max_cache_entries {
-                break;
-            }
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            // A cache holds signatures, partial downloads and whatever else landed there. A
-            // name that does not parse is noise, not a problem worth reporting.
-            if name.ends_with(".sig") {
-                continue;
-            }
-            let Ok(file_name) = PackageFileName::from_str(name) else {
-                continue;
-            };
-            if file_name.name() != package {
-                continue;
-            }
-            if file_name.version() >= installed {
-                continue;
-            }
-            if !entry
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && distrust(&metadata).is_none())
-            {
-                continue;
-            }
-            candidates.push(BaseCandidate { path: entry.path(), file_name });
-        }
-    }
+    let mut candidates: Vec<BaseCandidate> =
+        cached_packages(directories, limits.max_cache_entries, |file_name| {
+            file_name.name() == package && file_name.version() < installed
+        })
+        .into_iter()
+        .map(|(path, file_name)| BaseCandidate { path, file_name })
+        .collect();
 
     // Newest first. The sort is stable, so of two directories holding one version, the first
     // is tried first.

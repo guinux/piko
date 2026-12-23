@@ -66,6 +66,7 @@ impl Cli {
             Command::Install { root, .. }
             | Command::Update { root, .. }
             | Command::Remove { root, .. }
+            | Command::Undo { root, .. }
             | Command::Merge { root, .. } => root.as_deref(),
             _ => None,
         }
@@ -485,6 +486,13 @@ pub enum Command {
         /// that the plan rests on an old database.
         #[arg(long, value_name = "DAYS", default_value_t = crate::cmd::freshness::DEFAULT_MAX_AGE_DAYS)]
         max_age: u64,
+
+        /// Show what `piko undo` would do.
+        #[arg(
+            long,
+            conflicts_with_all = ["targets", "needed", "explain", "remove", "sysupgrade"]
+        )]
+        undo: bool,
     },
 
     /// Explain why an installed package is present.
@@ -735,6 +743,46 @@ pub enum Command {
         noconfirm: bool,
     },
 
+    /// Undo the last transaction.
+    ///
+    /// Installs again each version the transaction replaced or removed, from the package cache,
+    /// and removes each package it installed. `piko plan --undo` is this command's preview.
+    ///
+    /// Run it again to undo the transaction before, and so on. A transaction is never skipped:
+    /// most packages name their dependencies without a version, so undoing an older transaction
+    /// alone could break the packages installed after it. For the same reason, a transaction that
+    /// pacman ran stops the undo.
+    ///
+    /// Nothing is downloaded. So how far back an undo goes depends on the package cache: when a
+    /// version is not there, the undo is refused, and nothing changes. A package must have a valid
+    /// signature, unless `SigLevel` is `Never`.
+    ///
+    /// A file that `--overwrite` replaced, or that `--nosave` deleted, comes back too: each
+    /// transaction first copies these files. piko keeps the copies of the last 10 transactions
+    /// that made some, up to 256 MiB. `--clear-stash` deletes them.
+    ///
+    /// What a scriptlet did, and the data a newer version converted, do not come back.
+    Undo {
+        /// Where the transaction was run. Use `/` for the running system.
+        #[arg(long, value_parser = resolved_path)]
+        root: Option<PathBuf>,
+        /// Overwrite files another package owns, for paths matching these glob patterns.
+        #[arg(long, value_name = "GLOB")]
+        overwrite: Vec<String>,
+        /// Do not run a package's `.INSTALL` scriptlet.
+        #[arg(long)]
+        noscriptlet: bool,
+        /// Read hooks from these directories instead of the configured ones.
+        #[arg(long, value_name = "DIR")]
+        hookdir: Vec<PathBuf>,
+        /// Assume "yes" to the confirmation prompt instead of asking.
+        #[arg(long)]
+        noconfirm: bool,
+        /// Delete the files kept for an undo, and undo nothing.
+        #[arg(long, conflicts_with_all = ["overwrite", "noscriptlet", "hookdir"])]
+        clear_stash: bool,
+    },
+
     /// Download repository databases.
     ///
     /// pacman's `-Sy`. With `--files`, also its `-Fy`. Each configured repository's `Server`
@@ -789,8 +837,8 @@ pub enum Command {
     /// Report an unfinished transaction, if the database records one.
     ///
     /// Read-only: it describes what was interrupted and how far it got, and prints the
-    /// commands that finish it. It cannot undo what was applied. piko keeps no copy of
-    /// overwritten files, so there is nothing to roll back to.
+    /// commands that finish it. It cannot undo what was applied. `piko undo` undoes a
+    /// transaction that ended.
     Report,
 
     /// Show the transactions this system has run, newest last.
@@ -803,7 +851,7 @@ pub enum Command {
     /// line, the `.pacnew` files left behind, and why a transaction failed. That detail comes from
     /// `<dbpath>/piko-history`, and is merged in where it exists.
     ///
-    /// Read-only. It reports, changes nothing, and cannot undo a transaction.
+    /// Read-only. `piko undo` undoes the last transaction. One that was undone is marked as such.
     History {
         /// Show at most this many transactions. The newest are kept.
         #[arg(short = 'n', long, value_name = "COUNT", default_value_t = 20)]

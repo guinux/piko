@@ -221,6 +221,35 @@ txn-record-log = cannot write the transaction log at { $path }: { $reason }
 txn-record-store = cannot write the transaction history at { $path }: { $reason }
 txn-record-sync = cannot write the record of the refreshed databases at { $path }: { $reason }
 
+# The stash keeps a copy of each file a transaction destroys that no package holds. $reason is one
+# of the four messages that follow, or what the system answered.
+txn-stash-not-kept = no copy of { $path } is kept: { $reason }
+txn-stash-too-large = the copies would take more than { $max } MiB
+txn-stash-no-space = there is not enough free space
+txn-stash-special-file = it is not a regular file or a symbolic link
+txn-stash-not-written = no copy is kept of the files this transaction overwrites or deletes: { $reason }
+# After a transaction that copied files. $paths lists the first ones, and $more counts the others.
+txn-stashed =
+    { $count ->
+        [one] piko kept a copy of a file that the transaction overwrote or deleted, so that `piko undo` can restore it
+       *[other] piko kept a copy of { $count } files that the transaction overwrote or deleted, so that `piko undo` can restore them
+    }: { $paths }{ $more ->
+        [0] {""}
+       *[other] , and { $more } more
+    }
+# An undo could not bring a file back. $archive is a tar archive.
+txn-stash-occupied = { $path } was not restored, because another file is there; its copy is in { $archive }
+txn-stash-not-restored = { $path } was not restored: { $reason }; its copy is in { $archive }
+txn-stash-unreadable = cannot read the kept files in { $archive }: { $reason }
+
+# Why no transaction can be undone. $packages and $architectures are lists separated by commas.
+txn-undo-nothing = there is no transaction to undo
+txn-undo-other-tool = the last transaction was not run by piko ({ $tool }), and piko undoes only its own
+txn-undo-not-recorded = the last transaction has no record in the history of this database
+txn-undo-changed = { $name } changed after the transaction, and the history does not say how
+txn-undo-not-cached = the package cache does not hold { $packages }
+txn-undo-several-architectures = the package cache holds { $package } for several architectures: { $architectures }
+
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = no { $path } cache exists, creating...
 

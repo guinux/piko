@@ -272,20 +272,41 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             sysupgrade,
             downgrade,
             max_age,
+            undo,
         } => {
-            let mode = if *remove {
-                cmd::plan::Mode::Remove { recursive: *recursive, cascade: *cascade }
-            } else {
-                cmd::plan::Mode::Install {
-                    needed: *needed,
-                    sysupgrade: *sysupgrade,
-                    downgrade: *downgrade,
-                }
-            };
             let format = if *names { cmd::plan::Format::Names } else { cmd::plan::Format::Full };
-            let request =
-                cmd::plan::Request { targets, mode, format, explain: *explain, max_age: *max_age };
-            cmd::plan::run(cli, &config, request, zone, &mut out)?
+            if *undo {
+                let root = resolve_root_dir(cli, &config);
+                let settings =
+                    transaction_settings(cli, require_pacman_config(cli, &config)?, &root, &[]);
+                cmd::undo::preview(
+                    &root,
+                    &resolve_dbpath(cli, &config),
+                    &open_local_db(cli, &config)?,
+                    &settings,
+                    format,
+                    zone,
+                    &mut out,
+                )
+            } else {
+                let mode = if *remove {
+                    cmd::plan::Mode::Remove { recursive: *recursive, cascade: *cascade }
+                } else {
+                    cmd::plan::Mode::Install {
+                        needed: *needed,
+                        sysupgrade: *sysupgrade,
+                        downgrade: *downgrade,
+                    }
+                };
+                let request = cmd::plan::Request {
+                    targets,
+                    mode,
+                    format,
+                    explain: *explain,
+                    max_age: *max_age,
+                };
+                cmd::plan::run(cli, &config, request, zone, &mut out)?
+            }
         }
         Command::Why { package } => cmd::why::why(&open_local_db(cli, &config)?, package, &mut out),
         Command::Install {
@@ -403,6 +424,36 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 &mut out,
             )
         }
+        Command::Undo { root, overwrite, noscriptlet, hookdir, noconfirm, clear_stash } => {
+            let root = root.clone().unwrap_or_else(|| resolve_root_dir(cli, &config));
+            require_transaction_root("undo", cli, &config, &root)?;
+            if *clear_stash {
+                let dbpath = resolve_dbpath(cli, &config);
+                return Ok(cmd::undo::clear_stash(&dbpath, *noconfirm, &mut out));
+            }
+            let parsed = require_pacman_config(cli, &config)?;
+            let settings = transaction_settings(cli, parsed, &root, hookdir);
+            let dbpath = resolve_dbpath(cli, &config);
+            let local = open_local_db(cli, &config)?;
+            let record = recording_into(settings.log_file.clone(), &dbpath, zone);
+            cmd::txn::note_running(&record);
+            cmd::undo::undo(
+                &root,
+                &dbpath,
+                &local,
+                settings,
+                cmd::undo::Options {
+                    overwrite: overwrite.clone(),
+                    side_effects: cmd::txn::SideEffects {
+                        scriptlets: !*noscriptlet,
+                        recording: record,
+                    },
+                    noconfirm: *noconfirm,
+                },
+                zone,
+                &mut out,
+            )
+        }
         Command::Refresh { repos, force, files, accept_older, max_age } => {
             require_root(
                 "refresh",
@@ -438,7 +489,13 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 dbpath: cli.dbpath.as_deref(),
             };
             let dbpath = resolve_dbpath(cli, &config);
-            cmd::txn::report(&dbpath, flags, context::configured_hook_dirs(cli, &config), &mut out)
+            cmd::txn::report(
+                &dbpath,
+                flags,
+                context::configured_hook_dirs(cli, &config),
+                &context::cache_dirs(&config, cli),
+                &mut out,
+            )
         }
         Command::History { last, package, since, until, all, quiet } => cmd::history::history(
             &resolve_log_file(cli, &config),
@@ -500,7 +557,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
 
 /// Refuses a transaction into `root` unless this process may change the system.
 ///
-/// `install`, `update` and `remove` share this. See [`privilege`] for what counts as the system.
+/// `install`, `update`, `remove` and `undo` share this. See [`privilege`] for what counts as the system.
 fn require_transaction_root(
     command: &'static str,
     cli: &Cli,

@@ -42,10 +42,12 @@ mod time_fmt;
 
 use std::path::{Path, PathBuf};
 
+use alpm_types::{Architecture, PackageInstallReason};
 use piko_db::EntryName;
 
 pub use self::last_refresh::{LastRefresh, last_recorded_refresh, last_refresh};
-use self::pacman_log::{CALLER, PacmanLog, SCRIPTLET_CALLER};
+pub(crate) use self::pacman_log::CALLER;
+use self::pacman_log::{PacmanLog, SCRIPTLET_CALLER, UNDOING};
 pub use self::time_fmt::{LocalZone, now, parse as parse_timestamp, render as render_timestamp};
 use crate::{
     RemovalProblem,
@@ -212,6 +214,48 @@ impl Action {
     }
 }
 
+/// An installed package, as it was before a step replaced or removed it.
+///
+/// The entry and the architecture name the package file that brings it back. The install reason
+/// is in no package file: once the entry is gone, this is its only record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Former {
+    /// The installed entry, `<name>-<version>`.
+    pub entry: EntryName,
+    /// The architecture it was built for.
+    pub architecture: Architecture,
+    /// Why it was installed.
+    pub reason: PackageInstallReason,
+}
+
+impl Former {
+    /// The history store's line for this package.
+    #[must_use]
+    pub fn store_line(&self) -> String {
+        format!(
+            "former {} {} {}",
+            self.entry.as_str(),
+            self.architecture,
+            crate::journal::reason_word(self.reason)
+        )
+    }
+
+    /// Parses what [`Former::store_line`] wrote.
+    #[must_use]
+    pub fn parse_store_line(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "former" {
+            return None;
+        }
+        let former = Self {
+            entry: EntryName::parse(fields.next()?).ok()?,
+            architecture: fields.next()?.parse().ok()?,
+            reason: crate::journal::parse_reason(fields.next()?)?,
+        };
+        fields.next().is_none().then_some(former)
+    }
+}
+
 /// How a transaction ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
@@ -299,8 +343,18 @@ pub struct Entry {
     pub dbpath: PathBuf,
     /// The command line that asked for it, when the caller supplied one.
     pub command: Option<String>,
+    /// The [`Entry::id`] of the transaction this one undoes, when it undoes one.
+    pub undoes: Option<String>,
     /// What each step did, in the order the steps ran.
     pub actions: Vec<Action>,
+    /// The packages the steps replaced or removed, in the order the steps ran.
+    ///
+    /// A package whose `desc` could not be read is missing here, and its action is still listed.
+    pub former: Vec<Former>,
+    /// The files it destroyed and no package holds, relative to the root. See
+    /// [`crate::Report::destroyed`]. `None` when the build that wrote the entry did not record
+    /// them.
+    pub destroyed: Option<Vec<PathBuf>>,
     /// `.pacnew` files left behind.
     pub pacnew: Vec<PathBuf>,
     /// `.pacsave` files left behind.
@@ -360,8 +414,15 @@ pub struct Record {
     pub finished: Option<i64>,
     /// The command line, when either record held one.
     pub command: Option<String>,
+    /// The id of the transaction this one undoes. Only the store records it.
+    pub undoes: Option<String>,
     /// What it did, in order.
     pub actions: Vec<Action>,
+    /// The packages it replaced or removed. Only the store records these, and a build of piko
+    /// that did not know them recorded none: compare with [`Record::actions`].
+    pub former: Vec<Former>,
+    /// The files it destroyed and no package holds. See [`Entry::destroyed`].
+    pub destroyed: Option<Vec<PathBuf>>,
     /// The hooks it ran, in order.
     pub hooks: Vec<String>,
     /// `.pacnew` files it left. Only the store records these.
@@ -381,6 +442,18 @@ impl Record {
         names.is_empty()
             || self.actions.iter().any(|action| names.iter().any(|name| name == action.name()))
     }
+}
+
+/// The ids of the transactions in `records` that a completed undo names.
+///
+/// An undo that stopped part way leaves its transaction out: something of it is still there.
+#[must_use]
+pub fn undone(records: &[Record]) -> std::collections::HashSet<&str> {
+    records
+        .iter()
+        .filter(|record| record.outcome == Outcome::Completed)
+        .filter_map(|record| record.undoes.as_deref())
+        .collect()
 }
 
 /// Which transactions [`read`] should return.
@@ -441,18 +514,24 @@ pub fn merge(
     entries: Vec<Entry>,
     query: &Query,
 ) -> Vec<Record> {
-    let mut by_id: std::collections::HashMap<String, Entry> =
-        entries.into_iter().map(|entry| (entry.id.clone(), entry)).collect();
+    let mut by_id: std::collections::HashMap<String, (usize, Entry)> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.id.clone(), (index, entry)))
+        .collect();
 
     let mut records: Vec<Record> = Vec::new();
     for session in sessions {
-        let detail = session.id.as_ref().and_then(|id| by_id.remove(id));
+        let detail = session.id.as_ref().and_then(|id| by_id.remove(id)).map(|(_, entry)| entry);
         records.push(self::joined(session, detail));
     }
     // The store knows some transactions the log does not. Either the log was unwritable when
     // one ran, or it went to a different `LogFile`. Dropping such a transaction would hide
     // exactly the ones whose recording went wrong.
-    records.extend(by_id.into_values().map(Record::from));
+    // They keep the order of the store, because two of them can start in the same second.
+    let mut unlogged: Vec<(usize, Entry)> = by_id.into_values().collect();
+    unlogged.sort_unstable_by_key(|(index, _)| *index);
+    records.extend(unlogged.into_iter().map(|(_, entry)| Record::from(entry)));
 
     records.sort_by_key(|record| record.started.unwrap_or(i64::MIN));
     records.retain(|record| {
@@ -477,7 +556,10 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
             started: session.started,
             finished: session.finished,
             command: session.command,
+            undoes: session.undoes,
             actions: session.actions,
+            former: Vec::new(),
+            destroyed: None,
             hooks: session.hooks,
             pacnew: Vec::new(),
             pacsave: Vec::new(),
@@ -494,10 +576,13 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
         // The store's command line is the one piko recorded for itself; the log's was
         // reassembled from a line of text. Prefer the recorded one.
         command: detail.command.or(session.command),
+        undoes: detail.undoes,
         // Likewise the actions: the store holds them as values, where the log holds a rendering
         // of them. They describe the same steps, so taking one side wholesale keeps them
         // consistent rather than interleaving two orderings.
         actions: detail.actions,
+        former: detail.former,
+        destroyed: detail.destroyed,
         hooks: detail.hooks,
         pacnew: detail.pacnew,
         pacsave: detail.pacsave,
@@ -515,7 +600,10 @@ impl From<Entry> for Record {
             started: Some(entry.started),
             finished: entry.finished,
             command: entry.command,
+            undoes: entry.undoes,
             actions: entry.actions,
+            former: entry.former,
+            destroyed: entry.destroyed,
             hooks: entry.hooks,
             pacnew: entry.pacnew,
             pacsave: entry.pacsave,
@@ -600,7 +688,10 @@ impl Recorder {
                 root: root.to_path_buf(),
                 dbpath: dbpath.to_path_buf(),
                 command: recording.command.clone(),
+                undoes: None,
                 actions: Vec::new(),
+                former: Vec::new(),
+                destroyed: None,
                 pacnew: Vec::new(),
                 pacsave: Vec::new(),
                 hooks: Vec::new(),
@@ -608,6 +699,17 @@ impl Recorder {
             },
             problems,
         }
+    }
+
+    /// Records that the transaction undoes the one whose [`Entry::id`] is `undoes`.
+    pub(crate) fn undoing(mut self, undoes: Option<String>) -> Self {
+        self.entry.undoes = undoes;
+        self
+    }
+
+    /// The transaction's id.
+    pub(crate) fn id(&self) -> &str {
+        &self.entry.id
     }
 
     /// `path` joined onto the installation root.
@@ -625,6 +727,14 @@ impl Recorder {
     pub(crate) fn started(&mut self) {
         let id = self.entry.id.clone();
         self.log(&format!("transaction started (id {id})"));
+        if let Some(undoes) = self.entry.undoes.clone() {
+            self.log(&format!("{UNDOING}{undoes}"));
+            // A power failure must not lose the line: the next undo would not know that the steps
+            // of this one ran. A line of a step can be lost, because the database shows the step.
+            if let Some(Err(error)) = self.log.as_ref().map(PacmanLog::sync) {
+                self.note_log_failure(&error);
+            }
+        }
     }
 
     /// Records what one progress event says, if it says anything durable.
@@ -646,8 +756,16 @@ impl Recorder {
     /// them from extraction and removal. It writes the final `installed`/`removed` line after
     /// the database entry is updated (`add.c:641`).
     fn step(&mut self, step: &crate::Step, outcome: &StepOutcome<'_>) {
-        let (action, pacsaves, left) = match *outcome {
-            StepOutcome::Installed { entry, replaced, extraction, pacnews, pacsaves, left } => {
+        let (action, former, pacsaves, left) = match *outcome {
+            StepOutcome::Installed {
+                entry,
+                replaced,
+                former,
+                extraction,
+                pacnews,
+                pacsaves,
+                left,
+            } => {
                 for directory in &extraction.directory_modes {
                     self.log(&format!(
                         "warning: directory permissions differ on {}, filesystem: {:o}  package: {:o}",
@@ -664,12 +782,13 @@ impl Recorder {
                     ));
                     self.entry.pacnew.push(path.clone());
                 }
-                (Action::installed(entry, replaced), pacsaves, left)
+                (Action::installed(entry, replaced), former, pacsaves, left)
             }
-            // The step names what was removed, not the outcome. The entry is gone by the
-            // time this fires, so the outcome carries only what the step left behind.
-            StepOutcome::Removed { pacsaves, left } => match step {
-                crate::Step::Remove { entry, .. } => (Action::removed(entry), pacsaves, left),
+            // The step names what was removed, not the outcome.
+            StepOutcome::Removed { former, pacsaves, left } => match step {
+                crate::Step::Remove { entry, .. } => {
+                    (Action::removed(entry), former, pacsaves, left)
+                }
                 crate::Step::Install { .. } => return,
             },
         };
@@ -696,6 +815,7 @@ impl Recorder {
 
         self.log(&action.log_message());
         self.entry.actions.push(action);
+        self.entry.former.extend(former.cloned());
     }
 
     /// Copies one line of a scriptlet's output into the log, as libalpm does (`util.c:527`).
@@ -728,7 +848,15 @@ impl Recorder {
     }
 
     /// Writes the ending to both records, and returns whatever went wrong along the way.
-    pub(crate) fn finish(mut self, outcome: Outcome, finished: i64) -> Vec<Problem> {
+    ///
+    /// `destroyed` is [`crate::Report::destroyed`].
+    pub(crate) fn finish(
+        mut self,
+        outcome: Outcome,
+        destroyed: &[PathBuf],
+        finished: i64,
+    ) -> Vec<Problem> {
+        self.entry.destroyed = Some(destroyed.to_vec());
         // A cancellation gets its own line. `pacman.log` is shared, so a reader of it should
         // not have to guess whether a stop was requested. `pacman_log::ending` maps all three
         // words back.
@@ -915,6 +1043,35 @@ mod tests {
         assert_eq!(Action::parse_store_line("installed"), None);
         assert_eq!(Action::parse_store_line("exploded foo 1.0.0-1"), None);
         assert_eq!(Action::parse_store_line("installed foo 1.0.0-1 2.0.0-1"), None);
+    }
+
+    #[test]
+    fn a_former_package_round_trips() {
+        for (architecture, reason) in
+            [("x86_64", PackageInstallReason::Explicit), ("any", PackageInstallReason::Depend)]
+        {
+            let former = Former {
+                entry: entry("lib-foo-1:1.0.0-1"),
+                architecture: architecture.parse().unwrap(),
+                reason,
+            };
+            assert_eq!(Former::parse_store_line(&former.store_line()), Some(former));
+        }
+    }
+
+    #[test]
+    fn a_malformed_former_package_is_refused() {
+        for line in [
+            "",
+            "former",
+            "former foo-1.0.0-1 any",
+            "former foo any explicit",
+            "former foo-1.0.0-1 any 0",
+            "former foo-1.0.0-1 any explicit more",
+            "removed foo-1.0.0-1 any explicit",
+        ] {
+            assert_eq!(Former::parse_store_line(line), None, "{line}");
+        }
     }
 
     #[test]

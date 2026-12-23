@@ -100,6 +100,7 @@ pub struct TransactionPlan {
     policies: HashMap<String, Policy>,
     named: HashMap<String, PathBuf>,
     verification: Verification,
+    undoes: Option<String>,
 }
 
 /// A [`TransactionPlan`] taken apart, for [`crate::Transaction::from_plan`].
@@ -109,6 +110,7 @@ pub(crate) struct Parts {
     pub(crate) published: HashMap<String, Published>,
     pub(crate) policies: HashMap<String, Policy>,
     pub(crate) verification: Verification,
+    pub(crate) undoes: Option<String>,
 }
 
 impl TransactionPlan {
@@ -155,7 +157,16 @@ impl TransactionPlan {
         let expectations = expectations(universe, built)?;
         let published = published(universe, built)?;
         let verification = verification(origins, &policies)?;
-        Ok(Self { steps, expectations, published, downloads, policies, named, verification })
+        Ok(Self {
+            steps,
+            expectations,
+            published,
+            downloads,
+            policies,
+            named,
+            verification,
+            undoes: None,
+        })
     }
 
     /// A transaction that removes `entries` and installs nothing.
@@ -172,6 +183,7 @@ impl TransactionPlan {
             policies: HashMap::new(),
             named: HashMap::new(),
             verification: Verification::Disabled,
+            undoes: None,
         }
     }
 
@@ -197,6 +209,29 @@ impl TransactionPlan {
             entries.push(solvable.entry().clone());
         }
         Ok(Self::removal(entries, no_save))
+    }
+
+    /// This plan as the undo of the transaction `id`: with the install reason of each package
+    /// `reasons` names, and with every package file read from the source, never from a private
+    /// copy of it. Its transaction is recorded as an undo, and brings back the files in the stash.
+    ///
+    /// A private copy guards a file anyone could write. The cache directories pass the trust check
+    /// of [`CacheDirSource`], and an undo can install hundreds of packages.
+    pub(crate) fn undoing(
+        mut self,
+        id: &str,
+        reasons: &HashMap<String, PackageInstallReason>,
+    ) -> Self {
+        self.undoes = Some(id.to_owned());
+        self.named.clear();
+        for step in &mut self.steps {
+            if let Step::Install { package, reason } = step
+                && let Some(recorded) = reasons.get(package.name().as_ref())
+            {
+                *reason = *recorded;
+            }
+        }
+        self
     }
 
     /// The steps, in the order the transaction runs them.
@@ -268,6 +303,7 @@ impl TransactionPlan {
             published: self.published,
             policies: self.policies,
             verification: self.verification,
+            undoes: self.undoes,
         }
     }
 }

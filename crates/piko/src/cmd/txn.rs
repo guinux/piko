@@ -631,7 +631,7 @@ fn confirm(out: &mut impl std::io::Write, prompt: &str) -> bool {
 /// invisible once downloading or installing prints to a different stream. `indicatif`'s rows are
 /// on stderr. The plan's own last line would then appear only once that other stream flushed
 /// `out` for an unrelated reason.
-fn proceed(out: &mut impl std::io::Write, noconfirm: bool, prompt: &str) -> bool {
+pub(super) fn proceed(out: &mut impl std::io::Write, noconfirm: bool, prompt: &str) -> bool {
     if noconfirm {
         let _ = out.flush();
         return true;
@@ -861,48 +861,48 @@ pub(crate) fn report_removal_refusal(refusal: &RemovalRefusal) {
 
 /// How a transaction is configured, apart from what it does.
 #[derive(Debug, Default)]
-struct RunSettings {
+pub(super) struct RunSettings {
     /// Which paths are released from file-conflict detection.
-    overwrite: Overwrite,
-    scriptlets: bool,
+    pub(super) overwrite: Overwrite,
+    pub(super) scriptlets: bool,
     /// The `HookDir`s the hooks to run before and after are read from.
     ///
     /// The directories, not an already-collected `Hooks`. The set of hook files is read once
     /// per phase, inside the transaction. See `piko_txn::Transaction::hook_dirs`.
-    hook_dirs: Vec<PathBuf>,
+    pub(super) hook_dirs: Vec<PathBuf>,
     /// `NoExtract`/`NoUpgrade`, obeyed by extraction, by removal, and by the hook triggers.
-    patterns: piko_txn::Patterns,
-    recording: piko_txn::history::Recording,
+    pub(super) patterns: piko_txn::Patterns,
+    pub(super) recording: piko_txn::history::Recording,
     /// `pacman.conf`'s `CheckSpace`. Always `false` for a removal: a removal only frees space,
     /// and libalpm runs no check for one either.
-    check_space: bool,
+    pub(super) check_space: bool,
     /// The flag a signal raises, read once between verification and the commit, and by the
     /// commit before each step.
     ///
     /// [`piko_txn::session::execute`] holds the first check, and explains it. This is `None`
     /// for a transaction with no handler installed: a removal whose plan has no step.
-    cancel: Option<piko_net::Cancel>,
+    pub(super) cancel: Option<piko_net::Cancel>,
     /// Whether a finished commit names the configuration files it left behind.
     ///
     /// False for `-w`, which commits nothing and so leaves none.
-    report_pending: bool,
+    pub(super) report_pending: bool,
     /// The packages whose `.PKGINFO` problems were shown before the prompt, by `pkgname`: the
     /// named files. `verify` reads every package again, and these are not named twice.
-    problems_shown: Vec<String>,
+    pub(super) problems_shown: Vec<String>,
 }
 
 /// The live step list `run` drives, bundled so its own parameter count stays under clippy's
 /// `too_many_arguments`. See `piko_net::refresh`'s `Target`/`Controls` for the same pattern.
-struct Progress<'a> {
-    steplist: &'a crate::progress::StepList,
+pub(super) struct Progress<'a> {
+    pub(super) steplist: &'a crate::progress::StepList,
     /// The row [`crate::progress::download_sink`] drives live. Finished right after
     /// `verify_with_progress` returns, since that is the only phase that can still report a
     /// download event. `install` passes one; `remove` (which never downloads) passes `None`.
-    download: Option<crate::progress::Row>,
+    pub(super) download: Option<crate::progress::Row>,
     /// The row naming in-flight downloads, above `download`. Cleared, not just finished, once
     /// `verify_with_progress` moves past the download phase (see
     /// [`crate::progress::VerifyDriver::finish_download`]).
-    download_head: Option<crate::progress::Row>,
+    pub(super) download_head: Option<crate::progress::Row>,
 }
 
 impl Progress<'_> {
@@ -917,7 +917,7 @@ impl Progress<'_> {
 ///
 /// This configures the transaction, renders what `execute` reports, and names what a stop left
 /// on disk. The lock, the order of the phases and the last cancel check are `execute`'s.
-fn run(
+pub(super) fn run(
     root: &Path,
     dbpath: &Path,
     plan: TransactionPlan,
@@ -966,7 +966,7 @@ fn run(
 
     let (code, report) = match executed.outcome {
         Ok(report) => {
-            report_side_effects(&report);
+            report_side_effects(&report, root);
             (ExitCode::SUCCESS, Some(report))
         }
         Err(stopped) if stopped.left == Left::Refused => {
@@ -976,7 +976,7 @@ fn run(
         Err(stopped) => {
             // The steps that ran are not run again, so what they left is said now. The error
             // comes last, where the user looks for it.
-            report_side_effects(&stopped.report);
+            report_side_effects(&stopped.report, root);
             report_error(&stopped.error);
             if let Some(note) = stop_note(&stopped.error, stopped.left) {
                 eprintln!("{note}");
@@ -1081,6 +1081,14 @@ impl<W: std::io::Write> piko_txn::session::Observer for Display<'_, W> {
         };
         let out = driver.finish();
         report_space_problems(self.steplist, transaction.space_problems());
+        let lost = transaction.stash_problems();
+        if !lost.is_empty() {
+            self.steplist.suspend(|| {
+                for problem in lost {
+                    crate::output::warn(crate::i18n::localized(problem));
+                }
+            });
+        }
         let shown = self.problems_shown;
         self.steplist.suspend(|| {
             for (package, problems) in transaction.package_problems() {
@@ -1176,7 +1184,7 @@ fn overwrite_options(
 /// Failures are printed but do not change the exit code, because they do not change the outcome.
 /// libalpm discards a scriptlet's status entirely. And a hook only stops a transaction through
 /// `AbortOnFail`, which arrives as an error rather than through here.
-fn report_side_effects(report: &piko_txn::Report) {
+fn report_side_effects(report: &piko_txn::Report, root: &Path) {
     for run in report.scriptlets.iter().filter(|run| !run.outcome.succeeded()) {
         crate::i18n::print_warning!(
             "txn-scriptlet-failed",
@@ -1188,6 +1196,9 @@ fn report_side_effects(report: &piko_txn::Report) {
     for warning in report.warnings() {
         crate::output::warn(crate::i18n::render(&warning));
     }
+    if let Some(note) = report.stash_note(root) {
+        eprintln!("{}", crate::i18n::note(&crate::i18n::render(&note)));
+    }
 }
 
 /// Reports an unfinished transaction, if the database records one, and the commands that
@@ -1198,11 +1209,13 @@ fn report_side_effects(report: &piko_txn::Report) {
 /// [`journal::Record::recovery`]. This function only spells it as command lines.
 ///
 /// `flags` holds the `--config` and the `--dbpath` the user gave. The commands repeat them, so
-/// they act on the database this report read. `hook_dirs` is the configured `HookDir` list.
+/// they act on the database this report read. `hook_dirs` is the configured `HookDir` list, and
+/// `cache_dirs` holds the packages of an undo.
 pub fn report(
     dbpath: &Path,
     flags: GlobalFlags<'_>,
     hook_dirs: &[PathBuf],
+    cache_dirs: &[PathBuf],
     out: &mut impl std::io::Write,
 ) -> ExitCode {
     // `join` normalizes a `dbpath` the caller spelled with a trailing separator, which a
@@ -1321,11 +1334,21 @@ pub fn report(
     for line in leftovers.lock_note() {
         emit!(out, "{line}");
     }
-    emit!(out, "{}", crate::i18n::tr!("report-finish"));
-    for command in recovery_commands(&recovery, &missed.packages, &record.root, flags, &leftovers) {
+    let undoes = record.undoes.is_some();
+    let commands = if undoes {
+        emit!(out, "{}", crate::i18n::tr!("report-finish-undo"));
+        undo_commands(&record, &missed.packages, cache_dirs, flags, &leftovers)
+    } else {
+        emit!(out, "{}", crate::i18n::tr!("report-finish"));
+        recovery_commands(&recovery, &missed.packages, &record.root, flags, &leftovers)
+    };
+    for command in commands {
         emit!(out, "  {command}");
     }
-    if !recovery.interrupted.is_empty() {
+    if undoes && !recovery.interrupted.is_empty() {
+        emit!(out, "");
+        emit!(out, "{}", crate::i18n::tr!("report-cut-undo"));
+    } else if !recovery.interrupted.is_empty() {
         emit!(out, "");
         emit!(out, "{}", crate::i18n::tr!("report-cut-installs"));
     }
@@ -1418,39 +1441,11 @@ fn recovery_commands(
     flags: GlobalFlags<'_>,
     leftovers: &Leftovers,
 ) -> Vec<String> {
-    let mut piko = String::from("piko");
-    if let Some(config) = flags.config {
-        piko.push_str(" --config ");
-        piko.push_str(&shell_word(&config.to_string_lossy()));
-    }
-    if let Some(dbpath) = flags.dbpath {
-        piko.push_str(" --dbpath ");
-        piko.push_str(&shell_word(&dbpath.to_string_lossy()));
-    }
-    let root_flag = if root == Path::new("/") {
-        String::new()
-    } else {
-        format!(" --root {}", shell_word(&root.to_string_lossy()))
-    };
-    // Dependencies first, so each explicit package finds what it needs already there.
+    let piko = piko_word(flags);
+    let root_flag = root_flag(root);
     let installs = |targets: &[journal::Reinstall], overwrite: &str| {
-        [Some(PackageInstallReason::Depend), Some(PackageInstallReason::Explicit), None]
-            .into_iter()
-            .filter_map(|reason| {
-                let names: Vec<String> = targets
-                    .iter()
-                    .filter(|target| target.reason == reason)
-                    .map(|target| target.name.to_string())
-                    .collect();
-                (!names.is_empty()).then(|| {
-                    format!(
-                        "{piko} install{root_flag}{}{overwrite} {}",
-                        reason_flag(reason),
-                        names.join(" ")
-                    )
-                })
-            })
-            .collect::<Vec<_>>()
+        let named = targets.iter().map(|target| (target.name.to_string(), target.reason));
+        install_commands(&piko, &root_flag, &named.collect::<Vec<_>>(), overwrite)
     };
 
     let mut commands = leftovers.commands();
@@ -1462,6 +1457,83 @@ fn recovery_commands(
     commands.extend(installs(&recovery.install, ""));
     commands.extend(installs(for_hooks, ""));
     commands
+}
+
+/// Spells what finishes an interrupted undo as command lines, in order.
+///
+/// An install by name would bring back the versions the undo replaces. So another undo does the
+/// steps that are left, and `for_hooks` is installed again from the cached files. A package whose
+/// file is gone is left out.
+fn undo_commands(
+    record: &journal::Record,
+    for_hooks: &[journal::Reinstall],
+    cache_dirs: &[PathBuf],
+    flags: GlobalFlags<'_>,
+    leftovers: &Leftovers,
+) -> Vec<String> {
+    let piko = piko_word(flags);
+    let root_flag = root_flag(&record.root);
+    let mut commands = leftovers.commands();
+    if record.resumes_as_undo() {
+        commands.push(format!("{piko} undo{root_flag}"));
+    }
+    let files: Vec<_> = for_hooks
+        .iter()
+        .filter_map(|target| {
+            let path = record.cached_file(&target.name, cache_dirs)?;
+            Some((shell_word(&path.to_string_lossy()).into_owned(), target.reason))
+        })
+        .collect();
+    commands.extend(install_commands(&piko, &root_flag, &files, ""));
+    commands
+}
+
+/// `piko`, with the global flags a printed command repeats.
+fn piko_word(flags: GlobalFlags<'_>) -> String {
+    let mut piko = String::from("piko");
+    if let Some(config) = flags.config {
+        piko.push_str(" --config ");
+        piko.push_str(&shell_word(&config.to_string_lossy()));
+    }
+    if let Some(dbpath) = flags.dbpath {
+        piko.push_str(" --dbpath ");
+        piko.push_str(&shell_word(&dbpath.to_string_lossy()));
+    }
+    piko
+}
+
+/// The `--root` flag of a printed command, or nothing for `/`.
+fn root_flag(root: &Path) -> String {
+    if root == Path::new("/") {
+        String::new()
+    } else {
+        format!(" --root {}", shell_word(&root.to_string_lossy()))
+    }
+}
+
+/// One `piko install` command per install reason of `targets`, each a shell word and its reason.
+///
+/// Dependencies come first, so each explicit package finds what it needs already there.
+fn install_commands(
+    piko: &str,
+    root_flag: &str,
+    targets: &[(String, Option<PackageInstallReason>)],
+    overwrite: &str,
+) -> Vec<String> {
+    [Some(PackageInstallReason::Depend), Some(PackageInstallReason::Explicit), None]
+        .into_iter()
+        .filter_map(|reason| {
+            let words: Vec<&str> = targets
+                .iter()
+                .filter(|(_, wanted)| *wanted == reason)
+                .map(|(word, _)| word.as_str())
+                .collect();
+            (!words.is_empty()).then(|| {
+                let reason = reason_flag(reason);
+                format!("{piko} install{root_flag}{reason}{overwrite} {}", words.join(" "))
+            })
+        })
+        .collect()
 }
 
 /// The `piko install` flag that gives a package its install reason again.

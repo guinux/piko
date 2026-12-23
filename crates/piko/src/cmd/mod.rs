@@ -23,6 +23,7 @@ pub mod repo;
 pub mod search;
 pub mod sync;
 pub mod txn;
+pub mod undo;
 pub mod updates;
 pub mod why;
 

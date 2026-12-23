@@ -241,6 +241,8 @@ help-plan-arg-max_age-long =
     With --sysupgrade, warn about a repository database published more than this many days ago. 0 turns the warning off.
 
     `plan` downloads nothing, so it cannot ask a mirror for anything newer. It only says that the plan rests on an old database.
+help-plan-arg-undo =
+    Show what `piko undo` would do
 help-why-about =
     Explain why an installed package is present
 help-why-long-about =
@@ -415,6 +417,32 @@ help-remove-arg-noconfirm-long =
     Assume "yes" to the confirmation prompt instead of asking.
 
     pacman's flag of the same name. The plan is printed either way. This flag only skips waiting for an answer, for scripted or automated use.
+help-undo-about =
+    Undo the last transaction
+help-undo-long-about =
+    Undo the last transaction.
+
+    Installs again each version the transaction replaced or removed, from the package cache, and removes each package it installed. `piko plan --undo` is this command's preview.
+
+    Run it again to undo the transaction before, and so on. A transaction is never skipped: most packages name their dependencies without a version, so undoing an older transaction alone could break the packages installed after it. For the same reason, a transaction that pacman ran stops the undo.
+
+    Nothing is downloaded. So how far back an undo goes depends on the package cache: when a version is not there, the undo is refused, and nothing changes. A package must have a valid signature, unless `SigLevel` is `Never`.
+
+    A file that `--overwrite` replaced, or that `--nosave` deleted, comes back too: each transaction first copies these files. piko keeps the copies of the last 10 transactions that made some, up to 256 MiB. `--clear-stash` deletes them.
+
+    What a scriptlet did, and the data a newer version converted, do not come back.
+help-undo-arg-root =
+    Where the transaction was run. Use `/` for the running system
+help-undo-arg-overwrite =
+    Overwrite files another package owns, for paths matching these glob patterns
+help-undo-arg-noscriptlet =
+    Do not run a package's `.INSTALL` scriptlet
+help-undo-arg-hookdir =
+    Read hooks from these directories instead of the configured ones
+help-undo-arg-noconfirm =
+    Assume "yes" to the confirmation prompt instead of asking
+help-undo-arg-clear_stash =
+    Delete the files kept for an undo, and undo nothing
 help-refresh-about =
     Download repository databases
 help-refresh-long-about =
@@ -458,7 +486,7 @@ help-report-about =
 help-report-long-about =
     Report an unfinished transaction, if the database records one.
 
-    Read-only: it describes what was interrupted and how far it got, and prints the commands that finish it. It cannot undo what was applied. piko keeps no copy of overwritten files, so there is nothing to roll back to.
+    Read-only: it describes what was interrupted and how far it got, and prints the commands that finish it. It cannot undo what was applied. `piko undo` undoes a transaction that ended.
 help-history-about =
     Show the transactions this system has run, newest last
 help-history-long-about =
@@ -468,7 +496,7 @@ help-history-long-about =
 
     piko's own transactions carry more than the log format can hold. That is the exact command line, the `.pacnew` files left behind, and why a transaction failed. That detail comes from `<dbpath>/piko-history`, and is merged in where it exists.
 
-    Read-only. It reports, changes nothing, and cannot undo a transaction.
+    Read-only. `piko undo` undoes the last transaction. One that was undone is marked as such.
 help-history-arg-last =
     Show at most this many transactions. The newest are kept
 help-history-arg-package =

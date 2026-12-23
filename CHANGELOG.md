@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `piko undo` undoes the last transaction: it installs again, from the package cache, each version
+  the transaction replaced or removed, and removes each package it installed. Run it again to undo
+  the one before. `piko plan --undo` shows what it would do. It downloads nothing, and refuses when
+  a version is not in the cache or when pacman ran the last transaction.
+- `piko undo` also brings back a file that `--overwrite` replaced or `--nosave` deleted. Each
+  transaction copies these files to `<dbpath>/piko-stash` first, which only root can read. piko
+  keeps the copies of the last 10 transactions that made some, up to 256 MiB.
+  `piko undo --clear-stash` deletes them. A copy that cannot be made is a warning, and the
+  transaction goes on.
+- `piko history` marks each transaction that was undone.
+- `piko report` gives `piko undo` to finish an undo that was interrupted.
+- The history of piko (`piko-history`) records the architecture and the install reason of each
+  package that a transaction replaced or removed. A transaction made before this version has
+  neither.
+- For a frontend:
+  - `piko_txn::history::Former` is a package as it was before a transaction, and
+    `piko_txn::history::Record` has `former`, `undoes` and `destroyed`. Code that builds a
+    `Record` must set them;
+  - `piko_txn::progress::StepOutcome` has `former`;
+  - `piko_txn::journal::Journal::begin` takes the id of the transaction that this one undoes, and
+    `piko_txn::journal::Record` has it as `undoes`;
+  - `piko_txn::session::find_undo` and `piko_txn::session::prepare_undo` plan an undo, and
+    `piko_txn::history::undone` names the transactions that were undone;
+  - `piko_txn::Report` has `destroyed`, `stashed` and `stash_problems`, `piko_txn::Transaction` has
+    `stash_problems`, and `piko_txn::session::clear_stash` empties the stash.
+
 ## [1.2.1] - 2026-12-24
 
 ### Fixed

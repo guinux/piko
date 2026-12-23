@@ -424,6 +424,8 @@ history-verb-upgraded = mis à jour
 history-verb-downgraded = rétrogradé
 history-verb-reinstalled = réinstallé
 history-verb-removed = supprimé
+# After a transaction that `piko undo` undid.
+history-undone = annulée
 history-unfinished = une transaction inachevée est enregistrée{"\u00A0"}; lancez `piko report` pour la voir
 history-unfinished-unreadable = une transaction inachevée est enregistrée, mais son journal est illisible{"\u00A0"}; lancez `piko report` pour la voir
 
@@ -541,6 +543,31 @@ txn-nothing-changed = rien n'a été modifié{"\u00A0"}; aucune étape de la tra
 txn-cancelled-recorded = les étapes exécutées sont enregistrées{"\u00A0"}; lancez `piko report` pour les voir, ainsi que les commandes qui terminent la transaction
 txn-stopped-part-way = la transaction s'est arrêtée en cours de route{"\u00A0"}; lancez `piko report` pour voir ce qui a été appliqué
 
+## piko undo.
+
+# $when is a date. $command is a command line.
+undo-heading = Annulation de la transaction du { $when }{"\u00A0"}:
+undo-heading-command = Annulation de la transaction du { $when }, `{ $command }`{"\u00A0"}:
+undo-prompt = Annuler cette transaction{"\u00A0"}? [O/n]
+undo-not-cached-hint = piko undo ne télécharge rien{"\u00A0"}; placez ces paquets dans un répertoire de cache pour annuler la transaction
+# $packages is a list separated by commas.
+undo-assumed-explicit = l'historique ne dit pas pourquoi { $packages } était installé{"\u00A0"}; il revient comme installé explicitement
+# $paths is a list separated by commas. Its last item can be undo-more-files.
+undo-restored = ces fichiers reviennent des copies que piko a gardées{"\u00A0"}: { $paths }
+undo-lost = la transaction a détruit ces fichiers, et piko n'en a aucune copie{"\u00A0"}; ils ne reviennent pas{"\u00A0"}: { $paths }
+undo-more-files = et { $count } de plus
+undo-lost-unnamed = la transaction pouvait écraser ou supprimer des fichiers sans copie{"\u00A0"}; ils ne reviennent pas
+undo-prompt-clear-stash = Supprimer tous les fichiers que piko garde pour une annulation{"\u00A0"}? [O/n]
+undo-stash-cleared =
+    { $count ->
+        [0] Aucun fichier n'était gardé pour une annulation
+        [one] Fichiers gardés pour 1 transaction supprimés ({ $size })
+       *[other] Fichiers gardés pour { $count } transactions supprimés ({ $size })
+    }
+undo-left = la transaction a laissé { $path }, et l'annulation n'y touche pas{"\u00A0"}; `piko merge` le compare au fichier installé
+undo-limits = ce que les scriptlets ont fait et les données converties par une version plus récente ne reviennent pas
+undo-partial-upgrade = le prochain `piko update` réinstalle les versions plus récentes{"\u00A0"}; d'ici là, un paquet que vous installez peut en avoir besoin
+
 ## piko report : une transaction inachevée.
 
 report-none = Aucune transaction inachevée n'est enregistrée
@@ -549,6 +576,11 @@ report-remove-journal = Pour effacer cette transaction inachevée, supprimez son
 report-cannot-undo-remove = Les étapes appliquées ne peuvent pas être annulées. Supprimez le journal{"\u00A0"}:
 report-run-again = Puis relancez l'opération
 report-finish = Les étapes appliquées ne peuvent pas être annulées. Pour terminer la transaction, lancez dans l'ordre{"\u00A0"}:
+report-finish-undo = Cette transaction est une annulation. Pour la terminer, lancez dans l'ordre{"\u00A0"}:
+report-cut-undo =
+    L'interruption a pu couper un paquet en cours de route. Certains de ses
+    fichiers sont alors sur le disque sans paquet qui les possède, et `piko undo`
+    refuse de les écraser. Relancez-le avec les options qu'il affiche.
 report-unreadable-steps = Ces étapes ne peuvent pas être lues dans le journal, et ne figurent pas dans les commandes{"\u00A0"}:
 report-unreadable = Une transaction inachevée est enregistrée, mais son journal est illisible
 report-journal = Journal{"\u00A0"}: { $path }

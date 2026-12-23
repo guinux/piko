@@ -1366,6 +1366,67 @@ fn a_file_that_cannot_be_removed_is_reported() {
     assert!(log.contains(&line), "{log}");
 }
 
+/// Runs `steps`, and returns what the history store recorded of them.
+fn recorded_steps(cache: &Path, db: &Path, root: &Path, steps: Vec<Step>) -> crate::history::Entry {
+    let source = CacheDirSource::new([cache.to_path_buf()]).unwrap();
+    let lock = DbLock::acquire(db).unwrap();
+    Transaction::new(root, db, steps, Verification::Disabled)
+        .ownership(Ownership::Inherit)
+        .recording(Recording::new(db, None, crate::history::LocalZone::UTC))
+        .verify(&lock, &source)
+        .unwrap()
+        .stage()
+        .unwrap()
+        .commit()
+        .unwrap();
+    let store = std::fs::read_to_string(crate::history::store::path(db)).unwrap();
+    crate::history::store::parse(&store).pop().unwrap()
+}
+
+/// The install reason recorded is the one the package had, not the one the upgrade gives the
+/// new version: the database keeps only the second.
+#[test]
+fn the_history_records_each_package_a_step_replaced_or_removed() {
+    use crate::history::Former;
+    use tar::EntryType::Regular;
+
+    let (cache, db, root) = (tempfile::tempdir().unwrap(), dbpath(), tempfile::tempdir().unwrap());
+    let old = write_raw_package(cache.path(), "foo", "1.0.0-1", &[("a", Regular)]);
+    let new = write_raw_package(cache.path(), "foo", "2.0.0-1", &[("a", Regular)]);
+    let architecture = old.architecture().clone();
+    let former = |entry: &str, reason| Former {
+        entry: EntryName::parse(entry).unwrap(),
+        architecture: architecture.clone(),
+        reason,
+    };
+    let run = |step| recorded_steps(cache.path(), db.path(), root.path(), vec![step]);
+
+    let depend = Step::Install { package: old, reason: PackageInstallReason::Depend };
+    assert_eq!(run(depend).former, []);
+    assert_eq!(
+        run(install_step(new)).former,
+        [former("foo-1.0.0-1", PackageInstallReason::Depend)]
+    );
+    assert_eq!(
+        run(remove_step("foo-2.0.0-1")).former,
+        [former("foo-2.0.0-1", PackageInstallReason::Explicit)]
+    );
+}
+
+/// The history is a record, so what it cannot read never refuses the removal.
+#[test]
+fn a_package_with_an_unreadable_desc_is_removed_and_its_former_state_is_not_recorded() {
+    let (cache, db, root) = installed_foo(&[("a", tar::EntryType::Regular)]);
+    std::fs::write(db.path().join("local/foo-1.0.0-1/desc"), "%NAME%\n\n").unwrap();
+
+    let steps = vec![remove_step("foo-1.0.0-1")];
+    let entry = recorded_steps(cache.path(), db.path(), root.path(), steps);
+
+    assert_eq!(entry.former, []);
+    assert_eq!(entry.actions.len(), 1);
+    assert!(!root.path().join("a").exists());
+}
+
 /// The user replaced a directory of the package with a link to another disk. The link is not
 /// the package's, so it stays, with what other packages have beneath it. The files beneath it
 /// are named, because piko does not follow the link to delete them.
@@ -3450,7 +3511,9 @@ fn a_leftover_journal_refuses_the_transaction_in_verify() {
     let root = tempfile::tempdir().unwrap();
     let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
     let leftover = [crate::journal::Intent::Remove { entry: "bar-1.0-1".to_owned() }];
-    std::mem::forget(crate::journal::Journal::begin(db.path(), root.path(), &leftover).unwrap());
+    std::mem::forget(
+        crate::journal::Journal::begin(db.path(), root.path(), &leftover, None).unwrap(),
+    );
     let journal = std::fs::read(db.path().join(crate::journal::JOURNAL_FILE)).unwrap();
 
     let step =
@@ -3483,11 +3546,27 @@ fn a_journal_written_after_verify_refuses_stage() {
         .unwrap();
 
     let other = [crate::journal::Intent::Remove { entry: "bar-1.0-1".to_owned() }];
-    std::mem::forget(crate::journal::Journal::begin(db.path(), root.path(), &other).unwrap());
+    std::mem::forget(crate::journal::Journal::begin(db.path(), root.path(), &other, None).unwrap());
     let journal = std::fs::read(db.path().join(crate::journal::JOURNAL_FILE)).unwrap();
 
     let error = verified.stage().unwrap_err();
     assert!(matches!(error, Error::UnfinishedTransaction { .. }), "got {error:?}");
     assert_eq!(std::fs::read(db.path().join(crate::journal::JOURNAL_FILE)).unwrap(), journal);
     assert!(!root.path().join("usr/bin/foo").exists(), "files were written anyway");
+}
+
+/// One `--overwrite` pattern can release thousands of files.
+#[test]
+fn the_stash_note_names_the_first_files_and_counts_the_others() {
+    let catalog =
+        piko_i18n::Catalog::new(piko_i18n::Language::English, piko_i18n::Placeables::Plain);
+    let note = |count: usize| {
+        let stashed = (0..count).map(|index| PathBuf::from(format!("etc/f{index}"))).collect();
+        let report = Report { stashed, ..Report::default() };
+        report.stash_note(Path::new("/")).map(|message| catalog.format(&message))
+    };
+
+    assert_eq!(note(0), None);
+    assert!(note(2).unwrap().ends_with("can restore them: /etc/f0, /etc/f1"), "{:?}", note(2));
+    assert!(note(12).unwrap().ends_with("/etc/f9, and 2 more"), "{:?}", note(12));
 }

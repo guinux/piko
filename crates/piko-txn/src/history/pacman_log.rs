@@ -33,6 +33,11 @@ pub(crate) const CALLER: &str = "PIKO";
 /// The bracketed name a scriptlet's copied output is written under.
 pub(crate) const SCRIPTLET_CALLER: &str = "PIKO-SCRIPTLET";
 
+/// What piko writes after `transaction started` when the transaction is an undo, before the id of
+/// the transaction it undoes. A run that is killed writes nothing to the store, and the next undo
+/// must still know what this one was.
+pub(crate) const UNDOING: &str = "undoing transaction ";
+
 /// The message a frontend writes when it starts to refresh the repository databases. pacman
 /// writes it under `PACMAN` (`sync.c`), pamac under `PAMAC`, and piko under `CALLER`.
 pub const SYNCHRONIZING: &str = "synchronizing package lists";
@@ -110,6 +115,15 @@ impl PacmanLog {
         // `fflush` per line, as `log.c` does. Not `fsync`: libalpm does not, and a log that
         // costs a disk barrier per line would dominate a transaction's cost.
         self.file.flush()
+    }
+
+    /// Writes the log to the disk.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::Error`] if the sync fails.
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.file.sync_data()
     }
 }
 
@@ -189,6 +203,8 @@ pub struct Session {
     pub finished: Option<i64>,
     /// The command line, from a `Running '…'` line preceding it.
     pub command: Option<String>,
+    /// The id of the transaction it undoes, from an `undoing transaction` line.
+    pub undoes: Option<String>,
     /// What it did, in order.
     pub actions: Vec<Action>,
     /// The hooks it ran, in order.
@@ -292,6 +308,7 @@ pub fn sessions(lines: &[Line]) -> Vec<Session> {
                 started: line.timestamp,
                 finished: None,
                 command: pending_command.take(),
+                undoes: None,
                 actions: Vec::new(),
                 hooks: Vec::new(),
                 outcome: Outcome::Interrupted,
@@ -305,6 +322,13 @@ pub fn sessions(lines: &[Line]) -> Vec<Session> {
             session.finished = line.timestamp;
             session.outcome = outcome;
             sessions.extend(open.take());
+            continue;
+        }
+
+        if let Some(id) = line.message.strip_prefix(UNDOING)
+            && line.caller == CALLER
+        {
+            session.undoes = Some(id.to_owned());
             continue;
         }
 

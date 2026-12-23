@@ -20,8 +20,10 @@ use crate::journal::Unreadable;
 use crate::merge::Problem;
 use crate::pkginfo::{PkgInfoError, Problem as PkgInfoProblem};
 use crate::rootfs::UnsafePath;
+use crate::session::UndoFailure;
 use crate::source::{RejectedCacheDir, RejectionReason, SkipReason, Skipped};
 use crate::space::{PartitionSpace, Problem as SpaceProblem};
+use crate::stash::{self, NotKept};
 
 /// One mebibyte, the unit [`PartitionSpace`] is rendered in.
 const MIB: u64 = 1024 * 1024;
@@ -359,6 +361,43 @@ impl Localize for SpaceProblem {
     }
 }
 
+impl Localize for stash::Problem {
+    fn message(&self) -> Message {
+        match self {
+            Self::NotKept { path, reason } => Message::new("txn-stash-not-kept")
+                .arg("path", shown(path))
+                .arg("reason", reason.message()),
+            Self::NotWritten { reason } => {
+                Message::new("txn-stash-not-written").arg("reason", said(reason))
+            }
+            Self::Occupied { path, archive } => Message::new("txn-stash-occupied")
+                .arg("path", shown(path))
+                .arg("archive", shown(archive)),
+            Self::NotRestored { path, reason, archive } => Message::new("txn-stash-not-restored")
+                .arg("path", shown(path))
+                .arg("reason", said(reason))
+                .arg("archive", shown(archive)),
+            Self::Unreadable { archive, reason } => Message::new("txn-stash-unreadable")
+                .arg("archive", shown(archive))
+                .arg("reason", said(reason)),
+        }
+    }
+}
+
+impl Localize for NotKept {
+    fn message(&self) -> Message {
+        match self {
+            Self::TooLarge => Message::new("txn-stash-too-large")
+                .arg("max", (stash::MAX_BYTES / (1024 * 1024)).to_string()),
+            Self::NoSpace => Message::new("txn-stash-no-space"),
+            Self::SpecialFile => Message::new("txn-stash-special-file"),
+            Self::Unusable(reason) => {
+                Message::new("txn-error-quoted").arg("text", piko_db::printable_lines(reason))
+            }
+        }
+    }
+}
+
 impl Localize for PkgInfoError {
     fn message(&self) -> Message {
         match self {
@@ -404,6 +443,26 @@ impl Localize for RecordProblem {
             Self::Sync { path, reason } => ("txn-record-sync", path, reason),
         };
         Message::new(id).arg("path", shown(path)).arg("reason", said(reason))
+    }
+}
+
+impl Localize for UndoFailure {
+    fn message(&self) -> Message {
+        match self {
+            Self::NothingToUndo => Message::new("txn-undo-nothing"),
+            Self::OtherTool { tool } => Message::new("txn-undo-other-tool").arg("tool", said(tool)),
+            Self::NotRecorded => Message::new("txn-undo-not-recorded"),
+            Self::Changed { name } => Message::new("txn-undo-changed").arg("name", name),
+            Self::NotCached { packages } => {
+                Message::new("txn-undo-not-cached").arg("packages", packages.join(", "))
+            }
+            Self::SeveralArchitectures { package, architectures } => {
+                Message::new("txn-undo-several-architectures")
+                    .arg("package", package)
+                    .arg("architectures", architectures.join(", "))
+            }
+            Self::Package(error) => error.message(),
+        }
     }
 }
 
@@ -996,6 +1055,32 @@ mod tests {
         all.extend(pkginfo.iter().map(|each| (each.to_string(), each.message())));
         all.extend(pkginfo.iter().map(|each| (format!("foo: {each}"), each.message_for("foo"))));
         all.extend(records.iter().map(|each| (each.to_string(), each.message())));
+        let not_kept = |reason| stash::Problem::NotKept { path: path(), reason };
+        let reason = || "No such file or directory".to_owned();
+        let kept = [
+            not_kept(NotKept::TooLarge),
+            not_kept(NotKept::NoSpace),
+            not_kept(NotKept::SpecialFile),
+            not_kept(NotKept::Unusable(reason())),
+            stash::Problem::NotWritten { reason: reason() },
+            stash::Problem::Occupied { path: path(), archive: path() },
+            stash::Problem::NotRestored { path: path(), reason: reason(), archive: path() },
+            stash::Problem::Unreadable { archive: path(), reason: reason() },
+        ];
+        all.extend(kept.iter().map(|each| (each.to_string(), each.message())));
+        let undo = [
+            UndoFailure::NothingToUndo,
+            UndoFailure::OtherTool { tool: "ALPM".to_owned() },
+            UndoFailure::NotRecorded,
+            UndoFailure::Changed { name: "foo".to_owned() },
+            UndoFailure::NotCached { packages: vec!["foo-1-1".to_owned(), "bar-2-1".to_owned()] },
+            UndoFailure::SeveralArchitectures {
+                package: "foo-1-1".to_owned(),
+                architectures: vec!["any".to_owned(), "x86_64".to_owned()],
+            },
+            UndoFailure::Package(Error::NotARemoval),
+        ];
+        all.extend(undo.iter().map(|each| (each.to_string(), each.message())));
         all
     }
 

@@ -169,6 +169,7 @@ impl<'a> Commit<'a> {
         (self.progress)(Event::StepFinished {
             step,
             outcome: StepOutcome::Removed {
+                former: removal.doomed.installed.former.as_ref(),
                 pacsaves: &pacsaves,
                 left: self.report.removal_problems.get(left..).unwrap_or_default(),
             },
@@ -200,6 +201,7 @@ impl<'a> Commit<'a> {
                 outcome: StepOutcome::Installed {
                     entry: &package.entry,
                     replaced: package.replaces.as_ref().map(|old| &old.entry),
+                    former: package.replaces.as_ref().and_then(|old| old.former.as_ref()),
                     extraction: &pending.extraction,
                     pacnews: report.pacnews.get(pending.pacnews).unwrap_or_default(),
                     pacsaves: report.pacsaves.get(pending.pacsaves).unwrap_or_default(),

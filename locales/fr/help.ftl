@@ -241,6 +241,8 @@ help-plan-arg-max_age-long =
     Avec --sysupgrade, avertit pour une base de dépôt publiée il y a plus de ce nombre de jours. 0 désactive l'avertissement.
 
     `plan` ne télécharge rien, donc il ne peut rien demander de plus récent à un miroir. Il dit seulement que le plan repose sur une base ancienne.
+help-plan-arg-undo =
+    Montre ce que ferait `piko undo`
 help-why-about =
     Explique pourquoi un paquet installé est présent
 help-why-long-about =
@@ -415,6 +417,32 @@ help-remove-arg-noconfirm-long =
     Répond «{" "}oui{" "}» à la demande de confirmation au lieu de la poser.
 
     L'option de pacman du même nom. Le plan est affiché dans tous les cas. Cette option ne fait que ne pas attendre de réponse, pour un usage scripté ou automatisé.
+help-undo-about =
+    Annule la dernière transaction
+help-undo-long-about =
+    Annule la dernière transaction.
+
+    Réinstalle depuis le cache des paquets chaque version que la transaction a remplacée ou supprimée, et supprime chaque paquet qu'elle a installé. `piko plan --undo` est l'aperçu de cette commande.
+
+    Relancez-la pour annuler la transaction précédente, et ainsi de suite. Aucune transaction n'est sautée{" "}: la plupart des paquets nomment leurs dépendances sans version, donc annuler seule une transaction plus ancienne pourrait casser les paquets installés ensuite. Pour la même raison, une transaction exécutée par pacman arrête l'annulation.
+
+    Rien n'est téléchargé. Jusqu'où l'annulation peut remonter dépend donc du cache des paquets{" "}: quand une version n'y est pas, l'annulation est refusée et rien ne change. Un paquet doit avoir une signature valide, sauf si `SigLevel` vaut `Never`.
+
+    Un fichier que `--overwrite` a remplacé, ou que `--nosave` a supprimé, revient aussi{" "}: chaque transaction copie d'abord ces fichiers. piko garde les copies des 10 dernières transactions qui en ont fait, jusqu'à 256 Mio. `--clear-stash` les supprime.
+
+    Ce qu'un scriptlet a fait et les données qu'une version plus récente a converties ne reviennent pas.
+help-undo-arg-root =
+    Où la transaction a été exécutée. Utilisez `/` pour le système en cours
+help-undo-arg-overwrite =
+    Écrase les fichiers qu'un autre paquet possède, pour les chemins qui correspondent à ces motifs glob
+help-undo-arg-noscriptlet =
+    N'exécute pas le scriptlet `.INSTALL` d'un paquet
+help-undo-arg-hookdir =
+    Lit les hooks dans ces répertoires au lieu de ceux configurés
+help-undo-arg-noconfirm =
+    Répond «{" "}oui{" "}» à la demande de confirmation au lieu de la poser
+help-undo-arg-clear_stash =
+    Supprime les fichiers gardés pour une annulation, et n'annule rien
 help-refresh-about =
     Télécharge les bases des dépôts
 help-refresh-long-about =
@@ -458,7 +486,7 @@ help-report-about =
 help-report-long-about =
     Décrit une transaction inachevée, si la base en enregistre une.
 
-    En lecture seule{" "}: la commande décrit ce qui a été interrompu et jusqu'où la transaction est allée, et affiche les commandes qui la terminent. Elle ne peut pas défaire ce qui a été appliqué. piko ne garde aucune copie des fichiers écrasés, il n'y a donc rien vers quoi revenir.
+    En lecture seule{" "}: la commande décrit ce qui a été interrompu et jusqu'où la transaction est allée, et affiche les commandes qui la terminent. Elle ne peut pas défaire ce qui a été appliqué. `piko undo` annule une transaction qui s'est terminée.
 help-history-about =
     Affiche les transactions que ce système a exécutées, la plus récente en dernier
 help-history-long-about =
@@ -468,7 +496,7 @@ help-history-long-about =
 
     Les transactions de piko portent plus que ce que le format du journal peut contenir{" "}: la ligne de commande exacte, les fichiers `.pacnew` laissés, et la raison de l'échec d'une transaction. Ce détail vient de `<dbpath>/piko-history`, et il est fusionné là où il existe.
 
-    En lecture seule. La commande décrit, ne change rien, et ne peut pas défaire une transaction.
+    En lecture seule. `piko undo` annule la dernière transaction. Une transaction annulée est signalée comme telle.
 help-history-arg-last =
     Affiche au plus ce nombre de transactions. Les plus récentes sont gardées
 help-history-arg-package =

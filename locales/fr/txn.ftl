@@ -194,6 +194,35 @@ txn-record-log = impossible d'écrire le journal des transactions dans { $path }
 txn-record-store = impossible d'écrire l'historique des transactions dans { $path }{"\u00A0"}: { $reason }
 txn-record-sync = impossible d'écrire l'enregistrement des bases rafraîchies dans { $path }{"\u00A0"}: { $reason }
 
+# The stash keeps a copy of each file a transaction destroys that no package holds. $reason is one
+# of the four messages that follow, or what the system answered.
+txn-stash-not-kept = aucune copie de { $path } n'est gardée{"\u00A0"}: { $reason }
+txn-stash-too-large = les copies prendraient plus de { $max } Mio
+txn-stash-no-space = il n'y a pas assez d'espace libre
+txn-stash-special-file = ce n'est ni un fichier ordinaire ni un lien symbolique
+txn-stash-not-written = aucune copie n'est gardée des fichiers que cette transaction écrase ou supprime{"\u00A0"}: { $reason }
+# After a transaction that copied files. $paths lists the first ones, and $more counts the others.
+txn-stashed =
+    { $count ->
+        [one] piko a gardé une copie d'un fichier que la transaction a écrasé ou supprimé, pour que `piko undo` puisse le restaurer
+       *[other] piko a gardé une copie de { $count } fichiers que la transaction a écrasés ou supprimés, pour que `piko undo` puisse les restaurer
+    }{"\u00A0"}: { $paths }{ $more ->
+        [0] {""}
+       *[other] {" "}et { $more } de plus
+    }
+# An undo could not bring a file back. $archive is a tar archive.
+txn-stash-occupied = { $path } n'a pas été restauré, car un autre fichier est à sa place{"\u00A0"}; sa copie est dans { $archive }
+txn-stash-not-restored = { $path } n'a pas été restauré{"\u00A0"}: { $reason }{"\u00A0"}; sa copie est dans { $archive }
+txn-stash-unreadable = impossible de lire les fichiers gardés dans { $archive }{"\u00A0"}: { $reason }
+
+# Why no transaction can be undone. $packages and $architectures are lists separated by commas.
+txn-undo-nothing = il n'y a aucune transaction à annuler
+txn-undo-other-tool = la dernière transaction n'a pas été exécutée par piko ({ $tool }), et piko n'annule que les siennes
+txn-undo-not-recorded = la dernière transaction n'est pas décrite dans l'historique de cette base
+txn-undo-changed = { $name } a changé après la transaction, et l'historique ne dit pas comment
+txn-undo-not-cached = le cache des paquets ne contient pas { $packages }
+txn-undo-several-architectures = le cache des paquets contient { $package } pour plusieurs architectures{"\u00A0"}: { $architectures }
+
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = le cache { $path } n'existe pas, création...
 

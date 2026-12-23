@@ -76,12 +76,14 @@ pub fn history(
     // grown block by block would make an early transaction's columns wrong once a later,
     // wider one appears. `cmd::plan` and `cmd::search` both follow this rule.
     let widths = Widths::over(&records, &options);
+    let undone = piko_txn::history::undone(&records);
     for (index, record) in records.iter().enumerate() {
         // A block is several lines, so an empty line separates two of them.
         if index > 0 && !options.quiet {
             emit!(out, "");
         }
-        let code = print_record(record, &options, widths, out);
+        let is_undone = record.id.as_deref().is_some_and(|id| undone.contains(id));
+        let code = print_record(record, is_undone, &options, widths, out);
         if code != ExitCode::SUCCESS {
             return code;
         }
@@ -137,6 +139,7 @@ fn shown_actions<'a>(record: &'a Record, options: &'a Options) -> impl Iterator<
 /// `pacman.log` chose it.
 fn print_record(
     record: &Record,
+    is_undone: bool,
     options: &Options,
     widths: Widths,
     out: &mut impl std::io::Write,
@@ -177,13 +180,19 @@ fn print_record(
         String::new()
     };
 
+    let undone = if is_undone {
+        format!("  ({})", crate::i18n::tr!("history-undone"))
+    } else {
+        String::new()
+    };
     emit!(
         out,
-        "{} {}  {}{inline}{}",
+        "{} {}  {}{inline}{}{}",
         outcome_mark(&record.outcome),
         console::Style::new().dim().apply_to(when),
         console::Style::new().cyan().apply_to(format!("[{}]", piko_db::printable(&record.tool))),
         console::Style::new().dim().apply_to(count),
+        console::Style::new().yellow().apply_to(undone),
     );
 
     if options.quiet {
@@ -210,6 +219,10 @@ fn print_record(
 
     if let Outcome::Failed { reason } = &record.outcome {
         emit!(out, "    {}", console::Style::new().red().apply_to(piko_db::printable(reason)));
+    }
+    for path in record.destroyed.iter().flatten() {
+        let path = piko_db::printable_path(path);
+        emit!(out, "    {} {path}", console::Style::new().yellow().apply_to("destroyed"));
     }
     for path in &record.pacnew {
         let path = piko_db::printable_path(path);
@@ -448,7 +461,10 @@ mod tests {
             started: Some(0),
             finished: Some(0),
             command: command.map(ToOwned::to_owned),
+            undoes: None,
             actions,
+            former: Vec::new(),
+            destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),
             pacsave: Vec::new(),
@@ -589,7 +605,7 @@ mod tests {
             let options = Options { quiet, ..options.clone() };
             let mut out = Vec::new();
             let widths = Widths::over(std::slice::from_ref(&record), &options);
-            assert_eq!(print_record(&record, &options, widths, &mut out), ExitCode::SUCCESS);
+            assert_eq!(print_record(&record, false, &options, widths, &mut out), ExitCode::SUCCESS);
             let text = String::from_utf8(out).unwrap();
             assert!(!text.contains('\u{7}'), "{text}");
             assert!(text.contains("\\u{1b}]52;c;cHduZWQ=\\u{7}"), "{text}");
@@ -599,7 +615,10 @@ mod tests {
         record.command = None;
         let options = Options { quiet: true, ..options };
         let mut out = Vec::new();
-        assert_eq!(print_record(&record, &options, Widths::default(), &mut out), ExitCode::SUCCESS);
+        assert_eq!(
+            print_record(&record, false, &options, Widths::default(), &mut out),
+            ExitCode::SUCCESS
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains('\u{7}'), "{text}");
         assert!(text.contains("upgraded foo\\u{1b}]52"), "{text}");

@@ -52,6 +52,9 @@
 //! know the line skips it, and still sees the journal and refuses to run a transaction. A
 //! journal that carries no `reason` line is still read. The reason is then unknown.
 //!
+//! An `undoes` line names the transaction that this one undoes, by its id in the history. An
+//! ordinary transaction has none.
+//!
 //! # Recovery
 //!
 //! [`Record::recovery`] works out what finishes the transaction: the removals and installs
@@ -65,6 +68,9 @@
 //! The `PostTransaction` hooks run after the last step, so a transaction that stopped before its
 //! end ran none of them, or only the first ones. [`Record::missed_hooks`] works out which ones
 //! the completed steps call for, and which packages to install again to run them.
+//!
+//! An undo is finished by another undo, not by name: its packages are older than the ones a
+//! repository holds, so an install by name would bring back the versions it replaces.
 
 use std::{
     fmt::Write as _,
@@ -160,9 +166,38 @@ pub struct Record {
     /// The first step that the transaction is known to have never started, when a stop or a
     /// failure ended it. `None` after a crash.
     pub stopped: Option<usize>,
+    /// The id, in the history, of the transaction this one undoes.
+    pub undoes: Option<String>,
 }
 
 impl Record {
+    /// Whether `piko undo` finishes this transaction: it is an undo with steps left.
+    ///
+    /// Once every step completed, another undo would take the transaction before.
+    #[must_use]
+    pub fn resumes_as_undo(&self) -> bool {
+        self.undoes.is_some() && !self.outstanding().is_empty()
+    }
+
+    /// The file in `cache_dirs` that a step installs `package` from.
+    ///
+    /// `None` when no step installs it, or no trusted cache directory holds the file.
+    #[must_use]
+    pub fn cached_file(&self, package: &Name, cache_dirs: &[PathBuf]) -> Option<PathBuf> {
+        let wanted = self.steps.iter().find_map(|intent| match intent {
+            Intent::Install { package: file, .. } => {
+                file.parse::<PackageFileName>().ok().filter(|file| file.name() == package)
+            }
+            Intent::Remove { .. } | Intent::Unreadable { .. } => None,
+        })?;
+        crate::source::cached_packages(cache_dirs, crate::source::MAX_CACHE_ENTRIES, |file| {
+            *file == wanted
+        })
+        .into_iter()
+        .next()
+        .map(|(path, _)| path)
+    }
+
     /// The steps that did not complete.
     #[must_use]
     pub fn outstanding(&self) -> Vec<&Intent> {
@@ -392,16 +427,16 @@ pub struct Reinstall {
     pub reason: Option<PackageInstallReason>,
 }
 
-/// The journal's spelling of an install reason.
-const fn reason_word(reason: PackageInstallReason) -> &'static str {
+/// The spelling of an install reason in the journal and in the history store.
+pub(crate) const fn reason_word(reason: PackageInstallReason) -> &'static str {
     match reason {
         PackageInstallReason::Explicit => "explicit",
         PackageInstallReason::Depend => "depend",
     }
 }
 
-/// Reads a `reason` line's value.
-fn parse_reason(word: &str) -> Option<PackageInstallReason> {
+/// Reads what [`reason_word`] wrote.
+pub(crate) fn parse_reason(word: &str) -> Option<PackageInstallReason> {
     match word {
         "explicit" => Some(PackageInstallReason::Explicit),
         "depend" => Some(PackageInstallReason::Depend),
@@ -424,6 +459,8 @@ impl Journal {
     /// during the write leaves either no journal or a complete one, never a half-written one
     /// that recovery would misread.
     ///
+    /// `undoes` is the id, in the history, of the transaction that this one undoes.
+    ///
     /// A journal already there is never replaced. The link fails when the target exists, so
     /// the refusal and the write are one step: no other writer can put a journal there between
     /// a check and the write.
@@ -432,13 +469,21 @@ impl Journal {
     ///
     /// [`Error::UnfinishedTransaction`] if a journal is already there, readable or not.
     /// [`Error::Io`] if the journal cannot be written.
-    pub fn begin(dbpath: &Path, root: &Path, steps: &[Intent]) -> Result<Self> {
+    pub fn begin(
+        dbpath: &Path,
+        root: &Path,
+        steps: &[Intent],
+        undoes: Option<&str>,
+    ) -> Result<Self> {
         let path = dbpath.join(JOURNAL_FILE);
 
         let mut text = String::new();
         let _ = writeln!(text, "piko-journal {VERSION}");
         let _ = writeln!(text, "root {}", root.display());
         let _ = writeln!(text, "dbpath {}", dbpath.display());
+        if let Some(undoes) = undoes {
+            let _ = writeln!(text, "undoes {undoes}");
+        }
         for (index, step) in steps.iter().enumerate() {
             let _ = writeln!(text, "step {index} {}", step.render());
             if let Intent::Install { reason: Some(reason), .. } = step {
@@ -633,6 +678,7 @@ fn parse(text: &str) -> std::result::Result<Record, Unreadable> {
         completed: Vec::new(),
         groups: Vec::new(),
         stopped: None,
+        undoes: None,
     };
     // No journal holds more steps than lines. So a damaged index cannot ask for millions of them.
     let most = text.lines().count();
@@ -644,6 +690,8 @@ fn parse(text: &str) -> std::result::Result<Record, Unreadable> {
             record.root = PathBuf::from(value);
         } else if let Some(value) = line.strip_prefix("dbpath ") {
             record.dbpath = PathBuf::from(value);
+        } else if let Some(value) = line.strip_prefix("undoes ") {
+            record.undoes = Some(value.to_owned());
         } else if let Some(value) = line.strip_prefix("step ") {
             let (index, intent) = value.split_once(' ').unwrap_or((value, ""));
             // The steps are written in order. So a damaged index is the next one.
@@ -814,6 +862,7 @@ mod tests {
             completed,
             groups: Vec::new(),
             stopped: None,
+            undoes: None,
         }
     }
 
@@ -920,7 +969,7 @@ mod tests {
     #[test]
     fn a_stop_line_is_read_back_when_it_is_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         journal.stopped(1).unwrap();
         journal.completed(0).unwrap();
         drop(journal);
@@ -935,7 +984,7 @@ mod tests {
     #[test]
     fn a_group_line_is_read_back() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         journal.group(0..=1).unwrap();
         journal.completed(0).unwrap();
         drop(journal);
@@ -1057,7 +1106,7 @@ mod tests {
     #[test]
     fn the_install_reason_survives() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let journal = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         drop(journal);
 
         let record = read(dir.path()).unwrap().unwrap();
@@ -1088,7 +1137,7 @@ mod tests {
     #[test]
     fn a_finished_transaction_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let journal = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         assert!(dir.path().join(JOURNAL_FILE).exists());
 
         journal.finish().unwrap();
@@ -1100,7 +1149,7 @@ mod tests {
     #[test]
     fn an_interrupted_transaction_is_detectable_and_says_how_far_it_got() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         journal.completed(0).unwrap();
         // Dropped without `finish`, the way a killed process would drop it.
         drop(journal);
@@ -1117,7 +1166,7 @@ mod tests {
     #[test]
     fn the_recorded_root_and_dbpath_survive() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::begin(dir.path(), Path::new("/some/root"), &steps()).unwrap();
+        let journal = Journal::begin(dir.path(), Path::new("/some/root"), &steps(), None).unwrap();
         std::mem::forget(journal);
 
         let record = read(dir.path()).unwrap().unwrap();
@@ -1130,7 +1179,7 @@ mod tests {
     #[test]
     fn a_truncated_journal_still_reports_what_it_can() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let journal = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         drop(journal);
 
         let path = dir.path().join(JOURNAL_FILE);
@@ -1243,7 +1292,7 @@ mod tests {
     #[test]
     fn progress_lines_go_to_the_journal_that_was_written() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let mut journal = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         let path = dir.path().join(JOURNAL_FILE);
         let moved = dir.path().join("moved");
         std::fs::rename(&path, &moved).unwrap();
@@ -1321,7 +1370,7 @@ mod tests {
     #[test]
     fn beginning_again_refuses_and_keeps_an_abandoned_journal() {
         let dir = tempfile::tempdir().unwrap();
-        let first = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap();
+        let first = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap();
         std::mem::forget(first);
         let written = std::fs::read(dir.path().join(JOURNAL_FILE)).unwrap();
 
@@ -1329,6 +1378,7 @@ mod tests {
             dir.path(),
             Path::new("/"),
             &[Intent::Remove { entry: "only-1-1".to_owned() }],
+            None,
         )
         .unwrap_err();
 
@@ -1347,11 +1397,29 @@ mod tests {
             refuse_if_present(dir.path()).unwrap_err(),
             Error::JournalUnreadable { .. }
         ));
-        let error = Journal::begin(dir.path(), Path::new("/"), &steps()).unwrap_err();
+        let error = Journal::begin(dir.path(), Path::new("/"), &steps(), None).unwrap_err();
         assert!(matches!(error, Error::UnfinishedTransaction { .. }), "got {error:?}");
         assert_eq!(
             std::fs::read_to_string(dir.path().join(JOURNAL_FILE)).unwrap(),
             "piko-journal 99\n"
         );
+    }
+
+    /// Without the line, a report would send the user to the versions the undo replaces. Once every
+    /// step completed, `piko undo` would take one more transaction.
+    #[test]
+    fn an_undo_is_resumed_only_while_a_step_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal =
+            Journal::begin(dir.path(), Path::new("/"), &steps(), Some("17-4")).unwrap();
+        let record = read(dir.path()).unwrap().unwrap();
+        assert_eq!(record.undoes.as_deref(), Some("17-4"));
+        assert_eq!(record.steps, steps());
+        assert!(record.resumes_as_undo());
+
+        for index in 0..steps().len() {
+            journal.completed(index).unwrap();
+        }
+        assert!(!read(dir.path()).unwrap().unwrap().resumes_as_undo());
     }
 }

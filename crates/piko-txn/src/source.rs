@@ -540,6 +540,64 @@ impl PackageSource for CacheDirSource {
     }
 }
 
+/// The cache directories of an undo: as [`CacheDirSource`], and a refused package stays.
+///
+/// The default [`PackageSource::discard`] removes nothing.
+#[derive(Clone, Debug)]
+pub(crate) struct KeptCache(CacheDirSource);
+
+impl KeptCache {
+    /// As [`CacheDirSource::new`].
+    pub(crate) fn new(directories: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        CacheDirSource::new(directories).map(Self)
+    }
+}
+
+impl PackageSource for KeptCache {
+    fn locate(&self, file_name: &PackageFileName) -> Result<Location> {
+        self.0.locate(file_name)
+    }
+}
+
+/// The largest number of entries read in one cache directory.
+pub(crate) const MAX_CACHE_ENTRIES: usize = 200_000;
+
+/// The package files in `directories` whose name `wanted` accepts, in the order of the directories,
+/// then by name.
+///
+/// At most `max_entries` entries of each directory are read. A directory or a file another user
+/// could change is passed over, and so is a directory that cannot be read: a file name that says
+/// nothing and a directory that holds nothing are ordinary in a cache.
+pub(crate) fn cached_packages(
+    directories: &[PathBuf],
+    max_entries: usize,
+    wanted: impl Fn(&PackageFileName) -> bool,
+) -> Vec<(PathBuf, PackageFileName)> {
+    let mut packages = Vec::new();
+    for directory in directories {
+        if piko_db::fs_util::ensure_trusted_directory(directory).is_err() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(directory) else { continue };
+        let mut found: Vec<(PathBuf, PackageFileName)> = entries
+            .take(max_entries)
+            .filter_map(std::result::Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                // A cache holds signatures, partial downloads and whatever else landed there.
+                let name = name.to_str().filter(|name| !name.ends_with(".sig"))?;
+                let file_name: PackageFileName = name.parse().ok()?;
+                let metadata = wanted(&file_name).then(|| entry.metadata().ok()).flatten()?;
+                (metadata.is_file() && distrust(&metadata).is_none())
+                    .then(|| (entry.path(), file_name))
+            })
+            .collect();
+        found.sort_by(|left, right| left.0.cmp(&right.0));
+        packages.append(&mut found);
+    }
+    packages
+}
+
 /// Fails unless no user other than root and this process's own could change the package file
 /// `candidate` found in `directory`, whose `metadata` has been read.
 ///

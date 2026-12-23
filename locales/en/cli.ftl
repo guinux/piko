@@ -394,6 +394,8 @@ history-verb-upgraded = upgraded
 history-verb-downgraded = downgraded
 history-verb-reinstalled = reinstalled
 history-verb-removed = removed
+# After a transaction that `piko undo` undid.
+history-undone = undone
 history-unfinished = an unfinished transaction is recorded; run `piko report` to see it
 history-unfinished-unreadable = an unfinished transaction is recorded, but its journal cannot be read; run `piko report` to see it
 
@@ -513,6 +515,31 @@ txn-nothing-changed = nothing was changed; no step of the transaction ran
 txn-cancelled-recorded = the steps that ran are recorded; run `piko report` to see them, and the commands that finish the transaction
 txn-stopped-part-way = the transaction stopped part-way; run `piko report` to see what was applied
 
+## piko undo.
+
+# $when is a date. $command is a command line.
+undo-heading = Undoing the transaction of { $when }:
+undo-heading-command = Undoing the transaction of { $when }, `{ $command }`:
+undo-prompt = Undo this transaction? [Y/n]
+undo-not-cached-hint = piko undo downloads nothing; put these packages in a cache directory to undo the transaction
+# $packages is a list separated by commas.
+undo-assumed-explicit = the history does not say why { $packages } was installed; it comes back as explicitly installed
+# $paths is a list separated by commas. Its last item can be undo-more-files.
+undo-restored = these files come back from the copies piko kept: { $paths }
+undo-lost = the transaction destroyed these files, and piko has no copy of them; they do not come back: { $paths }
+undo-more-files = and { $count } more
+undo-lost-unnamed = the transaction could overwrite or delete files without a copy; they do not come back
+undo-prompt-clear-stash = Delete every file piko keeps for an undo? [Y/n]
+undo-stash-cleared =
+    { $count ->
+        [0] No file was kept for an undo
+        [one] Deleted the files kept for 1 transaction ({ $size })
+       *[other] Deleted the files kept for { $count } transactions ({ $size })
+    }
+undo-left = the transaction left { $path }, and the undo does not change it; `piko merge` compares it with the installed file
+undo-limits = what scriptlets did, and data that a newer version converted, do not come back
+undo-partial-upgrade = the next `piko update` installs the newer versions again; before that, a package you install can need them
+
 ## piko report: an unfinished transaction.
 
 report-none = No unfinished transaction is recorded
@@ -521,6 +548,11 @@ report-remove-journal = To clear this unfinished transaction, remove its journal
 report-cannot-undo-remove = The applied steps cannot be undone. Remove the journal:
 report-run-again = Then run the operation again
 report-finish = The applied steps cannot be undone. To finish the transaction, run in order:
+report-finish-undo = This transaction is an undo. To finish it, run in order:
+report-cut-undo =
+    The interruption can have cut a package part-way. Then some of its files are
+    on disk with no package that owns them, and `piko undo` refuses to overwrite
+    them. Run it again with the options that it prints.
 report-unreadable-steps = These steps cannot be read from the journal, and are not in the commands:
 report-unreadable = An unfinished transaction is recorded, but its journal cannot be read
 report-journal = Journal: { $path }

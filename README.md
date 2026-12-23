@@ -61,6 +61,7 @@ Transaction:
 | `piko plan [targets]...` | | Preview an install, a removal (`-R`), or an upgrade (`-u`) plan. `--explain` says why each step is in the plan. Changes nothing. |
 | `piko install <targets>...` | `in` | Install packages and their dependencies. A target can be a name, a group, a glob pattern, a package file or a URL. `--needed` skips a target already at that version; `-w` downloads without installing. `--overwrite` releases files that conflict. |
 | `piko update [targets]...` | `up` | Refresh the databases, then upgrade the system, like `pacman -Syu`. `--norefresh` skips the refresh. |
+| `piko undo` | | Undo the last transaction from the package cache. Run it again to undo the one before. `piko plan --undo` previews it. `--clear-stash` deletes the files kept for an undo. |
 | `piko remove <packages>...` | `rm` | Remove packages. Supports `-s`/`--recursive`, `-c`/`--cascade`. |
 | `piko merge [paths]...` | `mg` | Resolve the `.pacnew` and `.pacsave` files that transactions left, like `pacdiff`. It can merge the two files change by change. `-o` lists them and changes nothing. |
 

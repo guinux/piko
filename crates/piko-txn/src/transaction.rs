@@ -43,8 +43,8 @@ use crate::{
     conflict::{self, Overwrite, WalkLimits, filelist::FileList},
     error::{Error, Result},
     exec::Runner,
-    extract::{Ownership, PackageLimits},
-    history::{Outcome as HistoryOutcome, Recorder, Recording},
+    extract::{Disposition, EntryContext, EntryKind, Existing, Ownership, PackageLimits, decide},
+    history::{Former, Outcome as HistoryOutcome, Recorder, Recording},
     hook::{self, Hooks, When},
     install::Extraction,
     journal::{Intent, Journal},
@@ -63,7 +63,7 @@ pub use expected::Expected;
 pub use published::Published;
 
 use commit::{Commit, group_end};
-use step::{InstallStep, RemoveStep};
+use step::{InstallStep, RemoveStep, deleted_unsaved};
 
 /// One thing a transaction will do.
 #[derive(Clone, Debug)]
@@ -156,15 +156,51 @@ pub struct Report {
     /// running kernel, CPU microcode, `glibc` or `systemd`. Empty for a root other than `/`,
     /// where nothing runs, and for a transaction that stopped. libalpm has no counterpart.
     pub restart_advised: Vec<String>,
+    /// The files whose contents the transaction destroyed and no package holds, relative to the
+    /// root: the ones that `--overwrite` replaced, and the edited backup files that `--nosave`
+    /// deleted.
+    ///
+    /// A transaction that stopped can name a file that it did not reach.
+    pub destroyed: Vec<PathBuf>,
+    /// Those of [`Report::destroyed`] that the stash holds a copy of. An undo brings them back.
+    pub stashed: Vec<PathBuf>,
+    /// What the stash could not do. [`Transaction::stash_problems`] names what was known before
+    /// the commit.
+    pub stash_problems: Vec<crate::stash::Problem>,
 }
 
 impl Report {
+    /// The sentence that names the files the stash copied, and why, or `None` when it copied none.
+    ///
+    /// The paths are joined onto `root`. The first ten are named and the others counted, because
+    /// one `--overwrite` pattern can release thousands. Nothing is wrong, so it is not one of
+    /// [`Report::warnings`].
+    #[must_use]
+    pub fn stash_note(&self, root: &Path) -> Option<Message> {
+        const NAMED: usize = 10;
+        if self.stashed.is_empty() {
+            return None;
+        }
+        let named: Vec<String> = self
+            .stashed
+            .iter()
+            .take(NAMED)
+            .map(|path| piko_db::printable_path(&root.join(path)).to_string())
+            .collect();
+        Some(
+            Message::new("txn-stashed")
+                .arg("count", self.stashed.len())
+                .arg("paths", named.join(", "))
+                .arg("more", self.stashed.len().saturating_sub(NAMED)),
+        )
+    }
+
     /// What the user must read about a transaction, one message per problem, whether it
     /// completed or stopped.
     ///
     /// It covers a scriptlet or a hook whose output was cut, a hook that failed or was skipped,
     /// a hook file that could not be used, a record that could not be written, a backup file
-    /// that was not preserved, and a file that could not be removed. None of them changes the
+    /// that was not preserved, a file that could not be removed, and what the stash could not do. None of them changes the
     /// outcome of the transaction.
     ///
     /// The hook that stopped a transaction is not here: the error names it.
@@ -187,6 +223,7 @@ impl Report {
             Message::new("txn-error-quoted").arg("text", piko_db::printable_lines(&problem))
         }));
         warnings.extend(self.history_problems.iter().map(piko_i18n::Localize::message));
+        warnings.extend(self.stash_problems.iter().map(piko_i18n::Localize::message));
         for run in &self.hooks {
             let hook = piko_db::printable(&run.name);
             if run.outcome.as_ref().is_some_and(|outcome| outcome.truncated) {
@@ -549,6 +586,9 @@ impl Prepared {
 struct Superseded {
     /// The installed entry, `<name>-<version>`.
     entry: EntryName,
+    /// Its architecture and install reason, for the history. `None` when its `desc` cannot be
+    /// read: a record never refuses a transaction.
+    former: Option<Former>,
     /// Its `%FILES%`, in database order — directories keep their trailing `/`.
     files: Vec<PathBuf>,
     /// Its `%BACKUP%` hashes, keyed by path.
@@ -651,6 +691,8 @@ pub struct Verified<'lock> {
     /// Returned rather than logged, like every other diagnostic this crate produces. Empty
     /// when `CheckSpace` is off, and empty on the ordinary system where everything measured.
     space_problems: Vec<crate::space::Problem>,
+    /// The files the transaction destroys, and which of them it copies first.
+    stash: crate::stash::Selection,
     /// The lock every check above was made under, held until the commit ends.
     lock: &'lock DbLock,
 }
@@ -663,6 +705,7 @@ pub struct Staged<'lock> {
     removals: Vec<Doomed>,
     skip_remove: std::collections::BTreeSet<PathBuf>,
     summary: hook::Summary,
+    stash: crate::stash::Selection,
     /// The root every step writes into, opened before the journal.
     root: RootDir,
     /// What runs scriptlets and hooks. `None` when neither can run.
@@ -696,6 +739,7 @@ pub struct Transaction<S> {
     scriptlets: bool,
     hook_dirs: Vec<PathBuf>,
     recording: Recording,
+    undoes: Option<String>,
     check_space: bool,
     cancel: Option<piko_net::Cancel>,
     state: S,
@@ -725,6 +769,7 @@ impl<S> Transaction<S> {
             scriptlets: self.scriptlets,
             hook_dirs: self.hook_dirs,
             recording: self.recording,
+            undoes: self.undoes,
             check_space: self.check_space,
             cancel: self.cancel,
             state: next(self.state),
@@ -755,10 +800,11 @@ impl Transaction<Planned> {
     #[must_use]
     pub fn from_plan(root: &Path, dbpath: &Path, plan: crate::plan::TransactionPlan) -> Self {
         let parts = plan.into_parts();
-        Self::new(root, dbpath, parts.steps, parts.verification)
+        let planned = Self::new(root, dbpath, parts.steps, parts.verification)
             .policy_overrides(parts.policies)
             .expectations(parts.expectations)
-            .published(parts.published)
+            .published(parts.published);
+        Self { undoes: parts.undoes, ..planned }
     }
 
     /// Plans `steps` against `root` and `dbpath`, checking signatures as `verification` says.
@@ -789,6 +835,7 @@ impl Transaction<Planned> {
             hook_dirs: Vec::new(),
             // Records nothing by default, like `scriptlets`. A library caller opts in.
             recording: Recording::default(),
+            undoes: None,
             // Off by default. libalpm's own default is off too; it is Arch's shipped
             // `pacman.conf` that turns `CheckSpace` on, and the CLI reads that directive.
             check_space: false,
@@ -1059,6 +1106,13 @@ impl Transaction<Planned> {
             Vec::new()
         };
 
+        let destroyed = self.destroyed(&root, &check, &doomed_entries);
+        let installs = packages
+            .iter()
+            .flat_map(|package| &package.footprint)
+            .fold(0_u64, |total, member| total.saturating_add(member.size));
+        let stash = crate::stash::select(&root, &self.dbpath, destroyed, installs);
+
         Ok(self.map_state(|planned| Verified {
             steps: planned.steps,
             packages,
@@ -1066,8 +1120,53 @@ impl Transaction<Planned> {
             skip_remove: check.skip_remove,
             summary,
             space_problems,
+            stash,
             lock,
         }))
+    }
+
+    /// The files whose contents this transaction destroys and no package holds.
+    ///
+    /// None when it could not be undone from them: an undo is not undone, and a transaction with no
+    /// history store cannot be found again.
+    fn destroyed(
+        &self,
+        root: &RootDir,
+        check: &conflict::Check,
+        doomed: &[Doomed],
+    ) -> BTreeSet<PathBuf> {
+        if self.undoes.is_some() || self.recording.store.is_none() {
+            return BTreeSet::new();
+        }
+        let replaced = check.overwritten.iter().filter(|file| {
+            let entry = if conflict::is_directory(&file.path.to_string_lossy()) {
+                EntryKind::Directory
+            } else {
+                EntryKind::Other
+            };
+            // An overwritten path is new to the package, so no old version recorded a hash.
+            let context = EntryContext {
+                entry,
+                existing: Existing::Other,
+                in_file_list: true,
+                no_extract: self.patterns.skips(&file.path),
+                no_upgrade: self.patterns.preserves(&file.path),
+                old_backup_hash: None,
+                new_is_backup: file.backup,
+            };
+            decide(&context) == Disposition::Extract
+        });
+        // Collected without the `/` of a directory: the path names the file it replaces.
+        let replaced = replaced.map(|file| file.path.components().collect());
+        let removals = self.state.steps.iter().filter_map(|step| match step {
+            Step::Remove { no_save, .. } => Some(*no_save),
+            Step::Install { .. } => None,
+        });
+        let deleted =
+            removals.zip(doomed).filter(|(no_save, _)| *no_save).flat_map(|(_, entry)| {
+                deleted_unsaved(root, entry, &check.skip_remove, &self.patterns)
+            });
+        replaced.chain(deleted).collect()
     }
 
     /// Locates, validates and reads every package, and reads every entry to remove.
@@ -1593,7 +1692,7 @@ fn superseded(installed: Option<&LocalPackage>) -> Result<Option<Superseded>> {
     self::installed_state(package.entry(), package).map(Some)
 }
 
-/// One installed entry's `%FILES%` and `%BACKUP%`, read while it is still on disk.
+/// One installed entry's `%FILES%`, `%BACKUP%`, architecture and install reason, read while it is still on disk.
 ///
 /// Shared by the two things that take an installed entry apart, rather than written twice.
 /// Those two are an upgrade's fake removal and a real removal. This way the rule that neither
@@ -1626,7 +1725,19 @@ fn installed_state(entry: &EntryName, package: &LocalPackage) -> Result<Supersed
         })
         .collect();
 
-    Ok(Superseded { entry: entry.clone(), files, backups, shared_directories: BTreeSet::new() })
+    let former = package.desc().ok().map(|desc| Former {
+        entry: entry.clone(),
+        architecture: desc.architecture().clone(),
+        reason: desc.install_reason(),
+    });
+
+    Ok(Superseded {
+        entry: entry.clone(),
+        former,
+        files,
+        backups,
+        shared_directories: BTreeSet::new(),
+    })
 }
 
 /// Records, for each installed entry a step takes apart, the directories it lists that another
@@ -1773,6 +1884,14 @@ impl<'lock> Transaction<Verified<'lock>> {
         &self.state.space_problems
     }
 
+    /// The files the transaction destroys with no copy kept, and why.
+    ///
+    /// An undo cannot bring them back. See [`crate::stash`].
+    #[must_use]
+    pub fn stash_problems(&self) -> &[crate::stash::Problem] {
+        &self.state.stash.problems
+    }
+
     /// What each package's `.PKGINFO` holds that the install reads past, by `pkgname`.
     ///
     /// A package with no problem is not listed. A problem here never refuses the package:
@@ -1822,9 +1941,11 @@ impl<'lock> Transaction<Verified<'lock>> {
             None
         };
         let intents: Vec<Intent> = self.state.steps.iter().map(Step::intent).collect();
-        let journal = Journal::begin(&self.dbpath, &self.root_path, &intents)?;
+        let journal =
+            Journal::begin(&self.dbpath, &self.root_path, &intents, self.undoes.as_deref())?;
         let recorder =
-            Recorder::open(&self.recording, &self.root_path, &self.dbpath, crate::history::now());
+            Recorder::open(&self.recording, &self.root_path, &self.dbpath, crate::history::now())
+                .undoing(self.undoes.clone());
 
         Ok(self.map_state(|verified| Staged {
             steps: verified.steps,
@@ -1832,6 +1953,7 @@ impl<'lock> Transaction<Verified<'lock>> {
             removals: verified.removals,
             skip_remove: verified.skip_remove,
             summary: verified.summary,
+            stash: verified.stash,
             root,
             runner,
             journal,
@@ -1891,6 +2013,7 @@ impl Transaction<Staged<'_>> {
     ) -> Result<()> {
         // Taken out of the state, so that one place writes the ending, however `apply` returns.
         let mut recorder = self.state.recorder.take();
+        let id = recorder.as_ref().map(|recorder| recorder.id().to_owned()).unwrap_or_default();
         if let Some(recorder) = recorder.as_mut() {
             recorder.started();
         }
@@ -1906,7 +2029,7 @@ impl Transaction<Staged<'_>> {
                 }
                 progress(event);
             };
-            self.apply(report, &mut observed)
+            self.apply(&id, report, &mut observed)
         };
 
         if let Some(recorder) = recorder {
@@ -1922,7 +2045,8 @@ impl Transaction<Staged<'_>> {
                 }
                 Err(error) => HistoryOutcome::Failed { reason: error.to_string() },
             };
-            report.history_problems = recorder.finish(outcome, crate::history::now());
+            report.history_problems =
+                recorder.finish(outcome, &report.destroyed, crate::history::now());
         }
         result
     }
@@ -1931,8 +2055,15 @@ impl Transaction<Staged<'_>> {
     ///
     /// Split out of [`Transaction::commit_into`] so that its every `?` still passes
     /// through one place that writes the transaction's ending.
-    fn apply(self, report: &mut Report, progress: &mut dyn FnMut(Event<'_>)) -> Result<()> {
-        let Staged { steps, packages, removals, skip_remove, summary, root, runner, .. } =
+    ///
+    /// `id` is the transaction's, which names its archive in the stash.
+    fn apply(
+        self,
+        id: &str,
+        report: &mut Report,
+        progress: &mut dyn FnMut(Event<'_>),
+    ) -> Result<()> {
+        let Staged { steps, packages, removals, skip_remove, summary, stash, root, runner, .. } =
             self.state;
         let (journal, lock) = (self.state.journal, self.state.lock);
         let runner = runner.as_ref();
@@ -1975,6 +2106,12 @@ impl Transaction<Staged<'_>> {
             // every target. The flag is often raised during a slow `PreTransaction` hook.
             if self.cancel.as_ref().is_some_and(piko_net::Cancel::is_requested) {
                 return Err(commit.stop(index));
+            }
+            // Here and not earlier: a hook can refuse the transaction until now.
+            if index == 0 && !stash.destroyed.is_empty() {
+                let report = &mut *commit.report;
+                report.stashed = stash.write(&root, &self.dbpath, id, &mut report.stash_problems);
+                report.destroyed = stash.destroyed.iter().cloned().collect();
             }
             match step {
                 Step::Install { reason, .. } => {
@@ -2032,6 +2169,21 @@ impl Transaction<Staged<'_>> {
                     commit.remove(index, step, &removal)?;
                 }
             }
+        }
+
+        // Before the hooks, which can read a file that comes back.
+        if let Some(undone) = &self.undoes {
+            let report = &mut *commit.report;
+            let written = report
+                .installed
+                .iter()
+                .flat_map(|(_, extraction)| &extraction.outcomes)
+                .filter(|(_, outcome)| *outcome == crate::install::Outcome::Written)
+                .map(|(path, _)| path.as_path())
+                .collect();
+            let problems =
+                crate::stash::restore(&root, &self.dbpath, undone, &written, self.ownership);
+            report.stash_problems.extend(problems);
         }
 
         // `alpm-hooks(5)` says: "PostTransaction hooks will not run if the transaction

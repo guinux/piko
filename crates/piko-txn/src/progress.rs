@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use piko_db::EntryName;
 
 use crate::{
-    exec, hook,
+    exec,
+    history::Former,
+    hook,
     install::Extraction,
     scriptlet,
     transaction::{RemovalProblem, Step},
@@ -162,6 +164,9 @@ pub enum StepOutcome<'a> {
         /// `alpm-hooks(5)`'s "upgrade" sense ("was already there"), not a version-direction
         /// comparison.
         replaced: Option<&'a EntryName>,
+        /// The architecture and install reason of the entry it replaced. `None` for a fresh
+        /// install, and when the `desc` of that entry could not be read.
+        former: Option<&'a Former>,
         /// What extraction did.
         extraction: &'a Extraction,
         /// `.pacnew` files this step left on disk, if any. See [`Extraction::pacnews`].
@@ -174,6 +179,9 @@ pub enum StepOutcome<'a> {
     },
     /// A [`Step::Remove`] finished.
     Removed {
+        /// The architecture and install reason of the package. `None` when its `desc` could not
+        /// be read.
+        former: Option<&'a Former>,
         /// `.pacsave` files this step created, if any.
         pacsaves: &'a [PathBuf],
         /// Files of the removed package that are still on disk, if any.

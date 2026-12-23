@@ -626,6 +626,9 @@ impl Worker {
         for warning in report.warnings() {
             self.emitter.notice(level::WARNING, &warning);
         }
+        if let Some(note) = report.stash_note(&system.root) {
+            self.emitter.notice(level::NOTE, &note);
+        }
         let left = left_behind(&system.root, &report.pacnews, &report.pacsaves);
         if !left.is_empty() {
             self.emitter.pending_left(&left);
@@ -852,11 +855,14 @@ impl Observer for Signals<'_> {
         }
     }
 
-    /// Sends what the disk-space estimate could not measure, and the `.PKGINFO` problems of the
+    /// Sends what the disk-space estimate could not measure, the files destroyed with no copy, and the `.PKGINFO` problems of the
     /// packages not named before the plan: each part of the check that passed on less than it
     /// should have read.
     fn verified(&mut self, transaction: &Transaction<Verified<'_>>) {
         for problem in transaction.space_problems() {
+            self.emitter.notice(level::WARNING, &problem.message());
+        }
+        for problem in transaction.stash_problems() {
             self.emitter.notice(level::WARNING, &problem.message());
         }
         for (package, problems) in transaction.package_problems() {

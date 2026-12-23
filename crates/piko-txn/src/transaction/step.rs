@@ -389,52 +389,14 @@ fn remove_files(root: &RootDir, report: &mut Report, removal: &Removal<'_>) -> R
 
     // Reverse order, so a directory is considered only after everything inside it.
     for path in removal.files.iter().rev() {
-        // Two spellings exist, and the difference is load-bearing. libalpm asks the
-        // replacement's file list about the path *with* its trailing slash (`remove.c:487`).
-        // It asks everything else about the path without it (`remove.c:453`).
-        let spelled = path.to_string_lossy();
-        let trimmed = trim_trailing_slash(path);
-        let listed_as_directory = crate::conflict::is_directory(&spelled);
-        // This mirrors `should_skip_file`'s first clause. A file the user told piko never to
-        // touch is not one a removal may delete either.
-        let no_upgrade = removal.patterns.preserves(&trimmed);
-        let resolved = match root.resolve_parent(&trimmed) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                if !no_upgrade && !listed_as_directory {
-                    report.removal_problems.extend(out_of_reach(root, &trimmed, &error));
-                }
+        let Examined { trimmed, resolved, disposition } = match examine(root, removal, path) {
+            Ok(examined) => examined,
+            Err(problem) => {
+                report.removal_problems.extend(problem);
                 continue;
             }
         };
-        let stripped = trimmed.to_string_lossy();
-
-        // Asked of the directory the walk above opened, which the unlink below also uses. A
-        // second walk costs as much again, and can reach another directory if the tree changes.
-        let existing = crate::install::existing_in(&resolved);
-        let recorded = removal.backups.get(&trimmed).cloned();
-        let local_hash = recorded.as_ref().and_then(|_| {
-            crate::hash::file_md5_at(resolved.dir(), resolved.name(), MAX_BACKUP_BYTES)
-                .ok()
-                .flatten()
-                .map(|hash| hash.to_string())
-        });
-
-        let context = RemovalContext {
-            existing,
-            listed_as_directory,
-            no_upgrade,
-            in_skip_remove: removal.skip_remove.contains(&trimmed),
-            replacement_keeps_it: removal.replacement.is_some_and(|new| new.keeps(&stripped)),
-            replacement_ships_it: removal.replacement.is_some_and(|new| new.ships(&spelled)),
-            replace_in_place: removal.replacement.is_some_and(|new| new.in_place),
-            old_backup_hash: recorded.as_deref(),
-            local_hash: local_hash.as_deref(),
-            no_save: removal.no_save,
-            directory_has_other_owner: removal.shared_directories.contains(&trimmed),
-        };
-
-        match decide_removal(&context) {
+        match disposition {
             RemovalDisposition::Unlink => {
                 if unlink(&resolved, &trimmed, &mut report.removal_problems) {
                     removed.touched = removed.touched.saturating_add(1);
@@ -462,6 +424,90 @@ fn remove_files(root: &RootDir, report: &mut Report, removal: &Removal<'_>) -> R
     }
 
     removed
+}
+
+/// One path of a removal, and what to do with it.
+struct Examined {
+    /// The path without its trailing slash.
+    trimmed: PathBuf,
+    resolved: Resolved,
+    disposition: RemovalDisposition,
+}
+
+/// Asks the filesystem what [`decide_removal`] needs to know about `path`, and what it decides.
+///
+/// The error is the problem to report for a path that cannot be reached, if there is one.
+fn examine(
+    root: &RootDir,
+    removal: &Removal<'_>,
+    path: &Path,
+) -> std::result::Result<Examined, Option<RemovalProblem>> {
+    // Two spellings exist, and the difference is load-bearing. libalpm asks the
+    // replacement's file list about the path *with* its trailing slash (`remove.c:487`).
+    // It asks everything else about the path without it (`remove.c:453`).
+    let spelled = path.to_string_lossy();
+    let trimmed = trim_trailing_slash(path);
+    let listed_as_directory = crate::conflict::is_directory(&spelled);
+    // This mirrors `should_skip_file`'s first clause. A file the user told piko never to
+    // touch is not one a removal may delete either.
+    let no_upgrade = removal.patterns.preserves(&trimmed);
+    let resolved = root.resolve_parent(&trimmed).map_err(|error| {
+        (!no_upgrade && !listed_as_directory)
+            .then(|| out_of_reach(root, &trimmed, &error))
+            .flatten()
+    })?;
+    let stripped = trimmed.to_string_lossy();
+
+    // Asked of the directory the walk above opened, which the unlink below also uses. A
+    // second walk costs as much again, and can reach another directory if the tree changes.
+    let existing = crate::install::existing_in(&resolved);
+    let recorded = removal.backups.get(&trimmed);
+    let local_hash = recorded.and_then(|_| {
+        crate::hash::file_md5_at(resolved.dir(), resolved.name(), MAX_BACKUP_BYTES)
+            .ok()
+            .flatten()
+            .map(|hash| hash.to_string())
+    });
+
+    let disposition = decide_removal(&RemovalContext {
+        existing,
+        listed_as_directory,
+        no_upgrade,
+        in_skip_remove: removal.skip_remove.contains(&trimmed),
+        replacement_keeps_it: removal.replacement.is_some_and(|new| new.keeps(&stripped)),
+        replacement_ships_it: removal.replacement.is_some_and(|new| new.ships(&spelled)),
+        replace_in_place: removal.replacement.is_some_and(|new| new.in_place),
+        old_backup_hash: recorded.map(String::as_str),
+        local_hash: local_hash.as_deref(),
+        no_save: removal.no_save,
+        directory_has_other_owner: removal.shared_directories.contains(&trimmed),
+    });
+    Ok(Examined { trimmed, resolved, disposition })
+}
+
+/// The edited backup files that the removal of `doomed` deletes under `-Rn`: the ones that become
+/// a `.pacsave` without it.
+pub(super) fn deleted_unsaved(
+    root: &RootDir,
+    doomed: &Doomed,
+    skip_remove: &BTreeSet<PathBuf>,
+    patterns: &Patterns,
+) -> Vec<PathBuf> {
+    let removal = Removal {
+        files: &[],
+        backups: &doomed.installed.backups,
+        shared_directories: &doomed.installed.shared_directories,
+        skip_remove,
+        replacement: None,
+        patterns,
+        no_save: false,
+    };
+    (doomed.installed.files.iter())
+        .filter(|path| removal.backups.contains_key(path.as_path()))
+        .filter_map(|path| examine(root, &removal, path).ok())
+        .filter(|examined| examined.disposition == RemovalDisposition::SaveAsPacsave)
+        .map(|examined| examined.trimmed)
+        .collect()
 }
 
 /// Deletes the file `resolved` names, and says whether it did. A refusal lands on `problems`.

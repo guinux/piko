@@ -16,7 +16,8 @@
 //! `SigLevel` before it is read.
 //!
 //! [`prepare_install`] and [`prepare_removal`] plan a transaction for a frontend to show and
-//! confirm, before [`execute`] runs it.
+//! confirm, before [`execute`] runs it. [`find_undo`] and [`prepare_undo`] do the same for the undo
+//! of the newest transaction. [`clear_stash`] deletes the files kept for one.
 //!
 //! [`Settings::from_config`] reads what `pacman.conf` decides about a transaction, with
 //! pacman's command-line rules in [`Overrides`]. Every frontend then starts from the same
@@ -57,6 +58,7 @@ mod prepare;
 mod refresh;
 mod repositories;
 mod settings;
+mod undo;
 
 use std::path::Path;
 
@@ -72,6 +74,7 @@ pub use refresh::{
 };
 pub use repositories::{RepositoryOpening, open_repositories, open_repository};
 pub use settings::{Overrides, Settings, Signing, cache_dirs};
+pub use undo::{PreparedUndo, Undo, UndoFailure, find_undo, prepare_undo};
 
 use crate::progress::{Event, VerifyEvent};
 use crate::{Error, PackageSource, Planned, Report, Transaction, Verified};
@@ -92,7 +95,8 @@ pub trait Observer {
     fn verify(&mut self, _event: VerifyEvent) {}
 
     /// Verification passed. `transaction` holds the warnings it found:
-    /// [`Transaction::space_problems`] and [`Transaction::package_problems`].
+    /// [`Transaction::space_problems`], [`Transaction::package_problems`] and
+    /// [`Transaction::stash_problems`].
     ///
     /// This is called before the journal is written. So a warning shown here is shown while
     /// nothing has changed yet.
@@ -103,6 +107,31 @@ pub trait Observer {
 }
 
 impl Observer for () {}
+
+/// What [`clear_stash`] deleted.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ClearedStash {
+    /// How many transactions had files in the stash.
+    pub transactions: usize,
+    /// How many bytes were freed.
+    pub bytes: u64,
+    /// As [`Executed::lock_not_removed`].
+    pub lock_not_removed: Option<piko_db_write::Error>,
+}
+
+/// Deletes every file the stash of `dbpath` holds, under `db.lck`. See [`crate::stash`].
+///
+/// An undo still works after this, and cannot bring these files back.
+///
+/// # Errors
+///
+/// [`Error::Database`] if the lock cannot be taken, and [`Error::Io`] if a file cannot be deleted.
+pub fn clear_stash(dbpath: &Path) -> crate::Result<ClearedStash> {
+    let lock = DbLock::acquire(dbpath).map_err(Error::Database)?;
+    let (transactions, bytes) = crate::stash::clear(dbpath)?;
+    Ok(ClearedStash { transactions, bytes, lock_not_removed: lock.release().err() })
+}
 
 /// What [`execute`] did.
 #[derive(Debug)]
@@ -458,7 +487,8 @@ mod tests {
         assert_eq!(left(failed()), Left::Unchanged);
 
         let root = tempfile::tempdir().unwrap();
-        let mut journal = crate::journal::Journal::begin(db.path(), root.path(), &[]).unwrap();
+        let mut journal =
+            crate::journal::Journal::begin(db.path(), root.path(), &[], None).unwrap();
         assert_eq!(left(cancelled()), Left::Cancelled);
         assert_eq!(left(failed()), Left::PartWay);
 

@@ -15,10 +15,17 @@
 //! command piko install foo
 //! installed foo 1.0.0-1
 //! upgraded bar 2.0-1 3.0-1
+//! former bar-2.0-1 x86_64 depend
 //! pacnew /etc/foo.conf.pacnew
 //! hook 30-foo.hook
 //! end completed 2026-09-04T10:11:19+0200
 //! ```
+//!
+//! A `former` line names a package a step replaced or removed, with its architecture and its
+//! install reason. A transaction that undoes another has an `undoes <id>` line after `command`.
+//!
+//! A `destroyed <path>` line names a file that the transaction destroyed and no package holds. With
+//! no path, it says that there is none.
 //!
 //! There is no file header. A block carries its own format version, so a block written by a
 //! future build is skipped without making the rest of the file unreadable, and a block cut
@@ -35,7 +42,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{Action, Entry, LocalZone, Outcome, time_fmt};
+use super::{Action, Entry, Former, LocalZone, Outcome, time_fmt};
 
 /// The history's file name, inside the database path.
 pub(crate) const HISTORY_FILE: &str = "piko-history";
@@ -92,9 +99,25 @@ pub fn render(entry: &Entry, zone: LocalZone) -> String {
         // nothing else, for the same reason.
         block.push_str(&format!("command {}\n", self::one_line(command)));
     }
+    if let Some(id) = &entry.undoes {
+        block.push_str(&format!("undoes {}\n", self::one_line(id)));
+    }
     for action in &entry.actions {
         block.push_str(&action.store_line());
         block.push('\n');
+    }
+    for former in &entry.former {
+        block.push_str(&former.store_line());
+        block.push('\n');
+    }
+    match entry.destroyed.as_deref() {
+        // Says that nothing was, which a block without the line does not.
+        Some([]) => block.push_str("destroyed\n"),
+        destroyed => {
+            for path in destroyed.unwrap_or_default() {
+                block.push_str(&format!("destroyed {}\n", self::one_line(&path.to_string_lossy())));
+            }
+        }
     }
     for pacnew in &entry.pacnew {
         block.push_str(&format!("pacnew {}\n", self::one_line(&pacnew.to_string_lossy())));
@@ -213,7 +236,10 @@ pub fn parse(text: &str) -> Vec<Entry> {
                         root: PathBuf::new(),
                         dbpath: PathBuf::new(),
                         command: None,
+                        undoes: None,
                         actions: Vec::new(),
+                        former: Vec::new(),
+                        destroyed: None,
                         pacnew: Vec::new(),
                         pacsave: Vec::new(),
                         hooks: Vec::new(),
@@ -262,6 +288,14 @@ fn apply(entry: &mut Entry, line: &str) {
         "root" => entry.root = PathBuf::from(value),
         "dbpath" => entry.dbpath = PathBuf::from(value),
         "command" => entry.command = Some(value.to_owned()),
+        "undoes" => entry.undoes = Some(value.to_owned()),
+        "former" => entry.former.extend(Former::parse_store_line(line)),
+        "destroyed" => {
+            let destroyed = entry.destroyed.get_or_insert_default();
+            if !value.is_empty() {
+                destroyed.push(PathBuf::from(value));
+            }
+        }
         "pacnew" => entry.pacnew.push(PathBuf::from(value)),
         "pacsave" => entry.pacsave.push(PathBuf::from(value)),
         "hook" => entry.hooks.push(value.to_owned()),
@@ -311,6 +345,7 @@ mod tests {
             root: PathBuf::from("/"),
             dbpath: PathBuf::from("/var/lib/pacman"),
             command: Some("piko install foo".to_owned()),
+            undoes: Some("1756999999-41".to_owned()),
             actions: vec![
                 Action::Installed { name: "foo".to_owned(), version: "1.0.0-1".to_owned() },
                 Action::Upgraded {
@@ -320,6 +355,19 @@ mod tests {
                 },
                 Action::Removed { name: "baz".to_owned(), version: "1.2-1".to_owned() },
             ],
+            former: vec![
+                Former {
+                    entry: piko_db::EntryName::parse("bar-2.0-1").unwrap(),
+                    architecture: "x86_64".parse().unwrap(),
+                    reason: alpm_types::PackageInstallReason::Depend,
+                },
+                Former {
+                    entry: piko_db::EntryName::parse("baz-1.2-1").unwrap(),
+                    architecture: "any".parse().unwrap(),
+                    reason: alpm_types::PackageInstallReason::Explicit,
+                },
+            ],
+            destroyed: Some(vec![PathBuf::from("etc/foo.conf")]),
             pacnew: vec![PathBuf::from("/etc/foo.conf.pacnew")],
             pacsave: vec![PathBuf::from("/etc/baz.conf.pacsave")],
             hooks: vec!["30-foo.hook".to_owned()],
@@ -487,5 +535,16 @@ mod tests {
         let text = "txn 1 x 1970-01-01T00:00:00+0000\nroot /\nsomething new\nend completed \
                     1970-01-01T00:00:00+0000\n";
         assert_eq!(parse(text).len(), 1);
+    }
+
+    /// A block of an older build says nothing about destroyed files. One of this build says so
+    /// when there is none, and an undo then has nothing to warn about.
+    #[test]
+    fn no_destroyed_file_differs_from_an_unknown_answer() {
+        for destroyed in [None, Some(Vec::new())] {
+            let entry = Entry { destroyed, ..sample() };
+            let read = parse(&render(&entry, LocalZone::default()));
+            assert_eq!(read.first().unwrap().destroyed, entry.destroyed);
+        }
     }
 }
