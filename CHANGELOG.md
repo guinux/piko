@@ -31,11 +31,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `multi-user.target.wants`, as `just install` does.
 - After a transaction, piko names the services that still run the old version of a file it replaced,
   and asks whether to restart them. The default answer is no. With `--noconfirm`, it only shows the
-  `systemctl` command. The display manager, the login prompts and the system bus are never
-  restarted: piko says to log out or to restart the system.
+  `systemctl` command. The end page of a transaction in `piko-gui` has a button that restarts them.
+  The display manager, the login prompts and the system bus are never restarted: piko says to log out
+  or to restart the system.
 - For a frontend:
-  - `piko_txn::Report` has `stale`, and `piko_txn::services::restart` restarts the services.
-    `piko_db::Limits` has `process_bytes`;
+  - `piko_txn::Report` has `stale` and `stale_note`, and `piko_txn::services::restart` restarts the
+    services. `piko_db::Limits` has `process_bytes`;
+  - the D-Bus service sends `ServicesStale` before `Finished`, and has the method `RestartServices`,
+    which asks polkit for `org.manjaro.Piko1.restart-services`;
   - `piko_txn::Report` has `modules_kept`, `modules_problem` and `modules_note`,
     `piko_txn::session::clean_kept_modules` deletes the modules, and
     `piko_txn::conflict::FilesystemContext` has `kept_module`;

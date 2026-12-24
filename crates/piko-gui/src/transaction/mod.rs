@@ -24,12 +24,14 @@ mod progress;
 use std::sync::Arc;
 use std::time::Instant;
 
-use piko_dbus::TransactionProxy;
+use piko_db::printable;
+use piko_dbus::{TransactionProxy, WireMessage};
 use piko_i18n::{Arg, Message};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, MessageBroker, adw};
 
 use crate::i18n::{self, tr};
+use crate::service;
 use crate::system::{Loaded, System};
 use crate::transaction::client::{Conflict, Details, Event, Failure, Options, Planned, Request};
 use crate::transaction::pages::{Ending, Outcome, Pages};
@@ -70,6 +72,9 @@ pub(crate) struct TransactionDialog {
     released: Vec<String>,
     /// Whether the last refusal can be tried again with `cascade`.
     cascade: bool,
+    /// The services that still run a file the last transaction replaced. The end page offers to
+    /// restart them.
+    stale: Vec<String>,
     /// The request to plan once the transaction that runs ends: the user changed an option of
     /// its plan, or asked for another request after closing the dialog.
     replan: Option<(Request, Options)>,
@@ -117,6 +122,8 @@ struct Run {
     left: Vec<String>,
     /// The installed packages that call for a restart.
     restart: Vec<String>,
+    /// The services that still run a file the commit replaced.
+    stale: Vec<String>,
     /// The rendered remedies that the cascade offer replaces.
     cascade_remedies: Vec<String>,
     /// The state of the review page's switch that removes the dependencies nothing else needs,
@@ -147,6 +154,7 @@ impl Run {
             retry: Vec::new(),
             left: Vec::new(),
             restart: Vec::new(),
+            stale: Vec::new(),
             cascade_remedies: Vec::new(),
         }
     }
@@ -192,8 +200,40 @@ pub(crate) enum TransactionInput {
     History,
     /// Show this pending file, absolute, on the `.pacnew` screen.
     ShowPending(String),
+    /// Restart the services that the end page names.
+    RestartServices,
     /// Copy what the service said about the transaction.
     CopyReport,
+}
+
+/// Where the restart of the services that the end page names is.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Restart {
+    Running,
+    Done,
+    /// Some services did not start again: why, and what `systemctl` printed.
+    Failed(String),
+    /// Nothing was restarted, and the user can ask again: why, or `None` when the user dismissed
+    /// the authentication dialog.
+    Refused(Option<String>),
+}
+
+impl Restart {
+    /// The state that the answer of the service gives.
+    fn of(answer: Result<(WireMessage, Vec<String>), Failure>) -> Self {
+        let (problem, output) = match answer {
+            Ok(answer) => answer,
+            Err(Failure::Dismissed) => return Self::Refused(None),
+            Err(failure) => return Self::Refused(Some(pages::failure_text(&failure))),
+        };
+        if problem.is_empty() {
+            return Self::Done;
+        }
+        let problem = piko_dbus::decode_message(&problem)
+            .map_or_else(|_| tr!("gui-transaction-unreadable"), |message| i18n::render(&message));
+        let output = output.iter().map(|line| printable(line).to_string());
+        Self::Failed(std::iter::once(problem).chain(output).collect::<Vec<_>>().join("\n"))
+    }
 }
 
 #[derive(Debug)]
@@ -236,6 +276,8 @@ pub(crate) enum Command {
     /// What `Commit` answered, for the transaction of this request number: polkit allowed the
     /// change, or not.
     Committed(u64, Result<(), Failure>),
+    /// What the restart of the services did, asked from the end page of this request number.
+    Restarted(u64, Restart),
 }
 
 impl Component for TransactionDialog {
@@ -273,6 +315,7 @@ impl Component for TransactionDialog {
             optional_for: Vec::new(),
             released: Vec::new(),
             cascade: false,
+            stale: Vec::new(),
             replan: None,
         };
         ComponentParts { model, widgets: pages }
@@ -369,6 +412,7 @@ impl Component for TransactionDialog {
                 pages.idle();
                 let _ = sender.output(TransactionOutput::ShowPending(path));
             }
+            TransactionInput::RestartServices => self.restart_services(pages, &sender),
             TransactionInput::CopyReport => pages.copy_report(root),
         }
         pages.set_unattended(self.run.as_ref().is_some_and(Run::unattended));
@@ -387,6 +431,9 @@ impl Component for TransactionDialog {
             }
             Command::Committed(generation, result) if generation == self.generation => {
                 self.committed(pages, result, &sender);
+            }
+            Command::Restarted(generation, state) if generation == self.generation => {
+                pages.restarting(&state);
             }
             Command::Call(generation, failure) if generation == self.generation => {
                 // A call that fails leaves the transaction where it is; its signals still come.
@@ -415,6 +462,7 @@ impl TransactionDialog {
         self.last = Some((request.clone(), options.clone()));
         self.released.clear();
         self.cascade = false;
+        self.stale.clear();
         self.replan = None;
         self.optional_for.clear();
         self.run = Some(Run::new(request.clone(), &options));
@@ -440,6 +488,20 @@ impl TransactionDialog {
         sender.command(move |out, _| async move {
             let result = proxy.commit().await.map_err(client::failure);
             let _ = out.send(Command::Committed(generation, result));
+        });
+    }
+
+    /// Asks the service to restart the services that the end page names. It asks polkit first. The
+    /// user can close the dialog meanwhile: the service goes on.
+    fn restart_services(&self, pages: &Pages, sender: &ComponentSender<Self>) {
+        if self.stale.is_empty() {
+            return;
+        }
+        pages.restarting(&Restart::Running);
+        let (generation, services) = (self.generation, self.stale.clone());
+        sender.command(move |out, _| async move {
+            let answer = service::restart_services(services).await;
+            let _ = out.send(Command::Restarted(generation, Restart::of(answer)));
         });
     }
 
@@ -636,6 +698,7 @@ impl TransactionDialog {
             Event::RetryWith(options) => run.retry = options,
             Event::PendingLeft(paths) => run.left = paths,
             Event::RestartAdvised(packages) => run.restart = packages,
+            Event::ServicesStale(services) => run.stale = services,
             Event::Planned(planned) => self.planned(pages, planned, sender),
             Event::Progress(progress) => {
                 if matches!(run.request, Request::Refresh { .. }) {
@@ -765,7 +828,9 @@ impl TransactionDialog {
             cascade: self.cascade,
             left: &run.left,
             restart: &run.restart,
+            stale: &run.stale,
         });
+        self.stale = run.stale;
         let _ = sender.output(TransactionOutput::Ended { changed, ending: Some(ending) });
     }
 
@@ -832,5 +897,22 @@ mod tests {
         let quoted = Message::new("txn-error-lock").arg("reason", locked);
         assert_eq!(lock_path(&quoted).as_deref(), Some("/var/lib/pacman/db.lck"));
         assert_eq!(lock_path(&Message::new("txn-error-other")), None);
+    }
+
+    /// The user can ask again only when nothing was restarted: a service that did not start again
+    /// is not among the ones that run old versions.
+    #[test]
+    fn the_answer_to_a_restart_says_what_did_not_start_again() {
+        let failed = Message::new("txn-services-not-restarted").arg("outcome", "failed");
+        let lines = vec!["Job for sshd.service failed.\u{1b}[2J".to_owned()];
+        let shown = Restart::of(Ok((piko_dbus::encode_message(&failed), lines)));
+        let text = if let Restart::Failed(text) = shown { text } else { String::new() };
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("Job for sshd.service failed."), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+
+        assert_eq!(Restart::of(Ok((WireMessage::new(), Vec::new()))), Restart::Done);
+        assert_eq!(Restart::of(Err(Failure::Dismissed)), Restart::Refused(None));
+        assert!(matches!(Restart::of(Err(Failure::Busy)), Restart::Refused(Some(_))));
     }
 }

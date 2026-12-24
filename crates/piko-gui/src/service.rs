@@ -1,4 +1,5 @@
-//! The calls of the piko service that create no transaction: the keys, and the pending files.
+//! The calls of the piko service that create no transaction: the keys, the pending files, and the
+//! restart of the services.
 //!
 //! Each call opens its own connection to the system bus. The service answers with the values it
 //! decided; this module only carries them, and turns a bus error into a [`Failure`].
@@ -67,4 +68,13 @@ pub(crate) async fn resolve_pending(
     merged: Vec<u8>,
 ) -> Result<WireMessage, Failure> {
     manager().await?.resolve_pending(&pacfile, resolution, &merged).await.map_err(failure)
+}
+
+/// Restarts those of `services` that still run old versions. The answer is why it failed, or an
+/// empty message, and what `systemctl` printed.
+pub(crate) async fn restart_services(
+    services: Vec<String>,
+) -> Result<(WireMessage, Vec<String>), Failure> {
+    let names: Vec<&str> = services.iter().map(String::as_str).collect();
+    manager().await?.restart_services(&names).await.map_err(failure)
 }

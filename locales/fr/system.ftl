@@ -23,6 +23,8 @@ polkit-merge-description = Lire et traiter les fichiers .pacnew et .pacsave
 polkit-merge-message = Une authentification est requise pour lire et traiter les fichiers .pacnew et .pacsave
 polkit-list-keys-description = Lister les clés du trousseau de signature des paquets
 polkit-list-keys-message = Une authentification est requise pour lister les clés du trousseau de signature des paquets
+polkit-restart-services-description = Relancer les services qui utilisent d'anciennes versions
+polkit-restart-services-message = Une authentification est requise pour relancer les services qui utilisent d'anciennes versions
 
 # L'entrée du menu des applications. Les mots-clés sont ce qu'on peut chercher : chacun se
 # termine par un point-virgule.

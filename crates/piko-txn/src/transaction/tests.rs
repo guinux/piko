@@ -3791,6 +3791,21 @@ fn the_cleanup_deletes_a_record_that_was_cut_short() {
     assert!(!cut.exists());
 }
 
+/// The advice to restart covers every program, so nothing is said twice.
+#[test]
+fn the_other_programs_are_mentioned_only_without_an_advice_to_restart() {
+    let note = |others: bool, packages: &[&str]| {
+        let mut report = Report::default();
+        report.stale.others = others;
+        report.restart_advised = packages.iter().map(|name| (*name).to_owned()).collect();
+        report.stale_note().is_some()
+    };
+
+    assert!(note(true, &[]));
+    assert!(!note(true, &["linux"]));
+    assert!(!note(false, &[]));
+}
+
 /// A service that maps the file an update replaced is named, and only on the running system.
 #[test]
 fn the_report_names_the_services_that_run_a_replaced_file() {

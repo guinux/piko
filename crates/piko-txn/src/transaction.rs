@@ -207,6 +207,16 @@ impl Report {
         Some(Message::new("txn-modules-kept").arg("release", piko_db::printable(release)))
     }
 
+    /// The sentence that says other programs than the services of [`Report::stale`] still run old
+    /// versions, and how to end them, or `None` when there is none.
+    ///
+    /// `None` too when a restart is advised: it ends them all, and the user already reads that.
+    #[must_use]
+    pub fn stale_note(&self) -> Option<Message> {
+        let says_more = self.stale.others && self.restart_advised.is_empty();
+        says_more.then(|| Message::new("txn-stale-programs"))
+    }
+
     /// What the user must read about a transaction, one message per problem, whether it
     /// completed or stopped.
     ///

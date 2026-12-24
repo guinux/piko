@@ -18,7 +18,7 @@ use crate::transaction::client::{
 };
 use crate::transaction::plan::{Change, Line, Reason, Summary};
 use crate::transaction::progress::{Stage, State, Tracker};
-use crate::transaction::{TransactionInput, ask as ask_for};
+use crate::transaction::{Restart, TransactionInput, ask as ask_for};
 use crate::widgets::{boxed_list, clear};
 
 /// The widest the content of a page grows, in pixels.
@@ -56,6 +56,19 @@ struct StageRow {
     spinner: adw::Spinner,
 }
 
+/// The row of the end page that restarts the services.
+#[derive(Debug)]
+struct ServicesRow {
+    /// The row, whose title and subtitle say where the restart is.
+    row: adw::ActionRow,
+    icon: gtk::Image,
+    button: gtk::Button,
+    /// The spinner that takes the place of the button while the services restart.
+    spinner: adw::Spinner,
+    /// The names of the services, as the row shows them.
+    names: String,
+}
+
 /// The row of one database of a refresh.
 #[derive(Debug)]
 struct DatabaseRow {
@@ -88,6 +101,7 @@ pub(crate) struct Outcome<'a> {
     pub(crate) cascade: bool,
     pub(crate) left: &'a [String],
     pub(crate) restart: &'a [String],
+    pub(crate) stale: &'a [String],
 }
 
 /// What the end page says of a transaction, in the words a notification uses.
@@ -141,6 +155,8 @@ pub(crate) struct Pages {
     end: gtk::Box,
     /// Where the end page lists the optional dependencies of what it installed.
     optional_box: RefCell<Option<gtk::Box>>,
+    /// The row that restarts the services, when the end page has one.
+    services_row: RefCell<Option<ServicesRow>>,
     /// What the service said about the transaction, as the report button copies it.
     report: RefCell<String>,
     input: Sender<TransactionInput>,
@@ -248,6 +264,7 @@ impl Pages {
             database_rows: RefCell::new(Vec::new()),
             end,
             optional_box: RefCell::new(None),
+            services_row: RefCell::new(None),
             report: RefCell::new(String::new()),
             input: input.clone(),
         }
@@ -621,6 +638,10 @@ impl Pages {
         if !outcome.restart.is_empty() {
             self.end.append(&restart(outcome.restart));
         }
+        self.services_row.replace(None);
+        if !outcome.stale.is_empty() {
+            self.end.append(&self.services(outcome.stale));
+        }
         if !outcome.conflicts.0.is_empty() {
             self.end.append(&self.conflicts(
                 outcome.conflicts.0,
@@ -697,6 +718,63 @@ impl Pages {
             buttons.append(&copy);
         }
         buttons
+    }
+
+    /// The services that still run a file the commit replaced, with the button that restarts them.
+    fn services(&self, services: &[String]) -> gtk::ListBox {
+        let names: Vec<String> = services.iter().map(|name| printable(name).to_string()).collect();
+        let names = names.join(", ");
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(tr!("gui-services-stale", count = services.len()))
+            .subtitle(&names)
+            .build();
+        let icon = accessible::icon("view-refresh-symbolic");
+        row.add_prefix(&icon);
+        let button = gtk::Button::builder()
+            .label(tr!("gui-services-restart"))
+            .valign(gtk::Align::Center)
+            .css_classes(["pill"])
+            .build();
+        let input = self.input.clone();
+        button.connect_clicked(move |_| input.emit(TransactionInput::RestartServices));
+        let spinner = adw::Spinner::builder().visible(false).build();
+        row.add_suffix(&spinner);
+        row.add_suffix(&button);
+        let list = boxed_list();
+        list.append(&row);
+        self.services_row.replace(Some(ServicesRow { row, icon, button, spinner, names }));
+        list
+    }
+
+    /// Shows where the restart of the services is, on the end page that offered it.
+    pub(crate) fn restarting(&self, state: &Restart) {
+        let shown = self.services_row.borrow();
+        let Some(ServicesRow { row, icon, button, spinner, names }) = shown.as_ref() else {
+            return;
+        };
+        spinner.set_visible(*state == Restart::Running);
+        button.set_visible(matches!(state, Restart::Refused(_)));
+        match state {
+            Restart::Running => {
+                row.set_title(&tr!("gui-services-restarting"));
+                row.set_subtitle(names);
+            }
+            Restart::Done => {
+                icon.set_icon_name(Some("object-select-symbolic"));
+                row.set_title(&tr!("gui-services-restarted"));
+            }
+            Restart::Failed(reason) => {
+                icon.set_icon_name(Some("dialog-warning-symbolic"));
+                row.set_title(&tr!("gui-services-failed"));
+                row.set_subtitle(reason);
+            }
+            Restart::Refused(reason) => {
+                row.set_title(&tr!("gui-services-not-restarted"));
+                let reason = reason.as_ref().map(|reason| format!("{reason}\n{names}"));
+                row.set_subtitle(reason.as_ref().unwrap_or(names));
+            }
+        }
     }
 
     /// The configuration files the commit left to examine, each with a button that shows it on

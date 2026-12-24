@@ -624,6 +624,15 @@ gui-end-done = Done
 gui-end-history = See the history
 gui-end-restart = Restart advised
 gui-end-restart-detail = The system runs the old version of { $packages } until it restarts.
+gui-services-stale = { $count ->
+    [one] One service still runs the old version
+   *[other] { $count } services still run the old version
+}
+gui-services-restart = Restart
+gui-services-restarting = The services restart
+gui-services-restarted = The services run the new version
+gui-services-failed = Some services did not start again
+gui-services-not-restarted = The services still run the old version
 gui-end-pending = { $count ->
     [one] One configuration file to review
    *[other] { $count } configuration files to review

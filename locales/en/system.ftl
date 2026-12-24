@@ -23,6 +23,8 @@ polkit-merge-description = Read and resolve the .pacnew and .pacsave files
 polkit-merge-message = Authentication is required to read and resolve the .pacnew and .pacsave files
 polkit-list-keys-description = List the keys of the package signature keyring
 polkit-list-keys-message = Authentication is required to list the keys of the package signature keyring
+polkit-restart-services-description = Restart the services that run old versions
+polkit-restart-services-message = Authentication is required to restart the services that run old versions
 
 # The entry of the application menu. The keywords are what a user can search for: each one ends
 # with a semicolon.

@@ -1014,12 +1014,9 @@ fn offer_restart_of_services(
 
     let interrupted = signals.as_ref().is_some_and(|signals| signals.cancel.is_requested());
     let mode = if noconfirm || interrupted { Mode::Show } else { Mode::Ask };
-    let restart_advised = !report.restart_advised.is_empty();
     match signals {
-        Some(signals) => {
-            signals.mode.during_prompt(|| offer(&report.stale, restart_advised, mode, root, out))
-        }
-        None => offer(&report.stale, restart_advised, mode, root, out),
+        Some(signals) => signals.mode.during_prompt(|| offer(&report.stale, mode, root, out)),
+        None => offer(&report.stale, mode, root, out),
     }
 }
 
@@ -1222,7 +1219,8 @@ fn report_side_effects(report: &piko_txn::Report, root: &Path) {
     for warning in report.warnings() {
         crate::output::warn(crate::i18n::render(&warning));
     }
-    for note in [report.stash_note(root), report.modules_note()].into_iter().flatten() {
+    let notes = [report.stash_note(root), report.modules_note(), report.stale_note()];
+    for note in notes.into_iter().flatten() {
         eprintln!("{}", crate::i18n::note(&crate::i18n::render(&note)));
     }
 }

@@ -196,6 +196,8 @@ pub(crate) enum Event {
     PendingLeft(Vec<String>),
     /// The installed packages that call for a restart, sent before the end.
     RestartAdvised(Vec<String>),
+    /// The services that still run a file the commit replaced, sent before the end.
+    ServicesStale(Vec<String>),
     Progress(Progress),
     /// What a scriptlet printed, once the commit is over.
     Scriptlet(Scriptlet),
@@ -402,6 +404,7 @@ fn event(message: &zbus::Message) -> zbus::Result<Option<Event>> {
         "RetryWith" => Event::RetryWith(body.deserialize()?),
         "PendingLeft" => Event::PendingLeft(body.deserialize()?),
         "RestartAdvised" => Event::RestartAdvised(body.deserialize()?),
+        "ServicesStale" => Event::ServicesStale(body.deserialize()?),
         "Progress" => {
             let (phase, subject, done, total) = body.deserialize()?;
             Event::Progress(Progress { phase, subject, done, total })

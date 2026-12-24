@@ -30,6 +30,7 @@ mod emitter;
 mod keys;
 mod manager;
 mod pending;
+mod restart;
 mod service;
 #[cfg(test)]
 mod tests;

@@ -221,6 +221,10 @@ txn-modules-kept = les modules du noyau en cours { $release } restent sur le dis
 txn-modules-not-kept = les modules du noyau en cours { $release } ne sont pas gardés{"\u00A0"}: { $reason }
 txn-modules-not-deleted = les modules gardés du noyau { $release } ne sont pas supprimés{"\u00A0"}: { $reason }
 
+# The programs that still run a file the transaction replaced. $outcome says how `systemctl` ended.
+txn-stale-programs = des programmes de votre session ou du système utilisent encore l'ancienne version de fichiers que la transaction a remplacés{"\u00A0"}; fermez la session ou redémarrez le système pour y mettre fin
+txn-services-not-restarted = au moins un service n'a pas été relancé{"\u00A0"}: systemctl { $outcome }
+
 # Why no transaction can be undone. $packages and $architectures are lists separated by commas.
 txn-undo-nothing = il n'y a aucune transaction à annuler
 txn-undo-other-tool = la dernière transaction n'a pas été exécutée par piko ({ $tool }), et piko n'annule que les siennes

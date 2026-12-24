@@ -18,6 +18,7 @@ use crate::background;
 use crate::emitter::Emitter;
 use crate::keys;
 use crate::pending;
+use crate::restart;
 use crate::service::Service;
 use crate::transaction::{SharedPhase, TransactionObject};
 use crate::worker::{InstallOptions, PackageFile, RefreshOptions, Request, UpgradeOptions, Worker};
@@ -296,7 +297,7 @@ impl Manager {
         self.authority.check(&header, action::MERGE, None).await?;
         // Asked again after polkit, which can take as long as the user takes: a transaction
         // that started meanwhile writes the files the resolution would write.
-        let held = self.service.hold_for_resolution()?;
+        let held = self.service.hold("a pending file is being resolved")?;
         let pacman_conf = self.service.config.pacman_conf.clone();
         background::off_the_bus("piko-pending", move || {
             let resolved = pending::resolve(&pacfile, &resolution, &merged, &pacman_conf);
@@ -304,6 +305,28 @@ impl Manager {
             resolved
         })
         .await?
+    }
+
+    /// Restarts those of `services` that still run old versions, and answers why it failed, or an
+    /// empty message, and what `systemctl` printed.
+    async fn restart_services(
+        &self,
+        services: Vec<String>,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(WireMessage, Vec<String>), Error> {
+        let _call = self.service.enter()?;
+        check_targets(&services)?;
+        self.service.check_free()?;
+        self.authority.check(&header, action::RESTART_SERVICES, None).await?;
+        // Asked again after polkit, as a resolution is.
+        let held = self.service.hold("services are being restarted")?;
+        let pacman_conf = self.service.config.pacman_conf.clone();
+        background::off_the_bus("piko-services", move || {
+            let restarted = restart::services(&services, &pacman_conf);
+            drop(held);
+            restarted
+        })
+        .await
     }
 
     /// Downloads the repository databases again.
@@ -711,6 +734,24 @@ mod tests {
         });
         let large = vec![0_u8; usize::try_from(piko_dbus::MAX_PENDING_BYTES).unwrap() + 1];
         assert!(pending::check_resolution(piko_dbus::resolution::MERGE, &large).is_err());
+    }
+
+    /// The names are checked before polkit is asked, and the restart asks for its own action.
+    #[test]
+    fn the_restart_of_services_asks_for_its_action() {
+        let (_server, client) = connect(false, unused_service());
+        zbus::block_on(async {
+            let proxy = ManagerProxy::new(&client).await.unwrap();
+            for names in [&[][..], &[""][..]] {
+                let error = Error::from(proxy.restart_services(names).await.unwrap_err());
+                assert!(matches!(error, Error::InvalidArguments(_)), "{error:?}");
+            }
+            let error = proxy.restart_services(&["sshd.service"]).await.unwrap_err();
+            assert_eq!(
+                Error::from(error),
+                Error::NotAuthorized(action::RESTART_SERVICES.to_owned())
+            );
+        });
     }
 
     /// A descriptor that is not a regular file is refused: a pipe a caller never closes would

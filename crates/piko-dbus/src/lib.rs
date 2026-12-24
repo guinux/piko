@@ -53,8 +53,8 @@
 //! 4. It runs the transaction, with `Progress` on the way, and ends with `Finished`. When file
 //!    conflicts refuse the commit, `FileConflicts` names the paths first. When the commit left
 //!    `.pacnew` or `.pacsave` files, `PendingLeft` names them first. When it installed
-//!    a package the running system keeps in memory, `RestartAdvised` names it first. The object
-//!    is then removed.
+//!    a package the running system keeps in memory, `RestartAdvised` names it first. When services
+//!    still run a file it replaced, `ServicesStale` names them first. The object is then removed.
 //!
 //! A refused plan ends with `Finished` too. When the same request with other options can
 //! succeed, `RetryWith` names those options first.
@@ -70,6 +70,11 @@
 //! base, and `ResolvePending` removes, moves or rewrites one. The caller computes the
 //! difference and the merge itself. `ListPending` asks polkit for [`action::LIST_PENDING`], the
 //! other two for [`action::MERGE`].
+//!
+//! `RestartServices` restarts services that `ServicesStale` named. The service looks at the running
+//! programs again, and restarts only those of the names that still run an old version, so a caller
+//! cannot restart anything else. It asks polkit for [`action::RESTART_SERVICES`], and is refused
+//! while a transaction runs.
 //!
 //! `ListKeys` lists the keys of the signature keyring, each with where its trust comes from
 //! ([`origin`]). It reads public keys only, and asks polkit for [`action::LIST_KEYS`].
@@ -212,9 +217,23 @@ pub mod action {
     /// policy file grants it to an active session with no password.
     pub const LIST_KEYS: &str = "org.manjaro.Piko1.list-keys";
 
+    /// Restart the services that still run old versions of files a transaction replaced.
+    pub const RESTART_SERVICES: &str = "org.manjaro.Piko1.restart-services";
+
     /// Every action, in the order the policy file declares them.
-    pub const ALL: [&str; 10] =
-        [PLAN, INSTALL, REMOVE, UPGRADE, UNDO, REFRESH, OVERWRITE, LIST_PENDING, MERGE, LIST_KEYS];
+    pub const ALL: [&str; 11] = [
+        PLAN,
+        INSTALL,
+        REMOVE,
+        UPGRADE,
+        UNDO,
+        REFRESH,
+        OVERWRITE,
+        LIST_PENDING,
+        MERGE,
+        LIST_KEYS,
+        RESTART_SERVICES,
+    ];
 }
 
 /// The keys of the `a{sv}` options, by method. Each is a boolean (`b`), false when it is
@@ -661,6 +680,13 @@ pub trait Manager {
         merged: &[u8],
     ) -> zbus::Result<WireMessage>;
 
+    /// Restarts those of `services` that still run old versions, at most [`MAX_TARGETS`] names that
+    /// `ServicesStale` gave. Answers with why it failed, or an empty message, and with each line
+    /// that `systemctl` printed, which names the services that did not start again. A name that the
+    /// service does not find among the running programs is ignored. Refused while a transaction
+    /// runs. Asks polkit for [`action::RESTART_SERVICES`].
+    fn restart_services(&self, services: &[&str]) -> zbus::Result<(WireMessage, Vec<String>)>;
+
     /// The keys of the signature keyring `pacman.conf` names, each with where its trust comes
     /// from. Asks polkit for [`action::LIST_KEYS`].
     fn list_keys(&self) -> zbus::Result<KeyList>;
@@ -756,6 +782,15 @@ pub trait Transaction {
     /// [`finished`]: TransactionProxy::receive_finished
     #[zbus(signal)]
     fn restart_advised(&self, packages: Vec<String>) -> zbus::Result<()>;
+
+    /// The systemd services that still run a file the transaction replaced, sorted. Each keeps the
+    /// old version until it restarts; [`restart_services`] restarts them. Sent before [`finished`],
+    /// and only when the list is not empty.
+    ///
+    /// [`restart_services`]: ManagerProxy::restart_services
+    /// [`finished`]: TransactionProxy::receive_finished
+    #[zbus(signal)]
+    fn services_stale(&self, services: Vec<String>) -> zbus::Result<()>;
 
     /// The options of [`option`] that can make the same request succeed, sent after the notices
     /// of a refused plan and before [`finished`]. Each is a boolean the caller sets to true

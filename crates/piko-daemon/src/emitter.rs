@@ -90,6 +90,11 @@ impl Emitter {
         self.send(TransactionObject::restart_advised(&self.emitter, packages));
     }
 
+    /// The services that still run a replaced file, as `piko_txn::Report::stale` names them.
+    pub(crate) fn services_stale(&self, services: &[String]) {
+        self.send(TransactionObject::services_stale(&self.emitter, services));
+    }
+
     /// The options that can make the same request succeed, each a key of `piko_dbus::option`.
     pub(crate) fn retry_with(&self, options: &[&str]) {
         self.send(TransactionObject::retry_with(&self.emitter, options));

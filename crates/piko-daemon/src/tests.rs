@@ -909,6 +909,27 @@ fn a_resolution_is_busy_while_a_transaction_runs() {
     assert!(system.root().join("etc/foo.conf.pacnew").exists());
 }
 
+/// A restart of services is refused while a transaction runs, and touches nothing on a root that is
+/// not the one of the running system.
+#[test]
+fn services_restart_only_between_transactions_and_on_the_running_system() {
+    let system = System::new();
+    let service = service(system.conf());
+    let (control, _receiver) = mpsc::channel();
+    let reserved = service.reserve(None, piko_net::Cancel::new(), control).unwrap();
+    let (_server, client) = connect(true, service);
+    zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let error = manager.restart_services(&["sshd.service"]).await.unwrap_err();
+        assert!(matches!(Error::from(error), Error::Busy(_)));
+
+        drop(reserved);
+        let (failure, output) = manager.restart_services(&["sshd.service"]).await.unwrap();
+        assert!(failure.is_empty(), "{failure:?}");
+        assert!(output.is_empty(), "{output:?}");
+    });
+}
+
 /// A transaction that starts while polkit asks about a resolution makes that resolution busy:
 /// the service is asked again once polkit has answered.
 #[test]

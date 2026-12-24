@@ -248,6 +248,10 @@ txn-modules-kept = the modules of the running kernel { $release } stay on disk u
 txn-modules-not-kept = the modules of the running kernel { $release } are not kept: { $reason }
 txn-modules-not-deleted = the kept modules of the kernel { $release } are not deleted: { $reason }
 
+# The programs that still run a file the transaction replaced. $outcome says how `systemctl` ended.
+txn-stale-programs = programs of your session or of the system still run the old version of files that the transaction replaced; log out or restart the system to end them
+txn-services-not-restarted = not every service was restarted: systemctl { $outcome }
+
 # Why no transaction can be undone. $packages and $architectures are lists separated by commas.
 txn-undo-nothing = there is no transaction to undo
 txn-undo-other-tool = the last transaction was not run by piko ({ $tool }), and piko undoes only its own

@@ -96,31 +96,29 @@ struct State {
     idle_since: Instant,
     /// The service has decided to exit, and takes no new transaction.
     closing: bool,
-    /// A pending file is being resolved. A resolution writes to the root as a transaction
-    /// does, so each excludes the other.
-    resolving: bool,
+    /// What a call of the manager changes on the system now, as the refusal of another one says
+    /// it: a pending file, or the services. That and a transaction exclude each other.
+    held: Option<&'static str>,
     /// The calls of the manager in progress. An idle service waits for them before it exits.
     calls: usize,
 }
 
 impl State {
-    /// Why the service takes no new transaction and no resolution now, if it does not.
+    /// Why the service takes no new transaction and no [`Hold`] now, if it does not.
     fn busy(&self) -> Option<Error> {
         if self.closing {
             Some(stopping())
         } else if self.active.is_some() {
             Some(Error::Busy("another transaction runs".to_owned()))
-        } else if self.resolving {
-            Some(Error::Busy("a pending file is being resolved".to_owned()))
         } else {
-            None
+            self.held.map(|busy| Error::Busy(busy.to_owned()))
         }
     }
 
-    /// Whether a transaction or a resolution runs: work that writes to the root, which even a
+    /// Whether a transaction or a [`Hold`] runs: work that changes the system, which even a
     /// shutdown waits for.
     const fn working(&self) -> bool {
-        self.active.is_some() || self.resolving
+        self.active.is_some() || self.held.is_some()
     }
 }
 
@@ -138,14 +136,15 @@ struct Active {
     control: Sender<Control>,
 }
 
-/// The service, held for the resolution of one pending file. Dropping it frees the service.
+/// The service, held for a call that changes the system outside a transaction. Dropping it frees
+/// the service.
 #[derive(Debug)]
-pub(crate) struct Resolution(Arc<Service>);
+pub(crate) struct Hold(Arc<Service>);
 
-impl Drop for Resolution {
+impl Drop for Hold {
     fn drop(&mut self) {
         let mut state = self.0.state();
-        state.resolving = false;
+        state.held = None;
         state.idle_since = Instant::now();
         drop(state);
         self.0.ended.notify_all();
@@ -199,7 +198,7 @@ impl Service {
                 active: None,
                 idle_since: Instant::now(),
                 closing: false,
-                resolving: false,
+                held: None,
                 calls: 0,
             }),
             ended: Condvar::new(),
@@ -242,7 +241,7 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// [`Error::Busy`] when another transaction or a resolution runs, or when the service exits.
+    /// [`Error::Busy`] when another transaction or a [`Hold`] runs, or when the service exits.
     pub(crate) fn reserve(
         self: &Arc<Self>,
         owner: Option<String>,
@@ -263,22 +262,23 @@ impl Service {
         })
     }
 
-    /// Holds the service for the resolution of one pending file, until the [`Resolution`] is
-    /// dropped. No transaction starts meanwhile.
+    /// Holds the service for a call that changes the system outside a transaction, until the
+    /// [`Hold`] is dropped. `busy` is what another request is told meanwhile. No transaction starts.
     ///
     /// Asked after polkit, as [`Service::reserve`] is: a transaction can start while polkit
-    /// asks the user, and the resolution must not write the files its commit writes.
+    /// asks the user. A pending file must not be resolved while a commit writes it, and a service
+    /// must not restart on files that a commit replaces.
     ///
     /// # Errors
     ///
-    /// [`Error::Busy`] when a transaction or another resolution runs, or when the service exits.
-    pub(crate) fn hold_for_resolution(self: &Arc<Self>) -> Result<Resolution, Error> {
+    /// [`Error::Busy`] when a transaction or another [`Hold`] runs, or when the service exits.
+    pub(crate) fn hold(self: &Arc<Self>, busy: &'static str) -> Result<Hold, Error> {
         let mut state = self.state();
         if let Some(busy) = state.busy() {
             return Err(busy);
         }
-        state.resolving = true;
-        Ok(Resolution(Arc::clone(self)))
+        state.held = Some(busy);
+        Ok(Hold(Arc::clone(self)))
     }
 
     /// Ends the transaction `number`. The service is idle from now.
@@ -325,7 +325,7 @@ impl Service {
     }
 
     /// Blocks until the service has been idle for [`Timeouts::idle`], or until no transaction
-    /// and no resolution runs after [`Service::shut_down`]. From then on it refuses every new
+    /// and no [`Hold`] runs after [`Service::shut_down`]. From then on it refuses every new
     /// transaction and every new call.
     ///
     /// An idle service also waits for the calls in progress, and is idle from the end of the
@@ -460,30 +460,31 @@ mod tests {
         stopping.wait_until_idle();
     }
 
-    /// A resolution and a transaction exclude each other, and the service waits for a
-    /// resolution before it exits.
+    /// A [`Hold`] and a transaction exclude each other, and the service waits for a [`Hold`] before
+    /// it exits.
     #[test]
-    fn a_resolution_holds_the_service() {
+    fn a_hold_excludes_a_transaction() {
         let (control, _receiver) = mpsc::channel();
-        let resolving = service(Duration::from_secs(3600));
-        let resolution = resolving.hold_for_resolution().unwrap();
-        assert!(matches!(resolving.check_free(), Err(Error::Busy(_))));
-        assert!(matches!(resolving.hold_for_resolution(), Err(Error::Busy(_))));
-        assert!(resolving.reserve(None, Cancel::new(), control.clone()).is_err());
+        let held = service(Duration::from_secs(3600));
+        let hold = held.hold("a file is written").unwrap();
+        let busy = Err(Error::Busy("a file is written".to_owned()));
+        assert_eq!(held.check_free(), busy);
+        assert_eq!(held.hold("another one").map(drop), busy);
+        assert!(held.reserve(None, Cancel::new(), control.clone()).is_err());
 
-        resolving.shut_down();
-        let waiting = Arc::clone(&resolving);
+        held.shut_down();
+        let waiting = Arc::clone(&held);
         let exit = std::thread::spawn(move || waiting.wait_until_idle());
         std::thread::sleep(Duration::from_millis(50));
-        assert!(!exit.is_finished(), "the service exited while a resolution ran");
-        drop(resolution);
+        assert!(!exit.is_finished(), "the service exited while it was held");
+        drop(hold);
         exit.join().unwrap();
 
         let committing = service(Duration::from_secs(3600));
         let reserved = committing.reserve(None, Cancel::new(), control).unwrap();
-        assert!(matches!(committing.hold_for_resolution(), Err(Error::Busy(_))));
+        assert!(matches!(committing.hold("busy"), Err(Error::Busy(_))));
         drop(reserved);
-        assert!(committing.hold_for_resolution().is_ok());
+        assert!(committing.hold("busy").is_ok());
     }
 
     #[test]

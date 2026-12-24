@@ -682,7 +682,7 @@ impl Worker {
         for warning in report.warnings() {
             self.emitter.notice(level::WARNING, &warning);
         }
-        let notes = [report.stash_note(&system.root), report.modules_note()];
+        let notes = [report.stash_note(&system.root), report.modules_note(), report.stale_note()];
         for note in notes.into_iter().flatten() {
             self.emitter.notice(level::NOTE, &note);
         }
@@ -690,9 +690,18 @@ impl Worker {
         if !left.is_empty() {
             self.emitter.pending_left(&left);
         }
-        if !report.restart_advised.is_empty() {
-            self.emitter.restart_advised(&report.restart_advised);
-        }
+        to_restart(&self.emitter, report);
+    }
+}
+
+/// Sends what still runs an old version after a commit: the packages that call for a restart of the
+/// system, then the services.
+fn to_restart(emitter: &Emitter, report: &piko_txn::Report) {
+    if !report.restart_advised.is_empty() {
+        emitter.restart_advised(&report.restart_advised);
+    }
+    if !report.stale.services.is_empty() {
+        emitter.services_stale(&report.stale.services);
     }
 }
 
@@ -1158,6 +1167,32 @@ mod tests {
             &[PathBuf::from("etc/b.conf.pacsave")],
         );
         assert_eq!(left, ["/mnt/etc/a.conf.pacnew", "/mnt/etc/b.conf.pacsave"]);
+    }
+
+    /// Each list has its signal, and an empty one has none.
+    #[test]
+    fn what_calls_for_a_restart_is_sent_to_the_caller() {
+        let _guard = Guard::new();
+        let (server, client) = connect(true, unused_service());
+        let path = "/org/manjaro/Piko1/Transaction/1";
+        let emitter = Emitter::new(&server, path, None).unwrap();
+        let (mut packages, mut services) = zbus::block_on(async {
+            let transaction = piko_dbus::TransactionProxy::builder(&client).path(path);
+            let transaction = transaction.build().await.unwrap();
+            let packages = transaction.receive_restart_advised().await.unwrap();
+            (packages, transaction.receive_services_stale().await.unwrap())
+        });
+
+        let mut report = piko_txn::Report::default();
+        to_restart(&emitter, &report);
+        report.restart_advised = vec!["linux".to_owned()];
+        report.stale.services = vec!["sshd.service".to_owned()];
+        to_restart(&emitter, &report);
+
+        zbus::block_on(async {
+            assert_eq!(next(&mut packages).await.args().unwrap().packages, ["linux"]);
+            assert_eq!(next(&mut services).await.args().unwrap().services, ["sshd.service"]);
+        });
     }
 
     /// The copy holds the length the call checked, even when the file grew since, and goes

@@ -29,6 +29,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use piko_db::{Limit, Limits, fs_util};
+use piko_i18n::Message;
 
 use crate::error::Result;
 use crate::exec::{Command, Outcome, Runner};
@@ -77,17 +78,25 @@ pub struct Stale {
     /// The services that [`restart`] can restart, sorted, as `systemctl` names them.
     pub services: Vec<String>,
     /// Whether other programs run old versions too. They do until the user closes them, logs out
-    /// or restarts the system.
+    /// or restarts the system. [`crate::Report::stale_note`] says so.
     pub others: bool,
+}
+
+/// The sentence that says why `outcome`, which [`restart`] returned, is a failure, or `None` when
+/// each service restarted. The output of `systemctl` names the services that did not.
+#[must_use]
+pub fn problem(outcome: &Outcome) -> Option<Message> {
+    let failed = !outcome.succeeded();
+    failed.then(|| Message::new("txn-services-not-restarted").arg("outcome", outcome.describe()))
 }
 
 /// Restarts those of `services` that still run old versions, and returns what `systemctl` did,
 /// or `None` when none of them does.
 ///
 /// The running programs are read again, so a name that is not a service to restart is never
-/// passed on, whoever sent it. `root` is the root of the running system. `on_line` is called
-/// with each line that `systemctl` prints. The call returns once each service has restarted or
-/// failed.
+/// passed on, whoever sent it. Nothing runs in a `root` other than the one of the running
+/// system, and the answer is `None` there. `on_line` is called with each line that `systemctl`
+/// prints. The call returns once each service has restarted or failed.
 ///
 /// # Errors
 ///
@@ -98,6 +107,9 @@ pub fn restart(
     services: &[String],
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Option<Outcome>> {
+    if crate::restart::running(root).is_none() {
+        return Ok(None);
+    }
     let services = self::chosen(self::scan(root, &|_| true), services);
     if services.is_empty() {
         return Ok(None);
@@ -438,6 +450,17 @@ mod tests {
         assert!(left(vec![update("usr/lib/libssl.so.3"), glibc], vec![]).is_empty());
     }
 
+    /// The services of another root do not run, whatever its files say.
+    #[test]
+    fn nothing_is_restarted_for_another_root() {
+        let system = System::new();
+        system.service("4000101", "sshd.service");
+        assert_eq!(system.scan().0, ["sshd.service"]);
+
+        let asked = ["sshd.service".to_owned()];
+        assert!(restart(system.0.path(), &asked, &mut |_| {}).unwrap().is_none());
+    }
+
     /// The names come from a caller, so only the ones of the last scan reach `systemctl`.
     #[test]
     fn only_a_service_that_the_scan_found_is_restarted() {
@@ -446,7 +469,5 @@ mod tests {
         let asked = ["--force", "sshd.service", "sshd.service", "cups.service"].map(str::to_owned);
 
         assert_eq!(chosen(stale, &asked), ["sshd.service"]);
-        let system = System::new();
-        assert!(restart(system.0.path(), &asked, &mut |_| {}).unwrap().is_none());
     }
 }

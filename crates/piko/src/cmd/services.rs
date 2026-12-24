@@ -17,33 +17,17 @@ pub(crate) enum Mode {
     Show,
 }
 
-/// Names the programs of `stale`, and restarts the services when the user says so.
-///
-/// `restart_advised` tells that the user already read an advice to restart the system. That ends
-/// the other programs too, so they are not mentioned.
+/// Names the services of `stale`, and restarts them when the user says so.
 ///
 /// The transaction is complete, so nothing here changes the exit code: a service that does not
 /// start again is a warning.
-pub(crate) fn offer(
-    stale: &Stale,
-    restart_advised: bool,
-    mode: Mode,
-    root: &Path,
-    out: &mut impl Write,
-) {
+pub(crate) fn offer(stale: &Stale, mode: Mode, root: &Path, out: &mut impl Write) {
     if stale.services.is_empty() {
-        if stale.others && !restart_advised {
-            let _ = writeln!(out, "\n{}", tr!("services-others-only"));
-        }
-        let _ = out.flush();
         return;
     }
     let _ = writeln!(out, "\n{}", tr!("services-stale"));
     for service in &stale.services {
         let _ = writeln!(out, "  {service}");
-    }
-    if stale.others && !restart_advised {
-        let _ = writeln!(out, "{}", tr!("services-others"));
     }
     match mode {
         Mode::Show => {
@@ -70,10 +54,11 @@ fn restart(root: &Path, services: &[String], out: &mut impl Write) {
     match restarted {
         // They restarted while the question was on the screen.
         Ok(None) => {}
-        Ok(Some(outcome)) if outcome.succeeded() => {}
         Ok(Some(outcome)) => {
-            crate::i18n::print_warning!("services-restart-failed", outcome = outcome.describe());
-            return;
+            if let Some(problem) = services::problem(&outcome) {
+                crate::output::warn(crate::i18n::render(&problem));
+                return;
+            }
         }
         Err(error) => {
             crate::output::warn(crate::i18n::localized(&error));
@@ -88,31 +73,20 @@ fn restart(root: &Path, services: &[String], out: &mut impl Write) {
 mod tests {
     use super::*;
 
-    fn shown(services: &[&str], others: bool, restart_advised: bool) -> String {
+    fn shown(services: &[&str]) -> String {
         let mut stale = Stale::default();
         stale.services = services.iter().map(|name| (*name).to_owned()).collect();
-        stale.others = others;
         let mut out = Vec::new();
-        offer(&stale, restart_advised, Mode::Show, Path::new("/"), &mut out);
+        offer(&stale, Mode::Show, Path::new("/"), &mut out);
         String::from_utf8(out).unwrap()
     }
 
     #[test]
     fn a_run_that_asks_nothing_lists_the_services_and_the_command() {
-        let text = shown(&["nginx.service", r"vpn@a\x2db.service"], false, false);
+        let text = shown(&["nginx.service", r"vpn@a\x2db.service"]);
 
         assert!(text.contains("\n  nginx.service\n  vpn@a\\x2db.service\n"), "{text}");
         assert!(text.contains(r"systemctl restart nginx.service 'vpn@a\x2db.service'"), "{text}");
-        assert!(!text.contains("log out"), "{text}");
-    }
-
-    /// The other programs are named once, and not after an advice to restart the system.
-    #[test]
-    fn the_other_programs_are_mentioned_only_without_an_advice_to_restart() {
-        assert_eq!(shown(&[], false, false), "");
-        assert_eq!(shown(&[], true, true), "");
-        assert!(shown(&[], true, false).contains("log out"));
-        assert!(shown(&["nginx.service"], true, false).contains("log out"));
-        assert!(!shown(&["nginx.service"], true, true).contains("log out"));
+        assert_eq!(shown(&[]), "");
     }
 }

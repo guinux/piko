@@ -136,4 +136,16 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
+
+  <action id="org.manjaro.Piko1.restart-services">
+    <description>Restart the services that run old versions</description>
+    <description xml:lang="fr">Relancer les services qui utilisent d'anciennes versions</description>
+    <message>Authentication is required to restart the services that run old versions</message>
+    <message xml:lang="fr">Une authentification est requise pour relancer les services qui utilisent d'anciennes versions</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

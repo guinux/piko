@@ -258,6 +258,13 @@ impl TransactionObject {
         packages: &[String],
     ) -> zbus::Result<()>;
 
+    /// The services that still run a file the transaction replaced.
+    #[zbus(signal)]
+    pub(crate) async fn services_stale(
+        emitter: &SignalEmitter<'_>,
+        services: &[String],
+    ) -> zbus::Result<()>;
+
     /// The options that can make the same request succeed.
     #[zbus(signal)]
     pub(crate) async fn retry_with(
