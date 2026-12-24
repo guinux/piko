@@ -626,6 +626,7 @@ progress-downloading-packages = Téléchargement des paquets
 progress-verifying-signatures = Vérification des signatures
 progress-verifying-packages = Vérification des paquets
 progress-checking-conflicts = Recherche des conflits de fichiers
+progress-checking-links = Vérification des bibliothèques dont les programmes ont besoin
 progress-checking-space = Vérification de l'espace disque disponible
 progress-updating = Mise à jour de { $package }
 progress-installing = Installation de { $package }

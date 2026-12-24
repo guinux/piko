@@ -882,6 +882,8 @@ pub struct LoadedPackage {
     /// conflict-detection concern, and an installed package's `%FILES%` records no sizes at
     /// all. This is the type that already means "the archive, read once".
     pub footprint: Vec<crate::space::MemberFootprint>,
+    /// What its programs and libraries need, for the link check.
+    pub(crate) links: crate::links::Collected,
 }
 
 /// Reads a package archive: its member list, its `.INSTALL`, and its `.PKGINFO`.
@@ -904,6 +906,7 @@ pub fn load_package(
     let mut footprint: Vec<crate::space::MemberFootprint> = Vec::new();
     let mut pkginfo: Option<String> = None;
     let mut install_script: Option<Vec<u8>> = None;
+    let mut links = crate::links::Collected::default();
 
     crate::extract::archive::walk(package, limits, |member, contents| {
         if member.kind == crate::extract::archive::MemberKind::Metadata {
@@ -939,7 +942,9 @@ pub fn load_package(
                 size: member.size,
             });
         }
-        Ok(())
+        links
+            .add(member, contents)
+            .map_err(|source| crate::Error::io(package, crate::error::IoAction::Read, source))
     })?;
 
     let (info, raw) = parse_pkginfo(pkginfo, package)?;
@@ -952,6 +957,7 @@ pub fn load_package(
         info,
         raw,
         footprint,
+        links,
     })
 }
 

@@ -215,6 +215,22 @@ txn-stash-occupied = { $path } n'a pas été restauré, car un autre fichier est
 txn-stash-not-restored = { $path } n'a pas été restauré{"\u00A0"}: { $reason }{"\u00A0"}; sa copie est dans { $archive }
 txn-stash-unreadable = impossible de lire les fichiers gardés dans { $archive }{"\u00A0"}: { $reason }
 
+# The packages that a transaction leaves without a library they need. $libraries lists the names of
+# the first libraries, such as libfoo.so.4, and $more counts the others.
+txn-links-removed =
+    { $package } a besoin de { $libraries }{ $more ->
+        [0] {""}
+       *[other] {" "}et { $more } de plus
+    }, que cette transaction supprime
+txn-links-removed-foreign =
+    { $package } a besoin de { $libraries }{ $more ->
+        [0] {""}
+       *[other] {" "}et { $more } de plus
+    }, que cette transaction supprime{"\u00A0"}; ce paquet n'est dans aucun dépôt, recompilez-le après la transaction
+# $needed and $installed are two versions of one library, such as libfoo.so.5 and libfoo.so.4.
+txn-links-other-version = { $package } a besoin de { $needed }, mais ce système a { $installed }
+txn-links-not-checked = les bibliothèques dont { $path } de { $package } a besoin ne sont pas vérifiées
+
 # The modules of the running kernel, which piko leaves on disk after an update of that kernel.
 # $release is a version of the kernel, and $reason what the system answered.
 txn-modules-kept = les modules du noyau en cours { $release } restent sur le disque jusqu'au redémarrage

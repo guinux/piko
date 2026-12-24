@@ -297,6 +297,39 @@ impl RootDir {
         .is_ok()
     }
 
+    /// Opens the regular file at `relative` for reading, and never blocks.
+    ///
+    /// Each symbolic link on the way is resolved inside the root, an absolute one included. A link
+    /// at `relative` itself is followed only with [`LastLink::Follow`].
+    ///
+    /// It is for a check that reads what the dynamic linker would read. Nothing that decides where
+    /// to write uses it.
+    ///
+    /// # Errors
+    ///
+    /// What the system answered, or [`std::io::ErrorKind::InvalidInput`] for a file of another type.
+    pub(crate) fn open_file(
+        &self,
+        relative: &Path,
+        last: LastLink,
+    ) -> std::io::Result<std::fs::File> {
+        let follow = match last {
+            LastLink::Follow => OFlags::empty(),
+            LastLink::Refuse => OFlags::NOFOLLOW,
+        };
+        let file = std::fs::File::from(rustix::fs::openat2(
+            &self.fd,
+            relative,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | follow,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
+
     /// Opens `part` inside `current`, refusing to follow a symlink.
     ///
     /// `O_NOFOLLOW` closes the hole: on a symlink, the open fails instead of resolving it.
@@ -362,6 +395,15 @@ impl RootDir {
         )
         .map_err(|source| Error::io(&self.display, crate::error::IoAction::Open, source.into()))
     }
+}
+
+/// What [`RootDir::open_file`] does with a symbolic link at the path itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LastLink {
+    /// Follows it.
+    Follow,
+    /// Fails.
+    Refuse,
 }
 
 /// A resolved destination: the directory to act in, and the name to act on.

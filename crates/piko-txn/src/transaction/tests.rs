@@ -268,6 +268,66 @@ fn a_space_checked_transaction_reports_the_check_and_installs() {
     assert!(root.path().join("usr/bin/foo").is_file());
 }
 
+/// The check runs over the archives that `verify` reads and the entries that it replaces, and its
+/// finding does not stop the transaction.
+#[test]
+fn a_transaction_that_breaks_a_package_says_so_and_goes_on() {
+    use crate::links::Problem;
+    use crate::progress::VerifyEvent;
+    let library = |soname| {
+        let spec = crate::links::Spec { soname: Some(soname), ..Default::default() };
+        spec.build()
+    };
+    let name = |version| format!("foo-{version}-x86_64.pkg.tar");
+    let cache = tempfile::tempdir().unwrap();
+    for (version, soname) in [("1.0.0-1", "libfoo.so.1"), ("2.0.0-1", "libfoo.so.2")] {
+        let path = format!("usr/lib/{soname}");
+        write_package(cache.path(), &name(version), version, &[], &[(&path, &library(soname))]);
+    }
+    let (db, root) = (dbpath(), tempfile::tempdir().unwrap());
+    let step = |version| self::install_step(name(version).parse().unwrap());
+    run_steps(cache.path(), db.path(), root.path(), vec![step("1.0.0-1")]).unwrap();
+
+    // Another package, whose program needs version 1.
+    let entry = db.path().join("local/user-1-1");
+    std::fs::create_dir_all(&entry).unwrap();
+    std::fs::write(entry.join("desc"), "%NAME%\nuser\n\n%VERSION%\n1-1\n\n").unwrap();
+    std::fs::write(entry.join("files"), "%FILES%\nusr/\nusr/bin/\nusr/bin/user\n").unwrap();
+    let user = crate::links::Spec { needed: &["libfoo.so.1"], ..Default::default() };
+    std::fs::create_dir_all(root.path().join("usr/bin")).unwrap();
+    std::fs::write(root.path().join("usr/bin/user"), user.build()).unwrap();
+
+    let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+    let lock = DbLock::acquire(db.path()).unwrap();
+    let mut announced = false;
+    let verified =
+        Transaction::new(root.path(), db.path(), vec![step("2.0.0-1")], Verification::Disabled)
+            .ownership(Ownership::Inherit)
+            .verify_with_progress(&lock, &source, &mut |event| {
+                announced |= matches!(event, VerifyEvent::LinkCheckStarted);
+            })
+            .unwrap();
+
+    assert!(announced, "the installed files were read without saying so");
+    assert_eq!(
+        verified.link_problems(),
+        [Problem::Removed {
+            package: "user".to_owned(),
+            libraries: vec!["libfoo.so.1".to_owned()],
+            foreign: false,
+        }]
+    );
+    verified.stage().unwrap().commit().unwrap();
+    assert!(root.path().join("usr/lib/libfoo.so.2").exists());
+    assert!(!root.path().join("usr/lib/libfoo.so.1").exists());
+
+    // The next check reads neither package again: the one that stayed was read by this check, and
+    // the other one is known from its archive.
+    let index = std::fs::read_to_string(db.path().join("piko-links")).unwrap();
+    assert!(index.contains("[foo-2.0.0-1 ") && index.contains("[user-1-1 "), "{index}");
+    assert!(index.contains("64:62 libfoo.so.1\n") && !index.contains("foo-1.0.0-1"), "{index}");
+}
+
 /// A `backup` value is kept as written, white space included, as libalpm keeps it
 /// (`be_package.c:242`). `etc/foo.conf ` then names no member, so the member
 /// `etc/foo.conf` is not a backup file.

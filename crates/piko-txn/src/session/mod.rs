@@ -100,8 +100,8 @@ pub trait Observer {
     fn verify(&mut self, _event: VerifyEvent) {}
 
     /// Verification passed. `transaction` holds the warnings it found:
-    /// [`Transaction::space_problems`], [`Transaction::package_problems`] and
-    /// [`Transaction::stash_problems`].
+    /// [`Transaction::space_problems`], [`Transaction::package_problems`],
+    /// [`Transaction::stash_problems`] and [`Transaction::link_problems`].
     ///
     /// This is called before the journal is written. So a warning shown here is shown while
     /// nothing has changed yet.

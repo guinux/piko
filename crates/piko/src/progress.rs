@@ -414,9 +414,10 @@ fn describe_step(step: &piko_txn::Step, replaces: Option<&piko_db::EntryName>) -
 }
 
 /// Drives the "Downloading packages" → "Verifying signatures" → "Verifying packages" →
-/// "Checking file conflicts" rows through one `Transaction::verify_with_progress` call.
+/// "Checking file conflicts" → "Checking the libraries that programs need" → "Checking available
+/// disk space" rows through one `Transaction::verify_with_progress` call.
 ///
-/// The four rows are mutually exclusive in time. `verify_with_progress` reports in stages, once the
+/// The rows are mutually exclusive in time. `verify_with_progress` reports in stages, once the
 /// downloads are over: `SignatureChecked` fires for each package during the first stage, and
 /// `PackageVerified` for each package during the second. A package checked during the downloads is
 /// counted in the same stages. Each stage runs on a few threads, so an event counts the packages
@@ -433,6 +434,7 @@ pub(crate) struct VerifyDriver<'a, W> {
     signature_row: Option<Row>,
     verify_row: Option<Row>,
     conflict_row: Option<Row>,
+    links_row: Option<Row>,
     space_row: Option<Row>,
 }
 
@@ -454,6 +456,7 @@ impl<'a, W: std::io::Write> VerifyDriver<'a, W> {
             signature_row: None,
             verify_row: None,
             conflict_row: None,
+            links_row: None,
             space_row: None,
         }
     }
@@ -485,11 +488,20 @@ impl<'a, W: std::io::Write> VerifyDriver<'a, W> {
                 self.conflict_row =
                     Some(self.steplist.spinner(&crate::i18n::tr!("progress-checking-conflicts")));
             }
+            E::LinkCheckStarted => {
+                self.finish_download();
+                self.settle_signature();
+                self.settle_verify();
+                self.settle_conflict();
+                self.links_row =
+                    Some(self.steplist.spinner(&crate::i18n::tr!("progress-checking-links")));
+            }
             E::DiskSpaceCheckStarted => {
                 self.finish_download();
                 self.settle_signature();
                 self.settle_verify();
                 self.settle_conflict();
+                self.settle_links();
                 self.space_row =
                     Some(self.steplist.spinner(&crate::i18n::tr!("progress-checking-space")));
             }
@@ -529,6 +541,12 @@ impl<'a, W: std::io::Write> VerifyDriver<'a, W> {
         }
     }
 
+    fn settle_links(&mut self) {
+        if let Some(row) = self.links_row.take() {
+            self.settle(row, &crate::i18n::tr!("progress-checking-links"));
+        }
+    }
+
     fn settle_space(&mut self) {
         if let Some(row) = self.space_row.take() {
             self.settle(row, &crate::i18n::tr!("progress-checking-space"));
@@ -549,6 +567,7 @@ impl<'a, W: std::io::Write> VerifyDriver<'a, W> {
         self.settle_signature();
         self.settle_verify();
         self.settle_conflict();
+        self.settle_links();
         self.settle_space();
         self.out
     }

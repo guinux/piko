@@ -577,6 +577,8 @@ struct Prepared {
     /// What each of its payload members will occupy, for the disk-space estimate. Only the archive
     /// holds these sizes before the install.
     footprint: Vec<crate::space::MemberFootprint>,
+    /// What its programs and libraries need. Emptied once the link check is over.
+    links: crate::links::Collected,
 }
 
 impl Prepared {
@@ -715,6 +717,10 @@ pub struct Verified<'lock> {
     /// Returned rather than logged, like every other diagnostic this crate produces. Empty
     /// when `CheckSpace` is off, and empty on the ordinary system where everything measured.
     space_problems: Vec<crate::space::Problem>,
+    /// The packages the transaction leaves without a library they need.
+    link_problems: Vec<crate::links::Problem>,
+    /// What the end of the transaction writes in the index of the libraries.
+    link_update: crate::links::Update,
     /// The files the transaction destroys, and which of them it copies first.
     stash: crate::stash::Selection,
     /// The files that stay for the running kernel.
@@ -732,6 +738,7 @@ pub struct Staged<'lock> {
     skip_remove: std::collections::BTreeSet<PathBuf>,
     summary: hook::Summary,
     stash: crate::stash::Selection,
+    link_update: crate::links::Update,
     kept: Option<Kept>,
     /// The root every step writes into, opened before the journal.
     root: RootDir,
@@ -767,6 +774,8 @@ pub struct Transaction<S> {
     hook_dirs: Vec<PathBuf>,
     recording: Recording,
     undoes: Option<String>,
+    /// The installed packages that no repository holds.
+    foreign: BTreeSet<String>,
     check_space: bool,
     cancel: Option<piko_net::Cancel>,
     /// The release of the running kernel, when the root is the running system's.
@@ -799,6 +808,7 @@ impl<S> Transaction<S> {
             hook_dirs: self.hook_dirs,
             recording: self.recording,
             undoes: self.undoes,
+            foreign: self.foreign,
             check_space: self.check_space,
             cancel: self.cancel,
             running: self.running,
@@ -834,7 +844,7 @@ impl Transaction<Planned> {
             .policy_overrides(parts.policies)
             .expectations(parts.expectations)
             .published(parts.published);
-        Self { undoes: parts.undoes, ..planned }
+        Self { undoes: parts.undoes, foreign: parts.foreign, ..planned }
     }
 
     /// Plans `steps` against `root` and `dbpath`, checking signatures as `verification` says.
@@ -866,6 +876,7 @@ impl Transaction<Planned> {
             // Records nothing by default, like `scriptlets`. A library caller opts in.
             recording: Recording::default(),
             undoes: None,
+            foreign: BTreeSet::new(),
             // Off by default. libalpm's own default is off too; it is Arch's shipped
             // `pacman.conf` that turns `CheckSpace` on, and the CLI reads that directive.
             check_space: false,
@@ -1128,6 +1139,12 @@ impl Transaction<Planned> {
             return Err(Error::FileConflicts { conflicts: check.conflicts });
         }
 
+        let (link_problems, link_update) =
+            self.check_links(&root, &local, &packages, &doomed_entries, progress)?;
+        for package in &mut packages {
+            package.links = crate::links::Collected::default();
+        }
+
         // Where `_alpm_sync_check` asks it, and the last point at which refusing costs nothing:
         // `stage` writes the journal. An install-free transaction is not asked at all, matching
         // libalpm, which keeps the whole of `_alpm_sync_check` behind `if(trans->add)`.
@@ -1152,10 +1169,54 @@ impl Transaction<Planned> {
             skip_remove: check.skip_remove,
             summary,
             space_problems,
+            link_problems,
+            link_update,
             stash,
             kept,
             lock,
         }))
+    }
+
+    /// The packages this transaction leaves without a library they need. See [`crate::links`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Cancelled`] alone. A file that cannot be read never refuses the transaction.
+    fn check_links(
+        &self,
+        root: &RootDir,
+        local: &LocalDatabase,
+        packages: &[Prepared],
+        doomed: &[Doomed],
+        progress: &mut dyn FnMut(VerifyEvent),
+    ) -> Result<(Vec<crate::links::Problem>, crate::links::Update)> {
+        let replaced = packages.iter().filter_map(|package| package.replaces.as_ref());
+        let outgoing = replaced.chain(doomed.iter().map(|doomed| &doomed.installed));
+        let cancel = self.cancel.as_ref();
+        let input = crate::links::Input {
+            root,
+            dbpath: &self.dbpath,
+            local,
+            incoming: packages
+                .iter()
+                .map(|package| crate::links::Incoming {
+                    entry: &package.entry,
+                    collected: &package.links,
+                    ships: &package.files,
+                })
+                .collect(),
+            outgoing: outgoing.map(|old| (old.entry.name_str(), old.files.as_slice())).collect(),
+            skips: &|path| self.patterns.skips(path),
+            foreign: &self.foreign,
+            threads: self::verify_threads(),
+            cancelled: &|| cancel.is_some_and(piko_net::Cancel::is_requested),
+        };
+        crate::links::check(&input, &mut || progress(VerifyEvent::LinkCheckStarted)).map_err(
+            |crate::links::Cancelled| Error::Cancelled {
+                completed: 0,
+                total: self.state.steps.len(),
+            },
+        )
     }
 
     /// The files whose contents this transaction destroys and no package holds.
@@ -1681,7 +1742,7 @@ fn prepare(
     // near that size, on this read and on the extraction's.
     let limits =
         expected.map_or(limits, |expected| limits.with_declared_size(expected.installed_size()));
-    let conflict::LoadedPackage { target, info, footprint, .. } =
+    let conflict::LoadedPackage { target, info, footprint, links, .. } =
         conflict::load_package(&path, &limits).map_err(plain)?;
     self::matches_plan(package, expected, &path, &info).map_err(|refusal| (refusal, true))?;
     let entry = self::entry_name(&path, &info).map_err(plain)?;
@@ -1710,6 +1771,7 @@ fn prepare(
         backups: target.backups.clone(),
         replaces,
         footprint,
+        links,
     };
     Ok((prepared, target))
 }
@@ -1927,6 +1989,12 @@ impl<'lock> Transaction<Verified<'lock>> {
         &self.state.space_problems
     }
 
+    /// The packages the transaction leaves without a library they need. See [`crate::links`].
+    #[must_use]
+    pub fn link_problems(&self) -> &[crate::links::Problem] {
+        &self.state.link_problems
+    }
+
     /// The files the transaction destroys with no copy kept, and why.
     ///
     /// An undo cannot bring them back. See [`crate::stash`].
@@ -1997,6 +2065,7 @@ impl<'lock> Transaction<Verified<'lock>> {
             skip_remove: verified.skip_remove,
             summary: verified.summary,
             stash: verified.stash,
+            link_update: verified.link_update,
             kept: verified.kept,
             root,
             runner,
@@ -2114,6 +2183,7 @@ impl Transaction<Staged<'_>> {
             skip_remove,
             summary,
             stash,
+            link_update,
             kept,
             root,
             runner,
@@ -2281,6 +2351,8 @@ impl Transaction<Staged<'_>> {
         commit.report.restart_advised =
             crate::restart::advised(&summary.added, self.running.as_deref());
         commit.journal.finish()?;
+        // Once every entry is in place, because the index holds the change time of each one.
+        link_update.write(&self.dbpath);
         // The transaction is complete. A read of `/proc` can wait for a process that is stuck, so
         // it must not keep the journal open.
         if self.running.is_some() {

@@ -242,6 +242,22 @@ txn-stash-occupied = { $path } was not restored, because another file is there; 
 txn-stash-not-restored = { $path } was not restored: { $reason }; its copy is in { $archive }
 txn-stash-unreadable = cannot read the kept files in { $archive }: { $reason }
 
+# The packages that a transaction leaves without a library they need. $libraries lists the names of
+# the first libraries, such as libfoo.so.4, and $more counts the others.
+txn-links-removed =
+    { $package } needs { $libraries }{ $more ->
+        [0] {""}
+       *[other] {" "}and { $more } more
+    }, which this transaction removes
+txn-links-removed-foreign =
+    { $package } needs { $libraries }{ $more ->
+        [0] {""}
+       *[other] {" "}and { $more } more
+    }, which this transaction removes; no repository holds this package, so rebuild it after the transaction
+# $needed and $installed are two versions of one library, such as libfoo.so.5 and libfoo.so.4.
+txn-links-other-version = { $package } needs { $needed }, but this system has { $installed }
+txn-links-not-checked = the libraries that { $path } of { $package } needs are not checked
+
 # The modules of the running kernel, which piko leaves on disk after an update of that kernel.
 # $release is a version of the kernel, and $reason what the system answered.
 txn-modules-kept = the modules of the running kernel { $release } stay on disk until the system restarts

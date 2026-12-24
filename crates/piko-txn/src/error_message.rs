@@ -18,6 +18,7 @@ use crate::extract::decision::RefuseReason;
 use crate::history::Problem as RecordProblem;
 use crate::journal::Unreadable;
 use crate::kept_modules;
+use crate::links;
 use crate::merge::Problem;
 use crate::pkginfo::{PkgInfoError, Problem as PkgInfoProblem};
 use crate::rootfs::UnsafePath;
@@ -381,6 +382,30 @@ impl Localize for stash::Problem {
             Self::Unreadable { archive, reason } => Message::new("txn-stash-unreadable")
                 .arg("archive", shown(archive))
                 .arg("reason", said(reason)),
+        }
+    }
+}
+
+impl Localize for links::Problem {
+    fn message(&self) -> Message {
+        match self {
+            Self::Removed { package, libraries, foreign } => {
+                let id = if *foreign { "txn-links-removed-foreign" } else { "txn-links-removed" };
+                let (shown, more) = links::cut(libraries);
+                Message::new(id)
+                    .arg("package", piko_db::printable(package))
+                    .arg("libraries", shown)
+                    .arg("more", more)
+            }
+            Self::OtherVersion { package, needed, installed } => {
+                Message::new("txn-links-other-version")
+                    .arg("package", piko_db::printable(package))
+                    .arg("needed", piko_db::printable(needed))
+                    .arg("installed", piko_db::printable(installed))
+            }
+            Self::NotChecked { package, path } => Message::new("txn-links-not-checked")
+                .arg("package", piko_db::printable(package))
+                .arg("path", piko_db::printable(path)),
         }
     }
 }
@@ -1091,6 +1116,27 @@ mod tests {
             stash::Problem::Unreadable { archive: path(), reason: reason() },
         ];
         all.extend(kept.iter().map(|each| (each.to_string(), each.message())));
+        let removed = |count: usize, foreign| links::Problem::Removed {
+            package: "foo".to_owned(),
+            libraries: (0..count).map(|index| format!("libbar{index}.so.1")).collect(),
+            foreign,
+        };
+        let links = [
+            removed(1, false),
+            removed(MAX_SHOWN, true),
+            removed(MAX_SHOWN + 1, false),
+            removed(MAX_SHOWN + 5, true),
+            links::Problem::OtherVersion {
+                package: "foo".to_owned(),
+                needed: "libbar.so.2".to_owned(),
+                installed: "libbar.so.1".to_owned(),
+            },
+            links::Problem::NotChecked {
+                package: "foo".to_owned(),
+                path: "usr/bin/foo".to_owned(),
+            },
+        ];
+        all.extend(links.iter().map(|each| (each.to_string(), each.message())));
         let release = || "6.12.1-1-MANJARO".to_owned();
         let modules = [
             kept_modules::Problem::NotKept { release: release(), reason: reason() },

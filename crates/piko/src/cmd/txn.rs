@@ -1112,6 +1112,14 @@ impl<W: std::io::Write> piko_txn::session::Observer for Display<'_, W> {
                 }
             });
         }
+        let broken = transaction.link_problems();
+        if !broken.is_empty() {
+            self.steplist.suspend(|| {
+                for problem in broken {
+                    crate::output::warn(crate::i18n::localized(problem));
+                }
+            });
+        }
         let shown = self.problems_shown;
         self.steplist.suspend(|| {
             for (package, problems) in transaction.package_problems() {

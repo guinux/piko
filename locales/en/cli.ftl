@@ -598,6 +598,7 @@ progress-downloading-packages = Downloading packages
 progress-verifying-signatures = Verifying signatures
 progress-verifying-packages = Verifying packages
 progress-checking-conflicts = Checking file conflicts
+progress-checking-links = Checking the libraries that programs need
 progress-checking-space = Checking available disk space
 progress-updating = Updating { $package }
 progress-installing = Installing { $package }

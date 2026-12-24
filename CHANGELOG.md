@@ -34,7 +34,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `systemctl` command. The end page of a transaction in `piko-gui` has a button that restarts them.
   The display manager, the login prompts and the system bus are never restarted: piko says to log out
   or to restart the system.
+- Before a transaction changes anything, piko warns about each package that it leaves without a shared
+  library: one that needs a library the transaction removes, and one that needs another version of a
+  library than the system has. For a package that is in no repository, the warning says to rebuild
+  it. The transaction goes on. piko keeps the libraries that each package needs in
+  `<dbpath>/piko-links`, about 200 KiB, so that it does not read every program again. The file can be
+  deleted: the next transaction that removes a library makes it again.
 - For a frontend:
+  - `piko_txn::Transaction` has `link_problems`, and `piko_txn::links::Problem` is one such package.
+    `piko_txn::progress::VerifyEvent` has `LinkCheckStarted`, and the D-Bus service sends `Progress`
+    of the phase `links`;
   - `piko_txn::Report` has `stale` and `stale_note`, and `piko_txn::services::restart` restarts the
     services. `piko_db::Limits` has `process_bytes`;
   - the D-Bus service sends `ServicesStale` before `Finished`, and has the method `RestartServices`,

@@ -7,7 +7,7 @@
 //! `_alpm_sync_prepare`'s install-reason rule or the repository/`SigLevel` lookup by hand.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -101,6 +101,8 @@ pub struct TransactionPlan {
     named: HashMap<String, PathBuf>,
     verification: Verification,
     undoes: Option<String>,
+    /// The installed packages that no repository holds, when the plan was solved over some.
+    foreign: BTreeSet<String>,
 }
 
 /// A [`TransactionPlan`] taken apart, for [`crate::Transaction::from_plan`].
@@ -111,6 +113,7 @@ pub(crate) struct Parts {
     pub(crate) policies: HashMap<String, Policy>,
     pub(crate) verification: Verification,
     pub(crate) undoes: Option<String>,
+    pub(crate) foreign: BTreeSet<String>,
 }
 
 impl TransactionPlan {
@@ -166,6 +169,7 @@ impl TransactionPlan {
             named,
             verification,
             undoes: None,
+            foreign: foreign(universe),
         })
     }
 
@@ -184,6 +188,7 @@ impl TransactionPlan {
             named: HashMap::new(),
             verification: Verification::Disabled,
             undoes: None,
+            foreign: BTreeSet::new(),
         }
     }
 
@@ -304,8 +309,26 @@ impl TransactionPlan {
             policies: self.policies,
             verification: self.verification,
             undoes: self.undoes,
+            foreign: self.foreign,
         }
     }
+}
+
+/// The installed packages of `universe` that none of its repositories holds. None when it has no
+/// repository, because then every package would be one.
+fn foreign(universe: &Universe<'_>) -> BTreeSet<String> {
+    let mut any = false;
+    let mut in_repository = |name: &str| {
+        let held = universe
+            .candidates_named(name)
+            .iter()
+            .any(|id| universe.get(*id).is_some_and(|solvable| solvable.as_repository().is_some()));
+        any |= held;
+        held
+    };
+    let foreign =
+        universe.installed_names().filter(|name| !in_repository(name)).map(str::to_owned).collect();
+    if any { foreign } else { BTreeSet::new() }
 }
 
 /// Turns a solved plan into commit-engine steps, resolving each incoming candidate's cache

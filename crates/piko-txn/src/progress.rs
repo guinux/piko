@@ -243,4 +243,11 @@ pub enum VerifyEvent {
     /// no matching "finished" event. The estimate stats one filesystem per mount point the
     /// transaction touches. That is a handful of syscalls, not a countable per-package walk.
     DiskSpaceCheckStarted,
+    /// The transaction deletes a library, so the installed files are about to be read, to find the
+    /// packages that need it. See [`crate::links`].
+    ///
+    /// Fires only for such a transaction, before
+    /// [`DiskSpaceCheckStarted`](VerifyEvent::DiskSpaceCheckStarted). Like it, this is a start
+    /// marker with no matching "finished" event.
+    LinkCheckStarted,
 }

@@ -914,6 +914,7 @@ impl Observer for Signals<'_> {
                 );
             }
             VerifyEvent::ConflictCheckStarted => self.emitter.progress(phase::CONFLICTS, "", 0, 0),
+            VerifyEvent::LinkCheckStarted => self.emitter.progress(phase::LINKS, "", 0, 0),
             VerifyEvent::DiskSpaceCheckStarted => {
                 self.emitter.progress(phase::DISK_SPACE, "", 0, 0);
             }
@@ -921,13 +922,17 @@ impl Observer for Signals<'_> {
         }
     }
 
-    /// Sends what the disk-space estimate could not measure, the files destroyed with no copy, and
-    /// the `.PKGINFO` problems of the packages not named before the plan.
+    /// Sends what the disk-space estimate could not measure, the files destroyed with no copy, the
+    /// packages left without a library, and the `.PKGINFO` problems of the packages not named
+    /// before the plan.
     fn verified(&mut self, transaction: &Transaction<Verified<'_>>) {
         for problem in transaction.space_problems() {
             self.emitter.notice(level::WARNING, &problem.message());
         }
         for problem in transaction.stash_problems() {
+            self.emitter.notice(level::WARNING, &problem.message());
+        }
+        for problem in transaction.link_problems() {
             self.emitter.notice(level::WARNING, &problem.message());
         }
         for (package, problems) in transaction.package_problems() {

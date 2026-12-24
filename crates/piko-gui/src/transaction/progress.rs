@@ -30,7 +30,8 @@ impl Stage {
         match phase {
             piko_dbus::phase::DOWNLOAD => Some(Self::Download),
             piko_dbus::phase::VERIFY => Some(Self::Verify),
-            piko_dbus::phase::CONFLICTS => Some(Self::Conflicts),
+            // Rare and short, so it is a part of the check of the files.
+            piko_dbus::phase::CONFLICTS | piko_dbus::phase::LINKS => Some(Self::Conflicts),
             piko_dbus::phase::DISK_SPACE => Some(Self::DiskSpace),
             piko_dbus::phase::COMMIT | piko_dbus::phase::SYNC => Some(Self::Commit),
             piko_dbus::phase::HOOKS => Some(Self::Hooks),

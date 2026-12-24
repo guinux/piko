@@ -551,6 +551,10 @@ pub mod phase {
     pub const VERIFY: &str = "verify";
     /// The packages' files are checked against each other and against the system.
     pub const CONFLICTS: &str = "conflicts";
+    /// The installed files are read, to find the packages that need a library the transaction
+    /// deletes. Sent only for such a transaction, after [`CONFLICTS`]. A `Notice` of level
+    /// `warning` names each of these packages.
+    pub const LINKS: &str = "links";
     /// The disk space is checked.
     pub const DISK_SPACE: &str = "disk-space";
     /// A step is applied. The subject is its package; the numbers count steps.

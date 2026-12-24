@@ -142,6 +142,7 @@ pub mod hook;
 pub mod install;
 pub mod journal;
 pub mod kept_modules;
+pub mod links;
 pub mod merge;
 pub mod owner;
 mod parallel;
