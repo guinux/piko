@@ -60,6 +60,11 @@ pub enum Resolution {
     /// installing the package that manages it. libalpm adopts it rather than refusing, and
     /// the `.pacnew` machinery then protects its contents.
     AdoptedBackupFile,
+    /// piko kept the file for the running kernel, and no package owns it.
+    ///
+    /// The package takes its own file back, as an undo of a kernel update does. See
+    /// [`crate::kept_modules`].
+    KeptModule,
     /// An `--overwrite` pattern matches the path.
     ///
     /// `conflict.c:661`. Never applies to a directory: `--overwrite` releases piko from
@@ -150,6 +155,9 @@ pub struct FilesystemContext<'a> {
     pub new_is_backup: bool,
     /// Whether any installed package owns the path.
     pub owned_by_anyone: bool,
+    /// Whether piko kept what is at the path for the running kernel. See
+    /// [`crate::kept_modules`].
+    pub kept_module: bool,
     /// Whether an `--overwrite` pattern matches the path.
     pub overwrite: bool,
 }
@@ -196,6 +204,10 @@ pub fn decide(context: &FilesystemContext<'_>) -> Verdict {
         return Verdict::Resolved(Resolution::AdoptedBackupFile);
     }
 
+    if context.kept_module && !context.owned_by_anyone && context.existing != Existing::Directory {
+        return Verdict::Resolved(Resolution::KeptModule);
+    }
+
     // `--overwrite` is the last resort. It never applies to a directory on disk: libalpm
     // guards this branch with `!S_ISDIR(lsbuf.st_mode)` (`conflict.c:661`).
     if context.existing != Existing::Directory && context.overwrite {
@@ -221,6 +233,7 @@ mod tests {
             directory_emptied_by_transaction: false,
             new_is_backup: false,
             owned_by_anyone: false,
+            kept_module: false,
             overwrite: false,
         }
     }
@@ -333,6 +346,17 @@ mod tests {
         ctx.new_is_backup = true;
         ctx.owned_by_anyone = true;
         assert_eq!(decide(&ctx), Verdict::Conflict);
+    }
+
+    /// An undo of a kernel update installs over the modules that piko kept.
+    #[test]
+    fn a_kept_module_that_nobody_owns_is_taken_back() {
+        let kept = FilesystemContext { kept_module: true, ..context(Existing::Other) };
+        assert_eq!(decide(&kept), Verdict::Resolved(Resolution::KeptModule));
+        let owned = FilesystemContext { owned_by_anyone: true, ..kept };
+        assert_eq!(decide(&owned), Verdict::Conflict);
+        let directory = FilesystemContext { kept_module: true, ..context(Existing::Directory) };
+        assert_eq!(decide(&directory), Verdict::Conflict);
     }
 
     #[test]

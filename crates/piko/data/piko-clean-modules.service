@@ -1,0 +1,17 @@
+# Installed as /usr/lib/systemd/system/piko-clean-modules.service, with a link to it in
+# multi-user.target.wants, so nothing enables it.
+#
+# An update of the running kernel leaves its modules on disk until the restart. This deletes them
+# at the first start with another kernel. Without such files, systemd skips it.
+[Unit]
+Description=Delete the modules kept for the kernel of the last start
+ConditionDirectoryNotEmpty=/var/lib/piko/kept-modules
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/piko __clean-modules
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=yes

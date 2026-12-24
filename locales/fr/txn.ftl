@@ -215,6 +215,12 @@ txn-stash-occupied = { $path } n'a pas été restauré, car un autre fichier est
 txn-stash-not-restored = { $path } n'a pas été restauré{"\u00A0"}: { $reason }{"\u00A0"}; sa copie est dans { $archive }
 txn-stash-unreadable = impossible de lire les fichiers gardés dans { $archive }{"\u00A0"}: { $reason }
 
+# The modules of the running kernel, which piko leaves on disk after an update of that kernel.
+# $release is a version of the kernel, and $reason what the system answered.
+txn-modules-kept = les modules du noyau en cours { $release } restent sur le disque jusqu'au redémarrage
+txn-modules-not-kept = les modules du noyau en cours { $release } ne sont pas gardés{"\u00A0"}: { $reason }
+txn-modules-not-deleted = les modules gardés du noyau { $release } ne sont pas supprimés{"\u00A0"}: { $reason }
+
 # Why no transaction can be undone. $packages and $architectures are lists separated by commas.
 txn-undo-nothing = il n'y a aucune transaction à annuler
 txn-undo-other-tool = la dernière transaction n'a pas été exécutée par piko ({ $tool }), et piko n'annule que les siennes

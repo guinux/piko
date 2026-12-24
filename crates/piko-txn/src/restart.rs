@@ -51,9 +51,20 @@ pub(crate) fn advised(added: &[Added], running: Option<&str>) -> Vec<String> {
 
 /// The release of the running kernel, when `root` is the running system's root: `/`, by any
 /// spelling. `None` for another root, and for a release that is not UTF-8.
+///
+/// Inside a `chroot`, `/` is not the root of process 1, and the answer is `None`. A user that is
+/// not root cannot read the root of process 1; `/` then counts as the running system's.
 pub(crate) fn running(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let canonical = std::fs::canonicalize(root).ok()?;
     if canonical != Path::new("/") {
+        return None;
+    }
+    let identity = |path: &str| std::fs::metadata(path).map(|root| (root.dev(), root.ino())).ok();
+    if let Some(first) = identity("/proc/1/root/")
+        && identity("/") != Some(first)
+    {
         return None;
     }
     rustix::system::uname().release().to_str().ok().map(str::to_owned)

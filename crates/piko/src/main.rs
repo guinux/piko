@@ -2,6 +2,7 @@
 //!
 //! This file only dispatches commands. Each subcommand family has its own module under `cmd`.
 
+mod clean_modules;
 mod cli;
 mod cmd;
 mod context;
@@ -47,6 +48,11 @@ fn main() -> ExitCode {
 
     // The completions and the manual pages, for a package. Nothing the user runs.
     if let Some(code) = generate::run_if_requested() {
+        return code;
+    }
+
+    // The cleanup of the modules, for the systemd unit.
+    if let Some(code) = clean_modules::run_if_requested() {
         return code;
     }
 

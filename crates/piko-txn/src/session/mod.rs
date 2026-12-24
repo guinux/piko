@@ -19,6 +19,8 @@
 //! confirm, before [`execute`] runs it. [`find_undo`] and [`prepare_undo`] do the same for the undo
 //! of the newest transaction. [`clear_stash`] deletes the files kept for one.
 //!
+//! [`clean_kept_modules`] deletes the modules of a kernel that does not run any more.
+//!
 //! [`Settings::from_config`] reads what `pacman.conf` decides about a transaction, with
 //! pacman's command-line rules in [`Overrides`]. Every frontend then starts from the same
 //! values.
@@ -62,6 +64,7 @@ mod undo;
 
 use std::path::Path;
 
+use piko_db::local::LocalDatabase;
 use piko_db_write::DbLock;
 
 pub use check::{CheckFailure, UpdateCheck};
@@ -133,6 +136,56 @@ pub fn clear_stash(dbpath: &Path) -> crate::Result<ClearedStash> {
     let lock = DbLock::acquire(dbpath).map_err(Error::Database)?;
     let (transactions, bytes) = crate::stash::clear(dbpath)?;
     Ok(ClearedStash { transactions, bytes, lock_not_removed: lock.release().err() })
+}
+
+/// What [`clean_kept_modules`] did.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct CleanedModules {
+    /// The kernels whose modules are gone, by release.
+    pub deleted: Vec<String>,
+    /// Why the modules of each other kernel are still there.
+    pub problems: Vec<crate::kept_modules::Problem>,
+    /// As [`Executed::lock_not_removed`].
+    pub lock_not_removed: Option<piko_db_write::Error>,
+}
+
+/// Deletes the modules that a transaction kept for a kernel that does not run any more, under
+/// `db.lck`. See [`crate::kept_modules`].
+///
+/// It does nothing when `root` is not the root of the running system. It takes no lock when there
+/// is nothing to delete.
+///
+/// # Errors
+///
+/// [`Error::Database`] if the lock cannot be taken. [`Error::UnfinishedTransaction`] or
+/// [`Error::JournalUnreadable`] if a transaction stopped part-way: the database does not say yet
+/// which files have an owner. [`Error::LocalDatabaseUnreadable`] or [`Error::UnreadableEntry`] if
+/// the database does not say it either, and [`Error::Io`] if the records or the root cannot be read.
+pub fn clean_kept_modules(root: &Path, dbpath: &Path) -> crate::Result<CleanedModules> {
+    match crate::restart::running(root) {
+        Some(running) => self::clean_modules_except(root, dbpath, &running),
+        None => Ok(CleanedModules::default()),
+    }
+}
+
+/// [`clean_kept_modules`] while the kernel `running` runs.
+pub(crate) fn clean_modules_except(
+    root: &Path,
+    dbpath: &Path,
+    running: &str,
+) -> crate::Result<CleanedModules> {
+    if crate::kept_modules::stale(root, running)?.is_empty() {
+        return Ok(CleanedModules::default());
+    }
+    let lock = DbLock::acquire(dbpath).map_err(Error::Database)?;
+    crate::journal::refuse_if_present(dbpath)?;
+    let path = dbpath.join("local");
+    let local = LocalDatabase::open(&path).map_err(|error| Error::local_db(path.clone(), error))?;
+    // Read again under the lock: a transaction can have written a record since.
+    let releases = crate::kept_modules::stale(root, running)?;
+    let (deleted, problems) = crate::kept_modules::delete(root, &local, &releases)?;
+    Ok(CleanedModules { deleted, problems, lock_not_removed: lock.release().err() })
 }
 
 /// What [`execute`] did.

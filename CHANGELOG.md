@@ -25,7 +25,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The history of piko (`piko-history`) records the architecture and the install reason of each
   package that a transaction replaced or removed. A transaction made before this version has
   neither.
+- An update of the running kernel leaves its modules on disk until the system restarts, so a device
+  plugged in before that still works. `piko-clean-modules.service` deletes them at the first start
+  with another kernel. A package of piko installs this unit and its link in
+  `multi-user.target.wants`, as `just install` does.
 - For a frontend:
+  - `piko_txn::Report` has `modules_kept`, `modules_problem` and `modules_note`,
+    `piko_txn::session::clean_kept_modules` deletes the modules, and
+    `piko_txn::conflict::FilesystemContext` has `kept_module`;
   - `piko_txn::history::Former` is a package as it was before a transaction, and
     `piko_txn::history::Record` has `former`, `undoes` and `destroyed`. Code that builds a
     `Record` must set them;

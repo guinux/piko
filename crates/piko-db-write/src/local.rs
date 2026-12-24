@@ -79,7 +79,7 @@ const DIR_MODE: u32 = 0o755;
 const FILE_MODE: u32 = 0o644;
 
 /// The suffix used for the temporary file an atomic write goes through.
-const TEMP_SUFFIX: &str = ".new";
+pub(crate) const TEMP_SUFFIX: &str = ".new";
 
 /// Writes entries into a local database, holding the database lock.
 ///

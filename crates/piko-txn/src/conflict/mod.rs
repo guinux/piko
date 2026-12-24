@@ -485,6 +485,7 @@ fn check_filesystem(
     into: &mut Check,
 ) {
     let handovers = self::handovers(owners, targets);
+    let kept = std::cell::LazyCell::new(|| crate::kept_modules::recorded(root.path()));
 
     for target in targets {
         // Only paths that are *new* need checking. This package may overwrite a path its own
@@ -527,6 +528,7 @@ fn check_filesystem(
                 &handovers,
                 removals,
                 overwrite,
+                &|path| crate::kept_modules::is_below(path) && kept.contains(path),
                 limits,
             );
 
@@ -615,6 +617,7 @@ fn examine(
     handovers: &HashMap<String, Handover>,
     removals: &[String],
     overwrite: &Overwrite,
+    is_kept: &dyn Fn(&Path) -> bool,
     limits: &WalkLimits,
 ) -> Verdict {
     let packaged_directory = is_directory(spelled);
@@ -640,6 +643,7 @@ fn examine(
         // writes a pattern for.
         new_is_backup: target.backups.contains(stripped),
         owned_by_anyone: false,
+        kept_module: is_kept(as_path),
         overwrite: overwrite.matches(as_path),
     };
 
@@ -666,7 +670,7 @@ fn examine(
             directory_is_vacated(root, owners, stripped, &target.name, removals, limits);
     }
 
-    if context.new_is_backup {
+    if context.new_is_backup || context.kept_module {
         context.owned_by_anyone = owners.anyone_owns(stripped);
     }
 

@@ -573,6 +573,8 @@ report-lock-held = A running piko or pacman can hold this lock. Remove it only i
 ## Further messages of a transaction.
 
 txn-restart-advised = Restart advised: the system runs the old version of { $packages } until it restarts.
+# In the log of the system unit that runs when the system starts.
+clean-modules-deleted = deleted the modules of the kernel { $release }, which does not run any more
 txn-siglevel-never-hint = set SigLevel = Never in pacman.conf to install without checking signatures
 txn-questions-withheld =
     { $count ->

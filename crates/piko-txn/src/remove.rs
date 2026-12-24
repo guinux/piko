@@ -20,6 +20,10 @@ pub(crate) enum RemovalSkipReason {
     /// libalpm populates this during an upgrade so that files the replacement package also
     /// ships are not removed and immediately recreated (`remove.c:593`).
     SkipRemove,
+    /// It belongs to the running kernel, which can still load it.
+    ///
+    /// See [`crate::kept_modules`].
+    RunningKernel,
     /// A replacement package ships this same path as one of its backup files.
     ///
     /// Removing it would throw away the user's edits. The new package's version lands beside
@@ -72,6 +76,8 @@ pub(crate) struct RemovalContext<'a> {
     pub no_upgrade: bool,
     /// Whether the transaction's `skip_remove` list names it.
     pub in_skip_remove: bool,
+    /// Whether the transaction keeps it for the running kernel. See [`crate::kept_modules`].
+    pub kept_for_running_kernel: bool,
     /// Whether a replacement package ships this path as a backup file it also owns.
     pub replacement_keeps_it: bool,
     /// Whether a replacement package ships this path exactly as spelled.
@@ -109,6 +115,9 @@ pub(crate) fn decide_removal(context: &RemovalContext<'_>) -> RemovalDisposition
     }
     if context.in_skip_remove {
         return RemovalDisposition::Skip(RemovalSkipReason::SkipRemove);
+    }
+    if context.kept_for_running_kernel {
+        return RemovalDisposition::Skip(RemovalSkipReason::RunningKernel);
     }
     if context.replacement_keeps_it {
         return RemovalDisposition::Skip(RemovalSkipReason::ReplacementKeepsIt);
@@ -225,6 +234,7 @@ mod tests {
             listed_as_directory: existing == Existing::Directory,
             no_upgrade: false,
             in_skip_remove: false,
+            kept_for_running_kernel: false,
             replacement_keeps_it: false,
             replacement_ships_it: false,
             replace_in_place: false,

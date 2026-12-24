@@ -1196,7 +1196,7 @@ fn report_side_effects(report: &piko_txn::Report, root: &Path) {
     for warning in report.warnings() {
         crate::output::warn(crate::i18n::render(&warning));
     }
-    if let Some(note) = report.stash_note(root) {
+    for note in [report.stash_note(root), report.modules_note()].into_iter().flatten() {
         eprintln!("{}", crate::i18n::note(&crate::i18n::render(&note)));
     }
 }

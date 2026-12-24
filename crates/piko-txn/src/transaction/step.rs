@@ -30,6 +30,7 @@ use crate::{
     hash::MAX_BACKUP_BYTES,
     history::now,
     install::{Extraction, Filesystems, Filters},
+    kept_modules::Kept,
     progress::Event,
     record::{self, InstallFacts},
     remove::{RemovalContext, RemovalDisposition, decide_removal},
@@ -47,6 +48,8 @@ pub(super) struct InstallStep<'a> {
     pub(super) ownership: Ownership,
     /// Paths the fake removal must leave alone because another step now owns them.
     pub(super) skip_remove: &'a BTreeSet<PathBuf>,
+    /// The files that stay for the running kernel.
+    pub(super) kept: Option<&'a Kept>,
     /// `NoExtract`/`NoUpgrade`, obeyed by both the fake removal and the extraction.
     pub(super) patterns: &'a Patterns,
     /// Whether each file of the old version stays until its new version takes its place. See
@@ -102,6 +105,7 @@ pub(super) fn extract_step(
                 backups: &old.backups,
                 shared_directories: &old.shared_directories,
                 skip_remove: step.skip_remove,
+                kept: step.kept,
                 replacement: Some(step.package.as_replacement(step.replace_in_place)),
                 patterns: step.patterns,
                 // libalpm reads `ALPM_TRANS_FLAG_NOSAVE` here. `-S` has no way to set it.
@@ -287,6 +291,8 @@ pub(super) struct RemoveStep<'a> {
     pub(super) no_save: bool,
     /// Paths an install step in this same transaction now owns.
     pub(super) skip_remove: &'a BTreeSet<PathBuf>,
+    /// The files that stay for the running kernel.
+    pub(super) kept: Option<&'a Kept>,
     /// `NoUpgrade` protects a file from removal too (`remove.c:592`).
     pub(super) patterns: &'a Patterns,
     /// `None` when scriptlets are turned off.
@@ -307,8 +313,18 @@ pub(super) fn remove_step(
     report: &mut Report,
     progress: &mut dyn FnMut(Event<'_>),
 ) -> Result<(usize, Vec<PathBuf>)> {
-    let &RemoveStep { root, dbpath, lock, entry, doomed, no_save, skip_remove, patterns, runner } =
-        step;
+    let &RemoveStep {
+        root,
+        dbpath,
+        lock,
+        entry,
+        doomed,
+        no_save,
+        skip_remove,
+        kept,
+        patterns,
+        runner,
+    } = step;
 
     // Everything below was read at `verify`, so this function opens no database. A `-Rcs` of 35
     // packages would otherwise read the installed set 35 times.
@@ -331,6 +347,7 @@ pub(super) fn remove_step(
             backups: &doomed.installed.backups,
             shared_directories: &doomed.installed.shared_directories,
             skip_remove,
+            kept,
             // A real removal, so there is no `newpkg`. Nothing is spared for a successor.
             replacement: None,
             patterns,
@@ -357,6 +374,8 @@ struct Removal<'a> {
     shared_directories: &'a BTreeSet<PathBuf>,
     /// Paths another step of this transaction has taken over.
     skip_remove: &'a BTreeSet<PathBuf>,
+    /// The files that stay for the running kernel.
+    kept: Option<&'a Kept>,
     /// The package taking this one's place, for an upgrade's fake removal.
     replacement: Option<Replacement<'a>>,
     /// The configured patterns. Only `NoUpgrade` is consulted (`remove.c:592`).
@@ -474,6 +493,7 @@ fn examine(
         listed_as_directory,
         no_upgrade,
         in_skip_remove: removal.skip_remove.contains(&trimmed),
+        kept_for_running_kernel: removal.kept.is_some_and(|kept| kept.holds(&trimmed)),
         replacement_keeps_it: removal.replacement.is_some_and(|new| new.keeps(&stripped)),
         replacement_ships_it: removal.replacement.is_some_and(|new| new.ships(&spelled)),
         replace_in_place: removal.replacement.is_some_and(|new| new.in_place),
@@ -498,6 +518,8 @@ pub(super) fn deleted_unsaved(
         backups: &doomed.installed.backups,
         shared_directories: &doomed.installed.shared_directories,
         skip_remove,
+        // None of them is a backup file.
+        kept: None,
         replacement: None,
         patterns,
         no_save: false,

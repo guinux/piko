@@ -682,7 +682,8 @@ impl Worker {
         for warning in report.warnings() {
             self.emitter.notice(level::WARNING, &warning);
         }
-        if let Some(note) = report.stash_note(&system.root) {
+        let notes = [report.stash_note(&system.root), report.modules_note()];
+        for note in notes.into_iter().flatten() {
             self.emitter.notice(level::NOTE, &note);
         }
         let left = left_behind(&system.root, &report.pacnews, &report.pacsaves);

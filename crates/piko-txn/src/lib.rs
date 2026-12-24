@@ -141,6 +141,7 @@ pub mod history;
 pub mod hook;
 pub mod install;
 pub mod journal;
+pub mod kept_modules;
 pub mod merge;
 pub mod owner;
 mod parallel;

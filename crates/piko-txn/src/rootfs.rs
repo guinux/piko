@@ -147,7 +147,8 @@ pub fn components(relative: &Path) -> Result<Vec<&OsStr>> {
 #[derive(Debug)]
 pub struct RootDir {
     fd: OwnedFd,
-    /// Only for error messages. Resolution never uses it.
+    /// For error messages, and to find the records of [`crate::kept_modules`]. Resolution never
+    /// uses it.
     display: PathBuf,
 }
 
@@ -168,7 +169,7 @@ impl RootDir {
         Ok(Self { fd, display: path.to_path_buf() })
     }
 
-    /// The path this root was opened by, for messages.
+    /// The path this root was opened by.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.display

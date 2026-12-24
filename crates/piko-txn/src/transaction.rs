@@ -26,6 +26,7 @@
 //! `tempfile::TempDir` for both.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -48,6 +49,7 @@ use crate::{
     hook::{self, Hooks, When},
     install::Extraction,
     journal::{Intent, Journal},
+    kept_modules::{self, Kept},
     parallel,
     progress::{Event, VerifyEvent},
     rootfs::RootDir,
@@ -156,6 +158,11 @@ pub struct Report {
     /// running kernel, CPU microcode, `glibc` or `systemd`. Empty for a root other than `/`,
     /// where nothing runs, and for a transaction that stopped. libalpm has no counterpart.
     pub restart_advised: Vec<String>,
+    /// The release of the running kernel, when the transaction left its modules on disk without an
+    /// owner. See [`crate::kept_modules`].
+    pub modules_kept: Option<String>,
+    /// Why the modules of the running kernel were deleted instead.
+    pub modules_problem: Option<crate::kept_modules::Problem>,
     /// The files whose contents the transaction destroyed and no package holds, relative to the
     /// root: the ones that `--overwrite` replaced, and the edited backup files that `--nosave`
     /// deleted.
@@ -184,13 +191,22 @@ impl Report {
         Some(crate::stash::with_paths(note, &self.stashed, root))
     }
 
+    /// The sentence that says the modules of the running kernel are still there, or `None` when the
+    /// transaction kept none.
+    #[must_use]
+    pub fn modules_note(&self) -> Option<Message> {
+        let release = self.modules_kept.as_ref()?;
+        Some(Message::new("txn-modules-kept").arg("release", piko_db::printable(release)))
+    }
+
     /// What the user must read about a transaction, one message per problem, whether it
     /// completed or stopped.
     ///
     /// It covers a scriptlet or a hook whose output was cut, a hook that failed or was skipped,
     /// a hook file that could not be used, a record that could not be written, a backup file
-    /// that was not preserved, a file that could not be removed, and what the stash could not do. None of them changes the
-    /// outcome of the transaction.
+    /// that was not preserved, a file that could not be removed, and what the stash could not do,
+    /// and modules of the running kernel that were not kept. None of them changes the outcome of
+    /// the transaction.
     ///
     /// The hook that stopped a transaction is not here: the error names it.
     ///
@@ -213,6 +229,7 @@ impl Report {
         }));
         warnings.extend(self.history_problems.iter().map(piko_i18n::Localize::message));
         warnings.extend(self.stash_problems.iter().map(piko_i18n::Localize::message));
+        warnings.extend(self.modules_problem.iter().map(piko_i18n::Localize::message));
         for run in &self.hooks {
             let hook = piko_db::printable(&run.name);
             if run.outcome.as_ref().is_some_and(|outcome| outcome.truncated) {
@@ -682,6 +699,8 @@ pub struct Verified<'lock> {
     space_problems: Vec<crate::space::Problem>,
     /// The files the transaction destroys, and which of them it copies first.
     stash: crate::stash::Selection,
+    /// The files that stay for the running kernel.
+    kept: Option<Kept>,
     /// The lock every check above was made under, held until the commit ends.
     lock: &'lock DbLock,
 }
@@ -695,6 +714,7 @@ pub struct Staged<'lock> {
     skip_remove: std::collections::BTreeSet<PathBuf>,
     summary: hook::Summary,
     stash: crate::stash::Selection,
+    kept: Option<Kept>,
     /// The root every step writes into, opened before the journal.
     root: RootDir,
     /// What runs scriptlets and hooks. `None` when neither can run.
@@ -731,6 +751,8 @@ pub struct Transaction<S> {
     undoes: Option<String>,
     check_space: bool,
     cancel: Option<piko_net::Cancel>,
+    /// The release of the running kernel, when the root is the running system's.
+    running: Option<String>,
     state: S,
 }
 
@@ -761,6 +783,7 @@ impl<S> Transaction<S> {
             undoes: self.undoes,
             check_space: self.check_space,
             cancel: self.cancel,
+            running: self.running,
             state: next(self.state),
         }
     }
@@ -830,6 +853,7 @@ impl Transaction<Planned> {
             check_space: false,
             // No flag by default, so the commit runs to the end. A library caller opts in.
             cancel: None,
+            running: crate::restart::running(root),
             state: Planned { steps },
         }
     }
@@ -1054,6 +1078,7 @@ impl Transaction<Planned> {
         let Checked { mut packages, targets, doomed: mut doomed_entries } =
             self.check_packages(&local, source, progress)?;
         let summary = self.summarize(&packages, &targets, &doomed_entries);
+        let kept = Kept::select(self.running.as_deref(), &summary);
         let removals: Vec<String> =
             doomed_entries.iter().map(|doomed| doomed.installed.entry.name().to_string()).collect();
         let total_steps = self.state.steps.len();
@@ -1090,7 +1115,7 @@ impl Transaction<Planned> {
         // libalpm, which keeps the whole of `_alpm_sync_check` behind `if(trans->add)`.
         let space_problems = if self.check_space && !packages.is_empty() {
             progress(VerifyEvent::DiskSpaceCheckStarted);
-            self.weigh_space(&root, &packages, &doomed_entries)?
+            self.weigh_space(&root, &packages, &doomed_entries, kept.as_ref())?
         } else {
             Vec::new()
         };
@@ -1110,6 +1135,7 @@ impl Transaction<Planned> {
             summary,
             space_problems,
             stash,
+            kept,
             lock,
         }))
     }
@@ -1404,16 +1430,26 @@ impl Transaction<Planned> {
         root: &RootDir,
         packages: &[Prepared],
         removals: &[Doomed],
+        kept: Option<&Kept>,
     ) -> Result<Vec<crate::space::Problem>> {
         let canonical =
             std::fs::canonicalize(&self.root_path).unwrap_or_else(|_| self.root_path.clone());
-        let doomed: Vec<&[PathBuf]> =
-            removals.iter().map(|entry| entry.installed.files.as_slice()).collect();
+        let removed: Vec<Cow<'_, [PathBuf]>> = removals
+            .iter()
+            .map(|entry| kept_modules::freed(&entry.installed.files, kept))
+            .collect();
+        let replaced: Vec<Option<Cow<'_, [PathBuf]>>> = (packages.iter())
+            .map(|package| {
+                package.replaces.as_ref().map(|old| kept_modules::freed(&old.files, kept))
+            })
+            .collect();
+        let doomed: Vec<&[PathBuf]> = removed.iter().map(AsRef::as_ref).collect();
         let installs: Vec<crate::space::Install<'_>> = packages
             .iter()
-            .map(|package| crate::space::Install {
+            .zip(&replaced)
+            .map(|(package, replaced)| crate::space::Install {
                 footprint: &package.footprint,
-                replaced: package.replaces.as_ref().map(|old| old.files.as_slice()),
+                replaced: replaced.as_deref(),
             })
             .collect();
         crate::space::check_install(
@@ -1943,6 +1979,7 @@ impl<'lock> Transaction<Verified<'lock>> {
             skip_remove: verified.skip_remove,
             summary: verified.summary,
             stash: verified.stash,
+            kept: verified.kept,
             root,
             runner,
             journal,
@@ -2052,8 +2089,18 @@ impl Transaction<Staged<'_>> {
         report: &mut Report,
         progress: &mut dyn FnMut(Event<'_>),
     ) -> Result<()> {
-        let Staged { steps, packages, removals, skip_remove, summary, stash, root, runner, .. } =
-            self.state;
+        let Staged {
+            steps,
+            packages,
+            removals,
+            skip_remove,
+            summary,
+            stash,
+            kept,
+            root,
+            runner,
+            ..
+        } = self.state;
         let (journal, lock) = (self.state.journal, self.state.lock);
         let runner = runner.as_ref();
         let mut commit = Commit::new(journal, steps.len(), report, progress);
@@ -2079,6 +2126,8 @@ impl Transaction<Staged<'_>> {
         }
 
         let scriptlet_runner = if self.scriptlets { runner } else { None };
+        // Filled before the first step, once the record of the files is on disk.
+        let recorded_modules = std::cell::OnceCell::new();
         let mut incoming = packages.iter().enumerate();
         let mut outgoing = removals.iter();
         for (index, step) in steps.iter().enumerate() {
@@ -2101,6 +2150,17 @@ impl Transaction<Staged<'_>> {
                 let report = &mut *commit.report;
                 report.stashed = stash.write(&root, &self.dbpath, id, &mut report.stash_problems);
                 report.destroyed = stash.destroyed.iter().cloned().collect();
+            }
+            if index == 0
+                && let Some(kept) = &kept
+            {
+                match kept.write(&self.root_path) {
+                    Ok(()) => {
+                        commit.report.modules_kept = Some(kept.release.clone());
+                        let _ = recorded_modules.set(kept);
+                    }
+                    Err(problem) => commit.report.modules_problem = Some(problem),
+                }
             }
             match step {
                 Step::Install { reason, .. } => {
@@ -2128,6 +2188,7 @@ impl Transaction<Staged<'_>> {
                         reason: *reason,
                         ownership: self.ownership,
                         skip_remove: &skip_remove,
+                        kept: recorded_modules.get().copied(),
                         patterns: &self.patterns,
                         replace_in_place: summary
                             .added
@@ -2152,6 +2213,7 @@ impl Transaction<Staged<'_>> {
                         doomed,
                         no_save: *no_save,
                         skip_remove: &skip_remove,
+                        kept: recorded_modules.get().copied(),
                         patterns: &self.patterns,
                         runner: scriptlet_runner,
                     };
@@ -2198,10 +2260,8 @@ impl Transaction<Staged<'_>> {
                 .push(hook::Problem::PostTransactionNotRun { reason: error.to_string() });
         }
 
-        commit.report.restart_advised = crate::restart::advised(
-            &summary.added,
-            crate::restart::running(&self.root_path).as_deref(),
-        );
+        commit.report.restart_advised =
+            crate::restart::advised(&summary.added, self.running.as_deref());
         commit.journal.finish()
     }
 }

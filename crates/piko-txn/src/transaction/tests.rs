@@ -3570,3 +3570,223 @@ fn the_stash_note_names_the_first_files_and_counts_the_others() {
     assert!(note(2).unwrap().ends_with("can restore them: /etc/f0, /etc/f1"), "{:?}", note(2));
     assert!(note(12).unwrap().ends_with("/etc/f9, and 2 more"), "{:?}", note(12));
 }
+
+/// The release that runs in the tests of the kept modules.
+const RUNNING: &str = "6.12.1-1-MANJARO";
+
+/// A kernel package whose release is `release`, in `cache`.
+fn write_kernel(cache: &Path, version: &str, release: &str) -> PackageFileName {
+    use tar::EntryType::{Directory, Regular};
+
+    let directory = format!("usr/lib/modules/{release}/");
+    let below = |name: &str| format!("{directory}{name}");
+    let (image, order, kernel, module) =
+        (below("vmlinuz"), below("modules.order"), below("kernel/"), below("kernel/usb.ko.zst"));
+    let members = [
+        ("usr/", Directory),
+        ("usr/lib/", Directory),
+        ("usr/lib/modules/", Directory),
+        (directory.as_str(), Directory),
+        (kernel.as_str(), Directory),
+        (module.as_str(), Regular),
+        (order.as_str(), Regular),
+        (image.as_str(), Regular),
+    ];
+    write_raw_package(cache, "linux", version, &members)
+}
+
+/// [`run_steps`] while the kernel `running` runs in `root`.
+fn run_steps_on(
+    running: &str,
+    cache: &Path,
+    db: &Path,
+    root: &Path,
+    steps: Vec<Step>,
+) -> Result<Report> {
+    let source = CacheDirSource::new([cache.to_path_buf()]).unwrap();
+    let lock = DbLock::acquire(db).unwrap();
+    let mut transaction = Transaction::new(root, db, steps, Verification::Disabled)
+        .ownership(Ownership::Inherit)
+        .check_space(true);
+    transaction.running = Some(running.to_owned());
+    transaction.verify(&lock, &source)?.stage()?.commit()
+}
+
+/// The running kernel, installed then updated, with its modules kept.
+struct UpdatedKernel {
+    cache: tempfile::TempDir,
+    db: tempfile::TempDir,
+    root: tempfile::TempDir,
+    report: Report,
+}
+
+impl UpdatedKernel {
+    fn new() -> Self {
+        let (cache, db, root) =
+            (tempfile::tempdir().unwrap(), dbpath(), tempfile::tempdir().unwrap());
+        let old = write_kernel(cache.path(), "6.12.1-1", RUNNING);
+        let new = write_kernel(cache.path(), "6.12.2-1", "6.12.2-1-MANJARO");
+        let run = |package| {
+            let steps = vec![install_step(package)];
+            run_steps_on(RUNNING, cache.path(), db.path(), root.path(), steps).unwrap()
+        };
+        run(old);
+        let report = run(new);
+        Self { cache, db, root, report }
+    }
+
+    fn modules(&self, release: &str, name: &str) -> PathBuf {
+        self.root.path().join("usr/lib/modules").join(release).join(name)
+    }
+
+    fn record(&self, release: &str) -> PathBuf {
+        self.root.path().join(crate::kept_modules::RECORD_DIR).join(release)
+    }
+
+    fn clean(&self, running: &str) -> Result<crate::session::CleanedModules> {
+        crate::session::clean_modules_except(self.root.path(), self.db.path(), running)
+    }
+}
+
+/// The modules stay, the image goes, and no file is reported as left behind.
+#[test]
+fn an_update_of_the_running_kernel_leaves_its_modules_on_disk() {
+    let system = UpdatedKernel::new();
+
+    assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
+    assert!(system.modules(RUNNING, "modules.order").is_file());
+    assert!(!system.modules(RUNNING, "vmlinuz").exists());
+    assert!(system.modules("6.12.2-1-MANJARO", "vmlinuz").is_file());
+    assert_eq!(system.report.modules_kept.as_deref(), Some(RUNNING));
+    assert!(system.report.modules_note().is_some());
+    assert!(system.report.warnings().is_empty(), "{:?}", system.report);
+    assert_eq!(system.report.restart_advised, ["linux"]);
+}
+
+/// Without a record nothing would ever delete the files, so they go with their package.
+#[test]
+fn modules_whose_record_cannot_be_written_are_deleted_and_reported() {
+    let (cache, db, root) = (tempfile::tempdir().unwrap(), dbpath(), tempfile::tempdir().unwrap());
+    std::fs::write(root.path().join("var"), b"in the way").unwrap();
+    let old = write_kernel(cache.path(), "6.12.1-1", RUNNING);
+    let new = write_kernel(cache.path(), "6.12.2-1", "6.12.2-1-MANJARO");
+    let run = |package| {
+        let steps = vec![install_step(package)];
+        run_steps_on(RUNNING, cache.path(), db.path(), root.path(), steps).unwrap()
+    };
+    run(old);
+    let report = run(new);
+
+    assert!(!root.path().join("usr/lib/modules").join(RUNNING).exists());
+    assert_eq!(report.modules_kept, None);
+    assert_eq!(report.warnings().len(), 1, "{report:?}");
+}
+
+/// An undo before the restart installs the running kernel again, over the files that stayed.
+#[test]
+fn the_running_kernel_is_installed_again_over_its_kept_modules() {
+    let system = UpdatedKernel::new();
+    let old = write_kernel(system.cache.path(), "6.12.1-1", RUNNING);
+    let steps = vec![install_step(old)];
+    let (cache, db, root) = (system.cache.path(), system.db.path(), system.root.path());
+    run_steps_on(RUNNING, cache, db, root, steps).unwrap();
+
+    assert!(system.modules(RUNNING, "vmlinuz").is_file());
+    assert!(!system.modules("6.12.2-1-MANJARO", "").exists());
+    // The record is still there, and its files have an owner again.
+    let cleaned = system.clean("6.6.1-1-lts").unwrap();
+    assert_eq!(cleaned.deleted, [RUNNING]);
+    assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
+    assert!(!system.record(RUNNING).exists());
+}
+
+/// A file that piko did not keep stays a conflict, in the same directory.
+#[test]
+fn a_file_no_record_lists_is_still_a_conflict() {
+    let system = UpdatedKernel::new();
+    std::fs::write(system.modules(RUNNING, "vmlinuz"), b"the user's").unwrap();
+    let old = write_kernel(system.cache.path(), "6.12.1-1", RUNNING);
+    let steps = vec![install_step(old)];
+    let (cache, db, root) = (system.cache.path(), system.db.path(), system.root.path());
+    match run_steps_on(RUNNING, cache, db, root, steps) {
+        Err(Error::FileConflicts { conflicts }) => assert_eq!(conflicts.len(), 1, "{conflicts:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_cleanup_waits_for_another_kernel_then_deletes_what_was_kept() {
+    let system = UpdatedKernel::new();
+    // What `depmod` writes, and a file nobody recorded.
+    std::fs::write(system.modules(RUNNING, "modules.dep"), b"").unwrap();
+
+    assert!(system.clean(RUNNING).unwrap().deleted.is_empty());
+    assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
+
+    let cleaned = system.clean("6.12.2-1-MANJARO").unwrap();
+    assert_eq!(cleaned.deleted, [RUNNING]);
+    assert!(cleaned.problems.is_empty(), "{:?}", cleaned.problems);
+    assert!(!system.modules(RUNNING, "").exists());
+    assert!(!system.record(RUNNING).exists());
+    assert!(system.modules("6.12.2-1-MANJARO", "kernel/usb.ko.zst").is_file());
+    assert!(!system.db.path().join("db.lck").exists());
+}
+
+#[test]
+fn the_cleanup_leaves_a_file_it_did_not_record() {
+    let system = UpdatedKernel::new();
+    let own = system.modules(RUNNING, "kernel/own.ko");
+    std::fs::write(&own, b"the user's").unwrap();
+    assert_eq!(system.clean("6.12.2-1-MANJARO").unwrap().deleted, [RUNNING]);
+    assert!(own.is_file());
+    assert!(!system.modules(RUNNING, "kernel/usb.ko.zst").exists());
+}
+
+/// The path of a module goes through a link the user made: nothing behind the link is deleted.
+#[test]
+fn the_cleanup_follows_no_link() {
+    let system = UpdatedKernel::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (kernel, moved) = (system.modules(RUNNING, "kernel"), elsewhere.path().join("kernel"));
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::write(moved.join("usb.ko.zst"), b"the user's").unwrap();
+    std::fs::remove_dir_all(&kernel).unwrap();
+    std::os::unix::fs::symlink(&moved, &kernel).unwrap();
+
+    let cleaned = system.clean("6.12.2-1-MANJARO").unwrap();
+    assert_eq!((cleaned.deleted.len(), cleaned.problems.len()), (0, 1), "{cleaned:?}");
+    assert!(moved.join("usb.ko.zst").is_file());
+    assert!(system.record(RUNNING).is_file());
+}
+
+/// A lock, a stopped transaction or a file list that cannot be read: who owns a file is not known.
+#[test]
+fn the_cleanup_deletes_nothing_when_the_owners_are_not_known() {
+    let system = UpdatedKernel::new();
+    let refused = || {
+        let error = system.clean("6.12.2-1-MANJARO").unwrap_err();
+        assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
+        error
+    };
+    let lock = DbLock::acquire(system.db.path()).unwrap();
+    assert!(matches!(refused(), Error::Database(_)));
+    lock.release().unwrap();
+
+    let journal = Journal::begin(system.db.path(), system.root.path(), &[], None).unwrap();
+    assert!(matches!(refused(), Error::UnfinishedTransaction { .. }));
+    journal.finish().unwrap();
+
+    std::fs::write(system.db.path().join("local/linux-6.12.2-1/files"), b"\xff").unwrap();
+    assert!(matches!(refused(), Error::UnreadableEntry { .. }));
+}
+
+/// What an interrupted write of a record left lists nothing, and goes.
+#[test]
+fn the_cleanup_deletes_a_record_that_was_cut_short() {
+    let system = UpdatedKernel::new();
+    let cut = system.record("6.12.9-1-MANJARO.new");
+    std::fs::write(&cut, b"usr/lib/modules/6.12.9-1-MANJ").unwrap();
+    let cleaned = system.clean(RUNNING).unwrap();
+    assert!(cleaned.problems.is_empty(), "{:?}", cleaned.problems);
+    assert!(!cut.exists());
+}

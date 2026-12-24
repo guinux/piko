@@ -17,6 +17,7 @@ use crate::error::{
 use crate::extract::decision::RefuseReason;
 use crate::history::Problem as RecordProblem;
 use crate::journal::Unreadable;
+use crate::kept_modules;
 use crate::merge::Problem;
 use crate::pkginfo::{PkgInfoError, Problem as PkgInfoProblem};
 use crate::rootfs::UnsafePath;
@@ -381,6 +382,16 @@ impl Localize for stash::Problem {
                 .arg("archive", shown(archive))
                 .arg("reason", said(reason)),
         }
+    }
+}
+
+impl Localize for kept_modules::Problem {
+    fn message(&self) -> Message {
+        let (id, release, reason) = match self {
+            Self::NotKept { release, reason } => ("txn-modules-not-kept", release, reason),
+            Self::NotDeleted { release, reason } => ("txn-modules-not-deleted", release, reason),
+        };
+        Message::new(id).arg("release", piko_db::printable(release)).arg("reason", said(reason))
     }
 }
 
@@ -1080,6 +1091,12 @@ mod tests {
             stash::Problem::Unreadable { archive: path(), reason: reason() },
         ];
         all.extend(kept.iter().map(|each| (each.to_string(), each.message())));
+        let release = || "6.12.1-1-MANJARO".to_owned();
+        let modules = [
+            kept_modules::Problem::NotKept { release: release(), reason: reason() },
+            kept_modules::Problem::NotDeleted { release: release(), reason: reason() },
+        ];
+        all.extend(modules.iter().map(|each| (each.to_string(), each.message())));
         let undo = [
             UndoFailure::NothingToUndo,
             UndoFailure::OtherTool { tool: "ALPM".to_owned() },

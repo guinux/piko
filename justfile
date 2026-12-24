@@ -1,6 +1,7 @@
 # Tasks that the cargo commands do not cover. Run `just --list` to see them.
 #
-# `install` installs the `piko` command to /usr/bin, its manual pages and its shell completions.
+# `install` installs the `piko` command to /usr/bin, its manual pages, its shell completions and
+# the system unit that deletes the modules of a kernel that does not run any more.
 # Its messages are compiled into it. The daemon recipes install `piko-daemon` and its system files where a package puts them. Use
 # them on a test machine: the service runs as root and changes the system.
 # The updates recipes install `piko-updates`, which runs as the user, and its user units.
@@ -43,7 +44,7 @@ install: build _piko-copy _daemon-copy _updates-copy _gui-copy
 piko-build *args:
     cargo build --release {{args}} -p piko
 
-# Installs the `piko` command, its manual pages and its shell completions.
+# Installs the `piko` command, its manual pages, its shell completions and its system unit.
 piko-install: piko-build _piko-copy
 
 # The built `piko` command prints the manual pages and the bash completions. With `LC_ALL=C`, the
@@ -68,10 +69,15 @@ piko-assets:
 _piko-copy: piko-assets
     {{sudo}} install -Dm755 target/release/piko {{destdir}}/usr/bin/piko
     cd target/share && find . -type f -exec {{sudo}} install -Dm644 {} {{absolute_destdir}}/usr/share/{} \;
+    {{sudo}} install -Dm644 {{piko_data}}/piko-clean-modules.service {{destdir}}/usr/lib/systemd/system/piko-clean-modules.service
+    {{sudo}} install -d {{destdir}}/usr/lib/systemd/system/multi-user.target.wants
+    {{sudo}} ln -sfn ../piko-clean-modules.service {{destdir}}/usr/lib/systemd/system/multi-user.target.wants/piko-clean-modules.service
 
 # Removes what `piko-install` installed.
 piko-uninstall:
     sudo rm -f /usr/bin/piko \
+        /usr/lib/systemd/system/piko-clean-modules.service \
+        /usr/lib/systemd/system/multi-user.target.wants/piko-clean-modules.service \
         /usr/share/bash-completion/completions/piko \
         /usr/share/fish/vendor_completions.d/piko.fish \
         /usr/share/zsh/site-functions/_piko \

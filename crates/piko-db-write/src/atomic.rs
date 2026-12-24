@@ -46,6 +46,15 @@ impl AtomicFile {
         self.temporary.path()
     }
 
+    /// Whether `name` is one that a temporary has. A crash can leave one beside its destination.
+    ///
+    /// A caller that lists a directory of files it wrote this way skips or deletes such a file:
+    /// its contents can be cut.
+    #[must_use]
+    pub fn is_temporary(name: &str) -> bool {
+        name.ends_with(crate::local::TEMP_SUFFIX)
+    }
+
     /// Sets the modification time the committed file will carry.
     ///
     /// [`Self::commit`] applies this, not this call, because writing to the file would

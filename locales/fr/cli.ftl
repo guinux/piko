@@ -601,6 +601,8 @@ report-lock-held = Ce verrou peut appartenir à un piko ou à un pacman en cours
 ## Autres messages d'une transaction.
 
 txn-restart-advised = Redémarrage conseillé{"\u00A0"}: le système utilise l'ancienne version de { $packages } jusqu'au redémarrage.
+# In the log of the system unit that runs when the system starts.
+clean-modules-deleted = modules du noyau { $release } supprimés{"\u00A0"}: il n'est plus en cours d'exécution
 txn-siglevel-never-hint = mettez SigLevel = Never dans pacman.conf pour installer sans vérifier les signatures
 txn-questions-withheld =
     { $count ->
