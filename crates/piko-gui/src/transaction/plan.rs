@@ -155,6 +155,15 @@ pub(crate) fn applies_at_once(
         })
 }
 
+/// Whether the commit of a plan starts with no page to review it: `as_listed` is the answer of
+/// [`applies_at_once`], and `asked` the options of the request.
+///
+/// A retry with `allow-broken-links` always shows its plan. The commit breaks packages, so one click
+/// on the page of the refusal must not start it.
+pub(crate) const fn skips_review(as_listed: bool, asked: &Options) -> bool {
+    as_listed && !asked.allow_broken_links
+}
+
 /// The `overwrite` patterns that release exactly the paths `conflicts` names, when trying
 /// `request` again with them can succeed; otherwise none.
 ///
@@ -181,6 +190,14 @@ pub(crate) fn cascades(request: &Request, asked: &Options, retry: &[String]) -> 
     matches!(request, Request::Remove(_))
         && !asked.cascade
         && retry.iter().any(|option| option == piko_dbus::option::CASCADE)
+}
+
+/// Whether trying `request` again with `allow-broken-links` can succeed: the service named the
+/// option (`retry`), and the request does not hold it yet (`asked`).
+pub(crate) fn breaks_links(request: &Request, asked: &Options, retry: &[String]) -> bool {
+    client::checks_links(request)
+        && !asked.allow_broken_links
+        && retry.iter().any(|option| option == piko_dbus::option::ALLOW_BROKEN_LINKS)
 }
 
 /// The state of the review page's switch that removes the dependencies nothing else needs:
@@ -360,6 +377,29 @@ mod tests {
         assert!(!cascades(&remove, &Options::default(), &[]));
         assert!(!cascades(&remove, &Options { cascade: true, ..Options::default() }, &retry));
         assert!(!cascades(&Request::Install(vec!["lib".to_owned()]), &Options::default(), &retry));
+    }
+
+    /// A plan that breaks packages is shown, even when it is the list the user saw.
+    #[test]
+    fn a_plan_that_breaks_packages_is_always_shown() {
+        let breaks = Options { allow_broken_links: true, ..Options::default() };
+        let overwrites = Options { overwrite: vec!["etc/foo".to_owned()], ..Options::default() };
+        assert!(skips_review(true, &Options::default()));
+        assert!(skips_review(true, &overwrites));
+        assert!(!skips_review(true, &breaks));
+        assert!(!skips_review(false, &Options::default()));
+    }
+
+    /// `allow-broken-links` is offered for an install the service named it for, once.
+    #[test]
+    fn broken_links_are_offered_for_an_install_the_service_names_them_for() {
+        let install = Request::Install(vec!["lib".to_owned()]);
+        let retry = [piko_dbus::option::ALLOW_BROKEN_LINKS.to_owned()];
+        assert!(breaks_links(&install, &Options::default(), &retry));
+        assert!(!breaks_links(&install, &Options::default(), &[]));
+        let asked = Options { allow_broken_links: true, ..Options::default() };
+        assert!(!breaks_links(&install, &asked, &retry));
+        assert!(!breaks_links(&Request::Undo, &Options::default(), &retry));
     }
 
     /// A removal shows the switch in the state it was planned with; another request has none.

@@ -35,6 +35,12 @@ txn-error-file-conflicts =
        *[other] { $count } fichiers qui ne lui appartiennent pas
     }{" "}:
     {"  "}{ $list }
+txn-error-broken-links =
+    la transaction casserait { $count ->
+        [one] 1 paquet
+       *[other] { $count } paquets
+    }{"\u00A0"}:
+    {"  "}{ $list }
 txn-error-unreadable-entry = l'entrée installée { $entry } est illisible{" "}: { $reason }
 txn-error-hook-aborted = la transaction a été arrêtée par le hook { $hook }, qui définit AbortOnFail{" "}: il { $reason }{ $output }
 txn-error-hooks-unusable = la transaction n'a pas commencé, car les hooks PreTransaction n'ont pas tous pu être lus{" "}:{ $problems }
@@ -275,6 +281,9 @@ txn-undo-partial-upgrade = la prochaine mise à jour du système réinstalle les
 
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = le cache { $path } n'existe pas, création...
+
+# What to do after a transaction that would leave a package without a library.
+txn-remedy-update = Le remède habituel est `piko update`, qui met à jour tous les paquets ensemble
 
 # A previous transaction left its journal, and refuses every transaction.
 txn-remedy-unfinished = Une transaction précédente ne s'est pas terminée{"\u00A0"}; lancez `piko report` pour la voir

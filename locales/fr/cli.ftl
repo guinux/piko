@@ -536,6 +536,7 @@ txn-not-a-removal = ceci est un bogue{"\u00A0"}; lancez `piko plan -R` pour voir
 txn-overwrite-hint =
     pour écraser ces fichiers et aucun autre, assurez-vous que rien n'en a besoin, puis relancez la même commande avec{"\u00A0"}:
     {"  "}{ $options }
+txn-broken-links-hint = pour continuer malgré tout, relancez la même commande avec `--allow-broken-links`
 txn-scriptlet-failed = scriptlet { $kind } de { $package }{"\u00A0"}: { $outcome }
 txn-prompt-download = Procéder au téléchargement{"\u00A0"}? [O/n]
 txn-prompt-install = Procéder à l'installation{"\u00A0"}? [O/n]

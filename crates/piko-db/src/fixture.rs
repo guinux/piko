@@ -338,6 +338,99 @@ usr/bin/
 usr/bin/foo
 ";
 
+/// A dynamic ELF file that says what it needs, and holds no code that runs.
+#[derive(Clone, Debug, Default)]
+pub struct ElfSpec<'a> {
+    /// Whether it is a 32-bit file for `i386`, not a 64-bit one for `x86_64`.
+    pub narrow: bool,
+    /// Its `DT_SONAME`.
+    pub soname: Option<&'a str>,
+    /// Its `DT_NEEDED`.
+    pub needed: &'a [&'a str],
+    /// Its `DT_RUNPATH`.
+    pub runpath: Option<&'a str>,
+    /// How many bytes lie between its string table and its dynamic section.
+    pub code: usize,
+}
+
+impl ElfSpec<'_> {
+    /// The file: a header, two loadable segments and a dynamic one, in the order `ld` writes.
+    ///
+    /// # Panics
+    ///
+    /// If a size does not fit the field that holds it.
+    #[expect(clippy::unwrap_used, reason = "fixture setup failures are not recoverable")]
+    #[must_use]
+    pub fn build(&self) -> Vec<u8> {
+        const PT_LOAD: u32 = 1;
+        const PT_DYNAMIC: u32 = 2;
+        let word = |value: usize| {
+            let bytes = u64::try_from(value).unwrap().to_le_bytes();
+            bytes.get(..if self.narrow { 4 } else { 8 }).unwrap().to_vec()
+        };
+        let half = |value: u16| value.to_le_bytes().to_vec();
+        let (header, entry) = if self.narrow { (52_usize, 32_usize) } else { (64, 56) };
+
+        // `DT_NEEDED`, `DT_SONAME` and `DT_RUNPATH`, each with the offset of its name.
+        let mut strings = vec![0_u8];
+        let mut dynamic: Vec<(usize, usize)> = Vec::new();
+        let mut name = |tag: usize, text: &str| {
+            dynamic.push((tag, strings.len()));
+            strings.extend_from_slice(text.as_bytes());
+            strings.push(0);
+        };
+        self.needed.iter().for_each(|needed| name(1, needed));
+        self.soname.iter().for_each(|soname| name(14, soname));
+        self.runpath.iter().for_each(|runpath| name(29, runpath));
+
+        // The address of each byte is its offset plus this.
+        let base = 0x1000_usize;
+        let table = header.saturating_add(entry.saturating_mul(3));
+        let first = table.saturating_add(strings.len());
+        let second = first.saturating_add(self.code);
+        // `DT_STRTAB`, `DT_STRSZ` and `DT_NULL`.
+        dynamic.push((5, table.saturating_add(base)));
+        dynamic.push((10, strings.len()));
+        dynamic.push((0, 0));
+        let section: Vec<u8> =
+            dynamic.iter().flat_map(|(tag, value)| [word(*tag), word(*value)].concat()).collect();
+
+        let mut file = vec![0x7f, b'E', b'L', b'F', if self.narrow { 1 } else { 2 }, 1, 1];
+        file.resize(16, 0);
+        file.extend(half(3));
+        file.extend(half(if self.narrow { 3 } else { 62 }));
+        file.extend([1, 0, 0, 0]);
+        file.extend(word(0));
+        file.extend(word(header));
+        file.extend(word(0));
+        file.extend([0; 4]);
+        file.extend(half(u16::try_from(header).unwrap()));
+        file.extend(half(u16::try_from(entry).unwrap()));
+        file.extend(half(3));
+        file.resize(header, 0);
+        for (kind, offset, length) in [
+            (PT_LOAD, 0, first),
+            (PT_LOAD, second, section.len()),
+            (PT_DYNAMIC, second, section.len()),
+        ] {
+            let kind = kind.to_le_bytes().to_vec();
+            let place = [word(offset), word(offset.saturating_add(base)), word(0)].concat();
+            let size = [word(length), word(length)].concat();
+            let row = if self.narrow {
+                [kind, place, size, vec![0; 8]].concat()
+            } else {
+                [kind, vec![0; 4], place, size, vec![0; 8]].concat()
+            };
+            assert_eq!(row.len(), entry);
+            file.extend(row);
+        }
+        file.extend(strings);
+        file.resize(second, 0x90);
+        file.extend(section);
+        file
+    }
+}
+
 /// Builds a gzip-compressed tar archive from `(path, content)` pairs, laid out the way a real
 /// `alpm-repo-db` archive is. The outer file name carries no compression suffix. The gzip sits
 /// inside.

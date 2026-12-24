@@ -25,20 +25,33 @@
 //! A symbol missing from a library that keeps its name, a library opened with `dlopen`, and a file
 //! that no package owns.
 //!
-//! # It never stops a transaction
+//! # What refuses the transaction
 //!
-//! Each finding is a [`Problem`], which a frontend shows as a warning.
+//! A [`Problem`] for which [`Problem::breaks`] is true refuses it, unless
+//! [`crate::Transaction::allow_broken_links`] or an undo lets it go on. Two conditions must hold:
+//!
+//! - A repository holds the package. The user of another one has to build it again, and needs the new
+//!   library for that.
+//! - The declared dependencies of the package lead to the package that holds the library. Without
+//!   that, the package works on a system that has no such library: a plugin needs it, for example.
+//!
+//! A package that keeps a library of its own under the same name does not break either: a script can
+//! add the directory of that library with `LD_LIBRARY_PATH`, which no file shows.
+//!
+//! Each other one is a warning.
 
 mod elf;
 mod index;
+mod requirements;
 mod search;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use alpm_types::Soname;
+use alpm_types::{RelationOrSoname, Soname};
 use piko_db::EntryName;
 use piko_db::local::{LocalDatabase, LocalPackage};
 
@@ -52,12 +65,10 @@ use crate::rootfs::{LastLink, RootDir};
 pub use elf::{Abi, Elf, Outcome, read_file, read_stream};
 use index::Index;
 pub(crate) use index::{Needs, Update};
+use requirements::Requirements;
 use search::{After, Shipped};
 
-#[cfg(test)]
-pub(crate) use elf::tests::Spec;
-
-/// A library that a transaction leaves a package without. The transaction goes on.
+/// A library that a transaction leaves a package without.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Problem {
@@ -76,6 +87,8 @@ pub enum Problem {
         /// Whether the package is in no repository, so that only its user can build it again.
         /// `false` when the transaction does not know the repositories, as for a removal.
         foreign: bool,
+        /// See [`Problem::breaks`].
+        breaks: bool,
     },
     /// An incoming package needs a version of a library that the system will not have.
     #[error(
@@ -91,6 +104,8 @@ pub enum Problem {
         needed: String,
         /// The version of it that the system will have.
         installed: String,
+        /// See [`Problem::breaks`].
+        breaks: bool,
     },
     /// A file is too unusual to be read, so nothing is known of the libraries it needs.
     #[error(
@@ -104,6 +119,35 @@ pub enum Problem {
         /// The file, relative to the root.
         path: String,
     },
+}
+
+impl Problem {
+    /// Whether the package stops working: a repository holds it, and its dependencies lead to the
+    /// package that holds the library.
+    ///
+    /// `false` when the transaction does not know the repositories, as for a removal.
+    #[must_use]
+    pub const fn breaks(&self) -> bool {
+        match self {
+            Self::Removed { breaks, .. } | Self::OtherVersion { breaks, .. } => *breaks,
+            Self::NotChecked { .. } => false,
+        }
+    }
+
+    /// The package that the problem is about.
+    #[must_use]
+    pub fn package(&self) -> &str {
+        match self {
+            Self::Removed { package, .. }
+            | Self::OtherVersion { package, .. }
+            | Self::NotChecked { package, .. } => package,
+        }
+    }
+}
+
+/// The number of packages that `problems` name.
+pub(crate) fn packages(problems: &[Problem]) -> usize {
+    problems.iter().map(Problem::package).collect::<BTreeSet<_>>().len()
 }
 
 /// The first [`MAX_SHOWN`] of `names`, and how many others there are.
@@ -124,12 +168,15 @@ pub(crate) fn cut(names: &[String]) -> (String, usize) {
 pub(crate) struct Collected {
     /// Each dynamic ELF file, by path.
     files: BTreeMap<String, Elf>,
-    /// Each link that has the name of a library, with the path it leads to, relative to the root.
+    /// Each link that can lead to a library or to a directory of libraries, with the path it leads
+    /// to, relative to the root.
     links: BTreeMap<String, String>,
     /// Each other file that has the name of a library.
     others: BTreeSet<String>,
     /// Each ELF file that passes a bound of the reader.
     unread: Vec<String>,
+    /// The text of each configuration file of `ldconfig`, by path.
+    configuration: BTreeMap<String, String>,
 }
 
 impl Collected {
@@ -142,7 +189,7 @@ impl Collected {
         let Some(path) = member.path.to_str() else { return Ok(()) };
         match &member.link {
             Some(Link { kind, target, .. }) => {
-                if self::is_library(path) {
+                if self::is_library(path) || self::can_be_code(path) {
                     let target = match kind {
                         LinkKind::Symbolic if target.is_relative() => {
                             Path::new(search::parent(path)).join(target)
@@ -153,6 +200,11 @@ impl Collected {
                 }
             }
             None if path.ends_with('/') => {}
+            None if search::is_configuration(path) => {
+                if let Some(text) = search::read_configuration(contents)? {
+                    self.configuration.insert(path.to_owned(), text);
+                }
+            }
             None => match elf::read_stream(contents)? {
                 Outcome::Dynamic(elf) => {
                     self.files.insert(path.to_owned(), elf);
@@ -192,6 +244,10 @@ pub(crate) struct Incoming<'a> {
     pub(crate) collected: &'a Collected,
     /// Every path it lists, whatever `NoExtract` says.
     pub(crate) ships: &'a FileList,
+    /// Its `depend` entries.
+    pub(crate) depends: &'a [RelationOrSoname],
+    /// Its `provides` entries.
+    pub(crate) provides: &'a [RelationOrSoname],
 }
 
 /// What [`check`] compares.
@@ -205,14 +261,46 @@ pub(crate) struct Input<'a> {
     pub(crate) outgoing: Vec<(&'a str, &'a [PathBuf])>,
     /// Whether `NoExtract` keeps a path from being written.
     pub(crate) skips: &'a dyn Fn(&Path) -> bool,
-    /// The installed packages that no repository holds.
-    pub(crate) foreign: &'a BTreeSet<String>,
+    /// Whether `NoUpgrade` keeps the file at a path as it is.
+    pub(crate) keeps: &'a dyn Fn(&Path) -> bool,
+    /// The installed and incoming packages that no repository holds. `None` when the repositories
+    /// are not known.
+    pub(crate) foreign: Option<&'a BTreeSet<String>>,
     pub(crate) threads: usize,
     pub(crate) cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
-/// The libraries that disappear, by name and kind, with the directories they disappear from.
-type Lost = HashMap<(String, Abi), BTreeSet<String>>;
+impl Input<'_> {
+    /// Whether the transaction writes the `path` of an incoming package.
+    ///
+    /// `NoUpgrade` turns the file that would replace one on disk into a `.pacnew`.
+    fn writes(&self, path: &str) -> bool {
+        let path = Path::new(path);
+        !(self.skips)(path) && !((self.keeps)(path) && self.root.exists_through_links(path))
+    }
+
+    /// Whether the transaction deletes the `path` of an entry that it replaces or removes, and
+    /// writes nothing there.
+    fn deletes(&self, path: &str) -> bool {
+        let shipped = || self.incoming.iter().any(|package| package.ships.contains(path));
+        !(self.keeps)(Path::new(path)) && ((self.skips)(Path::new(path)) || !shipped())
+    }
+}
+
+/// Libraries, by name and kind.
+type Libraries = BTreeSet<(String, Abi)>;
+
+/// The libraries that disappear, by name and kind.
+type Lost<'a> = HashMap<(String, Abi), Vanished<'a>>;
+
+/// Where a library that disappears was.
+#[derive(Default)]
+struct Vanished<'a> {
+    /// The directories it disappears from.
+    directories: BTreeSet<String>,
+    /// The packages that held it.
+    owners: HashSet<&'a str>,
+}
 
 /// The user stopped the check.
 #[derive(Debug, Eq, PartialEq)]
@@ -226,26 +314,27 @@ pub(crate) struct Cancelled;
 /// # Errors
 ///
 /// [`Cancelled`] when [`Input::cancelled`] answers `true`.
-pub(crate) fn check(
-    input: &Input<'_>,
+pub(crate) fn check<'a>(
+    input: &Input<'a>,
     scanning: &mut dyn FnMut(),
 ) -> std::result::Result<(Vec<Problem>, Update), Cancelled> {
     let mut update = Update::default();
-    let shipped = self::shipped(input);
     let deleted: HashSet<&str> = input
         .outgoing
         .iter()
         .flat_map(|(_, files)| files.iter().filter_map(|path| path.to_str()))
-        .filter(|path| !path.ends_with('/') && self::is_library(path))
-        .filter(|path| {
-            !input.incoming.iter().any(|package| package.ships.contains(path))
-                || (input.skips)(Path::new(path))
-        })
+        .filter(|path| !path.ends_with('/') && self::is_library(path) && input.deletes(path))
         .collect();
-    let mut after = After::new(input.root, shipped, &deleted);
+    let configuration = input
+        .incoming
+        .iter()
+        .flat_map(|package| &package.collected.configuration)
+        .filter(|(path, _)| input.writes(path))
+        .map(|(_, text)| text.as_str());
+    let mut after = After::new(input.root, self::shipped(input), &deleted, configuration);
 
-    let lost = self::lost(input.root, &mut after, &deleted);
-    let mut removed: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let lost = self::lost(input, &mut after, &deleted);
+    let mut removed: BTreeMap<&str, Libraries> = BTreeMap::new();
     let mut problems = Vec::new();
 
     if !lost.is_empty() {
@@ -259,40 +348,49 @@ pub(crate) fn check(
         }
     }
 
+    let judge = Judge::new(input, &after);
     let mut names = None;
     for package in &input.incoming {
         let name = package.entry.name_str();
         update.incoming.push((package.entry.clone(), package.collected.needs()));
-        let mut other: BTreeMap<&str, String> = BTreeMap::new();
+        // By the library needed: the version that the system has, and its kind.
+        let mut other: BTreeMap<&str, (String, Abi)> = BTreeMap::new();
         for (path, elf) in &package.collected.files {
-            if (input.skips)(Path::new(path)) {
+            if !input.writes(path) {
                 continue;
             }
             let missing = self::missing(&after, &lost, path, elf);
             let directories = after.directories_of(path, elf);
             for needed in &elf.needed {
-                if missing.contains(needed) || other.contains_key(needed.as_str()) {
+                if missing.contains(&(needed.clone(), elf.abi))
+                    || other.contains_key(needed.as_str())
+                {
                     continue;
                 }
                 if directories.iter().any(|directory| after.holds(directory, needed, elf.abi)) {
                     continue;
                 }
                 let names = names.get_or_insert_with(|| after.system_names());
+                // A package can hold it in a directory that the program that loads the file adds to
+                // the search, in a way that the file does not show.
                 if let Some(installed) = self::other_version(&after, names, needed, elf.abi)
                     && !self::was_missing(input.root, path, needed)
-                    && !self::is_elsewhere(input, needed)
+                    && judge.holders(needed, elf.abi).is_empty()
                 {
-                    other.insert(needed, installed);
+                    other.insert(needed, (installed, elf.abi));
                 }
             }
             if !missing.is_empty() {
                 removed.entry(name).or_default().extend(missing);
             }
         }
-        problems.extend(other.into_iter().map(|(needed, installed)| Problem::OtherVersion {
-            package: name.to_owned(),
-            needed: needed.to_owned(),
-            installed,
+        problems.extend(other.into_iter().map(|(needed, (installed, abi))| {
+            Problem::OtherVersion {
+                package: name.to_owned(),
+                needed: needed.to_owned(),
+                breaks: judge.breaks_with(name, &installed, abi),
+                installed,
+            }
         }));
         problems.extend(
             package
@@ -303,12 +401,107 @@ pub(crate) fn check(
         );
     }
 
-    let removed = removed.into_iter().map(|(package, libraries)| Problem::Removed {
+    let removed = removed.into_iter().map(|(package, missing)| Problem::Removed {
         package: package.to_owned(),
-        libraries: libraries.into_iter().collect(),
-        foreign: input.foreign.contains(package),
+        breaks: judge.breaks_without(package, &missing, &lost),
+        libraries: missing
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        foreign: judge.is_foreign(package),
     });
     Ok((removed.chain(problems).collect(), update))
+}
+
+/// What decides whether a problem refuses the transaction.
+///
+/// Most transactions have no problem, so each part is made for the first one that asks.
+struct Judge<'a, 'b> {
+    input: &'b Input<'a>,
+    after: &'b After<'b>,
+    holders: OnceCell<Holders<'a>>,
+    requirements: OnceCell<Requirements<'a>>,
+}
+
+impl<'a, 'b> Judge<'a, 'b> {
+    fn new(input: &'b Input<'a>, after: &'b After<'b>) -> Self {
+        Self { input, after, holders: OnceCell::new(), requirements: OnceCell::new() }
+    }
+
+    fn is_foreign(&self, package: &str) -> bool {
+        self.input.foreign.is_some_and(|foreign| foreign.contains(package))
+    }
+
+    /// Whether `package` stops working without `missing`: it leads to a package that held one of
+    /// them, and has no copy of its own.
+    fn breaks_without(&self, package: &'a str, missing: &Libraries, lost: &Lost<'a>) -> bool {
+        missing.iter().any(|key @ (name, abi)| {
+            lost.get(key).is_some_and(|from| self.leads_to(package, &from.owners))
+                && !self.holders(name, *abi).contains(package)
+        })
+    }
+
+    /// Whether `package` stops working with the library `installed`: it leads to a package that
+    /// holds it.
+    fn breaks_with(&self, package: &'a str, installed: &str, abi: Abi) -> bool {
+        self.is_in_repository(package) && self.leads_to(package, &self.holders(installed, abi))
+    }
+
+    fn is_in_repository(&self, package: &str) -> bool {
+        self.input.foreign.is_some() && !self.is_foreign(package)
+    }
+
+    fn leads_to(&self, package: &'a str, owners: &HashSet<&str>) -> bool {
+        self.is_in_repository(package)
+            && self
+                .requirements
+                .get_or_init(|| Requirements::new(self.input))
+                .lead_to(package, owners)
+    }
+
+    /// The packages that hold the library `name` of the kind `abi` after the transaction, in any
+    /// directory.
+    fn holders(&self, name: &str, abi: Abi) -> HashSet<&'a str> {
+        self.holders.get_or_init(|| Holders::new(self.input)).of(self.after, name, abi)
+    }
+}
+
+/// The paths of each library that a package holds after the transaction, with the package, by the
+/// name of the library.
+struct Holders<'a>(HashMap<String, Vec<(&'a str, String)>>);
+
+impl<'a> Holders<'a> {
+    /// Reads the file list of every package that stays, once.
+    fn new(input: &Input<'a>) -> Self {
+        let mut held: HashMap<String, Vec<(&'a str, String)>> = HashMap::new();
+        let mut add = |package: &'a str, path: String| {
+            held.entry(search::name(&path).to_owned()).or_default().push((package, path));
+        };
+        for package in &input.incoming {
+            let Collected { files, links, .. } = package.collected;
+            for path in files.keys().chain(links.keys()) {
+                if self::is_library(path) && input.writes(path) {
+                    add(package.entry.name_str(), path.clone());
+                }
+            }
+        }
+        let leaving: HashSet<&str> = input.outgoing.iter().map(|(name, _)| *name).collect();
+        for package in input.local.iter().filter(|each| !leaving.contains(each.name().as_ref())) {
+            for path in self::listed_paths(package, &self::is_library).unwrap_or_default() {
+                add(package.name().as_ref(), path);
+            }
+        }
+        Self(held)
+    }
+
+    fn of(&self, after: &After<'_>, name: &str, abi: Abi) -> HashSet<&'a str> {
+        let held = self.0.get(name).into_iter().flatten();
+        held.filter(|(_, path)| after.holds(&after.real(search::parent(path)), name, abi))
+            .map(|(package, _)| *package)
+            .collect()
+    }
 }
 
 /// What each path will hold that an incoming package writes, for the paths a program can load.
@@ -319,7 +512,7 @@ fn shipped<'a>(input: &Input<'a>) -> HashMap<&'a str, Shipped<'a>> {
         let links = collected.links.iter().map(|(path, target)| (path, Shipped::Link(target)));
         let others = collected.others.iter().map(|path| (path, Shipped::Other));
         for (path, what) in files.chain(links).chain(others) {
-            if !(input.skips)(Path::new(path)) {
+            if input.writes(path) {
                 shipped.insert(path.as_str(), what);
             }
         }
@@ -332,9 +525,10 @@ fn shipped<'a>(input: &Input<'a>) -> HashMap<&'a str, Shipped<'a>> {
 ///
 /// A program asks for the `DT_SONAME` of a library, not for the name of its file. So the update of
 /// `libfoo.so.4.1` to `libfoo.so.4.2` loses nothing, as long as `libfoo.so.4` is there.
-fn lost(root: &RootDir, after: &mut After<'_>, deleted: &HashSet<&str>) -> Lost {
-    let mut candidates: Vec<(String, String, Abi)> = Vec::new();
-    for path in deleted.iter().filter(|path| self::is_library(path)) {
+fn lost<'a>(input: &Input<'a>, after: &mut After<'_>, deleted: &HashSet<&str>) -> Lost<'a> {
+    let root = input.root;
+    let mut candidates: Vec<(&str, String, Abi)> = Vec::new();
+    for path in deleted {
         let file = match root.open_file(Path::new(path), LastLink::Refuse) {
             Ok(file) => {
                 after.deletes(&file);
@@ -347,14 +541,20 @@ fn lost(root: &RootDir, after: &mut After<'_>, deleted: &HashSet<&str>) -> Lost 
         };
         if let Ok(Outcome::Dynamic(elf)) = elf::read_file(&file) {
             let name = elf.soname.unwrap_or_else(|| search::name(path).to_owned());
-            candidates.push((after.real(search::parent(path)), name, elf.abi));
+            candidates.push((path, name, elf.abi));
         }
     }
     // Once every deleted file is known, because a link can lead to one of them.
     let mut lost = Lost::new();
-    for (directory, name, abi) in candidates {
-        if !after.holds(&directory, &name, abi) {
-            lost.entry((name, abi)).or_default().insert(directory);
+    for (path, name, abi) in candidates {
+        let directory = search::parent(path);
+        if !after.holds(&after.real(directory), &name, abi) {
+            let vanished = lost.entry((name, abi)).or_default();
+            vanished.directories.insert(after.former(directory));
+            let holds = |files: &[PathBuf]| files.iter().any(|file| file == Path::new(path));
+            vanished.owners.extend(
+                input.outgoing.iter().filter(|(_, files)| holds(files)).map(|(owner, _)| *owner),
+            );
         }
     }
     lost
@@ -362,19 +562,22 @@ fn lost(root: &RootDir, after: &mut After<'_>, deleted: &HashSet<&str>) -> Lost 
 
 /// The libraries of `lost` that the file at `path` found before the transaction and does not find
 /// after it.
-fn missing(after: &After<'_>, lost: &Lost, path: &str, elf: &Elf) -> BTreeSet<String> {
+fn missing(after: &After<'_>, lost: &Lost<'_>, path: &str, elf: &Elf) -> Libraries {
+    let mut missing = Libraries::new();
     if lost.is_empty() {
-        return BTreeSet::new();
+        return missing;
     }
-    let mut directories = None;
-    let mut missing = BTreeSet::new();
+    let mut searched = None;
     for needed in &elf.needed {
-        let Some(from) = lost.get(&(needed.clone(), elf.abi)) else { continue };
-        let directories = directories.get_or_insert_with(|| after.directories_of(path, elf));
-        if directories.iter().any(|directory| from.contains(directory))
-            && !directories.iter().any(|directory| after.holds(directory, needed, elf.abi))
+        let key = (needed.clone(), elf.abi);
+        let Some(from) = lost.get(&key) else { continue };
+        let (before, now) = searched.get_or_insert_with(|| {
+            (after.former_directories_of(path, elf), after.directories_of(path, elf))
+        });
+        if before.iter().any(|directory| from.directories.contains(directory))
+            && !now.iter().any(|directory| after.holds(directory, needed, elf.abi))
         {
-            missing.insert(needed.clone());
+            missing.insert(key);
         }
     }
     missing
@@ -389,10 +592,12 @@ struct User<'a> {
 
 /// The files of the packages that stay which need a library of `lost`.
 ///
-/// `index` says which packages to read, and gets a section for each package it did not know.
+/// `index` says which packages to read, and gets a section for each package it did not know. A
+/// package with a file that could not be read gets none: the file can need a library that the section
+/// would not name.
 fn installed_users<'a>(
     input: &Input<'a>,
-    lost: &Lost,
+    lost: &Lost<'_>,
     index: &mut Index,
 ) -> std::result::Result<Vec<User<'a>>, Cancelled> {
     let is_lost = |(abi, name): &(Abi, String)| lost.contains_key(&(name.clone(), *abi));
@@ -407,7 +612,7 @@ fn installed_users<'a>(
     let listed = parallel::map_ordered(
         &to_read,
         input.threads,
-        |package| go_on().map(|()| self::candidates(package)),
+        |package| go_on().map(|()| self::listed_paths(package, &self::can_be_code)),
         || {},
     )
     .map_err(|(_, cancelled)| cancelled)?;
@@ -417,7 +622,9 @@ fn installed_users<'a>(
     let files: Vec<(usize, &str)> = listed
         .iter()
         .enumerate()
-        .flat_map(|(package, paths)| paths.iter().map(move |path| (package, path.as_str())))
+        .flat_map(|(package, paths)| {
+            paths.iter().flatten().map(move |path| (package, path.as_str()))
+        })
         .collect();
     let read = parallel::map_ordered(
         &files,
@@ -425,31 +632,64 @@ fn installed_users<'a>(
         |(_, path)| {
             go_on()?;
             let file = input.root.open_file(Path::new(path), LastLink::Refuse);
-            // A file that passes a bound of the reader was reported when it was installed.
             Ok(match file.and_then(|file| elf::read_file(&file)) {
-                Ok(Outcome::Dynamic(elf)) => Some(elf),
-                _ => None,
+                Ok(Outcome::Dynamic(elf)) => Installed::Dynamic(elf),
+                // A file that passes a bound of the reader was reported when it was installed.
+                Ok(Outcome::NotDynamic | Outcome::TooLarge) => Installed::NeedsNothing,
+                Err(error) if self::is_no_file(&error) => Installed::NeedsNothing,
+                Err(_) => Installed::Unreadable,
             })
         },
         || {},
     )
     .map_err(|(_, cancelled)| cancelled)?;
 
-    let mut needs = vec![Needs::new(); to_read.len()];
+    // `None` for a package that the index must not describe.
+    let mut needs: Vec<Option<Needs>> =
+        listed.iter().map(|paths| paths.as_ref().map(|_| Needs::new())).collect();
     let mut users = Vec::new();
-    for ((position, path), elf) in files.into_iter().zip(read) {
-        let (Some(elf), Some(package)) = (elf, to_read.get(position)) else { continue };
-        if let Some(needs) = needs.get_mut(position) {
-            needs.extend(self::needs_of(&elf));
-        }
-        if self::needs_of(&elf).any(|need| is_lost(&need)) {
-            users.push(User { package: package.name().as_ref(), path: path.to_owned(), elf });
+    for ((position, path), read) in files.into_iter().zip(read) {
+        let (Some(needs), Some(package)) = (needs.get_mut(position), to_read.get(position)) else {
+            continue;
+        };
+        match read {
+            Installed::Dynamic(elf) => {
+                if let Some(needs) = needs {
+                    needs.extend(self::needs_of(&elf));
+                }
+                if self::needs_of(&elf).any(|need| is_lost(&need)) {
+                    let package = package.name().as_ref();
+                    users.push(User { package, path: path.to_owned(), elf });
+                }
+            }
+            Installed::NeedsNothing => {}
+            // `NoExtract` explains a file that is not there.
+            Installed::Unreadable if (input.skips)(Path::new(path)) => {}
+            Installed::Unreadable => *needs = None,
         }
     }
     for (package, needs) in to_read.into_iter().zip(needs) {
-        index.insert(package.entry(), package.path(), needs);
+        if let Some(needs) = needs {
+            index.insert(package.entry(), package.path(), needs);
+        }
     }
     Ok(users)
+}
+
+/// What the read of an installed file gave.
+enum Installed {
+    Dynamic(Elf),
+    /// The file needs no library.
+    NeedsNothing,
+    /// The file is absent, or the system could not read it.
+    Unreadable,
+}
+
+/// Whether [`RootDir::open_file`] refused a path that holds a link, a directory or a device. The
+/// file that a link leads to is listed under its own path.
+fn is_no_file(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidInput
+        || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
 }
 
 /// The directories whose files are never opened: they hold data, headers, configuration, or code
@@ -478,26 +718,22 @@ const DATA_EXTENSIONS: [&str; 56] = [
     "xml", "zst",
 ];
 
-/// The files of `package` that can be programs or libraries.
-///
-/// A file list that cannot be read has none, as in the conflict check.
-fn candidates(package: &LocalPackage) -> Vec<String> {
+/// The files of `package` that `wanted` accepts. `None` when its file list cannot be read.
+fn listed_paths(package: &LocalPackage, wanted: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
     let mut paths = Vec::new();
-    // The text is enough here, and the parse of every list takes 0.7 s for 1245 packages. A line
-    // that is not a path names no file.
+    // The text is enough here, and the parse of every list takes 0.7 s for 1245 packages.
+    let is_header = |line: &str| line.starts_with('%') && line.ends_with('%');
     let parsed = package.files_may_list(|line| {
-        if self::can_be_code(line) {
+        if !is_header(line) && wanted(line) {
             paths.push(line.to_owned());
         }
         false
     });
     if parsed {
-        paths.clear();
-        if let Ok(files) = package.file_list() {
-            paths.extend(files.filter(|path| self::can_be_code(path)).map(str::to_owned));
-        }
+        let files = package.file_list().ok()?;
+        return Some(files.filter(|path| wanted(path)).map(str::to_owned).collect());
     }
-    paths
+    Some(paths)
 }
 
 /// Whether the file at `path` can be a program or a library, by its path alone.
@@ -542,19 +778,6 @@ fn was_missing(root: &RootDir, path: &str, needed: &str) -> bool {
     let read =
         root.open_file(Path::new(path), LastLink::Refuse).and_then(|file| elf::read_file(&file));
     matches!(read, Ok(Outcome::Dynamic(elf)) if elf.needed.iter().any(|name| name == needed))
-}
-
-/// Whether some package holds a file `needed` in any directory. The program that loads the file can
-/// add this directory to the search, in a way that the file does not show.
-fn is_elsewhere(input: &Input<'_>, needed: &str) -> bool {
-    let matches = |path: &str| search::name(path) == needed;
-    input.incoming.iter().any(|package| {
-        let Collected { files, links, .. } = package.collected;
-        files.keys().chain(links.keys()).any(|path| matches(path))
-    }) || input.local.iter().any(|package| {
-        package.files_may_list(matches)
-            && package.file_list().is_ok_and(|mut files| files.any(matches))
-    })
 }
 
 #[cfg(test)]

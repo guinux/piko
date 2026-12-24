@@ -138,6 +138,13 @@ impl Localize for Error {
                     .arg("count", conflicts.len())
                     .arg("list", Arg::list(bounded(shown, conflicts.len()), "txn-join-lines"))
             }
+            Self::BrokenLinks { problems, .. } => {
+                let shown: Vec<Message> =
+                    problems.iter().take(MAX_SHOWN).map(Localize::message).collect();
+                Message::new("txn-error-broken-links")
+                    .arg("count", links::packages(problems))
+                    .arg("list", Arg::list(bounded(shown, problems.len()), "txn-join-lines"))
+            }
             Self::UnreadableEntry { entry, reason } => Message::new("txn-error-unreadable-entry")
                 .arg("entry", entry.as_str())
                 .arg("reason", said(reason)),
@@ -288,9 +295,15 @@ impl Error {
     ///
     /// A journal left by a previous run refuses every transaction, and `piko report` prints
     /// what that run did and the commands that finish it.
+    ///
+    /// A package that loses a library is usually older than the library, so an update of the whole
+    /// system brings one that agrees.
     #[must_use]
     pub fn remedies(&self) -> Vec<Message> {
         match self {
+            Self::BrokenLinks { updates_system: false, .. } => {
+                vec![Message::new("txn-remedy-update")]
+            }
             Self::UnfinishedTransaction { .. } | Self::JournalUnreadable { .. } => {
                 vec![Message::new("txn-remedy-unfinished")]
             }
@@ -389,7 +402,7 @@ impl Localize for stash::Problem {
 impl Localize for links::Problem {
     fn message(&self) -> Message {
         match self {
-            Self::Removed { package, libraries, foreign } => {
+            Self::Removed { package, libraries, foreign, .. } => {
                 let id = if *foreign { "txn-links-removed-foreign" } else { "txn-links-removed" };
                 let (shown, more) = links::cut(libraries);
                 Message::new(id)
@@ -397,7 +410,7 @@ impl Localize for links::Problem {
                     .arg("libraries", shown)
                     .arg("more", more)
             }
-            Self::OtherVersion { package, needed, installed } => {
+            Self::OtherVersion { package, needed, installed, .. } => {
                 Message::new("txn-links-other-version")
                     .arg("package", piko_db::printable(package))
                     .arg("needed", piko_db::printable(needed))
@@ -687,6 +700,26 @@ mod tests {
         PathBuf::from("/var/cache/pacman/pkg/foo-1-1-x86_64.pkg.tar.zst")
     }
 
+    fn broken(index: usize) -> links::Problem {
+        links::Problem::Removed {
+            package: format!("foo{index}"),
+            libraries: vec!["libbar.so.1".to_owned()],
+            foreign: false,
+            breaks: true,
+        }
+    }
+
+    /// An update is the remedy, except for an update.
+    #[test]
+    fn a_library_that_is_lost_advises_an_update() {
+        let advised = |updates_system| {
+            let error = Error::BrokenLinks { problems: vec![broken(1)], updates_system };
+            error.remedies().iter().map(|remedy| remedy.id().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(advised(false), ["txn-remedy-update"]);
+        assert!(advised(true).is_empty());
+    }
+
     fn conflict(index: usize) -> FileConflict {
         FileConflict {
             package: format!("foo{index}"),
@@ -846,6 +879,15 @@ mod tests {
                     .collect(),
             },
             Error::FileConflicts { conflicts: (0..MAX_SHOWN + 3).map(conflict).collect() },
+            Error::BrokenLinks { problems: vec![broken(1)], updates_system: false },
+            Error::BrokenLinks {
+                problems: vec![broken(1), broken(1), broken(2)],
+                updates_system: false,
+            },
+            Error::BrokenLinks {
+                problems: (0..MAX_SHOWN + 3).map(broken).collect(),
+                updates_system: false,
+            },
             Error::UnreadableEntry { entry: "foo-1-1".to_owned(), reason: "bad".to_owned() },
             Error::HookAborted {
                 hook: "a.hook".to_owned(),
@@ -998,6 +1040,7 @@ mod tests {
                 | Error::UnsupportedPackageCompression { .. }
                 | Error::ExtractionRefused { .. }
                 | Error::FileConflicts { .. }
+                | Error::BrokenLinks { .. }
                 | Error::UnreadableEntry { .. }
                 | Error::HookAborted { .. }
                 | Error::HooksUnusable { .. }
@@ -1120,6 +1163,7 @@ mod tests {
             package: "foo".to_owned(),
             libraries: (0..count).map(|index| format!("libbar{index}.so.1")).collect(),
             foreign,
+            breaks: false,
         };
         let links = [
             removed(1, false),
@@ -1130,6 +1174,7 @@ mod tests {
                 package: "foo".to_owned(),
                 needed: "libbar.so.2".to_owned(),
                 installed: "libbar.so.1".to_owned(),
+                breaks: false,
             },
             links::Problem::NotChecked {
                 package: "foo".to_owned(),

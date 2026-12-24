@@ -322,6 +322,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             asdeps,
             asexplicit,
             overwrite,
+            allow_broken_links,
             noscriptlet,
             hookdir,
             noconfirm,
@@ -343,6 +344,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     accept_older: false,
                     max_age: 0,
                     overwrite,
+                    allow_broken_links: *allow_broken_links,
                     noscriptlet: *noscriptlet,
                     hookdir,
                     noconfirm: *noconfirm,
@@ -362,6 +364,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             accept_older,
             max_age,
             overwrite,
+            allow_broken_links,
             noscriptlet,
             hookdir,
             noconfirm,
@@ -383,6 +386,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     accept_older: *accept_older,
                     max_age: *max_age,
                     overwrite,
+                    allow_broken_links: *allow_broken_links,
                     noscriptlet: *noscriptlet,
                     hookdir,
                     noconfirm: *noconfirm,
@@ -628,6 +632,8 @@ struct SyncArgs<'a> {
     max_age: u64,
     /// `--overwrite` glob patterns.
     overwrite: &'a [String],
+    /// `--allow-broken-links`.
+    allow_broken_links: bool,
     /// `--noscriptlet`. Inverted into `SideEffects::scriptlets` by [`sync`].
     noscriptlet: bool,
     /// `--hookdir`, replacing the configured list when non-empty.
@@ -733,6 +739,7 @@ fn sync(
             reasons: args.reasons,
             needed: args.needed,
             overwrite: args.overwrite.to_vec(),
+            allow_broken_links: args.allow_broken_links,
             side_effects: cmd::txn::SideEffects {
                 scriptlets: !args.noscriptlet,
                 recording: record,

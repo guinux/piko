@@ -84,6 +84,9 @@ impl PrepareFailure {
             Self::Install(InstallFailure::Unsatisfiable(diagnosis)) => {
                 Refusal::diagnosed(diagnosis)
             }
+            Self::Install(failure @ InstallFailure::BreaksDependencies(broken)) => {
+                Refusal { facts: broken.facts(), ..Refusal::new(failure.message()) }
+            }
             Self::Install(failure) => Refusal::new(failure.message()),
             Self::Expansion(failure) => Refusal::new(failure.message()),
         }
@@ -99,8 +102,8 @@ impl PrepareFailure {
 pub struct Refusal {
     /// The error itself.
     pub summary: Message,
-    /// The facts of an unsatisfiable request that support the summary. Empty for a failure
-    /// that is not a solver's diagnosis.
+    /// The facts that support the summary: those of an unsatisfiable request, or the
+    /// dependencies an install breaks. Empty for another failure.
     pub facts: Vec<Message>,
     /// The single changes that leave the request solvable. See [`Diagnosis::remedies`].
     pub remedies: Vec<Message>,
@@ -142,6 +145,7 @@ pub struct PreparedInstall<'a> {
     configs: &'a [RepositoryConfig],
     files: &'a [FileTarget],
     reasons: ReasonPolicy,
+    updates_system: bool,
 }
 
 impl PreparedInstall<'_> {
@@ -183,6 +187,7 @@ impl PreparedInstall<'_> {
             self.reasons,
             origins,
         )
+        .map(|plan| plan.updating_system(self.updates_system))
     }
 }
 
@@ -227,6 +232,7 @@ pub fn prepare_install<'a>(
         configs: catalog.configs,
         files: &targets.files,
         reasons: request.reasons,
+        updates_system: request.sysupgrade.is_some(),
     })
 }
 

@@ -856,6 +856,9 @@ gui-conflicts-confirm-detail = { $count ->
 gui-cascade = Remove the packages that need them
 gui-cascade-detail = The plan lists them before anything is removed.
 gui-cascade-button = Include them in the plan
+gui-broken-links = Continue anyway
+gui-broken-links-detail = The packages above stop working until an update brings a version that agrees.
+gui-broken-links-button = Continue and retry
 gui-merge-choose = Choose a file
 gui-merge-choose-detail = A package shipped a new version of a configuration file you changed. Choose a file to compare the two versions and decide what to keep. Reading the two files asks for an administrator password.
 

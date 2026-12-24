@@ -3,7 +3,7 @@
 //! Each test installs its packages by hand, describes the incoming ones, and asks [`check`].
 
 use super::*;
-use piko_db::fixture::DbFixture;
+use piko_db::fixture::{DbFixture, ElfSpec as Spec, PackageSpec};
 
 /// A system, and a transaction on it.
 struct Scene {
@@ -12,8 +12,11 @@ struct Scene {
     /// The database path, whose `local` is a link to the fixture.
     dbpath: tempfile::TempDir,
     incoming: Vec<(String, Collected, FileList)>,
+    /// The `depend` entries of each incoming package that has some, by name.
+    depends: BTreeMap<String, Vec<RelationOrSoname>>,
     outgoing: Vec<(String, Vec<PathBuf>)>,
     no_extract: Vec<&'static str>,
+    no_upgrade: Vec<&'static str>,
 }
 
 /// What a package holds at a path.
@@ -63,20 +66,27 @@ impl Scene {
             db,
             dbpath,
             incoming: Vec::new(),
+            depends: BTreeMap::new(),
             outgoing: Vec::new(),
             no_extract: Vec::new(),
+            no_upgrade: Vec::new(),
         }
     }
 
     /// Installs a package: its entry, and its files.
     fn installed(self, name: &str, files: &[(&str, Holds<'_>)]) -> Self {
+        self.installed_with(name, &[], files)
+    }
+
+    /// [`Self::installed`], for a package that declares dependencies.
+    fn installed_with(self, name: &str, depends: &[&str], files: &[(&str, Holds<'_>)]) -> Self {
         for (path, holds) in files {
             holds.write(&self.root.path().join(path));
         }
         let list: Vec<String> = self::listed_paths(files).into_iter().collect();
         self.db
             .package(&format!("{name}-1-1"))
-            .with_defaults()
+            .desc(&PackageSpec::new(name, "1-1").depends(depends.iter().copied()).local_desc())
             .files(&format!("%FILES%\n{}\n", list.join("\n")))
             .build();
         self
@@ -112,6 +122,13 @@ impl Scene {
         self
     }
 
+    /// The last incoming package declares dependencies.
+    fn that_needs(mut self, depends: &[&str]) -> Self {
+        let name = self.incoming.last().unwrap().0.clone();
+        self.depends.insert(name, depends.iter().map(|text| text.parse().unwrap()).collect());
+        self
+    }
+
     /// Writes a file that no package owns.
     fn unowned(self, path: &str, holds: &Holds<'_>) -> Self {
         holds.write(&self.root.path().join(path));
@@ -120,16 +137,17 @@ impl Scene {
 
     /// What the check finds, and whether it read the installed files.
     fn checked(&self, foreign: &[&str]) -> (Vec<Problem>, bool) {
-        let (problems, scanned, _) = self.checked_for_update(foreign);
+        let (problems, scanned, _) = self.checked_for_update(Some(foreign));
         (problems, scanned)
     }
 
     /// [`Self::checked`], and what the end of the transaction writes in the index.
-    fn checked_for_update(&self, foreign: &[&str]) -> (Vec<Problem>, bool, Update) {
+    fn checked_for_update(&self, foreign: Option<&[&str]>) -> (Vec<Problem>, bool, Update) {
         let root = RootDir::open(self.root.path()).unwrap();
         let local = LocalDatabase::open(self.db.path()).unwrap();
-        let foreign = foreign.iter().map(|name| (*name).to_owned()).collect();
+        let foreign = foreign.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
         let skips = |path: &Path| self.no_extract.iter().any(|skipped| path == Path::new(skipped));
+        let keeps = |path: &Path| self.no_upgrade.iter().any(|kept| path == Path::new(kept));
         let entries: Vec<EntryName> = self
             .incoming
             .iter()
@@ -142,7 +160,13 @@ impl Scene {
             incoming: entries
                 .iter()
                 .zip(&self.incoming)
-                .map(|(entry, (_, collected, ships))| Incoming { entry, collected, ships })
+                .map(|(entry, (name, collected, ships))| Incoming {
+                    entry,
+                    collected,
+                    ships,
+                    depends: self.depends.get(name).map_or(&[], Vec::as_slice),
+                    provides: &[],
+                })
                 .collect(),
             outgoing: self
                 .outgoing
@@ -150,7 +174,8 @@ impl Scene {
                 .map(|(name, files)| (name.as_str(), files.as_slice()))
                 .collect(),
             skips: &skips,
-            foreign: &foreign,
+            keeps: &keeps,
+            foreign: foreign.as_ref(),
             threads: 2,
             cancelled: &|| false,
         };
@@ -169,6 +194,7 @@ fn removed(package: &str, libraries: &[&str]) -> Problem {
         package: package.to_owned(),
         libraries: libraries.iter().map(|name| (*name).to_owned()).collect(),
         foreign: false,
+        breaks: false,
     }
 }
 
@@ -204,6 +230,54 @@ fn a_package_in_no_repository_is_marked_as_one_to_rebuild() {
     let scene = foo_and_its_user().removes("libfoo").installs("libfoo", &foo_2());
     let (problems, _) = scene.checked(&["user"]);
     assert!(matches!(problems.as_slice(), [Problem::Removed { foreign: true, .. }]));
+}
+
+/// `user` needs `middle`, which needs `libfoo`: the link between the packages is declared, and the
+/// library is not.
+fn foo_and_its_declared_user() -> Scene {
+    Scene::new()
+        .installed("libfoo", &[("usr/lib/libfoo.so.1", library("libfoo.so.1"))])
+        .installed_with("middle", &["libfoo>=1"], &[])
+        .installed_with("user", &["middle"], &[("usr/bin/user", program(&["libfoo.so.1"]))])
+        .installed("plugins", &[("usr/lib/plugin.so", program(&["libfoo.so.1"]))])
+        .removes("libfoo")
+        .installs("libfoo", &foo_2())
+}
+
+/// The names of the packages in `problems` that refuse the transaction.
+fn broken(problems: &[Problem]) -> Vec<&str> {
+    problems.iter().filter(|problem| problem.breaks()).map(Problem::package).collect()
+}
+
+/// `plugins` works on a system without `libfoo`, as nothing it declares leads there.
+#[test]
+fn a_package_breaks_when_its_dependencies_lead_to_the_library() {
+    let scene = foo_and_its_declared_user();
+    let (problems, _) = scene.checked(&[]);
+    let named: Vec<&str> = problems.iter().map(Problem::package).collect();
+    assert_eq!(named, ["plugins", "user"]);
+    assert_eq!(self::broken(&problems), ["user"]);
+}
+
+/// Its user needs the new library to build it again, so a refusal would leave no way out. When the
+/// repositories are not known, no package is known to be in one.
+#[test]
+fn a_package_in_no_known_repository_never_breaks() {
+    let scene = foo_and_its_declared_user();
+    assert!(self::broken(&scene.checked(&["user"]).0).is_empty());
+    assert!(self::broken(&scene.checked_for_update(None).0).is_empty());
+}
+
+/// The dependencies of the incoming version count, not those of the installed one.
+#[test]
+fn an_incoming_package_breaks_by_the_dependencies_it_declares() {
+    let new = || [("usr/bin/new", program(&["libfoo.so.2"]))];
+    let scene = || foo_and_its_user().installed_with("new", &["libfoo"], &[]).removes("new");
+    let declared = scene().installs("new", &new()).that_needs(&["libfoo"]);
+    assert_eq!(self::broken(&declared.checked(&[]).0), ["new"]);
+    let optional = scene().installs("new", &new());
+    let (problems, _) = optional.checked(&[]);
+    assert_eq!((problems.len(), self::broken(&problems).len()), (1, 0));
 }
 
 #[test]
@@ -331,6 +405,32 @@ fn a_library_that_no_extract_stops_is_lost() {
     assert_eq!(scene.problems(), [removed("user", &["libfoo.so.1"])]);
 }
 
+/// `NoUpgrade` keeps the old library on disk, whether the new version ships one at its path or not.
+#[test]
+fn a_library_that_no_upgrade_keeps_is_not_lost() {
+    let libfoo = |soname| [("usr/lib/libfoo.so.1", library(soname))];
+    for incoming in [&libfoo("libfoo.so.2")[..], &foo_2()[..]] {
+        let mut scene = Scene::new()
+            .installed("libfoo", &libfoo("libfoo.so.1"))
+            .installed("user", &[("usr/bin/user", program(&["libfoo.so.1"]))])
+            .removes("libfoo")
+            .installs("libfoo", incoming);
+        scene.no_upgrade = vec!["usr/lib/libfoo.so.1"];
+        assert_eq!(scene.checked(&[]), (Vec::new(), false));
+    }
+}
+
+/// `NoUpgrade` keeps nothing at a path that is empty: the file of the package goes there.
+#[test]
+fn an_incoming_file_that_no_upgrade_names_is_written_where_nothing_is() {
+    let mut scene =
+        foo_and_its_user().installs("new", &[("usr/bin/new", program(&["libfoo.so.2"]))]);
+    scene.no_upgrade = vec!["usr/bin/new"];
+    assert_eq!(scene.problems().len(), 1);
+    let scene = scene.unowned("usr/bin/new", &program(&[]));
+    assert_eq!(scene.problems(), []);
+}
+
 /// `ldconfig` makes a link for a library that ships none. The link stays, and leads to nothing.
 #[test]
 fn a_link_to_a_deleted_library_does_not_count() {
@@ -340,6 +440,95 @@ fn a_link_to_a_deleted_library_does_not_count() {
         .installed("user", &[("usr/bin/user", program(&["libfoo.so.1"]))])
         .removes("libfoo");
     assert_eq!(scene.problems(), [removed("user", &["libfoo.so.1"])]);
+}
+
+/// The new version ships no link either, and `ldconfig` makes the link again. It does nothing for a
+/// directory that is not in its configuration.
+#[test]
+fn a_link_that_ldconfig_makes_again_counts() {
+    let scene = |directory: &str, runpath| {
+        let file = |version| format!("{directory}/libfoo.so.{version}");
+        let user = Spec { needed: &["libfoo.so.1"], runpath, ..Spec::default() };
+        Scene::new()
+            .installed("libfoo", &[(&file("1.0"), library("libfoo.so.1"))])
+            .unowned(&file("1"), &Holds::Link("libfoo.so.1.0"))
+            .installed("user", &[("usr/bin/user", Holds::Elf(user))])
+            .removes("libfoo")
+            .installs("libfoo", &[(&file("1.1"), library("libfoo.so.1"))])
+    };
+    assert_eq!(scene("usr/lib", None).checked(&[]), (Vec::new(), false));
+    let private = scene("usr/lib/foo", Some("/usr/lib/foo"));
+    assert_eq!(private.problems(), [removed("user", &["libfoo.so.1"])]);
+}
+
+/// The library moves, and the same version of its package adds the new directory to the search.
+#[test]
+fn a_directory_that_the_transaction_adds_to_the_search_counts() {
+    let scene = |configuration| {
+        foo_and_its_user().removes("libfoo").installs(
+            "libfoo",
+            &[
+                ("usr/lib/foo/libfoo.so.1", library("libfoo.so.1")),
+                (configuration, Holds::Text("/usr/lib/foo\n")),
+            ],
+        )
+    };
+    assert_eq!(scene("etc/ld.so.conf.d/foo.conf").problems(), []);
+    let elsewhere = [removed("user", &["libfoo.so.1"])];
+    assert_eq!(scene("etc/foo.conf").problems(), elsewhere);
+    // `NoExtract` keeps the configuration from being written.
+    let mut stopped = scene("etc/ld.so.conf.d/foo.conf");
+    stopped.no_extract = vec!["etc/ld.so.conf.d/foo.conf"];
+    assert_eq!(stopped.problems(), elsewhere);
+}
+
+/// A program names the directory of a library through a link, which leads to the directory of each
+/// version in turn.
+#[test]
+fn a_search_path_follows_the_links_that_the_transaction_writes() {
+    let user = Spec { needed: &["libcore.so"], runpath: Some("/usr/lib/foo"), ..Spec::default() };
+    let scene = Scene::new()
+        .installed(
+            "foo",
+            &[
+                ("usr/lib/foo-1/libcore.so", library("libcore.so")),
+                ("usr/lib/foo", Holds::Link("foo-1")),
+            ],
+        )
+        .installed("user", &[("usr/bin/user", Holds::Elf(user))])
+        .removes("foo");
+    let link = || ("usr/lib/foo", Holds::Link("foo-2"));
+    let core = ("usr/lib/foo-2/libcore.so", library("libcore.so"));
+    let scene = scene.installs("foo", &[core, link()]);
+    assert_eq!(scene.problems(), []);
+
+    let mut dropped = scene;
+    dropped.incoming.clear();
+    let dropped = dropped.installs("foo", &[link()]);
+    assert_eq!(dropped.problems(), [removed("user", &["libcore.so"])]);
+}
+
+/// A script can add the directory of the copy to the search, so the program may still work. A copy
+/// of another kind of code does not help it.
+#[test]
+fn a_package_with_its_own_copy_does_not_break() {
+    let broken = |narrow| {
+        let copy = Spec { soname: Some("libfoo.so.1"), narrow, ..Spec::default() };
+        let user = [
+            ("opt/user/user", program(&["libfoo.so.1"])),
+            ("opt/user/lib/libfoo.so.1", Holds::Elf(copy)),
+        ];
+        let scene = Scene::new()
+            .installed("libfoo", &[("usr/lib/libfoo.so.1", library("libfoo.so.1"))])
+            .installed_with("user", &["libfoo"], &user)
+            .removes("libfoo")
+            .installs("libfoo", &foo_2());
+        let (problems, _) = scene.checked(&[]);
+        assert_eq!(problems.iter().map(Problem::package).collect::<Vec<_>>(), ["user"]);
+        problems.iter().any(Problem::breaks)
+    };
+    assert!(!broken(false));
+    assert!(broken(true));
 }
 
 #[test]
@@ -359,6 +548,7 @@ fn an_incoming_package_that_needs_another_version_is_named() {
         package: "new".to_owned(),
         needed: "libfoo.so.2".to_owned(),
         installed: "libfoo.so.1".to_owned(),
+        breaks: false,
     };
     let scene = foo_and_its_user().installs("new", &[("usr/bin/new", new())]);
     assert_eq!(scene.checked(&[]), (vec![expected], false));
@@ -382,6 +572,19 @@ fn an_incoming_package_that_needs_another_version_is_named() {
     assert_eq!(scene.problems(), []);
 }
 
+/// A 32-bit `libfoo` in version 2 does not serve a 64-bit program.
+#[test]
+fn a_new_version_of_another_kind_is_not_the_one_needed() {
+    let narrow = Spec { narrow: true, soname: Some("libfoo.so.2"), ..Spec::default() };
+    let scene = foo_and_its_user()
+        .installed("lib32-libfoo", &[("usr/lib32/libfoo.so.2", Holds::Elf(narrow))])
+        .installs("new", &[("usr/bin/new", program(&["libfoo.so.2"]))])
+        .that_needs(&["libfoo"]);
+    let (problems, _) = scene.checked(&[]);
+    assert!(matches!(problems.as_slice(), [Problem::OtherVersion { .. }]), "{problems:?}");
+    assert_eq!(self::broken(&problems), ["new"]);
+}
+
 #[test]
 fn a_cancelled_scan_stops() {
     let scene = foo_and_its_user().removes("libfoo");
@@ -394,7 +597,8 @@ fn a_cancelled_scan_stops() {
         incoming: Vec::new(),
         outgoing: vec![("libfoo", scene.outgoing.first().unwrap().1.as_slice())],
         skips: &|_| false,
-        foreign: &BTreeSet::new(),
+        keeps: &|_| false,
+        foreign: None,
         threads: 2,
         cancelled: &|| true,
     };
@@ -409,7 +613,7 @@ fn the_index_says_which_packages_to_read() {
     let scene = foo_and_its_user()
         .installed("quiet", &[("usr/bin/quiet", program(&["libc.so.6"]))])
         .removes("libfoo");
-    let (problems, _, update) = scene.checked_for_update(&[]);
+    let (problems, _, update) = scene.checked_for_update(Some(&[]));
     assert_eq!(problems, [removed("user", &["libfoo.so.1"])]);
     update.write(scene.dbpath.path());
 
@@ -437,10 +641,49 @@ fn the_index_says_which_packages_to_read() {
 #[test]
 fn a_wrong_index_gives_no_false_warning() {
     let scene = foo_and_its_user().removes("libfoo");
-    let (_, _, update) = scene.checked_for_update(&[]);
+    let (_, _, update) = scene.checked_for_update(Some(&[]));
     update.write(scene.dbpath.path());
     program(&["libc.so.6"]).write(&scene.root.path().join("usr/bin/user"));
     assert_eq!(scene.problems(), []);
+}
+
+/// A file that is not there now can come back, and the index would not know what it needs. A link
+/// and a file that `NoExtract` stopped say nothing of the kind.
+#[test]
+fn a_package_with_an_unreadable_file_stays_out_of_the_index() {
+    let mut scene = foo_and_its_user()
+        .installed("linked", &[("usr/bin/linked", Holds::Link("user"))])
+        .installed("stopped", &[("usr/bin/stopped", program(&["libfoo.so.1"]))])
+        .removes("libfoo");
+    scene.no_extract = vec!["usr/bin/stopped"];
+    let user = scene.root.path().join("usr/bin/user");
+    let aside = scene.root.path().join("aside");
+    std::fs::rename(&user, &aside).unwrap();
+    std::fs::remove_file(scene.root.path().join("usr/bin/stopped")).unwrap();
+    let (problems, _, update) = scene.checked_for_update(Some(&[]));
+    assert_eq!(problems, []);
+    update.write(scene.dbpath.path());
+    let index = std::fs::read_to_string(scene.dbpath.path().join("piko-links")).unwrap();
+    assert!(!index.contains("[user-1-1 "), "{index}");
+    assert!(index.contains("[linked-1-1 ") && index.contains("[stopped-1-1 "), "{index}");
+
+    std::fs::rename(&aside, &user).unwrap();
+    assert_eq!(scene.problems(), [removed("user", &["libfoo.so.1"])]);
+}
+
+/// The name of each form of a dependency.
+#[test]
+fn a_dependency_is_followed_by_its_name() {
+    for (provided, needed) in [
+        ("libfoo=2", "libfoo>=1"),
+        ("libfoo.so=1-64", "libfoo.so"),
+        ("libfoo.so=1-64", "libfoo.so=1-64"),
+        ("libfoo.so=libfoo.so-64", "libfoo.so"),
+        ("lib:libfoo.so.1", "lib:libfoo.so.1"),
+    ] {
+        let named = |text: &str| requirements::name_of(&text.parse().unwrap());
+        assert_eq!(named(provided), named(needed), "{provided} and {needed}");
+    }
 }
 
 /// [`can_be_code`] looks an extension up in a sorted list.

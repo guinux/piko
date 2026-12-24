@@ -34,16 +34,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `systemctl` command. The end page of a transaction in `piko-gui` has a button that restarts them.
   The display manager, the login prompts and the system bus are never restarted: piko says to log out
   or to restart the system.
-- Before a transaction changes anything, piko warns about each package that it leaves without a shared
-  library: one that needs a library the transaction removes, and one that needs another version of a
-  library than the system has. For a package that is in no repository, the warning says to rebuild
-  it. The transaction goes on. piko keeps the libraries that each package needs in
+- piko refuses an install or an update that leaves a package without a shared library: one that needs a
+  library the transaction removes, or another version of a library than the system has. Nothing is
+  changed, and the usual remedy is `piko update`. `--allow-broken-links` goes on anyway, and `piko-gui`
+  offers it on the page of the refusal. It is a warning only for a package that is in no repository,
+  which its user has to rebuild, for a library that the package does not declare a dependency on or
+  has a copy of, and for `piko undo` and `piko remove`. piko keeps the libraries that each package needs in
   `<dbpath>/piko-links`, about 200 KiB, so that it does not read every program again. The file can be
   deleted: the next transaction that removes a library makes it again.
 - For a frontend:
-  - `piko_txn::Transaction` has `link_problems`, and `piko_txn::links::Problem` is one such package.
+  - `piko_txn::Transaction` has `link_problems` and `allow_broken_links`, and
+    `piko_txn::links::Problem` is one such package. The refusal is `piko_txn::Error::BrokenLinks`.
     `piko_txn::progress::VerifyEvent` has `LinkCheckStarted`, and the D-Bus service sends `Progress`
     of the phase `links`;
+  - the D-Bus methods `Install`, `InstallFiles` and `Upgrade` take the option `allow-broken-links`,
+    and `RetryWith` names it after such a refusal;
+  - `piko_db::solve::InstallFailure` has `BreaksDependencies`, for an install that breaks a
+    dependency of an installed package. `piko_db::solve::BrokenRequirements::facts` lists them;
   - `piko_txn::Report` has `stale` and `stale_note`, and `piko_txn::services::restart` restarts the
     services. `piko_db::Limits` has `process_bytes`;
   - the D-Bus service sends `ServicesStale` before `Finished`, and has the method `RestartServices`,
@@ -67,6 +74,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_db::solve::Universe::resolvable` lists the packages that a dependency can bring in.
     `Universe::satisfiers` now also lists a package that satisfies the dependency through its own
     name in its `%PROVIDES%`.
+
+### Changed
+
+- piko refuses an install, an update or a downgrade that breaks a dependency of an installed
+  package, as pacman does, and names the dependency. It no longer proposes to remove the packages
+  that need it. A package in a conflict with a target can still be removed.
 
 ### Fixed
 

@@ -41,6 +41,12 @@ txn-error-file-conflicts =
        *[other] { $count } files
     } it does not own:
     {"  "}{ $list }
+txn-error-broken-links =
+    the transaction would break { $count ->
+        [one] 1 package
+       *[other] { $count } packages
+    }:
+    {"  "}{ $list }
 txn-error-unreadable-entry = the installed entry { $entry } cannot be read: { $reason }
 # $output is empty, or what the hook printed, each line on a line of its own.
 txn-error-hook-aborted = the transaction was stopped by the hook { $hook }, which sets AbortOnFail: it { $reason }{ $output }
@@ -302,6 +308,9 @@ txn-undo-partial-upgrade = the next update of the system installs the newer vers
 
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = no { $path } cache exists, creating...
+
+# What to do after a transaction that would leave a package without a library.
+txn-remedy-update = The usual remedy is `piko update`, which updates every package together
 
 # A previous transaction left its journal, and refuses every transaction.
 txn-remedy-unfinished = A previous transaction did not finish; run `piko report` to see it

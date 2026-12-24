@@ -365,6 +365,12 @@ pub(crate) fn report_install_failure(failure: &InstallFailure) {
     match failure {
         InstallFailure::Target(failure) => report_target_resolution_failure(failure),
         InstallFailure::Unsatisfiable(diagnosis) => print_diagnosis(diagnosis),
+        InstallFailure::BreaksDependencies(broken) => {
+            eprintln!("{}", crate::i18n::error(&localized(failure)));
+            for fact in broken.facts() {
+                eprintln!("  {}", crate::i18n::render(&fact));
+            }
+        }
         InstallFailure::LostFileCandidate => {
             eprintln!("{}", tr!("plan-lost-file-candidate"));
         }

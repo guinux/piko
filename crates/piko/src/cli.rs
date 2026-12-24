@@ -581,6 +581,12 @@ pub enum Command {
         /// other still needs. Repeatable. A path can be written with or without its leading `/`.
         #[arg(long, value_name = "GLOB")]
         overwrite: Vec<String>,
+        /// Install even when a package of a repository loses a library it needs.
+        ///
+        /// piko refuses by default, because a program of that package no longer starts. The usual
+        /// remedy is `piko update`, which updates every package together.
+        #[arg(long)]
+        allow_broken_links: bool,
         /// Do not run a package's `.INSTALL` scriptlet.
         ///
         /// pacman's flag of the same name. A scriptlet is shell code the packager wrote, run
@@ -674,6 +680,9 @@ pub enum Command {
         /// Overwrite files another package owns, for paths matching these glob patterns.
         #[arg(long, value_name = "GLOB")]
         overwrite: Vec<String>,
+        /// Update even when a package of a repository loses a library it needs.
+        #[arg(long)]
+        allow_broken_links: bool,
         /// Do not run a package's `.INSTALL` scriptlet.
         #[arg(long)]
         noscriptlet: bool,

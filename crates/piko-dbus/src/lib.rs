@@ -57,7 +57,7 @@
 //!    still run a file it replaced, `ServicesStale` names them first. The object is then removed.
 //!
 //! A refused plan ends with `Finished` too. When the same request with other options can
-//! succeed, `RetryWith` names those options first.
+//! succeed, `RetryWith` names those options first, for a refused plan and for a refused commit.
 //!
 //! `Cancel` stops the transaction at any step. A caller that leaves the bus cancels it too. One
 //! transaction runs at a time: a second request is answered with [`Error::Busy`].
@@ -272,13 +272,18 @@ pub mod option {
     /// `FileConflicts` spells it, or the full path. polkit is asked for the overwrite action too. A
     /// directory on the disk, and a path the extraction cannot reach, are never released.
     pub const OVERWRITE: &str = "overwrite";
+    /// `Install`, `InstallFiles`, `Upgrade`: go on when a package of a repository loses a library
+    /// it needs, as `--allow-broken-links`. Each one is then a `Notice` of level `warning`. Without
+    /// it, the commit is refused, and `RetryWith` names this option.
+    pub const ALLOW_BROKEN_LINKS: &str = "allow-broken-links";
 
     /// The keys of `Install` and `InstallFiles`.
-    pub const INSTALL: [&str; 5] = [NEEDED, AS_DEPS, AS_EXPLICIT, REFRESH, OVERWRITE];
+    pub const INSTALL: [&str; 6] =
+        [NEEDED, AS_DEPS, AS_EXPLICIT, REFRESH, OVERWRITE, ALLOW_BROKEN_LINKS];
     /// The keys of `Remove`.
     pub const REMOVE: [&str; 4] = [RECURSIVE, CASCADE, NODEPS, NO_SAVE];
     /// The keys of `Upgrade`.
-    pub const UPGRADE: [&str; 3] = [REFRESH, DOWNGRADE, OVERWRITE];
+    pub const UPGRADE: [&str; 4] = [REFRESH, DOWNGRADE, OVERWRITE, ALLOW_BROKEN_LINKS];
     /// The keys of `Undo`.
     pub const UNDO: [&str; 1] = [OVERWRITE];
     /// The keys of `Refresh`.
@@ -552,8 +557,10 @@ pub mod phase {
     /// The packages' files are checked against each other and against the system.
     pub const CONFLICTS: &str = "conflicts";
     /// The installed files are read, to find the packages that need a library the transaction
-    /// deletes. Sent only for such a transaction, after [`CONFLICTS`]. A `Notice` of level
-    /// `warning` names each of these packages.
+    /// deletes. Sent only for such a transaction, after [`CONFLICTS`]. When the commit goes on, a
+    /// `Notice` of level `warning` names each of these packages. When it is refused, one `Notice` of
+    /// level `error` names those that stop working: see
+    /// [`ALLOW_BROKEN_LINKS`](super::option::ALLOW_BROKEN_LINKS).
     pub const LINKS: &str = "links";
     /// The disk space is checked.
     pub const DISK_SPACE: &str = "disk-space";

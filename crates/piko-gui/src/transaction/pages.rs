@@ -99,6 +99,8 @@ pub(crate) struct Outcome<'a> {
     pub(crate) overwrite: bool,
     /// Whether the removal can be planned again with the packages that need a target.
     pub(crate) cascade: bool,
+    /// Whether the request can be tried again although packages lose a library they need.
+    pub(crate) broken_links: bool,
     pub(crate) left: &'a [String],
     pub(crate) restart: &'a [String],
     pub(crate) stale: &'a [String],
@@ -665,6 +667,9 @@ impl Pages {
         if outcome.cascade {
             self.end.append(&self.cascade());
         }
+        if outcome.broken_links {
+            self.end.append(&self.broken_links());
+        }
         if !outcome.failed_scriptlets.is_empty() {
             self.end.append(&scriptlets(outcome.failed_scriptlets));
         }
@@ -814,20 +819,45 @@ impl Pages {
     /// The offer to plan a refused removal again with the packages that need a target. The
     /// plan shows them for review, so the offer asks for no confirmation of its own.
     fn cascade(&self) -> gtk::Box {
+        self.remedy(
+            &tr!("gui-cascade"),
+            &tr!("gui-cascade-detail"),
+            &tr!("gui-cascade-button"),
+            &["pill"],
+            || TransactionInput::Cascade,
+        )
+    }
+
+    /// The offer to go on although the packages the refusal names lose a library they need.
+    fn broken_links(&self) -> gtk::Box {
+        self.remedy(
+            &tr!("gui-broken-links"),
+            &tr!("gui-broken-links-detail"),
+            &tr!("gui-broken-links-button"),
+            &["pill", "destructive-action"],
+            || TransactionInput::BreakLinks,
+        )
+    }
+
+    /// A section with one row, whose button tries the request again with `retry`.
+    fn remedy(
+        &self,
+        title: &str,
+        detail: &str,
+        label: &str,
+        classes: &[&str],
+        retry: fn() -> TransactionInput,
+    ) -> gtk::Box {
         let remedy = section(&tr!("gui-conflicts-remedy"), None);
         let list = boxed_list();
-        let row = adw::ActionRow::builder()
-            .use_markup(false)
-            .title(tr!("gui-cascade"))
-            .subtitle(tr!("gui-cascade-detail"))
-            .build();
+        let row = adw::ActionRow::builder().use_markup(false).title(title).subtitle(detail).build();
         let button = gtk::Button::builder()
-            .label(tr!("gui-cascade-button"))
+            .label(label)
             .valign(gtk::Align::Center)
-            .css_classes(["pill"])
+            .css_classes(classes.to_vec())
             .build();
         let input = self.input.clone();
-        button.connect_clicked(move |_| input.emit(TransactionInput::Cascade));
+        button.connect_clicked(move |_| input.emit(retry()));
         row.add_suffix(&button);
         list.append(&row);
         remedy.append(&list);

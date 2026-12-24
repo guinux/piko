@@ -268,14 +268,13 @@ fn a_space_checked_transaction_reports_the_check_and_installs() {
     assert!(root.path().join("usr/bin/foo").is_file());
 }
 
-/// The check runs over the archives that `verify` reads and the entries that it replaces, and its
-/// finding does not stop the transaction.
-#[test]
-fn a_transaction_that_breaks_a_package_says_so_and_goes_on() {
-    use crate::links::Problem;
-    use crate::progress::VerifyEvent;
+/// `foo` 1.0.0-1 installed, with `libfoo.so.1`; an archive of `foo` 2.0.0-1, with `libfoo.so.2`; and
+/// the package `user`, which depends on `foo` and whose program needs version 1. The cache, the
+/// database, the root, and the step that upgrades `foo`.
+fn an_upgrade_that_breaks_user()
+-> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir, impl Fn() -> Step) {
     let library = |soname| {
-        let spec = crate::links::Spec { soname: Some(soname), ..Default::default() };
+        let spec = piko_db::fixture::ElfSpec { soname: Some(soname), ..Default::default() };
         spec.build()
     };
     let name = |version| format!("foo-{version}-x86_64.pkg.tar");
@@ -285,28 +284,37 @@ fn a_transaction_that_breaks_a_package_says_so_and_goes_on() {
         write_package(cache.path(), &name(version), version, &[], &[(&path, &library(soname))]);
     }
     let (db, root) = (dbpath(), tempfile::tempdir().unwrap());
-    let step = |version| self::install_step(name(version).parse().unwrap());
+    let step = move |version| self::install_step(name(version).parse().unwrap());
     run_steps(cache.path(), db.path(), root.path(), vec![step("1.0.0-1")]).unwrap();
 
     // Another package, whose program needs version 1.
     let entry = db.path().join("local/user-1-1");
     std::fs::create_dir_all(&entry).unwrap();
-    std::fs::write(entry.join("desc"), "%NAME%\nuser\n\n%VERSION%\n1-1\n\n").unwrap();
+    let desc = piko_db::fixture::PackageSpec::new("user", "1-1").depends(["foo"]).local_desc();
+    std::fs::write(entry.join("desc"), desc).unwrap();
     std::fs::write(entry.join("files"), "%FILES%\nusr/\nusr/bin/\nusr/bin/user\n").unwrap();
-    let user = crate::links::Spec { needed: &["libfoo.so.1"], ..Default::default() };
+    let user = piko_db::fixture::ElfSpec { needed: &["libfoo.so.1"], ..Default::default() };
     std::fs::create_dir_all(root.path().join("usr/bin")).unwrap();
     std::fs::write(root.path().join("usr/bin/user"), user.build()).unwrap();
+    (cache, db, root, move || step("2.0.0-1"))
+}
 
+/// The check runs over the archives that `verify` reads and the entries that it replaces, and its
+/// finding does not stop the transaction, which knows no repository.
+#[test]
+fn a_transaction_that_breaks_a_package_says_so_and_goes_on() {
+    use crate::links::Problem;
+    use crate::progress::VerifyEvent;
+    let (cache, db, root, step) = self::an_upgrade_that_breaks_user();
     let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
     let lock = DbLock::acquire(db.path()).unwrap();
     let mut announced = false;
-    let verified =
-        Transaction::new(root.path(), db.path(), vec![step("2.0.0-1")], Verification::Disabled)
-            .ownership(Ownership::Inherit)
-            .verify_with_progress(&lock, &source, &mut |event| {
-                announced |= matches!(event, VerifyEvent::LinkCheckStarted);
-            })
-            .unwrap();
+    let verified = Transaction::new(root.path(), db.path(), vec![step()], Verification::Disabled)
+        .ownership(Ownership::Inherit)
+        .verify_with_progress(&lock, &source, &mut |event| {
+            announced |= matches!(event, VerifyEvent::LinkCheckStarted);
+        })
+        .unwrap();
 
     assert!(announced, "the installed files were read without saying so");
     assert_eq!(
@@ -315,6 +323,7 @@ fn a_transaction_that_breaks_a_package_says_so_and_goes_on() {
             package: "user".to_owned(),
             libraries: vec!["libfoo.so.1".to_owned()],
             foreign: false,
+            breaks: false,
         }]
     );
     verified.stage().unwrap().commit().unwrap();
@@ -326,6 +335,52 @@ fn a_transaction_that_breaks_a_package_says_so_and_goes_on() {
     let index = std::fs::read_to_string(db.path().join("piko-links")).unwrap();
     assert!(index.contains("[foo-2.0.0-1 ") && index.contains("[user-1-1 "), "{index}");
     assert!(index.contains("64:62 libfoo.so.1\n") && !index.contains("foo-1.0.0-1"), "{index}");
+}
+
+/// `NoUpgrade` reaches the check: the old library stays on disk, so nothing is lost.
+#[test]
+fn a_library_that_no_upgrade_keeps_breaks_nothing() {
+    let (cache, db, root, step) = self::an_upgrade_that_breaks_user();
+    let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+    let lock = DbLock::acquire(db.path()).unwrap();
+    let patterns = Patterns {
+        no_upgrade: PatternList::new(vec!["usr/lib/libfoo.so.1".to_owned()]),
+        ..Patterns::default()
+    };
+    let verified = Transaction::new(root.path(), db.path(), vec![step()], Verification::Disabled)
+        .ownership(Ownership::Inherit)
+        .patterns(patterns)
+        .verify(&lock, &source)
+        .unwrap();
+    assert_eq!(verified.link_problems(), []);
+    verified.stage().unwrap().commit().unwrap();
+    assert!(root.path().join("usr/lib/libfoo.so.1").exists());
+}
+
+/// `user` is in a repository, so the transaction is refused, and nothing is changed. The caller can
+/// let it go on, and an undo always goes on.
+#[test]
+fn a_transaction_that_breaks_a_repository_package_is_refused() {
+    let (cache, db, root, step) = self::an_upgrade_that_breaks_user();
+    let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+    let lock = DbLock::acquire(db.path()).unwrap();
+    let transaction = || Transaction {
+        foreign: Some(BTreeSet::new()),
+        ..Transaction::new(root.path(), db.path(), vec![step()], Verification::Disabled)
+            .ownership(Ownership::Inherit)
+    };
+
+    let Err(Error::BrokenLinks { problems, .. }) = transaction().verify(&lock, &source) else {
+        panic!("the transaction must be refused")
+    };
+    assert_eq!(problems.iter().map(|problem| problem.package()).collect::<Vec<_>>(), ["user"]);
+    assert!(root.path().join("usr/lib/libfoo.so.1").exists());
+    crate::journal::refuse_if_present(db.path()).unwrap();
+
+    let undo = Transaction { undoes: Some("1".to_owned()), ..transaction() };
+    assert_eq!(undo.verify(&lock, &source).unwrap().link_problems(), problems);
+    let allowed = transaction().allow_broken_links(true).verify(&lock, &source).unwrap();
+    assert_eq!(allowed.link_problems(), problems);
 }
 
 /// A `backup` value is kept as written, white space included, as libalpm keeps it

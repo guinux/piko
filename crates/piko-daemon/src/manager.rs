@@ -195,6 +195,7 @@ impl Manager {
         let options = UpgradeOptions {
             refresh: flags.has(option::REFRESH),
             downgrade: flags.has(option::DOWNGRADE),
+            allow_broken_links: flags.has(option::ALLOW_BROKEN_LINKS),
             overwrite: flags.overwrite,
         };
         self.create(&header, connection, Request::Upgrade { options }, commit).await
@@ -411,6 +412,7 @@ fn install(flags: Flags) -> InstallOptions {
         needed: flags.has(option::NEEDED),
         reasons,
         refresh: flags.has(option::REFRESH),
+        allow_broken_links: flags.has(option::ALLOW_BROKEN_LINKS),
         overwrite: flags.overwrite,
     }
 }

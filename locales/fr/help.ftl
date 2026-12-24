@@ -299,6 +299,12 @@ help-install-arg-overwrite-long =
     Écrase les fichiers qu'un autre paquet possède, pour les chemins qui correspondent à ces motifs glob.
 
     piko refuse par défaut. Écrire un fichier qu'un autre paquet possède laisse la base déclarer deux propriétaires pour un chemin. Supprimer l'un ou l'autre paquet supprime alors un fichier dont l'autre a encore besoin. Répétable. Un chemin peut être écrit avec ou sans son `/` au début.
+help-install-arg-allow_broken_links =
+    Installe même si un paquet d'un dépôt perd une bibliothèque dont il a besoin
+help-install-arg-allow_broken_links-long =
+    Installe même si un paquet d'un dépôt perd une bibliothèque dont il a besoin.
+
+    piko refuse par défaut, car un programme de ce paquet ne démarre plus. Le remède habituel est `piko update`, qui met à jour tous les paquets ensemble.
 help-install-arg-noscriptlet =
     N'exécute pas le scriptlet `.INSTALL` d'un paquet
 help-install-arg-noscriptlet-long =
@@ -369,6 +375,8 @@ help-update-arg-max_age-long =
     Un dépôt peu actif et un miroir figé se ressemblent par leur seul âge, donc la commande avertit et ne refuse jamais.
 help-update-arg-overwrite =
     Écrase les fichiers qu'un autre paquet possède, pour les chemins qui correspondent à ces motifs glob
+help-update-arg-allow_broken_links =
+    Met à jour même si un paquet d'un dépôt perd une bibliothèque dont il a besoin
 help-update-arg-noscriptlet =
     N'exécute pas le scriptlet `.INSTALL` d'un paquet
 help-update-arg-hookdir =

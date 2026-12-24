@@ -508,6 +508,7 @@ txn-not-a-removal = this is a bug; run `piko plan -R` to see the plan
 txn-overwrite-hint =
     to overwrite these files and no other, make sure that nothing needs them, then run the same command again with:
     {"  "}{ $options }
+txn-broken-links-hint = to go on anyway, run the same command again with `--allow-broken-links`
 txn-scriptlet-failed = { $package }'s { $kind } scriptlet { $outcome }
 txn-prompt-download = Proceed with download? [Y/n]
 txn-prompt-install = Proceed with installation? [Y/n]

@@ -6,14 +6,15 @@
 //! asking: [`InstallQuestions`]. A library cannot prompt, so every question comes back to the
 //! caller as data, and the caller's answer comes back in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use crate::solve::encode::conflicting;
 use crate::solve::justify::relation_text;
 use crate::solve::{
     Ambiguity, AmbiguityReport, BlockedReplacement, Diagnosis, Expansion, GroupChoice, GroupTarget,
-    IgnoredTarget, IgnoredUpgrade, PackageCache, Plan, PlanExplanation, ProviderChoice, Request,
-    SolvableId, TargetResolutionFailure, Universe, ambiguities, explain_plan, resolve_targets,
-    solve_with_removals,
+    IgnoredTarget, IgnoredUpgrade, PackageCache, Plan, PlanExplanation, Planned, ProviderChoice,
+    RemovalCause, Request, Solvable, SolvableId, TargetResolutionFailure, Universe, ambiguities,
+    explain_plan, resolve_targets, solve_with_removals,
 };
 use crate::{Error, Limits};
 
@@ -145,6 +146,10 @@ pub enum InstallFailure {
     /// Boxed, as [`crate::solve::RemovalFailure::WouldBreakSystem`] is, because a diagnosis
     /// carries a fact listing and a remedy list.
     Unsatisfiable(Box<Diagnosis>),
+    /// The transaction breaks a dependency of an installed package that no conflict removes.
+    ///
+    /// libalpm refuses the same way, with `ALPM_ERR_UNSATISFIED_DEPS` (`sync.c`).
+    BreaksDependencies(BrokenRequirements),
     /// The universe holds fewer package-file candidates than it was given.
     ///
     /// Nothing filters a file candidate out, so this is a broken invariant, checked rather
@@ -153,6 +158,161 @@ pub enum InstallFailure {
     LostFileCandidate,
     /// The planner itself failed.
     Planner(Box<Error>),
+}
+
+/// The dependencies of installed packages that an install breaks.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct BrokenRequirements {
+    /// Each dependency, sorted by the package that needs it, up to [`Limits::explain_max_facts`].
+    ///
+    /// A package that only needs a package of this list is not in it.
+    pub shown: Vec<BrokenRequirement>,
+    /// How many more [`Limits::explain_max_facts`] withheld.
+    pub dropped: usize,
+}
+
+/// A dependency of an installed package that an install breaks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct BrokenRequirement {
+    /// The installed package that needs it.
+    pub package: String,
+    /// The `%DEPENDS%` entry, verbatim.
+    pub relation: String,
+    /// The installed package that satisfies it now.
+    pub satisfier: String,
+    /// The version of [`Self::satisfier`] that the transaction installs, which does not satisfy it.
+    /// `None` when the transaction removes the package.
+    pub incoming: Option<String>,
+}
+
+/// The packages of `kept` that the targets bring in: the targets, and what satisfies their
+/// dependencies.
+///
+/// The solver can bring in another package, to replace a provider that the transaction breaks.
+/// libalpm never looks for such a substitute.
+fn wanted(
+    universe: &Universe<'_>,
+    request: &Request,
+    kept: &HashSet<SolvableId>,
+) -> HashSet<SolvableId> {
+    let mut wanted: HashSet<SolvableId> = HashSet::new();
+    let mut queue: Vec<SolvableId> = request.targets().to_vec();
+    while let Some(id) = queue.pop() {
+        if !kept.contains(&id) || !wanted.insert(id) {
+            continue;
+        }
+        let Some(solvable) = universe.get(id).filter(|solvable| !solvable.is_installed()) else {
+            continue;
+        };
+        for dep in solvable.depends().unwrap_or(&[]) {
+            queue.extend(universe.satisfiers(dep));
+        }
+    }
+    wanted
+}
+
+/// The dependencies that `planned` breaks to do what `request` asks. `None` when each removal has a
+/// reason.
+///
+/// A `%REPLACES%`, the caller, or a conflict with a package that the targets bring in justifies a
+/// removal. The conflict with a substitute does not. The list is empty when a removal has no reason
+/// and no dependency explains it.
+///
+/// [`solve_with_removals`] removes the packages that need a package it takes away, because `-Rc`
+/// asks for that. An install never does.
+fn broken_dependencies(
+    universe: &Universe<'_>,
+    request: &Request,
+    planned: &Planned,
+) -> Option<Vec<BrokenRequirement>> {
+    let suspect = |cause: &RemovalCause| {
+        matches!(
+            cause,
+            RemovalCause::Cascaded { .. } | RemovalCause::Blocking | RemovalCause::Conflicts { .. }
+        )
+    };
+    if !planned.removal_causes.values().any(suspect) {
+        return None;
+    }
+
+    let kept: HashSet<SolvableId> = planned.selected.iter().copied().collect();
+    let wanted = wanted(universe, request, &kept);
+    // The cause names one conflict, and the package can be in another one.
+    let justified = |id: SolvableId| {
+        conflicting(&planned.encoded, &kept, id).any(|with| wanted.contains(&with))
+    };
+    let unjustified: HashSet<SolvableId> = planned
+        .removal_causes
+        .iter()
+        .filter(|(id, cause)| match cause {
+            RemovalCause::Conflicts { .. } => !justified(**id),
+            cause => suspect(cause),
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    if unjustified.is_empty() {
+        return None;
+    }
+
+    // One that goes for a reason of its own comes first, and then the ones that need it say
+    // nothing more. In a cycle, no package has a reason of its own, and each one is named.
+    let removed = || unjustified.iter().copied();
+    let is_kept = |id| kept.contains(&id);
+    let mut broken = broken_by(universe, removed(), &is_kept, &|id| !unjustified.contains(&id));
+    if broken.is_empty() {
+        broken = broken_by(universe, removed(), &is_kept, &|_| true);
+    }
+    if broken.is_empty() {
+        // Each package that goes has what it needs, so it makes room for a substitute. The
+        // dependency that the substitute satisfies is the one that breaks.
+        let is_installed = |id| universe.get(id).is_some_and(|package| package.is_installed());
+        let staying = kept.iter().copied().filter(|id| is_installed(*id));
+        let asked = |id| is_kept(id) && (is_installed(id) || wanted.contains(&id));
+        broken = broken_by(universe, staying, &asked, &|_| true);
+    }
+    broken.sort_by(|a, b| (&a.package, &a.relation).cmp(&(&b.package, &b.relation)));
+    Some(broken)
+}
+
+/// The dependencies of `packages` that nothing which `answers` accepts satisfies, and that an
+/// installed package which `names` accepts satisfies now.
+fn broken_by(
+    universe: &Universe<'_>,
+    packages: impl Iterator<Item = SolvableId>,
+    answers: &dyn Fn(SolvableId) -> bool,
+    names: &dyn Fn(SolvableId) -> bool,
+) -> Vec<BrokenRequirement> {
+    let mut broken = Vec::new();
+    for package in packages.filter_map(|id| universe.get(id)) {
+        for dep in package.installed_depends().unwrap_or(&[]) {
+            let satisfiers = universe.satisfiers(dep);
+            if satisfiers.iter().any(|id| answers(*id)) {
+                continue;
+            }
+            let Some(satisfier) = satisfiers
+                .iter()
+                .filter(|id| names(**id))
+                .filter_map(|id| universe.get(*id))
+                .find(Solvable::is_installed)
+            else {
+                continue;
+            };
+            let incoming = universe
+                .candidates_named(satisfier.name().as_ref())
+                .iter()
+                .filter(|id| answers(**id))
+                .find_map(|id| universe.get(*id));
+            broken.push(BrokenRequirement {
+                package: package.name().to_string(),
+                relation: dep.to_string(),
+                satisfier: satisfier.name().to_string(),
+                incoming: incoming.map(|solvable| solvable.version().to_string()),
+            });
+        }
+    }
+    broken
 }
 
 /// Plans installing `names` and every package file `universe` holds, as `piko install` does.
@@ -173,6 +333,8 @@ pub enum InstallFailure {
 ///    set of requirements the cone can raise does not depend on the answers. So each round
 ///    adds at least one answer, and the rounds run out. A round that adds none ends the loop,
 ///    so a frontend that repeats its answers cannot keep it going.
+/// 6. A solution that would remove an installed package only because its dependency breaks is
+///    refused, as pacman refuses it. A package in a conflict can still be removed.
 ///
 /// An answer is remembered by the text of the `%DEPENDS%` entry it answered. A later question
 /// about the same text takes it without asking, if the answer can still satisfy it. That is
@@ -280,6 +442,25 @@ pub fn plan_install(
             break (planned, AmbiguityReport::default());
         }
     };
+
+    if let Some(mut shown) = broken_dependencies(universe, &request, &planned) {
+        if !shown.is_empty() {
+            let dropped = shown.len().saturating_sub(limits.explain_max_facts);
+            shown.truncate(limits.explain_max_facts);
+            let broken = BrokenRequirements { shown, dropped };
+            return Err(InstallFailure::BreaksDependencies(broken));
+        }
+        // No dependency to name. The request without any removal has no solution, and its
+        // diagnosis says why.
+        match solve_with_removals(universe, &request.clone().allow_removals(false), limits) {
+            Ok(Ok(_)) => {}
+            Ok(Err(encoded)) => {
+                let diagnosis = encoded.diagnose(universe, limits);
+                return Err(InstallFailure::Unsatisfiable(Box::new(diagnosis)));
+            }
+            Err(error) => return Err(InstallFailure::Planner(Box::new(error))),
+        }
+    }
 
     let explanation =
         options.explain.then(|| explain_plan(universe, &planned, &request, &defaulted));
@@ -547,6 +728,184 @@ mod tests {
         let failure =
             plan(&universe, &["absent"], InstallOptions::default(), &mut Defaults).unwrap_err();
         assert!(matches!(failure, InstallFailure::Target(_)), "got {failure:?}");
+    }
+
+    /// The broken dependencies of a refusal that lists each one.
+    fn broken(failure: InstallFailure) -> Vec<BrokenRequirement> {
+        let InstallFailure::BreaksDependencies(BrokenRequirements { shown, dropped: 0 }) = failure
+        else {
+            unreachable!("got {failure:?}")
+        };
+        shown
+    }
+
+    /// `poppler-glib` needs the exact version of `poppler`, and a desktop needs `poppler-glib`. A
+    /// downgrade of `poppler` alone is refused, and names the one dependency that it breaks. When
+    /// the matching `poppler-glib` is available, the plan takes it, and nothing breaks.
+    #[test]
+    fn an_install_that_breaks_a_dependency_is_refused() {
+        let scenario = |count: usize| {
+            let old = [
+                PackageSpec::new("poppler", "1.0.0-1"),
+                PackageSpec::new("poppler-glib", "1.0.0-1").depends(["poppler=1.0.0"]),
+            ];
+            Scenario::new()
+                .installed(PackageSpec::new("poppler", "2.0.0-1"))
+                .installed(PackageSpec::new("poppler-glib", "2.0.0-1").depends(["poppler=2.0.0"]))
+                .installed(PackageSpec::new("desktop", "1.0.0-1").depends(["poppler-glib"]))
+                .repo("old", old.into_iter().take(count))
+                .build()
+        };
+
+        let alone = scenario(1);
+        let universe = self::universe(&alone);
+        let failure =
+            plan(&universe, &["poppler"], InstallOptions::default(), &mut Defaults).unwrap_err();
+        let broken = self::broken(failure);
+        assert_eq!(
+            broken,
+            [BrokenRequirement {
+                package: "poppler-glib".to_owned(),
+                relation: "poppler=2.0.0".to_owned(),
+                satisfier: "poppler".to_owned(),
+                incoming: Some("1.0.0-1".to_owned()),
+            }]
+        );
+
+        let both = scenario(2);
+        let universe = self::universe(&both);
+        let planned =
+            plan(&universe, &["poppler"], InstallOptions::default(), &mut Defaults).unwrap();
+        assert_eq!(installed(&universe, &planned.plan), ["poppler", "poppler-glib"]);
+        assert_eq!(planned.plan.steps().len(), 2);
+    }
+
+    /// A conflict removes a package, and nothing else goes with it.
+    #[test]
+    fn a_conflict_removes_a_package_only_when_nothing_needs_it() {
+        let scenario = |user: Option<PackageSpec>| {
+            let scenario = Scenario::new()
+                .installed(PackageSpec::new("old", "1.0.0-1"))
+                .repo("core", [PackageSpec::new("new", "1.0.0-1").conflicts(["old"])]);
+            user.into_iter().fold(scenario, Scenario::installed).build()
+        };
+
+        let free = scenario(None);
+        let universe = self::universe(&free);
+        let planned = plan(&universe, &["new"], InstallOptions::default(), &mut Defaults).unwrap();
+        assert_eq!(planned.plan.steps().len(), 2);
+
+        let needed = scenario(Some(PackageSpec::new("user", "1.0.0-1").depends(["old"])));
+        let universe = self::universe(&needed);
+        let failure =
+            plan(&universe, &["new"], InstallOptions::default(), &mut Defaults).unwrap_err();
+        let broken = self::broken(failure);
+        assert_eq!(broken.len(), 1);
+        assert_eq!((broken[0].package.as_str(), &broken[0].incoming), ("user", &None));
+    }
+
+    /// `other` could replace `manager` for `server`, and conflicts with it. Nobody asked for
+    /// `other`, so the dependency that breaks is the answer.
+    #[test]
+    fn a_substitute_for_a_broken_package_justifies_no_removal() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("lib", "2.0.0-1"))
+            .installed(
+                PackageSpec::new("manager", "2.0.0-1").depends(["lib=2.0.0"]).provides(["session"]),
+            )
+            .installed(PackageSpec::new("server", "1.0.0-1").depends(["session"]))
+            .repo(
+                "core",
+                [
+                    PackageSpec::new("lib", "1.0.0-1"),
+                    PackageSpec::new("other", "1.0.0-1")
+                        .provides(["session"])
+                        .conflicts(["manager"]),
+                ],
+            )
+            .build();
+        let universe = universe(&scenario);
+
+        let failure =
+            plan(&universe, &["lib"], InstallOptions::default(), &mut Defaults).unwrap_err();
+        let broken = self::broken(failure);
+        assert_eq!(broken.len(), 1);
+        assert_eq!((broken[0].package.as_str(), broken[0].satisfier.as_str()), ("manager", "lib"));
+    }
+
+    /// `new` was asked for and conflicts with `old`, so `old` can go. That a substitute conflicts
+    /// with it too changes nothing, whatever the order of the names.
+    #[test]
+    fn a_conflict_with_a_target_justifies_a_removal_whatever_else_conflicts() {
+        for substitute in ["alt", "other"] {
+            let substitutes =
+                PackageSpec::new(substitute, "1.0.0-1").provides(["session"]).conflicts(["old"]);
+            let scenario = Scenario::new()
+                .installed(PackageSpec::new("old", "1.0.0-1").provides(["session"]))
+                .installed(PackageSpec::new("server", "1.0.0-1").depends(["session"]))
+                .repo("core", [PackageSpec::new("new", "1.0.0-1").conflicts(["old"]), substitutes])
+                .build();
+            let universe = universe(&scenario);
+            let planned =
+                plan(&universe, &["new"], InstallOptions::default(), &mut Defaults).unwrap();
+            let mut expected = vec!["new", substitute];
+            expected.sort_unstable();
+            assert_eq!(installed(&universe, &planned.plan), expected);
+        }
+    }
+
+    /// `alt` replaces `old` for `server`, and pushes `bystander` out. No dependency of `bystander`
+    /// breaks, so the refusal names the one that needs a substitute.
+    #[test]
+    fn a_removal_for_a_substitute_names_the_dependency_it_repairs() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("old", "1.0.0-1").provides(["session"]))
+            .installed(PackageSpec::new("server", "1.0.0-1").depends(["session"]))
+            .installed(PackageSpec::new("bystander", "1.0.0-1"))
+            .repo(
+                "core",
+                [
+                    PackageSpec::new("new", "1.0.0-1").conflicts(["old"]),
+                    PackageSpec::new("alt", "1.0.0-1")
+                        .provides(["session"])
+                        .conflicts(["bystander"]),
+                ],
+            )
+            .build();
+        let universe = universe(&scenario);
+        let failure =
+            plan(&universe, &["new"], InstallOptions::default(), &mut Defaults).unwrap_err();
+        assert_eq!(
+            self::broken(failure),
+            [BrokenRequirement {
+                package: "server".to_owned(),
+                relation: "session".to_owned(),
+                satisfier: "old".to_owned(),
+                incoming: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn the_broken_dependencies_are_bounded_and_the_rest_is_counted() {
+        let modules = (0..5).map(|index| {
+            PackageSpec::new(&format!("module{index}"), "1.0.0-1").depends(["python<3.15"])
+        });
+        let scenario = modules
+            .fold(Scenario::new(), Scenario::installed)
+            .installed(PackageSpec::new("python", "3.14.0-1"))
+            .repo("core", [PackageSpec::new("python", "3.15.0-1")])
+            .build();
+        let universe = universe(&scenario);
+        let limits = Limits { explain_max_facts: 2, ..Limits::default() };
+        let names = ["python".to_owned()];
+        let options = InstallOptions::default();
+        let failure = plan_install(&universe, &names, options, &mut Defaults, &NoCache, &limits);
+        let Err(InstallFailure::BreaksDependencies(broken)) = failure else {
+            unreachable!("got {failure:?}")
+        };
+        let packages: Vec<&str> = broken.shown.iter().map(|each| each.package.as_str()).collect();
+        assert_eq!((packages, broken.dropped), (vec!["module0", "module1"], 3));
     }
 
     #[test]

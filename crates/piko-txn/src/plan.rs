@@ -7,7 +7,7 @@
 //! `_alpm_sync_prepare`'s install-reason rule or the repository/`SigLevel` lookup by hand.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -101,8 +101,11 @@ pub struct TransactionPlan {
     named: HashMap<String, PathBuf>,
     verification: Verification,
     undoes: Option<String>,
-    /// The installed packages that no repository holds, when the plan was solved over some.
-    foreign: BTreeSet<String>,
+    /// The installed and named packages that no repository holds. `None` when the plan was solved
+    /// over no repository.
+    foreign: Option<BTreeSet<String>>,
+    /// Whether it updates the whole system.
+    updates_system: bool,
 }
 
 /// A [`TransactionPlan`] taken apart, for [`crate::Transaction::from_plan`].
@@ -113,7 +116,8 @@ pub(crate) struct Parts {
     pub(crate) policies: HashMap<String, Policy>,
     pub(crate) verification: Verification,
     pub(crate) undoes: Option<String>,
-    pub(crate) foreign: BTreeSet<String>,
+    pub(crate) foreign: Option<BTreeSet<String>>,
+    pub(crate) updates_system: bool,
 }
 
 impl TransactionPlan {
@@ -170,6 +174,7 @@ impl TransactionPlan {
             verification,
             undoes: None,
             foreign: foreign(universe),
+            updates_system: false,
         })
     }
 
@@ -188,7 +193,8 @@ impl TransactionPlan {
             named: HashMap::new(),
             verification: Verification::Disabled,
             undoes: None,
-            foreign: BTreeSet::new(),
+            foreign: None,
+            updates_system: false,
         }
     }
 
@@ -310,25 +316,44 @@ impl TransactionPlan {
             verification: self.verification,
             undoes: self.undoes,
             foreign: self.foreign,
+            updates_system: self.updates_system,
         }
+    }
+
+    /// Records that the plan updates the whole system, so that a refusal does not advise it.
+    pub(crate) const fn updating_system(mut self, updates: bool) -> Self {
+        self.updates_system = updates;
+        self
     }
 }
 
-/// The installed packages of `universe` that none of its repositories holds. None when it has no
-/// repository, because then every package would be one.
-fn foreign(universe: &Universe<'_>) -> BTreeSet<String> {
+/// The installed packages and the named files of `universe` that none of its repositories holds, by
+/// name. `None` when it has no repository, because then every package would be one.
+///
+/// A package that `IgnorePkg` or `IgnoreGroup` keeps out of the plan is still in its repository.
+fn foreign(universe: &Universe<'_>) -> Option<BTreeSet<String>> {
+    let ignored: HashSet<&str> =
+        universe.ignored().iter().map(|candidate| candidate.package().name().as_ref()).collect();
     let mut any = false;
     let mut in_repository = |name: &str| {
-        let held = universe
-            .candidates_named(name)
-            .iter()
-            .any(|id| universe.get(*id).is_some_and(|solvable| solvable.as_repository().is_some()));
+        let selectable = || {
+            universe.candidates_named(name).iter().any(|id| {
+                universe.get(*id).is_some_and(|solvable| solvable.as_repository().is_some())
+            })
+        };
+        let held = ignored.contains(name) || selectable();
         any |= held;
         held
     };
-    let foreign =
-        universe.installed_names().filter(|name| !in_repository(name)).map(str::to_owned).collect();
-    if any { foreign } else { BTreeSet::new() }
+    let files = universe.file_candidates();
+    let files = files.iter().filter_map(|id| universe.get(*id)).map(|file| file.name().to_string());
+    let foreign = universe
+        .installed_names()
+        .map(str::to_owned)
+        .chain(files)
+        .filter(|name| !in_repository(name))
+        .collect();
+    any.then_some(foreign)
 }
 
 /// Turns a solved plan into commit-engine steps, resolving each incoming candidate's cache
@@ -845,6 +870,7 @@ mod tests {
     use super::*;
     use piko_db::config::DbUsage;
     use piko_db::fixture::{PackageSpec, Scenario};
+    use piko_db::resolve::IgnoreList;
     use piko_db::solve::UniverseOptions;
 
     /// A keyring directory that does not exist.
@@ -963,6 +989,29 @@ mod tests {
             })
             .collect();
         assert_eq!(reasons, [PackageInstallReason::Explicit]);
+    }
+
+    /// A package that `IgnorePkg` holds is in its repository all the same. One that no repository
+    /// has is foreign, and with no repository nothing is known.
+    #[test]
+    fn an_ignored_package_is_not_foreign() {
+        let foreign_in = |repos: usize| {
+            let scenario = Scenario::new()
+                .installed(PackageSpec::new("held", "1.0.0-1"))
+                .installed(PackageSpec::new("built", "1.0.0-1"))
+                .repo("core", [PackageSpec::new("held", "2.0.0-1")])
+                .build();
+            let ignores = IgnoreList::new(&["held".to_owned()], &[]);
+            let universe = Universe::build(
+                scenario.local(),
+                scenario.repos().iter().take(repos).map(|db| (DbUsage::ALL, db)),
+                UniverseOptions::new().ignores(&ignores),
+            )
+            .unwrap();
+            super::foreign(&universe)
+        };
+        assert_eq!(foreign_in(1), Some(BTreeSet::from(["built".to_owned()])));
+        assert_eq!(foreign_in(0), None);
     }
 
     /// A dependency published as `.pkg.tar.bz2` refuses the plan before anything is

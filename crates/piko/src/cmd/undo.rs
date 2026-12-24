@@ -95,6 +95,7 @@ pub fn undo(
         Progress { steplist: &steplist, download: None, download_head: None },
         RunSettings {
             overwrite: Overwrite::from_patterns(options.overwrite, root),
+            allow_broken_links: false,
             scriptlets: options.side_effects.scriptlets,
             hook_dirs: settings.hook_dirs,
             patterns: settings.patterns,

@@ -49,4 +49,11 @@ solve-pattern-ignored = every package matching { $pattern } is ignored
 solve-pattern-versioned = { $target } is a glob pattern with a version requirement
 solve-not-installed = no installed package or group named { $name }
 solve-package-not-installed = package { $name } is not installed
+solve-breaks-dependencies = the transaction would break dependencies of installed packages
+solve-install-breaks = installing { $satisfier } { $version } breaks { $relation }, which { $package } requires
+solve-removal-breaks = removing { $satisfier } breaks { $relation }, which { $package } requires
+solve-breaks-more = { $count ->
+        [one] 1 more broken dependency is not listed
+       *[other] { $count } more broken dependencies are not listed
+    }
 solve-lost-file-candidate = the universe lost a package file candidate

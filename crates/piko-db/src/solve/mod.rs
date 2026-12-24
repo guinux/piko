@@ -47,8 +47,8 @@ pub use glob::{Expansion, ExpansionFailure, Side};
 #[doc(hidden)]
 pub use glob::{InstallableTargets, expand_installable_targets};
 pub use install::{
-    Defaults, InstallFailure, InstallOptions, InstallPlan, InstallQuestions, ResolutionNotes,
-    plan_install,
+    BrokenRequirement, BrokenRequirements, Defaults, InstallFailure, InstallOptions, InstallPlan,
+    InstallQuestions, ResolutionNotes, plan_install,
 };
 pub use justify::Alternative;
 pub use justify::{Cause, PlanExplanation, Verdict, describe_cause, explain_plan};

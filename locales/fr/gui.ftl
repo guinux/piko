@@ -883,6 +883,9 @@ gui-conflicts-confirm-detail = { $count ->
 gui-cascade = Supprimer les paquets qui en dépendent
 gui-cascade-detail = Le plan les liste avant toute suppression.
 gui-cascade-button = Inclure ces paquets dans le plan
+gui-broken-links = Continuer malgré tout
+gui-broken-links-detail = Les paquets ci-dessus ne fonctionneront plus jusqu'à une mise à jour qui les accorde.
+gui-broken-links-button = Continuer et réessayer
 gui-merge-choose = Choisissez un fichier
 gui-merge-choose-detail = Un paquet a livré une nouvelle version d'un fichier de configuration que vous avez modifié. Choisissez un fichier pour comparer les deux versions et décider quoi garder. Lire les deux fichiers demande une authentification administrateur.
 

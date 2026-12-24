@@ -449,6 +449,26 @@ pub enum Error {
         conflicts: Vec<crate::conflict::FileConflict>,
     },
 
+    /// The transaction would leave packages of a repository without a library they need.
+    ///
+    /// Raised before the journal is written, so nothing is changed.
+    /// [`crate::Transaction::allow_broken_links`] turns it into warnings.
+    #[error(
+        "the transaction would break {}:\n  {}{}",
+        match crate::links::packages(problems) { 1 => "1 package".to_owned(), count => format!("{count} packages") },
+        problems.iter().take(MAX_SHOWN).map(ToString::to_string).collect::<Vec<_>>().join("\n  "),
+        match problems.len().saturating_sub(MAX_SHOWN) {
+            0 => String::new(),
+            more => format!("\n  ... and {more} more"),
+        }
+    )]
+    BrokenLinks {
+        /// Every problem for which [`crate::links::Problem::breaks`] is true.
+        problems: Vec<crate::links::Problem>,
+        /// Whether the transaction already updates the whole system, which is the usual remedy.
+        updates_system: bool,
+    },
+
     /// An installed entry this transaction needs cannot be read.
     ///
     /// This is kept distinct from [`Error::Io`] because the failure is not the filesystem's. The

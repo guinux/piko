@@ -299,6 +299,12 @@ help-install-arg-overwrite-long =
     Overwrite files another package owns, for paths matching these glob patterns.
 
     piko refuses by default. Writing a file another package owns leaves the database claiming two owners for one path. Removing either package then deletes a file the other still needs. Repeatable. A path can be written with or without its leading `/`.
+help-install-arg-allow_broken_links =
+    Install even when a package of a repository loses a library it needs
+help-install-arg-allow_broken_links-long =
+    Install even when a package of a repository loses a library it needs.
+
+    piko refuses by default, because a program of that package no longer starts. The usual remedy is `piko update`, which updates every package together.
 help-install-arg-noscriptlet =
     Do not run a package's `.INSTALL` scriptlet
 help-install-arg-noscriptlet-long =
@@ -369,6 +375,8 @@ help-update-arg-max_age-long =
     A quiet repository and a frozen mirror look the same by age alone, so this warns and never refuses.
 help-update-arg-overwrite =
     Overwrite files another package owns, for paths matching these glob patterns
+help-update-arg-allow_broken_links =
+    Update even when a package of a repository loses a library it needs
 help-update-arg-noscriptlet =
     Do not run a package's `.INSTALL` scriptlet
 help-update-arg-hookdir =

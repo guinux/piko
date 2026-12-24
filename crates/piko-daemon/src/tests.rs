@@ -1021,6 +1021,94 @@ fn a_file_conflict_is_sent_and_overwrite_releases_it() {
     assert_eq!(std::fs::read_to_string(&bar).unwrap(), "bar\n");
 }
 
+/// A system where `baz`, a package of the repository `core`, needs a library that `foo` holds.
+fn system_with_a_library() -> System {
+    use piko_db::fixture::{ElfSpec, PackageSpec, gzip_tar};
+    let system = System::new();
+    let entry = install_baz(&system);
+    let root = system.root();
+    let soname = "libfoo.so.1";
+    let foo = "%FILES%\nusr/\nusr/bin/\nusr/bin/foo\nusr/lib/\nusr/lib/libfoo.so.1\n\n";
+    std::fs::write(root.join("var/lib/pacman/local/foo-1.0.0-1/files"), foo).unwrap();
+    std::fs::write(entry.join("files"), "%FILES%\nusr/\nusr/bin/\nusr/bin/baz\n\n").unwrap();
+    std::fs::create_dir_all(root.join("usr/lib")).unwrap();
+    let library = ElfSpec { soname: Some(soname), ..ElfSpec::default() };
+    std::fs::write(root.join("usr/lib").join(soname), library.build()).unwrap();
+    let program = ElfSpec { needed: &[soname], ..ElfSpec::default() };
+    std::fs::write(root.join("usr/bin/baz"), program.build()).unwrap();
+
+    let baz = PackageSpec::new("baz", "1.0.0-1").depends(["foo"]);
+    let archive = gzip_tar(&[("baz-1.0.0-1/desc", baz.repo_desc().as_bytes())]);
+    std::fs::create_dir_all(root.join("var/lib/pacman/sync")).unwrap();
+    std::fs::write(root.join("var/lib/pacman/sync/core.db"), archive).unwrap();
+    let mut conf = std::fs::read_to_string(system.conf()).unwrap();
+    conf.push_str("[core]\nSigLevel = Never\nServer = https://example.org/core\n");
+    std::fs::write(system.conf(), conf).unwrap();
+    system
+}
+
+/// A new `foo` drops the library that `baz` needs. The commit is refused and `RetryWith` names the
+/// option, with which the same request goes on and warns.
+#[test]
+fn a_lost_library_refuses_the_commit_and_names_the_option_that_lets_it_go_on() {
+    let system = system_with_a_library();
+    let library = system.root().join("usr/lib/libfoo.so.1");
+    // `foo` 1.0.0-1 again, without its library.
+    let package = package("foo", "any", "");
+    let install = |options: HashMap<&'static str, zbus::Variant<'static>>| {
+        let _guard = Guard::new();
+        let (_server, client) = connect(true, service(system.conf()));
+        zbus::block_on(async {
+            let manager = ManagerProxy::new(&client).await.unwrap();
+            let file = std::fs::File::open(package.path()).unwrap();
+            let descriptor = zbus::Fd::from(std::os::fd::OwnedFd::from(file));
+            let path = manager.install_files(&[descriptor], options).await.unwrap();
+            let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+            let mut retry = transaction.receive_retry_with().await.unwrap();
+            let mut notices = transaction.receive_notice().await.unwrap();
+            let mut planned = transaction.receive_planned().await.unwrap();
+            let mut finished = transaction.receive_finished().await.unwrap();
+            transaction.start().await.unwrap();
+            next(&mut planned).await;
+            transaction.commit().await.unwrap();
+            let outcome = next(&mut finished).await.args().unwrap().outcome;
+            // Each other signal comes before `Finished`.
+            std::future::poll_fn(|context| {
+                let mut options = Vec::new();
+                while let Poll::Ready(Some(signal)) = Pin::new(&mut retry).poll_next(context) {
+                    options.extend(signal.args().unwrap().options);
+                }
+                let mut said = Vec::new();
+                while let Poll::Ready(Some(signal)) = Pin::new(&mut notices).poll_next(context) {
+                    let args = signal.args().unwrap();
+                    let message = piko_dbus::decode_message(&args.message).unwrap();
+                    said.push((args.level.clone(), message.id().to_owned()));
+                }
+                Poll::Ready((options, said, outcome.clone()))
+            })
+            .await
+        })
+    };
+    let notice = |level: &str, id: &str| (level.to_owned(), id.to_owned());
+
+    let (options, said, outcome) = install(HashMap::new());
+    assert_eq!(outcome, outcome::REFUSED, "{said:?}");
+    assert_eq!(options, [piko_dbus::option::ALLOW_BROKEN_LINKS]);
+    let refusal = [
+        notice(piko_dbus::level::ERROR, "txn-error-broken-links"),
+        notice(piko_dbus::level::REMEDY, "txn-remedy-update"),
+    ];
+    assert_eq!(said, refusal);
+    assert!(library.exists());
+
+    let allowed = [(piko_dbus::option::ALLOW_BROKEN_LINKS, zbus::Variant::from(true))];
+    let (options, said, outcome) = install(HashMap::from(allowed));
+    assert_eq!(outcome, outcome::COMMITTED, "{said:?}");
+    assert!(options.is_empty());
+    assert_eq!(said, [notice(piko_dbus::level::WARNING, "txn-links-removed")]);
+    assert!(!library.exists());
+}
+
 /// The listing needs the list-keys action alone, and reads the keyring `pacman.conf` names.
 /// A caller polkit refuses gets nothing.
 #[test]

@@ -56,6 +56,8 @@ pub struct InstallOptions {
     pub needed: bool,
     /// `--overwrite` glob patterns, matched against each path.
     pub overwrite: Vec<String>,
+    /// `--allow-broken-links`: a package left without a library it needs is a warning.
+    pub allow_broken_links: bool,
     /// What the transaction is allowed to run.
     pub side_effects: SideEffects,
     /// Skip the confirmation prompt and proceed as if the user answered yes.
@@ -260,6 +262,7 @@ pub fn install(
 
     let run_settings = RunSettings {
         overwrite: Overwrite::from_patterns(options.overwrite, root),
+        allow_broken_links: options.allow_broken_links,
         scriptlets: options.side_effects.scriptlets,
         hook_dirs: settings.hook_dirs,
         patterns: settings.patterns,
@@ -863,6 +866,9 @@ pub(crate) fn report_removal_refusal(refusal: &RemovalRefusal) {
 pub(super) struct RunSettings {
     /// Which paths are released from file-conflict detection.
     pub(super) overwrite: Overwrite,
+    /// Whether a package left without a library it needs is a warning. A removal and an undo are
+    /// never refused for one, whatever this says.
+    pub(super) allow_broken_links: bool,
     pub(super) scriptlets: bool,
     /// The `HookDir`s the hooks to run before and after are read from.
     ///
@@ -940,6 +946,7 @@ pub(super) fn run(
 
     let transaction = Transaction::from_plan(root, dbpath, plan)
         .overwrite(settings.overwrite)
+        .allow_broken_links(settings.allow_broken_links)
         .scriptlets(settings.scriptlets)
         .hook_dirs(settings.hook_dirs)
         .patterns(settings.patterns)
@@ -1171,6 +1178,9 @@ fn report_refusal(error: &piko_txn::Error, root: &Path) {
         && let Some(options) = overwrite_options(conflicts, root)
     {
         crate::i18n::print_note!("txn-overwrite-hint", options = options);
+    }
+    if matches!(error, piko_txn::Error::BrokenLinks { .. }) {
+        crate::i18n::print_note!("txn-broken-links-hint");
     }
 }
 

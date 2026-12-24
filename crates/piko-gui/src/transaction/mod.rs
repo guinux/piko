@@ -72,6 +72,8 @@ pub(crate) struct TransactionDialog {
     released: Vec<String>,
     /// Whether the last refusal can be tried again with `cascade`.
     cascade: bool,
+    /// Whether the last refusal can be tried again with `allow-broken-links`.
+    broken_links: bool,
     /// The services that still run a file the last transaction replaced. The end page offers to
     /// restart them.
     stale: Vec<String>,
@@ -186,6 +188,8 @@ pub(crate) enum TransactionInput {
     Overwrite,
     /// Ask again for the last removal, with the packages that need a target.
     Cascade,
+    /// Ask again for the last request, although packages lose a library they need.
+    BreakLinks,
     /// Plan the removal again, with or without the dependencies nothing else needs.
     Recursive(bool),
     /// Leave the end of the transaction.
@@ -315,6 +319,7 @@ impl Component for TransactionDialog {
             optional_for: Vec::new(),
             released: Vec::new(),
             cascade: false,
+            broken_links: false,
             stale: Vec::new(),
             replan: None,
         };
@@ -392,6 +397,15 @@ impl Component for TransactionDialog {
                     self.start(pages, request, Options { cascade: true, ..options }, &sender);
                 }
             }
+            TransactionInput::BreakLinks => {
+                if let Some((request, options)) = self.last.clone()
+                    && self.run.is_none()
+                    && self.broken_links
+                {
+                    let options = Options { allow_broken_links: true, ..options };
+                    self.start(pages, request, options, &sender);
+                }
+            }
             TransactionInput::Recursive(recursive) => self.replan(pages, recursive, &sender),
             TransactionInput::Close => {
                 pages.idle();
@@ -462,6 +476,7 @@ impl TransactionDialog {
         self.last = Some((request.clone(), options.clone()));
         self.released.clear();
         self.cascade = false;
+        self.broken_links = false;
         self.stale.clear();
         self.replan = None;
         self.optional_for.clear();
@@ -631,7 +646,9 @@ impl TransactionDialog {
         let Some(run) = &mut self.run else { return };
         let as_listed =
             plan::applies_at_once(&run.request, run.details.as_ref(), &run.notices, &planned.held);
-        let at_once = as_listed && !run.cancelled;
+        let reviewed =
+            self.last.as_ref().is_some_and(|(_, asked)| plan::skips_review(as_listed, asked));
+        let at_once = reviewed && !run.cancelled;
         run.differs = matches!(run.request, Request::Upgrade { .. }) && !as_listed;
         run.summary = match run.details.take() {
             Some(details) => plan::summarize(&details),
@@ -808,6 +825,11 @@ impl TransactionDialog {
                 .last
                 .as_ref()
                 .is_some_and(|(_, asked)| plan::cascades(&run.request, asked, &run.retry));
+        self.broken_links = outcome == piko_dbus::outcome::REFUSED
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(_, asked)| plan::breaks_links(&run.request, asked, &run.retry));
         if self.cascade {
             run.notices.retain(|(level, text)| {
                 level != piko_dbus::level::REMEDY || !run.cascade_remedies.contains(text)
@@ -826,6 +848,7 @@ impl TransactionDialog {
             conflicts: (&run.conflicts.0, run.conflicts.1),
             overwrite: !self.released.is_empty(),
             cascade: self.cascade,
+            broken_links: self.broken_links,
             left: &run.left,
             restart: &run.restart,
             stale: &run.stale,

@@ -45,4 +45,11 @@ solve-pattern-ignored = tous les paquets correspondant à { $pattern } sont igno
 solve-pattern-versioned = { $target } est un motif glob avec une contrainte de version
 solve-not-installed = aucun paquet ni groupe installé ne s'appelle { $name }
 solve-package-not-installed = le paquet { $name } n'est pas installé
+solve-breaks-dependencies = la transaction casserait des dépendances de paquets installés
+solve-install-breaks = installer { $satisfier } { $version } casse { $relation }, dont { $package } a besoin
+solve-removal-breaks = supprimer { $satisfier } casse { $relation }, dont { $package } a besoin
+solve-breaks-more = { $count ->
+        [one] 1 autre dépendance cassée n'est pas affichée
+       *[other] { $count } autres dépendances cassées ne sont pas affichées
+    }
 solve-lost-file-candidate = l'univers a perdu un fichier de paquet candidat

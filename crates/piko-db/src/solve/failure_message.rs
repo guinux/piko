@@ -14,8 +14,8 @@ use std::fmt;
 use piko_i18n::{Localize, Message};
 
 use crate::solve::{
-    ExpansionFailure, InstallFailure, NamedRemovalFailure, RemovalFailure, Side,
-    TargetResolutionFailure,
+    BrokenRequirement, BrokenRequirements, ExpansionFailure, InstallFailure, NamedRemovalFailure,
+    RemovalFailure, Side, TargetResolutionFailure,
 };
 
 impl fmt::Display for ExpansionFailure {
@@ -113,6 +113,9 @@ impl fmt::Display for InstallFailure {
         match self {
             Self::Target(failure) => failure.fmt(f),
             Self::Unsatisfiable(diagnosis) => diagnosis.shape().fmt(f),
+            Self::BreaksDependencies(_) => {
+                f.write_str("the transaction would break dependencies of installed packages")
+            }
             Self::LostFileCandidate => f.write_str("the universe lost a package file candidate"),
             Self::Planner(error) => error.fmt(f),
         }
@@ -124,9 +127,44 @@ impl Localize for InstallFailure {
         match self {
             Self::Target(failure) => failure.message(),
             Self::Unsatisfiable(diagnosis) => diagnosis.shape().message(),
+            Self::BreaksDependencies(_) => Message::new("solve-breaks-dependencies"),
             Self::LostFileCandidate => Message::new("solve-lost-file-candidate"),
             Self::Planner(error) => error.message(),
         }
+    }
+}
+
+impl BrokenRequirements {
+    /// One line for each dependency, then one that counts those that are not listed.
+    #[must_use]
+    pub fn facts(&self) -> Vec<Message> {
+        let more = (self.dropped > 0)
+            .then(|| Message::new("solve-breaks-more").arg("count", self.dropped));
+        self.shown.iter().map(Localize::message).chain(more).collect()
+    }
+}
+
+impl fmt::Display for BrokenRequirement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { package, relation, satisfier, incoming } = self;
+        match incoming {
+            Some(version) => write!(f, "installing {satisfier} {version}")?,
+            None => write!(f, "removing {satisfier}")?,
+        }
+        write!(f, " breaks {relation}, which {package} requires")
+    }
+}
+
+impl Localize for BrokenRequirement {
+    fn message(&self) -> Message {
+        let message = match &self.incoming {
+            Some(version) => Message::new("solve-install-breaks").arg("version", version.as_str()),
+            None => Message::new("solve-removal-breaks"),
+        };
+        message
+            .arg("satisfier", self.satisfier.as_str())
+            .arg("relation", self.relation.as_str())
+            .arg("package", self.package.as_str())
     }
 }
 
@@ -191,7 +229,15 @@ mod tests {
             TargetResolutionFailure::Pattern(ExpansionFailure::Versioned("a*>1".to_owned())),
             TargetResolutionFailure::Ignored { target: "linux".to_owned(), candidates: Vec::new() },
         ];
-        let installs = [InstallFailure::LostFileCandidate];
+        let broken_list = BrokenRequirements::default();
+        let installs =
+            [InstallFailure::LostFileCandidate, InstallFailure::BreaksDependencies(broken_list)];
+        let broken = [Some("26.11.0-1".to_owned()), None].map(|incoming| BrokenRequirement {
+            package: "poppler-glib".to_owned(),
+            relation: "poppler=26.12.0".to_owned(),
+            satisfier: "poppler".to_owned(),
+            incoming,
+        });
         let removals = [RemovalFailure::NotInstalled("foo".to_owned())];
         let named = [NamedRemovalFailure::NotInstalled("foo".to_owned())];
 
@@ -199,6 +245,7 @@ mod tests {
         all.extend(expansions.iter().map(|each| (each.to_string(), each.message())));
         all.extend(targets.iter().map(|each| (each.to_string(), each.message())));
         all.extend(installs.iter().map(|each| (each.to_string(), each.message())));
+        all.extend(broken.iter().map(|each| (each.to_string(), each.message())));
         all.extend(removals.iter().map(|each| (each.to_string(), each.message())));
         all.extend(named.iter().map(|each| (each.to_string(), each.message())));
         all

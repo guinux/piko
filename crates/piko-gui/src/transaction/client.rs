@@ -48,6 +48,9 @@ pub(crate) enum Request {
 pub(crate) struct Options {
     /// The `overwrite` patterns, for a request that installs files.
     pub(crate) overwrite: Vec<String>,
+    /// The `allow-broken-links` option, for an install or an upgrade: go on when a package loses a
+    /// library it needs.
+    pub(crate) allow_broken_links: bool,
     /// The `cascade` option, for a removal: remove the packages that need a target too.
     pub(crate) cascade: bool,
     /// The `recursive` option, for a removal: remove the dependencies nothing else needs too.
@@ -295,6 +298,11 @@ pub(crate) const fn overwrites(request: &Request) -> bool {
     )
 }
 
+/// Whether `request` takes `allow-broken-links`: an undo is never refused for a library.
+pub(crate) const fn checks_links(request: &Request) -> bool {
+    matches!(request, Request::Install(_) | Request::InstallFiles(_) | Request::Upgrade { .. })
+}
+
 /// Calls the method of the manager `request` names, and returns the path of the transaction.
 async fn call(
     manager: &ManagerProxy<'_>,
@@ -307,6 +315,9 @@ async fn call(
     let mut options = HashMap::<&str, Variant<'_>>::new();
     if !wanted.overwrite.is_empty() && overwrites(request) {
         options.insert(piko_dbus::option::OVERWRITE, Variant::from(wanted.overwrite));
+    }
+    if wanted.allow_broken_links && checks_links(request) {
+        options.insert(piko_dbus::option::ALLOW_BROKEN_LINKS, Variant::from(true));
     }
     if matches!(request, Request::Remove(_)) {
         if wanted.cascade {

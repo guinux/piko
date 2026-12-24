@@ -1436,6 +1436,23 @@ pub enum RemovalCause {
     Unneeded,
 }
 
+/// The packages of `chosen` that a `%CONFLICTS%` entry of either one ties to `id`.
+pub(super) fn conflicting(
+    encoded: &Encoded,
+    chosen: &HashSet<SolvableId>,
+    id: SolvableId,
+) -> impl Iterator<Item = SolvableId> {
+    encoded
+        .problem()
+        .iter()
+        .filter_map(move |(_, clause)| match clause.kind() {
+            ClauseKind::Conflicts { declarer, other } if declarer == id => Some(other),
+            ClauseKind::Conflicts { declarer, other } if other == id => Some(declarer),
+            _ => None,
+        })
+        .filter(|with| chosen.contains(with))
+}
+
 /// Why a pin that [`solve_with_removals`] relaxed ended up removed.
 ///
 /// A pin is relaxed when the unsatisfiable core blames it. Two situations reach that point. A
@@ -1451,16 +1468,8 @@ fn relaxed_cause(
     chosen: &HashSet<SolvableId>,
     id: SolvableId,
 ) -> RemovalCause {
-    for (_, clause) in encoded.problem().iter() {
-        let ClauseKind::Conflicts { declarer, other } = clause.kind() else { continue };
-        let with = match (declarer == id, other == id) {
-            (true, _) => other,
-            (_, true) => declarer,
-            _ => continue,
-        };
-        if chosen.contains(&with) {
-            return RemovalCause::Conflicts { with };
-        }
+    if let Some(with) = conflicting(encoded, chosen, id).next() {
+        return RemovalCause::Conflicts { with };
     }
 
     // An installed satisfier the solution dropped is a package this transaction removes. That

@@ -774,8 +774,11 @@ pub struct Transaction<S> {
     hook_dirs: Vec<PathBuf>,
     recording: Recording,
     undoes: Option<String>,
-    /// The installed packages that no repository holds.
-    foreign: BTreeSet<String>,
+    /// The installed and incoming packages that no repository holds, when they are known.
+    foreign: Option<BTreeSet<String>>,
+    /// Whether the transaction updates the whole system.
+    updates_system: bool,
+    allow_broken_links: bool,
     check_space: bool,
     cancel: Option<piko_net::Cancel>,
     /// The release of the running kernel, when the root is the running system's.
@@ -809,6 +812,8 @@ impl<S> Transaction<S> {
             recording: self.recording,
             undoes: self.undoes,
             foreign: self.foreign,
+            updates_system: self.updates_system,
+            allow_broken_links: self.allow_broken_links,
             check_space: self.check_space,
             cancel: self.cancel,
             running: self.running,
@@ -844,7 +849,12 @@ impl Transaction<Planned> {
             .policy_overrides(parts.policies)
             .expectations(parts.expectations)
             .published(parts.published);
-        Self { undoes: parts.undoes, foreign: parts.foreign, ..planned }
+        Self {
+            undoes: parts.undoes,
+            foreign: parts.foreign,
+            updates_system: parts.updates_system,
+            ..planned
+        }
     }
 
     /// Plans `steps` against `root` and `dbpath`, checking signatures as `verification` says.
@@ -876,7 +886,9 @@ impl Transaction<Planned> {
             // Records nothing by default, like `scriptlets`. A library caller opts in.
             recording: Recording::default(),
             undoes: None,
-            foreign: BTreeSet::new(),
+            foreign: None,
+            updates_system: false,
+            allow_broken_links: false,
             // Off by default. libalpm's own default is off too; it is Arch's shipped
             // `pacman.conf` that turns `CheckSpace` on, and the CLI reads that directive.
             check_space: false,
@@ -938,6 +950,16 @@ impl Transaction<Planned> {
     #[must_use]
     pub const fn limits(mut self, limits: PackageLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Lets [`Transaction::verify`] pass a transaction that leaves a package of a repository without
+    /// a library it needs. Each one is then a warning of [`Transaction::link_problems`].
+    ///
+    /// Off by default: `verify` refuses it with [`Error::BrokenLinks`]. An undo is never refused.
+    #[must_use]
+    pub const fn allow_broken_links(mut self, allowed: bool) -> Self {
+        self.allow_broken_links = allowed;
         self
     }
 
@@ -1141,6 +1163,14 @@ impl Transaction<Planned> {
 
         let (link_problems, link_update) =
             self.check_links(&root, &local, &packages, &doomed_entries, progress)?;
+        // An undo repairs a system, so nothing here stops it.
+        if !self.allow_broken_links && self.undoes.is_none() {
+            let problems: Vec<_> =
+                link_problems.iter().filter(|problem| problem.breaks()).cloned().collect();
+            if !problems.is_empty() {
+                return Err(Error::BrokenLinks { problems, updates_system: self.updates_system });
+            }
+        }
         for package in &mut packages {
             package.links = crate::links::Collected::default();
         }
@@ -1203,11 +1233,14 @@ impl Transaction<Planned> {
                     entry: &package.entry,
                     collected: &package.links,
                     ships: &package.files,
+                    depends: &package.info.depends,
+                    provides: &package.info.provides,
                 })
                 .collect(),
             outgoing: outgoing.map(|old| (old.entry.name_str(), old.files.as_slice())).collect(),
             skips: &|path| self.patterns.skips(path),
-            foreign: &self.foreign,
+            keeps: &|path| self.patterns.preserves(path),
+            foreign: self.foreign.as_ref(),
             threads: self::verify_threads(),
             cancelled: &|| cancel.is_some_and(piko_net::Cancel::is_requested),
         };
@@ -1989,7 +2022,8 @@ impl<'lock> Transaction<Verified<'lock>> {
         &self.state.space_problems
     }
 
-    /// The packages the transaction leaves without a library they need. See [`crate::links`].
+    /// The packages the transaction leaves without a library they need, as warnings: one that
+    /// refuses the transaction is [`Error::BrokenLinks`]. See [`crate::links`].
     #[must_use]
     pub fn link_problems(&self) -> &[crate::links::Problem] {
         &self.state.link_problems

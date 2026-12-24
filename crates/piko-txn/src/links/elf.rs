@@ -448,89 +448,9 @@ fn to_u64(value: usize) -> u64 {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    /// What a test file says about its libraries.
-    #[derive(Clone, Default)]
-    pub(crate) struct Spec<'a> {
-        pub(crate) narrow: bool,
-        pub(crate) soname: Option<&'a str>,
-        pub(crate) needed: &'a [&'a str],
-        pub(crate) runpath: Option<&'a str>,
-        /// Bytes between the string table and the dynamic section, in a segment of their own.
-        pub(crate) code: usize,
-    }
-
-    impl Spec<'_> {
-        /// The file: a header, two loadable segments and a dynamic one, in the order `ld` writes.
-        pub(crate) fn build(&self) -> Vec<u8> {
-            let word = |value: usize| {
-                let bytes = to_u64(value).to_le_bytes();
-                bytes.get(..if self.narrow { 4 } else { 8 }).unwrap().to_vec()
-            };
-            let half = |value: u16| value.to_le_bytes().to_vec();
-            let (header, entry) = if self.narrow { (52_usize, 32_usize) } else { (64, 56) };
-
-            let mut strings = vec![0_u8];
-            let mut dynamic = Vec::new();
-            let mut name = |tag: u64, text: &str| {
-                dynamic.push((usize::try_from(tag).unwrap(), strings.len()));
-                strings.extend_from_slice(text.as_bytes());
-                strings.push(0);
-            };
-            self.needed.iter().for_each(|needed| name(DT_NEEDED, needed));
-            self.soname.iter().for_each(|soname| name(DT_SONAME, soname));
-            self.runpath.iter().for_each(|runpath| name(DT_RUNPATH, runpath));
-
-            // The address of each byte is its offset plus this.
-            let base = 0x1000_usize;
-            let table = header.saturating_add(entry.saturating_mul(3));
-            let first = table.saturating_add(strings.len());
-            let second = first.saturating_add(self.code);
-            dynamic.push((usize::try_from(DT_STRTAB).unwrap(), table.saturating_add(base)));
-            dynamic.push((usize::try_from(DT_STRSZ).unwrap(), strings.len()));
-            dynamic.push((0, 0));
-            let section: Vec<u8> = dynamic
-                .iter()
-                .flat_map(|(tag, value)| [word(*tag), word(*value)].concat())
-                .collect();
-
-            let mut file = vec![0x7f, b'E', b'L', b'F', if self.narrow { 1 } else { 2 }, 1, 1];
-            file.resize(16, 0);
-            file.extend(half(3));
-            file.extend(half(if self.narrow { 3 } else { 62 }));
-            file.extend([1, 0, 0, 0]);
-            file.extend(word(0));
-            file.extend(word(header));
-            file.extend(word(0));
-            file.extend([0; 4]);
-            file.extend(half(u16::try_from(header).unwrap()));
-            file.extend(half(u16::try_from(entry).unwrap()));
-            file.extend(half(3));
-            file.resize(header, 0);
-            for (kind, offset, length) in [
-                (PT_LOAD, 0, first),
-                (PT_LOAD, second, section.len()),
-                (PT_DYNAMIC, second, section.len()),
-            ] {
-                let kind = u32::try_from(kind).unwrap().to_le_bytes().to_vec();
-                let place = [word(offset), word(offset.saturating_add(base)), word(0)].concat();
-                let size = [word(length), word(length)].concat();
-                let row = if self.narrow {
-                    [kind, place, size, vec![0; 8]].concat()
-                } else {
-                    [kind, vec![0; 4], place, size, vec![0; 8]].concat()
-                };
-                assert_eq!(row.len(), entry);
-                file.extend(row);
-            }
-            file.extend(strings);
-            file.resize(second, 0x90);
-            file.extend(section);
-            file
-        }
-    }
+    use piko_db::fixture::ElfSpec as Spec;
 
     /// Reads `bytes` both ways, which must agree.
     fn read(bytes: &[u8]) -> Outcome {

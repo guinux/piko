@@ -52,6 +52,8 @@ pub(crate) struct InstallOptions {
     pub(crate) refresh: bool,
     /// The `--overwrite` patterns.
     pub(crate) overwrite: Vec<String>,
+    /// `--allow-broken-links`.
+    pub(crate) allow_broken_links: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +64,8 @@ pub(crate) struct UpgradeOptions {
     pub(crate) downgrade: bool,
     /// The `--overwrite` patterns.
     pub(crate) overwrite: Vec<String>,
+    /// `--allow-broken-links`.
+    pub(crate) allow_broken_links: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +115,16 @@ impl Request {
             Self::Upgrade { .. } => format!("{HISTORY_COMMAND} upgrade"),
             Self::Undo { .. } => format!("{HISTORY_COMMAND} undo"),
             Self::Refresh { .. } => format!("{HISTORY_COMMAND} refresh"),
+        }
+    }
+
+    /// Whether a package left without a library it needs is a warning. A removal and an undo are
+    /// never refused for one.
+    const fn allows_broken_links(&self) -> bool {
+        match self {
+            Self::Install { options, .. } => options.allow_broken_links,
+            Self::Upgrade { options } => options.allow_broken_links,
+            Self::Undo { .. } | Self::Remove { .. } | Self::Refresh { .. } => false,
         }
     }
 
@@ -635,6 +649,7 @@ impl Worker {
             .check_space(check_space)
             .ownership(self.service.config.ownership)
             .overwrite(Overwrite::from_patterns(request.overwrite().to_vec(), &system.root))
+            .allow_broken_links(request.allows_broken_links())
             .cancel(self.cancel.clone());
 
         let mut observer = Signals { emitter: &self.emitter, hook: String::new(), problems_shown };
@@ -656,6 +671,9 @@ impl Worker {
                 self.emitter.notice(level::ERROR, &stopped.error.message());
                 for remedy in stopped.error.remedies() {
                     self.emitter.notice(level::REMEDY, &remedy);
+                }
+                if matches!(stopped.error, piko_txn::Error::BrokenLinks { .. }) {
+                    self.emitter.retry_with(&[piko_dbus::option::ALLOW_BROKEN_LINKS]);
                 }
                 match stopped.left {
                     Left::Refused if self.cancel.is_requested() => outcome::DECLINED,
