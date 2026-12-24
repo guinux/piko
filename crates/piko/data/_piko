@@ -1,0 +1,11 @@
+#compdef piko
+
+# Loads the completions of piko in the language of the user. `command` passes over a function or an
+# alias of the user named `piko`, which could ask for a password.
+#
+# The script defines `_piko` again, in place of this file, and does not call it. The last line does,
+# or the first TAB would complete nothing. Without a script, that line would call this file forever.
+local script
+script="$(command piko __generate zsh 2>/dev/null)" && [[ -n "$script" ]] || return 1
+eval "$script"
+_piko "$@"

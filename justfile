@@ -17,6 +17,7 @@ absolute_destdir := if destdir == "" { "" } else { absolute_path(destdir) }
 sudo := if destdir == "" { "sudo" } else { "" }
 
 data := "crates/piko-daemon/data"
+piko_data := "crates/piko/data"
 gui_data := "crates/piko-gui/data"
 updates_data := "crates/piko-updates/data"
 binary := "target/release/piko-daemon"
@@ -45,8 +46,9 @@ piko-build *args:
 # Installs the `piko` command, its manual pages and its shell completions.
 piko-install: piko-build _piko-copy
 
-# The built `piko` command prints each file. With `LC_ALL=C`, the machine that builds does not change
-# the files.
+# The built `piko` command prints the manual pages and the bash completions. With `LC_ALL=C`, the
+# machine that builds does not change them. The fish and zsh files ask the installed `piko` for the
+# completions, in the language of the user.
 # Writes the manual pages and the shell completions below target/share.
 piko-assets:
     #!/usr/bin/env bash
@@ -56,8 +58,8 @@ piko-assets:
     rm -rf "$share"
     mkdir -p "$share"/{bash-completion/completions,fish/vendor_completions.d,zsh/site-functions,man/man8}
     LC_ALL=C "$piko" __generate bash > "$share/bash-completion/completions/piko"
-    LC_ALL=C "$piko" __generate fish > "$share/fish/vendor_completions.d/piko.fish"
-    LC_ALL=C "$piko" __generate zsh > "$share/zsh/site-functions/_piko"
+    install -m644 {{piko_data}}/piko.fish "$share/fish/vendor_completions.d/piko.fish"
+    install -m644 {{piko_data}}/_piko "$share/zsh/site-functions/_piko"
     for page in $(LC_ALL=C "$piko" __generate pages); do
         LC_ALL=C "$piko" __generate page "$page" > "$share/man/man8/$page.8"
     done

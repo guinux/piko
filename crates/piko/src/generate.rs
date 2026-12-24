@@ -10,8 +10,11 @@
 //! piko __generate page piko-key the page of `piko key`
 //! ```
 //!
-//! A package sets `LC_ALL=C`: the files are in English, and do not depend on the machine that
-//! builds them.
+//! The language is the one the environment selects. The fish and zsh scripts describe each command
+//! and each option, so a package installs the loaders of `crates/piko/data`, which run
+//! `piko __generate` in the shell of the user. The bash script has no description and is the same
+//! in every language, so a package installs it as it is. The manual pages are in English: a
+//! package sets `LC_ALL=C`, and its files do not depend on the machine that builds them.
 //!
 //! # Names of packages
 //!
@@ -33,6 +36,7 @@ use clap_mangen::{
     Man,
     roff::{Roff, roman},
 };
+use piko_i18n::Language;
 
 use crate::cli::Cli;
 
@@ -175,10 +179,11 @@ pub fn run_if_requested() -> Option<ExitCode> {
     }
     let arguments: Vec<OsString> = arguments.collect();
     let arguments: Vec<&str> = arguments.iter().filter_map(|each| each.to_str()).collect();
+    let language = crate::i18n::language();
     let contents = match arguments.as_slice() {
-        ["bash"] => Some(completions(Shell::Bash)),
-        ["fish"] => Some(completions(Shell::Fish)),
-        ["zsh"] => Some(completions(Shell::Zsh)),
+        ["bash"] => Some(completions(Shell::Bash, language)),
+        ["fish"] => Some(completions(Shell::Fish, language)),
+        ["zsh"] => Some(completions(Shell::Zsh, language)),
         ["pages"] => {
             Some(pages().iter().map(|page| format!("{}\n", name(page))).collect::<String>())
         }
@@ -193,9 +198,10 @@ pub fn run_if_requested() -> Option<ExitCode> {
     Some(if written.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-/// The completions of `shell`.
-fn completions(shell: Shell) -> String {
-    let command = crate::help::localize(Cli::command(), crate::i18n::language());
+/// The completions of `shell`, with the descriptions in `language`.
+fn completions(shell: Shell, language: Language) -> String {
+    let command =
+        with_visible_aliases(crate::help::localize(Cli::command(), language), &Cli::command());
     let mut marked = marked(command.clone());
     let mut script = Vec::new();
     generate(shell, &mut marked, "piko", &mut script);
@@ -205,6 +211,28 @@ fn completions(shell: Shell) -> String {
         Shell::Fish => script + &fish(&command),
         _ => zsh(&script),
     }
+}
+
+/// `command` with the visible aliases of `original` on each of its subcommands.
+///
+/// `crate::help` writes the aliases in the text of a command and hides them from clap, and
+/// `clap_complete` completes no hidden alias.
+fn with_visible_aliases(mut command: Command, original: &Command) -> Command {
+    let names: Vec<String> =
+        command.get_subcommands().map(|each| each.get_name().to_owned()).collect();
+    for name in names {
+        // `mut_subcommand` moves the subcommand to the end, so each one goes through it, the
+        // `help` that only a built command has included. The order then stays the same.
+        command = command.mut_subcommand(&name, |subcommand| {
+            let Some(each) = original.find_subcommand(&name) else { return subcommand };
+            let subcommand = subcommand
+                .visible_alias(None)
+                .aliases(each.get_aliases().map(str::to_owned))
+                .visible_aliases(each.get_visible_aliases().map(str::to_owned));
+            with_visible_aliases(subcommand, each)
+        });
+    }
+    command
 }
 
 /// `command` with the hint of [`NAMED`] on each argument that takes a name.
@@ -385,9 +413,9 @@ mod tests {
     #[test]
     fn each_command_that_takes_a_name_completes_it() {
         let command = Cli::command();
-        let bash = completions(Shell::Bash);
-        let fish = completions(Shell::Fish);
-        let zsh = completions(Shell::Zsh);
+        let bash = completions(Shell::Bash, Language::English);
+        let fish = completions(Shell::Fish, Language::English);
+        let zsh = completions(Shell::Zsh, Language::English);
         let mut found = 0_usize;
         for subcommand in command.get_subcommands() {
             let Some(names) = names(subcommand.get_name()) else { continue };
@@ -418,10 +446,19 @@ mod tests {
         }
     }
 
+    /// A package installs one bash script for every language. A localized command that loses an
+    /// alias fails here too, and the aliases are the same for each shell.
+    #[test]
+    fn the_bash_script_is_the_same_in_every_language() {
+        let english = completions(Shell::Bash, Language::English);
+        assert!(english.contains("piko,cu)"), "the script has no alias");
+        assert!(english == completions(Shell::Bash, Language::French));
+    }
+
     /// The zsh completion system reads the first line of the file to know the command.
     #[test]
     fn the_zsh_script_starts_with_its_tag() {
-        assert!(completions(Shell::Zsh).starts_with("#compdef piko\n"));
+        assert!(completions(Shell::Zsh, Language::English).starts_with("#compdef piko\n"));
     }
 
     /// Each command has a page, and a page names the pages it is related to.

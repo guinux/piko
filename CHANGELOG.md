@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- fish and zsh describe the commands and the options of `piko` in the language of the user (#8).
+- The completions that `piko` prints in another language than English complete the aliases of the
+  commands, such as `piko in`.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
