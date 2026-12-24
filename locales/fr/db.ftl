@@ -92,6 +92,7 @@ db-limit-mount-table = table des montages
 db-limit-journal = journal de transaction
 db-limit-keyring-list = liste de confiance du trousseau
 db-limit-time-zone = fichier de fuseau horaire
+db-limit-process = fichier de processus
 
 ## Un format de compression que piko ne lit pas.
 

@@ -601,6 +601,14 @@ report-lock-held = Ce verrou peut appartenir à un piko ou à un pacman en cours
 ## Autres messages d'une transaction.
 
 txn-restart-advised = Redémarrage conseillé{"\u00A0"}: le système utilise l'ancienne version de { $packages } jusqu'au redémarrage.
+services-stale = Ces services utilisent encore l'ancienne version de fichiers que cette transaction a remplacés{"\u00A0"}:
+services-others = D'autres programmes utilisent aussi d'anciennes versions. Pour y mettre fin, fermez la session ou redémarrez le système.
+services-others-only = Des programmes utilisent encore l'ancienne version de fichiers que cette transaction a remplacés. Pour y mettre fin, fermez la session ou redémarrez le système.
+services-prompt = Relancer ces services{"\u00A0"}? [o/N]
+services-command = Pour les relancer{"\u00A0"}: { $command }
+services-restarted = Les services utilisent la nouvelle version.
+# $outcome says how `systemctl` ended.
+services-restart-failed = tous les services n'ont pas été relancés{"\u00A0"}: systemctl { $outcome }
 # In the log of the system unit that runs when the system starts.
 clean-modules-deleted = modules du noyau { $release } supprimés{"\u00A0"}: il n'est plus en cours d'exécution
 txn-siglevel-never-hint = mettez SigLevel = Never dans pacman.conf pour installer sans vérifier les signatures

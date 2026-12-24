@@ -220,19 +220,16 @@ pub fn install(
     // Only from here on can *this* step reach the network. A handler installed earlier would make
     // Ctrl+C at the prompt above require two presses. `pre_cancel` carries an earlier step's
     // registration, so that no signal is answered twice.
-    let cancel = match pre_cancel {
-        Some(handoff) => handoff.cancel,
+    let signals = match pre_cancel {
+        Some(handoff) => handoff,
         None => match crate::signal::install_cancel_handler() {
-            Ok((cancel, _mode)) => cancel,
+            Ok((cancel, mode)) => crate::signal::Handoff { cancel, mode },
             Err(error) => {
                 report_error(&error);
                 return ExitCode::FAILURE;
             }
         },
     };
-    // A second handle on the same flag. `DownloadingSource` takes the one above, and reads
-    // it while a download runs. `run` reads this one once, after every download is over.
-    let cancel_flag = cancel.clone();
 
     // Built after the prompt, because it can open the keyring.
     let plan = match prepared.transaction(&settings) {
@@ -251,7 +248,7 @@ pub fn install(
     let rig = crate::progress::download_rig(&steplist, built.download_size());
     // The named files in front of the cache, each from a private copy; see
     // `TransactionPlan::source`. It lives until `run` returns, past the commit.
-    let source = match settings.package_source(&plan, cancel, rig.sink) {
+    let source = match settings.package_source(&plan, signals.cancel.clone(), rig.sink) {
         Ok(source) => source,
         Err(error) => {
             crate::progress::clear_download_rows(rig.row, rig.head);
@@ -268,7 +265,8 @@ pub fn install(
         patterns: settings.patterns,
         recording: options.side_effects.recording.clone(),
         check_space: settings.check_space,
-        cancel: Some(cancel_flag.clone()),
+        signals: Some(signals.clone()),
+        noconfirm: options.noconfirm,
         report_pending: !options.download_only,
         problems_shown: loaded
             .files
@@ -281,7 +279,7 @@ pub fn install(
             &source,
             &cache,
             &plan,
-            &cancel_flag,
+            &signals.cancel,
             Progress { steplist: &steplist, download: rig.row, download_head: rig.head },
             out,
         );
@@ -696,11 +694,11 @@ pub fn remove(
     // signal stops the removal between two steps. At its default action, a hangup from a closed
     // terminal would end the process in the middle of a package, and leave `db.lck` behind.
     // Nothing is installed for a plan with no step, which commits nothing.
-    let cancel = if plan.steps().is_empty() {
+    let signals = if plan.steps().is_empty() {
         None
     } else {
         match crate::signal::install_cancel_handler() {
-            Ok((cancel, _mode)) => Some(cancel),
+            Ok((cancel, mode)) => Some(crate::signal::Handoff { cancel, mode }),
             Err(error) => {
                 report_error(&error);
                 return ExitCode::FAILURE;
@@ -720,7 +718,8 @@ pub fn remove(
         recording: side_effects.recording,
         // A removal writes no file, but it does save modified configuration files.
         report_pending: true,
-        cancel,
+        signals,
+        noconfirm: options.noconfirm,
         ..RunSettings::default()
     };
     run(
@@ -876,12 +875,14 @@ pub(super) struct RunSettings {
     /// `pacman.conf`'s `CheckSpace`. Always `false` for a removal: a removal only frees space,
     /// and libalpm runs no check for one either.
     pub(super) check_space: bool,
-    /// The flag a signal raises, read once between verification and the commit, and by the
-    /// commit before each step.
+    /// The signal handler of this run. The flag it raises is read once between verification and
+    /// the commit, and by the commit before each step.
     ///
     /// [`piko_txn::session::execute`] holds the first check, and explains it. This is `None`
     /// for a transaction with no handler installed: a removal whose plan has no step.
-    pub(super) cancel: Option<piko_net::Cancel>,
+    pub(super) signals: Option<crate::signal::Handoff>,
+    /// Ask nothing: the services to restart are named with the command that does it.
+    pub(super) noconfirm: bool,
     /// Whether a finished commit names the configuration files it left behind.
     ///
     /// False for `-w`, which commits nothing and so leaves none.
@@ -946,8 +947,8 @@ pub(super) fn run(
         .check_space(settings.check_space);
     // The commit and `execute` read the same flag: the commit between two steps, `execute`
     // once between verification and the journal. `Cancel` is a cheap handle.
-    let transaction = match settings.cancel {
-        Some(cancel) => transaction.cancel(cancel),
+    let transaction = match &settings.signals {
+        Some(signals) => transaction.cancel(signals.cancel.clone()),
         None => transaction,
     };
 
@@ -993,8 +994,33 @@ pub(super) fn run(
     if let Some(report) = report.filter(|_| settings.report_pending) {
         crate::cmd::merge::report_pending(root, &report, out);
         report_restart(&report, out);
+        offer_restart_of_services(&report, settings.signals, settings.noconfirm, root, out);
     }
     code
+}
+
+/// Offers to restart the services that still run old versions, see [`crate::cmd::services`].
+///
+/// Nothing is asked of a user who pressed Ctrl+C during the last step. A signal ends the process
+/// at once at the prompt, and while the services restart: systemd goes on with that alone.
+fn offer_restart_of_services(
+    report: &piko_txn::Report,
+    signals: Option<crate::signal::Handoff>,
+    noconfirm: bool,
+    root: &Path,
+    out: &mut impl std::io::Write,
+) {
+    use crate::cmd::services::{Mode, offer};
+
+    let interrupted = signals.as_ref().is_some_and(|signals| signals.cancel.is_requested());
+    let mode = if noconfirm || interrupted { Mode::Show } else { Mode::Ask };
+    let restart_advised = !report.restart_advised.is_empty();
+    match signals {
+        Some(signals) => {
+            signals.mode.during_prompt(|| offer(&report.stale, restart_advised, mode, root, out))
+        }
+        None => offer(&report.stale, restart_advised, mode, root, out),
+    }
 }
 
 /// Advises a restart when the transaction installed a package the running system keeps in
@@ -1552,7 +1578,7 @@ const fn reason_flag(reason: Option<PackageInstallReason>) -> &'static str {
 ///
 /// A printed command is copied into a shell. A path with a space in it, unquoted, would name
 /// two arguments.
-fn shell_word(text: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn shell_word(text: &str) -> std::borrow::Cow<'_, str> {
     let plain = !text.is_empty()
         && text.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c));
     if plain {

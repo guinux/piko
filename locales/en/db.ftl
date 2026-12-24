@@ -93,6 +93,7 @@ db-limit-mount-table = mount table
 db-limit-journal = transaction journal
 db-limit-keyring-list = keyring trust list
 db-limit-time-zone = time zone file
+db-limit-process = process file
 
 ## A compression format piko does not read. Shown after "<path> uses".
 

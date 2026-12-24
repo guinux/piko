@@ -70,6 +70,13 @@ pub(crate) fn running(root: &Path) -> Option<String> {
     rustix::system::uname().release().to_str().ok().map(str::to_owned)
 }
 
+/// Whether `added` replaces the C library or the init system. Then every running program is an old
+/// version, and only a restart of the system ends them all.
+pub(crate) fn concerns_every_program(added: &[Added]) -> bool {
+    let is_one = |package: &Added| BY_NAME.contains(&package.name.as_str());
+    added.iter().any(|package| package.replaces_installed && is_one(package))
+}
+
 /// Whether `package` replaces a package that a system needs to start: `glibc`, `systemd`, a
 /// kernel or CPU microcode.
 ///

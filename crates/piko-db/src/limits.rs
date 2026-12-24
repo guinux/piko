@@ -66,6 +66,8 @@ pub enum Limit {
     KeyringList,
     /// The maximum size of a time zone file: `/etc/localtime`, or the file `TZ` names.
     TimeZone,
+    /// The maximum size of a file that describes a running process, such as `/proc/<pid>/maps`.
+    Process,
 }
 
 impl Limit {
@@ -88,6 +90,7 @@ impl Limit {
             Self::Journal => "transaction journal",
             Self::KeyringList => "keyring trust list",
             Self::TimeZone => "time zone file",
+            Self::Process => "process file",
         }
     }
 }
@@ -255,6 +258,12 @@ pub struct Limits {
     ///
     /// 1 MiB holds hundreds of times the largest zone in `/usr/share/zoneinfo`.
     pub time_zone_bytes: u64,
+    /// Maximum size in bytes of a file that describes a running process, such as
+    /// `/proc/<pid>/maps`.
+    ///
+    /// The largest `maps` of a desktop session is 217 KiB. The kernel lists at most 65530 areas
+    /// by default, about 100 bytes each.
+    pub process_bytes: u64,
     /// Maximum number of candidate packages a single planning run may consider.
     ///
     /// One candidate per installed package plus one per package in every configured
@@ -392,6 +401,7 @@ impl Default for Limits {
             journal_bytes: 16 * MIB,
             keyring_list_bytes: MIB,
             time_zone_bytes: MIB,
+            process_bytes: 16 * MIB,
             solve_max_solvables: 1 << 21,
             solve_max_conflicts: 1 << 20,
             solve_max_clauses: 1 << 24,
@@ -427,6 +437,7 @@ impl Limits {
             Limit::Journal => self.journal_bytes,
             Limit::KeyringList => self.keyring_list_bytes,
             Limit::TimeZone => self.time_zone_bytes,
+            Limit::Process => self.process_bytes,
         }
     }
 }

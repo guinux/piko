@@ -69,8 +69,8 @@ pub fn undo(
     }
 
     // After the prompt, so Ctrl+C there still ends the process at once.
-    let cancel = match crate::signal::install_cancel_handler() {
-        Ok((cancel, _mode)) => cancel,
+    let signals = match crate::signal::install_cancel_handler() {
+        Ok((cancel, mode)) => crate::signal::Handoff { cancel, mode },
         Err(error) => {
             report_error(&error);
             return ExitCode::FAILURE;
@@ -100,7 +100,8 @@ pub fn undo(
             patterns: settings.patterns,
             recording: options.side_effects.recording,
             check_space: settings.check_space,
-            cancel: Some(cancel),
+            signals: Some(signals),
+            noconfirm: options.noconfirm,
             report_pending: true,
             problems_shown: Vec::new(),
         },

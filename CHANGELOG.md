@@ -29,7 +29,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   plugged in before that still works. `piko-clean-modules.service` deletes them at the first start
   with another kernel. A package of piko installs this unit and its link in
   `multi-user.target.wants`, as `just install` does.
+- After a transaction, piko names the services that still run the old version of a file it replaced,
+  and asks whether to restart them. The default answer is no. With `--noconfirm`, it only shows the
+  `systemctl` command. The display manager, the login prompts and the system bus are never
+  restarted: piko says to log out or to restart the system.
 - For a frontend:
+  - `piko_txn::Report` has `stale`, and `piko_txn::services::restart` restarts the services.
+    `piko_db::Limits` has `process_bytes`;
   - `piko_txn::Report` has `modules_kept`, `modules_problem` and `modules_note`,
     `piko_txn::session::clean_kept_modules` deletes the modules, and
     `piko_txn::conflict::FilesystemContext` has `kept_module`;

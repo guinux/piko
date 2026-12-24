@@ -3790,3 +3790,30 @@ fn the_cleanup_deletes_a_record_that_was_cut_short() {
     assert!(cleaned.problems.is_empty(), "{:?}", cleaned.problems);
     assert!(!cut.exists());
 }
+
+/// A service that maps the file an update replaced is named, and only on the running system.
+#[test]
+fn the_report_names_the_services_that_run_a_replaced_file() {
+    let (cache, db, root) = (tempfile::tempdir().unwrap(), dbpath(), tempfile::tempdir().unwrap());
+    let below = |path: &str| root.path().join(path);
+    std::fs::create_dir_all(below("proc/4000101")).unwrap();
+    std::fs::create_dir_all(below("etc/systemd/system")).unwrap();
+    std::fs::write(below("etc/systemd/system/sshd.service"), "[Service]\n").unwrap();
+    std::fs::write(below("proc/4000101/cgroup"), "0::/system.slice/sshd.service\n").unwrap();
+    let maps = "7f00-7f01 r-xp 00001000 00:1b 4242   /usr/lib/libssl.so.3 (deleted)\n";
+    std::fs::write(below("proc/4000101/maps"), maps).unwrap();
+    std::os::unix::fs::symlink(root.path(), below("proc/4000101/root")).unwrap();
+    let update = |version: &str, running: Option<&str>| {
+        let library = [("usr/lib/libssl.so.3", tar::EntryType::Regular)];
+        let steps = vec![install_step(write_raw_package(cache.path(), "ssl", version, &library))];
+        let report = match running {
+            Some(running) => run_steps_on(running, cache.path(), db.path(), root.path(), steps),
+            None => run_steps(cache.path(), db.path(), root.path(), steps),
+        };
+        report.unwrap().stale.services
+    };
+
+    assert!(update("1-1", Some(RUNNING)).is_empty(), "nothing was replaced");
+    assert_eq!(update("2-1", Some(RUNNING)), ["sshd.service"]);
+    assert!(update("3-1", None).is_empty(), "nothing runs in another root");
+}

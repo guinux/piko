@@ -163,6 +163,14 @@ pub struct Report {
     pub modules_kept: Option<String>,
     /// Why the modules of the running kernel were deleted instead.
     pub modules_problem: Option<crate::kept_modules::Problem>,
+    /// The programs that still run a file this transaction replaced or removed. A frontend can
+    /// offer [`crate::services::restart`] for the services.
+    ///
+    /// Read once the `PostTransaction` hooks are done, because a hook can restart a service.
+    /// Empty for a root other than `/`, for a transaction that stopped, and for one that replaced
+    /// `glibc` or `systemd`: every program is then an old version, and
+    /// [`Report::restart_advised`] says so.
+    pub stale: crate::services::Stale,
     /// The files whose contents the transaction destroyed and no package holds, relative to the
     /// root: the ones that `--overwrite` replaced, and the edited backup files that `--nosave`
     /// deleted.
@@ -2262,7 +2270,13 @@ impl Transaction<Staged<'_>> {
 
         commit.report.restart_advised =
             crate::restart::advised(&summary.added, self.running.as_deref());
-        commit.journal.finish()
+        commit.journal.finish()?;
+        // The transaction is complete. A read of `/proc` can wait for a process that is stuck, so
+        // it must not keep the journal open.
+        if self.running.is_some() {
+            commit.report.stale = crate::services::left_by(&summary, &self.root_path);
+        }
+        Ok(())
     }
 }
 

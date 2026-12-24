@@ -21,6 +21,7 @@ pub mod refresh;
 pub mod removal;
 pub mod repo;
 pub mod search;
+pub mod services;
 pub mod sync;
 pub mod txn;
 pub mod undo;

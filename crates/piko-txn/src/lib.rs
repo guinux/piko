@@ -155,6 +155,7 @@ mod remove;
 mod restart;
 pub mod rootfs;
 pub mod scriptlet;
+pub mod services;
 pub mod session;
 mod source;
 pub mod space;

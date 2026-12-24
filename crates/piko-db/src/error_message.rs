@@ -184,6 +184,7 @@ impl Localize for Limit {
             Self::Journal => "db-limit-journal",
             Self::KeyringList => "db-limit-keyring-list",
             Self::TimeZone => "db-limit-time-zone",
+            Self::Process => "db-limit-process",
         })
     }
 }
@@ -573,6 +574,7 @@ mod tests {
             Limit::Journal,
             Limit::KeyringList,
             Limit::TimeZone,
+            Limit::Process,
         ];
         let formats = [
             Unsupported::Bzip2,
