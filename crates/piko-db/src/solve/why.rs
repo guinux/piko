@@ -617,6 +617,22 @@ mod tests {
         assert!(index.get("old").optional_for.is_empty(), "old>=2 is not met by old 1.0.0-1");
     }
 
+    /// `find_requiredby` (`package.c`) matches with `_alpm_depcmp`, so a dependent counts when it
+    /// is answered by a `%PROVIDES%` entry that carries the name of the package.
+    #[test]
+    fn a_dependent_answered_through_the_name_of_the_package_is_listed() {
+        let lib = PackageSpec::new("lib", "1:12-1").provides(["lib=12"]);
+        let scenario = Scenario::new()
+            .installed(lib)
+            .installed(PackageSpec::new("app", "1-1").depends(["lib=12"]))
+            .installed(PackageSpec::new("tool", "1-1").optdepends(["lib=12: extras"]))
+            .build();
+
+        let found = dependents(scenario.local(), "lib").unwrap();
+        assert_eq!(as_strs(&found.required_by), ["app"]);
+        assert_eq!(as_strs(&found.optional_for), ["tool"]);
+    }
+
     #[test]
     fn dependents_of_an_uninstalled_package_are_both_empty() {
         let scenario = Scenario::new().installed(PackageSpec::new("foo", "1.0.0-1")).build();

@@ -686,7 +686,7 @@ fn probe_one(
     let restored = match kind {
         ClauseKind::Chosen { dependent, dependency, chosen } => {
             let relation = relation_of(universe, dependent, dependency)?;
-            let satisfiers = universe.satisfiers(&relation);
+            let satisfiers = universe.resolvable(&relation);
             let mut literals = vec![Lit::negative(dependent)];
             literals.extend(satisfiers.iter().copied().map(Lit::positive));
             subset.add(literals, ClauseKind::Requires { dependent, dependency });
@@ -750,9 +750,9 @@ fn facts_for(universe: &Universe<'_>, kind: ClauseKind) -> Vec<Ranked> {
 
     let ClauseKind::Requires { .. } = kind else { return ranked };
     let Some(relation) = relation else { return ranked };
-    // Only when nothing interned answers it. A requirement that *is* satisfiable is in the
+    // Only when nothing could be installed for it. A requirement that *is* satisfiable is in the
     // core for some other reason, and naming an alternative there would be noise.
-    if !universe.satisfiers(&relation).is_empty() {
+    if !universe.resolvable(&relation).is_empty() {
         return ranked;
     }
 
@@ -989,6 +989,31 @@ mod tests {
         assert!(rendered.contains("old-thing 1.0.0-1 (installed)"), "{rendered}");
         assert!(rendered.contains("new-thing 1.0.0-1 (core)"), "{rendered}");
         assert!(rendered.contains("conflicts with"), "{rendered}");
+    }
+
+    /// A package that provides its own name in the version asked for is not pulled in for it. The
+    /// explanation still names it as the closest candidate.
+    #[test]
+    fn a_package_that_only_provides_itself_is_named_as_the_closest_candidate() {
+        let scenario = Scenario::new()
+            .repo(
+                "core",
+                [
+                    PackageSpec::new("app", "1.0.0-1").depends(["lib=12"]),
+                    PackageSpec::new("lib", "1:12-1").provides(["lib=12"]),
+                ],
+            )
+            .build();
+
+        let derivation = derivation_for(&scenario, "app");
+        assert!(
+            derivation.facts().iter().any(|fact| matches!(
+                fact,
+                Fact::NoVersion { relation, nearest }
+                    if relation == "lib=12" && nearest == "lib 1:12-1 (core)"
+            )),
+            "{derivation}"
+        );
     }
 
     /// Builds `scenario`'s universe, solves `target`, and renders the derivation.

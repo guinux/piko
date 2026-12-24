@@ -54,7 +54,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - the D-Bus service has the method `Undo`, which takes the option `overwrite` and asks polkit for
     `org.manjaro.Piko1.undo`;
   - `piko_txn::Report` has `destroyed`, `stashed` and `stash_problems`, `piko_txn::Transaction` has
-    `stash_problems`, and `piko_txn::session::clear_stash` empties the stash.
+    `stash_problems`, and `piko_txn::session::clear_stash` empties the stash;
+  - `piko_db::solve::Universe::resolvable` lists the packages that a dependency can bring in.
+    `Universe::satisfiers` now also lists a package that satisfies the dependency through its own
+    name in its `%PROVIDES%`.
+
+### Fixed
+
+- A dependency is satisfied by an installed package, or by another package of the transaction, that
+  provides its own name in the version asked for. `piko install libvirt-storage-gluster` failed with
+  "nothing satisfies libvirt=12.10.0" while `libvirt 1:12.10.0-2` was installed.
+- The removal of such a package is refused, or cascades with `-c`, when an installed package needs
+  it. "Required By" lists that package.
 
 ## [1.2.1] - 2026-12-24
 

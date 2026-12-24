@@ -436,7 +436,7 @@ impl Encoded {
 #[must_use]
 pub fn resolve_target(universe: &Universe<'_>, dep: &RelationOrSoname) -> Option<SolvableId> {
     universe
-        .satisfiers(dep)
+        .resolvable(dep)
         .into_iter()
         .find(|id| universe.get(*id).is_some_and(|solvable| !solvable.is_installed()))
 }
@@ -675,6 +675,8 @@ pub fn encode(
         .iter()
         .map(|choice| ((choice.dependent, choice.dependency), choice.chosen))
         .collect();
+    // Computed for the first clause that needs it. Few packages provide their own name.
+    let mut descent: Option<HashSet<SolvableId>> = None;
 
     // 1. Targets. A unit on the specific candidate. This distinguishes "install this" from
     //    "keep whatever is there".
@@ -760,6 +762,20 @@ pub fn encode(
             {
                 broken.push(BrokenDependency { dependent: *id, dependency: index });
                 continue;
+            }
+            // `resolvedep` never pulls a package in through its own name, and only a package
+            // being installed asks it (`deps.c:829`). So such a candidate joins the clause of a
+            // new dependent only when the transaction holds it for another reason.
+            let pulls = |candidate: &SolvableId| {
+                candidate != id && universe.only_provides_itself(*candidate, dep)
+            };
+            if !solvable.is_installed() && satisfiers.iter().any(pulls) {
+                let held = match descent.take() {
+                    Some(held) => held,
+                    None => greedy_descent(universe, request, &choices, limits)?,
+                };
+                satisfiers.retain(|candidate| !pulls(candidate) || held.contains(candidate));
+                descent = Some(held);
             }
             // Only the provider the caller chose for this entry satisfies it.
             // `Request::choose_provider` says why an answer that cannot satisfy it is dropped.
@@ -893,6 +909,65 @@ fn reachable_cone(
     let mut cone: Vec<SolvableId> = seen.into_iter().collect();
     cone.sort_unstable();
     Ok(cone)
+}
+
+/// The packages `_alpm_resolvedeps` (`deps.c:788`) puts in the transaction: the targets, and the
+/// first package `resolvedep` returns for each dependency that nothing satisfies yet.
+///
+/// [`encode`] reads it for one question: which package is in the transaction whether or not some
+/// other package names it through its own `%PROVIDES%`. The walk does not stop at a dependency
+/// that nothing answers, so the result does not depend on the order of the targets. libalpm's
+/// does: with no `libvirt` installed, `pacman -S virt-install libvirt-storage-gluster` succeeds and
+/// the other order fails.
+fn greedy_descent(
+    universe: &Universe<'_>,
+    request: &Request,
+    choices: &HashMap<(SolvableId, usize), SolvableId>,
+    limits: &Limits,
+) -> Result<HashSet<SolvableId>> {
+    let mut queue: Vec<SolvableId> = request
+        .targets
+        .iter()
+        .copied()
+        .filter(|target| !(request.needed && already_current(universe, *target)))
+        .collect();
+    let mut held: HashSet<SolvableId> = queue.iter().copied().collect();
+    // The installed packages `alpm_checkdeps` does not count: the transaction replaces or
+    // removes them.
+    let leaving: HashSet<&Name> = queue
+        .iter()
+        .chain(&request.removals)
+        .filter_map(|id| universe.get(*id))
+        .map(|solvable| solvable.name())
+        .collect();
+
+    let mut lookups = LookupBudget::new(limits.solve_max_lookups);
+    let mut index = 0;
+    while let Some(id) = queue.get(index).copied() {
+        index = index.saturating_add(1);
+        let Some(solvable) = universe.get(id) else { continue };
+        for (position, dep) in solvable.depends()?.iter().enumerate() {
+            let satisfiers = universe.satisfiers_within(dep, &mut lookups)?;
+            let is_installed =
+                |id: SolvableId| universe.get(id).is_some_and(|each| each.is_installed());
+            let stays = |id: SolvableId| {
+                universe.get(id).is_some_and(|each| !leaving.contains(each.name()))
+            };
+            if satisfiers.iter().any(|id| held.contains(id) || (is_installed(*id) && stays(*id))) {
+                continue;
+            }
+            let offered =
+                |id: &SolvableId| !is_installed(*id) && !universe.only_provides_itself(*id, dep);
+            let chosen = choices.get(&(id, position)).filter(|id| satisfiers.contains(id));
+            let next = chosen.into_iter().chain(&satisfiers).copied().find(offered);
+            if let Some(next) = next
+                && held.insert(next)
+            {
+                queue.push(next);
+            }
+        }
+    }
+    Ok(held)
 }
 
 /// Those of `ids` that are in `cone`, preserving `ids`' order — which is preference order.
@@ -3387,5 +3462,204 @@ mod tests {
             })
             .collect();
         assert_eq!(replacements, [("znew".to_owned(), "aold".to_owned())]);
+    }
+
+    /// `libvirt` provides its own name without its epoch, and `gluster` needs that version.
+    fn own_provider(version: &str) -> PackageSpec {
+        PackageSpec::new("libvirt", version).provides(["libvirt=12"])
+    }
+
+    fn gluster() -> PackageSpec {
+        PackageSpec::new("gluster", "1:12-1").depends(["libvirt=12"])
+    }
+
+    /// The names selected for `targets`, sorted, or `None` when the request has no solution.
+    fn solved(scenario: &BuiltScenario, targets: &[&str]) -> Option<Vec<String>> {
+        let universe = universe_of(scenario, DbUsage::ALL);
+        let request = targets.iter().fold(Request::new(), |request, target| {
+            request.target(resolve_target(&universe, &target.parse().unwrap()).unwrap())
+        });
+        let planned = solve_with_removals(&universe, &request, &Limits::default()).unwrap().ok()?;
+        assert!(planned.removed.is_empty(), "{:?}", named(&universe, &planned.removed));
+        assert_eq!(planned.fidelity.fidelity(), Fidelity::Greedy);
+        let mut names: Vec<String> =
+            named(&universe, &planned.selected).into_iter().map(str::to_owned).collect();
+        names.sort_unstable();
+        Some(names)
+    }
+
+    /// `alpm_checkdeps` tests an installed package with `_alpm_depcmp`, which has no guard on the
+    /// name. So the installed copy answers, and nothing replaces it.
+    #[test]
+    fn an_installed_package_answers_through_its_own_name() {
+        let scenario = Scenario::new()
+            .installed(own_provider("1:12-1"))
+            .repo("core", [own_provider("1:12-2"), gluster()])
+            .build();
+        let universe = universe_of(&scenario, DbUsage::ALL);
+        let request = Request::new().target(from_repository(&universe, "gluster"));
+
+        let planned = solve_with_removals(&universe, &request, &Limits::default())
+            .unwrap()
+            .expect("the installed libvirt answers libvirt=12");
+
+        let installed = universe.installed_named("libvirt").unwrap().id();
+        assert!(planned.selected.contains(&installed), "libvirt stays as it is");
+        assert_eq!(named(&universe, &planned.selected).len(), 2);
+        assert_eq!(planned.fidelity.fidelity(), Fidelity::Greedy);
+    }
+
+    /// `resolvedep` pulls no package in through its own name, whether the package is absent or
+    /// its installed version does not answer. `libvirt=12` is no target either.
+    #[test]
+    fn a_dependency_pulls_no_package_in_through_its_own_name() {
+        let absent = Scenario::new().repo("core", [own_provider("1:12-1"), gluster()]).build();
+        assert_eq!(solved(&absent, &["gluster"]), None);
+
+        let outdated = Scenario::new()
+            .installed(PackageSpec::new("libvirt", "1:11-1").provides(["libvirt=11"]))
+            .repo("core", [own_provider("1:12-1"), gluster()])
+            .build();
+        assert_eq!(solved(&outdated, &["gluster"]), None);
+
+        let universe = universe_of(&absent, DbUsage::ALL);
+        assert!(resolve_target(&universe, &"libvirt=12".parse().unwrap()).is_none());
+    }
+
+    /// A package the transaction already holds is tested with `_alpm_depcmp`: a target, or a
+    /// package that another dependency pulled in, at any depth. The order of the targets, and of
+    /// the dependencies of one package, does not change the answer.
+    #[test]
+    fn a_package_of_the_transaction_answers_through_its_own_name() {
+        let scenario = Scenario::new()
+            .repo(
+                "core",
+                [
+                    own_provider("1:12-1"),
+                    gluster(),
+                    PackageSpec::new("virt-install", "5-1").depends(["libvirt-python"]),
+                    PackageSpec::new("libvirt-python", "12-1").depends(["libvirt"]),
+                    PackageSpec::new("both", "1-1").depends(["libvirt=12", "libvirt"]),
+                ],
+            )
+            .build();
+
+        for targets in [["gluster", "libvirt"], ["libvirt", "gluster"]] {
+            assert_eq!(solved(&scenario, &targets).unwrap(), ["gluster", "libvirt"]);
+        }
+        for targets in [["gluster", "virt-install"], ["virt-install", "gluster"]] {
+            assert_eq!(
+                solved(&scenario, &targets).unwrap(),
+                ["gluster", "libvirt", "libvirt-python", "virt-install"]
+            );
+        }
+        assert_eq!(solved(&scenario, &["both"]).unwrap(), ["both", "libvirt"]);
+    }
+
+    /// A dependency that an installed package answers pulls nothing in, so the repository copy of
+    /// `libvirt` is not in the transaction, and the installed one does not answer `libvirt=12`.
+    #[test]
+    fn a_dependency_already_answered_holds_no_package_in_the_transaction() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("libvirt", "1:11-1").provides(["libvirt=11"]))
+            .repo(
+                "core",
+                [
+                    own_provider("1:12-1"),
+                    gluster(),
+                    PackageSpec::new("client", "1-1").depends(["libvirt"]),
+                    PackageSpec::new("recent", "1-1").depends(["libvirt>=1:12"]),
+                ],
+            )
+            .build();
+
+        assert_eq!(solved(&scenario, &["client", "gluster"]), None);
+        assert_eq!(
+            solved(&scenario, &["gluster", "recent"]).unwrap(),
+            ["gluster", "libvirt", "recent"]
+        );
+    }
+
+    /// A package file that is a target answers as a repository target does.
+    #[test]
+    fn a_package_file_answers_through_its_own_name() {
+        let (name, version) = ("libvirt".parse().unwrap(), "1:12-1".parse().unwrap());
+        let file = crate::solve::FilePackage::new(
+            crate::EntryName::new(&name, &version).unwrap(),
+            "libvirt-1:12-1-x86_64.pkg.tar.zst".parse().unwrap(),
+            Vec::new(),
+            vec!["libvirt=12".parse().unwrap()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            4096,
+        );
+        let files = [&file];
+        let scenario = Scenario::new().repo("core", [gluster()]).build();
+        let universe = Universe::build(
+            scenario.local(),
+            scenario.repos().iter().map(|db| (DbUsage::ALL, db)),
+            UniverseOptions::new().files(&files),
+        )
+        .unwrap();
+        let gluster = Request::new().target(from_repository(&universe, "gluster"));
+        let solve = |request: &Request| {
+            solve_with_removals(&universe, request, &Limits::default()).unwrap().is_ok()
+        };
+
+        assert!(!solve(&gluster), "a file that is no target is not pulled in");
+        assert!(solve(&gluster.target(universe.file_candidates()[0])));
+    }
+
+    /// A package that needs its own name in the version it provides needs nothing else.
+    #[test]
+    fn a_package_answers_its_own_dependency_through_its_own_name() {
+        let scenario = Scenario::new()
+            .repo(
+                "core",
+                [
+                    own_provider("1:12-1").depends(["libvirt=12"]),
+                    PackageSpec::new("app", "1-1").depends(["libvirt"]),
+                ],
+            )
+            .build();
+
+        assert_eq!(solved(&scenario, &["libvirt"]).unwrap(), ["libvirt"]);
+        assert_eq!(solved(&scenario, &["app"]).unwrap(), ["app", "libvirt"]);
+    }
+
+    /// The reverse pass of `alpm_checkdeps` has no guard either: an upgrade that still provides
+    /// the version keeps the installed dependent, and one that does not breaks it.
+    #[test]
+    fn an_installed_dependent_accepts_an_upgrade_through_its_own_name() {
+        for (upgrade, holds) in [("libvirt=12", true), ("libvirt=13", false)] {
+            let scenario = Scenario::new()
+                .installed(own_provider("1:12-1"))
+                .installed(gluster())
+                .repo("core", [PackageSpec::new("libvirt", "1:12-2").provides([upgrade])])
+                .build();
+            let universe = universe_of(&scenario, DbUsage::ALL);
+            let request =
+                Request::new().target(from_repository(&universe, "libvirt")).allow_removals(false);
+
+            let outcome = solve_with_removals(&universe, &request, &Limits::default()).unwrap();
+            assert_eq!(outcome.is_ok(), holds, "{upgrade}");
+        }
+    }
+
+    /// Removing `libvirt` breaks `gluster`, so `-R` refuses and `-Rc` takes both.
+    #[test]
+    fn a_removal_breaks_a_dependent_through_the_name_of_the_package() {
+        let scenario =
+            Scenario::new().installed(own_provider("1:12-1")).installed(gluster()).build();
+        let universe = universe_of(&scenario, DbUsage::ALL);
+        let request = Request::new().remove(universe.installed_named("libvirt").unwrap().id());
+        let limits = Limits::default();
+
+        let refused = request.clone().allow_removals(false);
+        assert!(solve_with_removals(&universe, &refused, &limits).unwrap().is_err());
+        let cascade = request.allow_removals(true);
+        let cascade = solve_with_removals(&universe, &cascade, &limits).unwrap().unwrap();
+        assert_eq!(named(&universe, &cascade.removed), ["gluster", "libvirt"]);
     }
 }

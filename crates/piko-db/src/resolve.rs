@@ -495,12 +495,12 @@ impl<'a> SyncRepos<'a> {
     }
 }
 
-/// Whether `package` satisfies `dep` at all, by its own name and version or by `%PROVIDES%`.
+/// Whether `resolvedep` could return `package` for `dep`: by its own name and version, or by the
+/// `%PROVIDES%` of a package named otherwise.
 ///
-/// `_alpm_depcmp`'s two halves in one call, without any of `resolvedep`'s policy. No `Usage`
-/// gate, no `IgnoreList`, no repository priority, and no exclusion of a literally-named package
-/// from the `%PROVIDES%` step. It answers "could this package have been the answer". That is the
-/// question both [`SyncRepos::ignored_satisfiers`] and
+/// Both steps in one call, without the rest of `resolvedep`'s policy: no `Usage` gate, no
+/// `IgnoreList`, no repository priority. It answers "could this package have been the answer".
+/// That is the question both [`SyncRepos::ignored_satisfiers`] and
 /// [`crate::solve::Universe::ignored_satisfiers`] ask about a package that was already filtered
 /// out. Two copies of it would be two chances to name the wrong cause.
 pub(crate) fn satisfies(package: &RepoPackage, dep: &RelationOrSoname) -> bool {

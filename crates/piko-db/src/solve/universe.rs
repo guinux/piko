@@ -763,7 +763,8 @@ impl<'a> Universe<'a> {
         self.by_name.get(name).map_or(&[], Vec::as_slice)
     }
 
-    /// Every candidate satisfying `dep`, in the order libalpm would have preferred them.
+    /// Every candidate satisfying `dep` as `_alpm_depcmp` decides it, by name or by `%PROVIDES%`,
+    /// in the order libalpm would have preferred them.
     ///
     /// Ordering is the whole point. It reproduces `resolvedep` (`deps.c`):
     ///
@@ -773,6 +774,10 @@ impl<'a> Universe<'a> {
     /// 2. **Installed providers**, mirroring the short-circuit at `deps.c:709` that returns an
     ///    already-installed provider without ever building the full `providers` list.
     /// 3. **Every other provider**, in repository-then-scan order.
+    /// 4. **A package that is not installed and provides its own name** in a version its own does
+    ///    not match: `libvirt 1:12.10.0-2` with `provides = libvirt=12.10.0`. `resolvedep` never
+    ///    returns one, but `find_dep_satisfier` accepts one that the transaction already holds.
+    ///    [`Self::resolvable`] leaves these out.
     ///
     /// Real libalpm stops after step 1 when it finds anything. A literal hit `return`s before
     /// `%PROVIDES%` is consulted at all. This function returns the providers too, so a solver can
@@ -783,6 +788,28 @@ impl<'a> Universe<'a> {
     #[must_use]
     pub fn satisfiers(&self, dep: &RelationOrSoname) -> Vec<SolvableId> {
         self.select_satisfiers(dep, self.providers(dep))
+    }
+
+    /// The [`Self::satisfiers`] of `dep` that are installed or that `resolvedep` could return.
+    ///
+    /// This is the question to ask before `dep` brings a package in. `resolvedep` never installs
+    /// a package for a `%PROVIDES%` entry that carries the package's own name (`deps.c:685`).
+    #[must_use]
+    pub fn resolvable(&self, dep: &RelationOrSoname) -> Vec<SolvableId> {
+        let mut found = self.satisfiers(dep);
+        found.retain(|id| !self.only_provides_itself(*id, dep));
+        found
+    }
+
+    /// Whether `id`, one of the [`Self::satisfiers`] of `dep`, is not installed and answers `dep`
+    /// only through a `%PROVIDES%` entry that carries its own name.
+    pub(crate) fn only_provides_itself(&self, id: SolvableId, dep: &RelationOrSoname) -> bool {
+        let RelationOrSoname::Relation(relation) = dep else { return false };
+        self.get(id).is_some_and(|solvable| {
+            !solvable.is_installed()
+                && *solvable.name() == relation.name
+                && !depcmp::version_satisfies(solvable.version(), relation)
+        })
     }
 
     /// [`Self::satisfiers`], after it charges `budget` for the packages it looks up.
@@ -842,23 +869,25 @@ impl<'a> Universe<'a> {
             }
         }
 
-        // Installed providers first (`deps.c:709`), then the rest, each already in
-        // repository-then-scan order because the index was filled in interning order.
+        // Installed providers first (`deps.c:709`), then the rest, then the packages that only
+        // provide themselves. Each pass is already in repository-then-scan order because the
+        // index was filled in interning order.
         //
         // The index lists a package once per `%PROVIDES%` entry filed under the key, so a
         // package can come twice. The set makes that test cost the same for the millionth
         // provider of one name as for the first: a repository chooses how many there are.
         let mut seen: HashSet<SolvableId> = found.iter().copied().collect();
-        for installed_pass in [true, false] {
+        for pass in [Pass::Installed, Pass::Other, Pass::Itself] {
             for (id, line) in providers {
                 let Some(solvable) = self.get(*id) else { continue };
-                if solvable.is_installed() != installed_pass || seen.contains(id) {
-                    continue;
-                }
-                // `resolvedep`'s `pkg->name_hash != dep->name_hash` guard. A package named
-                // after the dependency is step 1's business. It must not reappear here via a
-                // self-referential `%PROVIDES%` entry when its own version did not match.
-                if depcmp::dep_name(dep).is_some_and(|name| solvable.name() == name) {
+                let own = if solvable.is_installed() {
+                    Pass::Installed
+                } else if depcmp::dep_name(dep).is_some_and(|name| solvable.name() == name) {
+                    Pass::Itself
+                } else {
+                    Pass::Other
+                };
+                if own != pass || seen.contains(id) {
                     continue;
                 }
                 if self.line_passes((*id, *line), |each| depcmp::provides_satisfies(each, dep)) {
@@ -1055,6 +1084,17 @@ impl<'a> Universe<'a> {
 /// everything — `alpm_sync_get_new_version`'s ungated policy.
 const fn admits(usage: DbUsage, required: DbUsage) -> bool {
     required.is_empty() || usage.intersects(required)
+}
+
+/// The passes of [`Universe::satisfiers`] over the providers of a dependency, in their order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pass {
+    /// Already installed, whatever its name.
+    Installed,
+    /// Not installed, and named otherwise than the dependency.
+    Other,
+    /// Not installed, and named as the dependency.
+    Itself,
 }
 
 /// How many more packages one planning pass may look up. See
@@ -1294,16 +1334,29 @@ mod tests {
         assert_eq!(universe.get(found[0]).unwrap().version().to_string(), "3.0.0-1");
     }
 
-    /// `resolvedep`'s `pkg->name_hash != dep->name_hash` guard. A package cannot reappear as
-    /// its own provider once its version has failed the literal step.
+    /// `resolvedep`'s `pkg->name_hash != dep->name_hash` guard. A repository package or a file
+    /// satisfies `foo=1` through its own `%PROVIDES%`, after every other candidate, but `foo=1`
+    /// does not bring it in. The installed copy has no such guard.
     #[test]
-    fn a_literally_named_package_is_excluded_from_the_provides_step() {
+    fn only_an_installed_package_is_resolvable_through_its_own_name() {
+        let own = |version| PackageSpec::new("foo", version).provides(["foo=1"]);
         let scenario = Scenario::new()
-            .repo("core", [PackageSpec::new("foo", "1.0.0-1").provides(["foo=1.0.0-1"])])
+            .installed(own("1:1-1"))
+            .repo("core", [own("1:1-2"), PackageSpec::new("impl", "1-1").provides(["foo=1"])])
             .build();
-        let universe = universe(&scenario);
+        let named = [&file("foo", "1:1-3", &["foo=1"])];
+        let universe = universe_with_files(&scenario, &named);
+        let entries = |ids: Vec<SolvableId>| -> Vec<String> {
+            ids.iter().map(|id| universe.get(*id).unwrap().entry().to_string()).collect()
+        };
 
-        assert!(universe.satisfiers(&relation("foo>=2.0")).is_empty());
+        let wanted = relation("foo=1");
+        assert_eq!(
+            entries(universe.satisfiers(&wanted)),
+            ["foo-1:1-1", "impl-1-1", "foo-1:1-3", "foo-1:1-2"]
+        );
+        assert_eq!(entries(universe.resolvable(&wanted)), ["foo-1:1-1", "impl-1-1"]);
+        assert!(universe.satisfiers(&relation("foo=2")).is_empty());
     }
 
     #[test]

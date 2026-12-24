@@ -96,7 +96,7 @@ fn the_index_answers_exactly_what_the_verified_scanner_answers() {
 
     for dep in &sample {
         let scanned = scanner.find_satisfiers(dep);
-        let indexed = universe.satisfiers(dep);
+        let indexed = universe.resolvable(dep);
 
         if scanned.is_empty() {
             assert!(

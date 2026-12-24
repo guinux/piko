@@ -597,6 +597,42 @@ mod tests {
         assert!(plan.diagnostics().is_empty());
     }
 
+    /// libalpm sorts with `_alpm_depcmp` (`_alpm_pkg_depends_on`), so a package that answers through
+    /// its own name comes first too, whatever the order of the targets.
+    #[test]
+    fn a_package_that_answers_through_its_own_name_is_ordered_first() {
+        let scenario = Scenario::new()
+            .repo(
+                "core",
+                [
+                    PackageSpec::new("app", "1-1").depends(["lib=12"]),
+                    PackageSpec::new("lib", "1:12-1").provides(["lib=12"]),
+                ],
+            )
+            .build();
+        let universe = crate::solve::Universe::build(
+            scenario.local(),
+            scenario.repos().iter().map(|db| (DbUsage::ALL, db)),
+            UniverseOptions::new(),
+        )
+        .unwrap();
+        let limits = Limits::default();
+        for targets in [["app", "lib"], ["lib", "app"]] {
+            let request = targets.iter().fold(Request::new(), |request, target| {
+                request.target(resolve_target(&universe, &target.parse().unwrap()).unwrap())
+            });
+            let planned = solve_with_removals(&universe, &request, &limits).unwrap().unwrap();
+            let plan = Plan::assemble(&universe, &planned, request.targets(), &limits, &NoCache);
+            let names: Vec<&str> = plan
+                .steps()
+                .iter()
+                .filter_map(|step| universe.get(step.incoming()?))
+                .map(|solvable| solvable.name().as_ref())
+                .collect();
+            assert_eq!(names, ["lib", "app"]);
+        }
+    }
+
     #[test]
     fn a_diamond_still_places_the_shared_dependency_first() {
         let scenario = Scenario::new()
