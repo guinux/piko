@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 # Measured by bisection, not taken from a dependency: 1.88 and 1.89 fail, 1.90 builds.
 # `alpm-types` 0.11.2 declares 1.85 but moves out of `ParseIntError::kind()`, and
@@ -143,14 +143,14 @@ relm4 = { version = "0.11", default-features = false, features = ["macros", "lib
 # `diff3`. Without the default `text` feature: piko compares its own line slices.
 similar = { version = "3.2", default-features = false, features = ["std"] }
 
-piko-db = { path = "crates/piko-db", version = "1.2.0" }
-piko-db-write = { path = "crates/piko-db-write", version = "1.2.0" }
-piko-i18n = { path = "crates/piko-i18n", version = "1.2.0" }
-piko-net = { path = "crates/piko-net", version = "1.2.0" }
-piko-sig = { path = "crates/piko-sig", version = "1.2.0" }
-piko-sig-write = { path = "crates/piko-sig-write", version = "1.2.0" }
-piko-txn = { path = "crates/piko-txn", version = "1.2.0" }
-piko-dbus = { path = "crates/piko-dbus", version = "1.2.0" }
+piko-db = { path = "crates/piko-db", version = "1.2.1" }
+piko-db-write = { path = "crates/piko-db-write", version = "1.2.1" }
+piko-i18n = { path = "crates/piko-i18n", version = "1.2.1" }
+piko-net = { path = "crates/piko-net", version = "1.2.1" }
+piko-sig = { path = "crates/piko-sig", version = "1.2.1" }
+piko-sig-write = { path = "crates/piko-sig-write", version = "1.2.1" }
+piko-txn = { path = "crates/piko-txn", version = "1.2.1" }
+piko-dbus = { path = "crates/piko-dbus", version = "1.2.1" }
 
 [profile.release]
 # A package manager runs as root; keep overflow checks on in release builds.

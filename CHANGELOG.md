@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-24
+
 ### Fixed
 
 - fish and zsh describe the commands and the options of `piko` in the language of the user (#8).
