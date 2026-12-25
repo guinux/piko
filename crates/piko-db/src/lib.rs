@@ -124,7 +124,7 @@ pub mod fixture;
 pub use eager::DescFieldError;
 pub use entry_name::{EntryName, EntryNameError};
 pub use error::SharedError;
-pub use error::{Error, IoAction, Result};
+pub use error::{Error, IoAction, Result, with_causes};
 pub use lazy::Lazy;
 pub use limits::{Limit, Limits};
 pub use printable::{excerpt, printable, printable_lines, printable_path};

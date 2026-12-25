@@ -302,24 +302,6 @@ pub fn without_credentials(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(shown)
 }
 
-/// Renders `error` followed by every cause in its chain, joined by `": "`.
-///
-/// Use this where an error becomes text, as in the attempts of [`Error::AllServersFailed`].
-/// The message of an [`Error::Io`] names the action and the path only, and its source carries
-/// the reason. A reporter that walks the chain prints that reason. `to_string` alone drops it,
-/// and the user then reads "failed to create <path>" with no reason at all.
-pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
-    use std::fmt::Write as _;
-
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let _ = write!(text, ": {cause}");
-        source = cause.source();
-    }
-    text
-}
-
 /// The reason one server failed, as one attempt of [`Error::AllServersFailed`] records it.
 ///
 /// Each attempt is already listed under its URL, without credentials. An [`Error::Request`] for
@@ -331,7 +313,7 @@ pub(crate) fn attempt_reason(url: &str, error: &Error) -> String {
         Error::Request { url: requested, reason } if *requested == without_credentials(url) => {
             reason.clone()
         }
-        other => with_causes(other),
+        other => piko_db::with_causes(other),
     }
 }
 
@@ -358,18 +340,6 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("a.example"), "{message}");
         assert!(message.contains("timed out"), "{message}");
-    }
-
-    /// An attempt stored as text keeps the reason that the source of an `Io` error carries.
-    #[test]
-    fn with_causes_keeps_the_whole_chain() {
-        let error = Error::Io {
-            path: "/var/lib/pacman/sync".into(),
-            action: IoAction::Create,
-            source: std::io::Error::other("Permission denied"),
-        };
-        assert_eq!(with_causes(&error), "failed to create /var/lib/pacman/sync: Permission denied");
-        assert_eq!(with_causes(&Error::Cancelled), "the download was cancelled");
     }
 
     /// An attempt names its URL once. An error about another file still names that file.

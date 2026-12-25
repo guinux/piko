@@ -73,7 +73,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `stash_problems`, and `piko_txn::session::clear_stash` empties the stash;
   - `piko_db::solve::Universe::resolvable` lists the packages that a dependency can bring in.
     `Universe::satisfiers` now also lists a package that satisfies the dependency through its own
-    name in its `%PROVIDES%`.
+    name in its `%PROVIDES%`;
+  - `piko_db::with_causes` renders an error with every cause in its chain.
 
 ### Changed
 

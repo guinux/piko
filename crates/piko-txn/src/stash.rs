@@ -201,7 +201,8 @@ pub(crate) fn select(
 /// The size of what is at `path`, if it is something the stash can hold.
 fn size_of(root: &RootDir, path: &Path) -> std::result::Result<u64, NotKept> {
     let unusable = |error: String| NotKept::Unusable(error);
-    let resolved = root.resolve_parent(path).map_err(|error| unusable(error.to_string()))?;
+    let resolved =
+        root.resolve_parent(path).map_err(|error| unusable(piko_db::with_causes(&error)))?;
     let stat = rustix::fs::statat(resolved.dir(), resolved.name(), AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|error| unusable(std::io::Error::from(error).to_string()))?;
     match FileType::from_raw_mode(stat.st_mode) {
@@ -234,7 +235,7 @@ impl Selection {
                 kept
             }
             Err(error) => {
-                problems.push(Problem::NotWritten { reason: error.to_string() });
+                problems.push(Problem::NotWritten { reason: piko_db::with_causes(&error) });
                 Vec::new()
             }
         }
@@ -263,7 +264,7 @@ impl Selection {
             let source = match Source::open(root, path) {
                 Ok(source) => source,
                 Err(error) => {
-                    let reason = NotKept::Unusable(error.to_string());
+                    let reason = NotKept::Unusable(piko_db::with_causes(&error));
                     refused.push(Problem::NotKept { path: path.clone(), reason });
                     continue;
                 }
@@ -567,14 +568,15 @@ fn walk(
     let unreadable = |reason: String| Problem::Unreadable { archive: path.clone(), reason };
     // Its files are written back as root, setuid bits included.
     piko_db::fs_util::ensure_trusted_directory(&dbpath.join(STASH_DIR))
-        .map_err(|error| unreadable(error.to_string()))?;
+        .map_err(|error| unreadable(piko_db::with_causes(&error)))?;
     let metadata = path.symlink_metadata().map_err(|error| unreadable(error.to_string()))?;
     if let Some(distrust) = piko_db::fs_util::distrust(&metadata) {
         return Err(unreadable(distrust.to_string()));
     }
     let limits =
         PackageLimits { inflated_bytes: MAX_BYTES.saturating_mul(2), ..PackageLimits::default() };
-    archive::walk(&path, &limits, on_member).map_err(|error| unreadable(error.to_string()))?;
+    archive::walk(&path, &limits, on_member)
+        .map_err(|error| unreadable(piko_db::with_causes(&error)))?;
     Ok(Some(path))
 }
 
@@ -615,7 +617,7 @@ pub(crate) fn restore(
                 .push(Problem::Occupied { path: member.path.clone(), archive: archive.clone() }),
             Err(error) => problems.push(Problem::NotRestored {
                 path: member.path.clone(),
-                reason: error.to_string(),
+                reason: piko_db::with_causes(&error),
                 archive: archive.clone(),
             }),
         }
@@ -631,7 +633,7 @@ pub(crate) fn restore(
     if let Err(error) = touched.sync() {
         problems.extend(restored.into_iter().map(|path| Problem::NotRestored {
             path,
-            reason: error.to_string(),
+            reason: piko_db::with_causes(&error),
             archive: archive.clone(),
         }));
     } else if let Some(path) = read.filter(|_| problems.is_empty()) {

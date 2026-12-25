@@ -24,6 +24,24 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// not. Sharing it behind an [`Arc`] resolves that and keeps the clone cheap.
 pub type SharedError = Arc<Error>;
 
+/// Renders `error` followed by every cause in its chain, joined by `": "`.
+///
+/// Use this where an error becomes text, as in a report that keeps a reason. The message of an
+/// `Io` error names the action and the path only, and its source carries the reason, which
+/// `to_string` alone drops.
+#[must_use]
+pub fn with_causes(error: &dyn std::error::Error) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let _ = write!(text, ": {cause}");
+        source = cause.source();
+    }
+    text
+}
+
 /// The filesystem operation that failed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -557,6 +575,20 @@ mod tests {
         const fn assert_send_sync<T: Send + Sync + 'static>() {}
         assert_send_sync::<Error>();
         assert_send_sync::<SharedError>();
+    }
+
+    /// An `Error` wrapped in a `std::io::Error` keeps its own cause too.
+    #[test]
+    fn with_causes_keeps_the_whole_chain() {
+        let error = || Error::Io {
+            path: "/var/lib/pacman/local".into(),
+            action: IoAction::Open,
+            source: std::io::Error::other("Permission denied"),
+        };
+        let text = "failed to open /var/lib/pacman/local: Permission denied";
+        assert_eq!(with_causes(&error()), text);
+        assert_eq!(with_causes(&std::io::Error::other(error())), text);
+        assert_eq!(with_causes(&std::io::Error::other("a disk")), "a disk");
     }
 
     #[test]

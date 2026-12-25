@@ -167,7 +167,7 @@ impl Kept {
     pub(crate) fn write(&self, root: &Path) -> std::result::Result<(), Problem> {
         self.write_record(root).map_err(|error| Problem::NotKept {
             release: self.release.clone(),
-            reason: error.to_string(),
+            reason: piko_db::with_causes(&error),
         })
     }
 
@@ -260,13 +260,13 @@ fn read(root: &Path, release: &str) -> Result<BTreeSet<PathBuf>> {
     let refused = |reason: String| Error::io(&path, IoAction::Read, std::io::Error::other(reason));
     // The record decides what root deletes.
     piko_db::fs_util::ensure_trusted_directory(&directory)
-        .map_err(|error| refused(error.to_string()))?;
+        .map_err(|error| refused(piko_db::with_causes(&error)))?;
     let text = piko_db::fs_util::read_trusted_file_utf8_following(
         &path,
         piko_db::Limit::Files,
         MAX_RECORD_BYTES,
     )
-    .map_err(|error| refused(error.to_string()))?;
+    .map_err(|error| refused(piko_db::with_causes(&error)))?;
     let below = Path::new(MODULES).join(release);
     text.lines()
         .map(|line| {
@@ -322,8 +322,10 @@ pub(crate) fn delete(
     for release in releases {
         match self::delete_one(root, &directory, &owned, release) {
             Ok(()) => deleted.push(release.clone()),
-            Err(error) => problems
-                .push(Problem::NotDeleted { release: release.clone(), reason: error.to_string() }),
+            Err(error) => problems.push(Problem::NotDeleted {
+                release: release.clone(),
+                reason: piko_db::with_causes(&error),
+            }),
         }
     }
     Ok((deleted, problems))
@@ -490,6 +492,27 @@ mod tests {
             assert!(read(root.path(), RUNNING).is_err(), "{line:?}");
             assert!(recorded(root.path()).is_empty(), "{line:?}");
         }
+    }
+
+    /// A directory at the path of a module stands for a file the system refuses to delete.
+    #[test]
+    fn a_failed_cleanup_says_why() {
+        let db = piko_db::fixture::DbFixture::new();
+        let local = LocalDatabase::open(db.path()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join(RECORD_DIR);
+        std::fs::create_dir_all(&records).unwrap();
+        let module = format!("usr/lib/modules/{RUNNING}/kernel/a.ko");
+        std::fs::write(records.join(RUNNING), format!("{module}\n")).unwrap();
+        std::fs::create_dir_all(root.path().join(&module)).unwrap();
+
+        let (deleted, problems) = delete(root.path(), &local, &[RUNNING.to_owned()]).unwrap();
+
+        assert!(deleted.is_empty(), "{deleted:?}");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let said = problems.first().unwrap().to_string();
+        assert!(said.contains("a.ko: Is a directory"), "{said}");
+        assert!(records.join(RUNNING).exists());
     }
 
     #[test]
