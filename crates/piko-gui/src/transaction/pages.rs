@@ -111,8 +111,9 @@ pub(crate) struct Outcome<'a> {
 pub(crate) struct Ending {
     /// The title of the end page.
     pub(crate) heading: String,
-    /// The sentence under it, or a pointer to the history when that sentence speaks of the
-    /// messages of the end page. It can be empty.
+    /// The sentence under it, or what replaces it in a notification: the reason of a refusal, and
+    /// a pointer to the history when that sentence speaks of the messages of the end page. It can
+    /// be empty.
     pub(crate) body: String,
     /// Whether the transaction did what the user asked.
     pub(crate) succeeded: bool,
@@ -645,11 +646,7 @@ impl Pages {
             self.end.append(&self.services(outcome.stale));
         }
         if !outcome.conflicts.0.is_empty() {
-            self.end.append(&self.conflicts(
-                outcome.conflicts.0,
-                outcome.conflicts.1,
-                outcome.overwrite,
-            ));
+            self.end.append(&conflicts(outcome.conflicts.0, outcome.conflicts.1));
         }
 
         if let Some(facts) = facts(outcome) {
@@ -661,14 +658,8 @@ impl Pages {
         if !outcome.refreshed.is_empty() {
             self.end.append(&databases(outcome.refreshed));
         }
-        for section in notice_sections(outcome) {
+        for section in notice_sections(outcome, &self.offers(outcome)) {
             self.end.append(&section);
-        }
-        if outcome.cascade {
-            self.end.append(&self.cascade());
-        }
-        if outcome.broken_links {
-            self.end.append(&self.broken_links());
         }
         if !outcome.failed_scriptlets.is_empty() {
             self.end.append(&scriptlets(outcome.failed_scriptlets));
@@ -690,7 +681,8 @@ impl Pages {
         let history = outcome.outcome == piko_dbus::outcome::COMMITTED && !refresh;
         self.end.append(&self.end_buttons(succeeded, history));
         self.show(page::END);
-        Ending { body: notification_body(outcome.outcome, detail), heading, succeeded }
+        let body = notification_body(outcome.outcome, detail, outcome.notices);
+        Ending { body, heading, succeeded }
     }
 
     /// The buttons of the end page: to close it, and to show the history when `history` says so
@@ -816,113 +808,43 @@ impl Pages {
         left
     }
 
-    /// The offer to plan a refused removal again with the packages that need a target. The
-    /// plan shows them for review, so the offer asks for no confirmation of its own.
-    fn cascade(&self) -> gtk::Box {
-        self.remedy(
-            &tr!("gui-cascade"),
-            &tr!("gui-cascade-detail"),
-            &tr!("gui-cascade-button"),
-            &["pill"],
-            || TransactionInput::Cascade,
-        )
-    }
-
-    /// The offer to go on although the packages the refusal names lose a library they need.
-    fn broken_links(&self) -> gtk::Box {
-        self.remedy(
-            &tr!("gui-broken-links"),
-            &tr!("gui-broken-links-detail"),
-            &tr!("gui-broken-links-button"),
-            &["pill", "destructive-action"],
-            || TransactionInput::BreakLinks,
-        )
-    }
-
-    /// A section with one row, whose button tries the request again with `retry`.
-    fn remedy(
-        &self,
-        title: &str,
-        detail: &str,
-        label: &str,
-        classes: &[&str],
-        retry: fn() -> TransactionInput,
-    ) -> gtk::Box {
-        let remedy = section(&tr!("gui-conflicts-remedy"), None);
-        let list = boxed_list();
-        let row = adw::ActionRow::builder().use_markup(false).title(title).subtitle(detail).build();
-        let button = gtk::Button::builder()
-            .label(label)
-            .valign(gtk::Align::Center)
-            .css_classes(classes.to_vec())
-            .build();
-        let input = self.input.clone();
-        button.connect_clicked(move |_| input.emit(retry()));
-        row.add_suffix(&button);
-        list.append(&row);
-        remedy.append(&list);
-        remedy
-    }
-
-    /// The paths that refused the commit, a few at first, and the offer to overwrite them.
-    fn conflicts(&self, conflicts: &[Conflict], total: u64, overwrite: bool) -> gtk::Box {
-        let container =
-            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(28).build();
-        let count = gtk::Label::builder()
-            .label(tr!("gui-conflicts-count", count = total))
-            .css_classes(["dim-label"])
-            .build();
-        let files = section(&tr!("gui-conflicts-title"), Some(&count));
-        let list = boxed_list();
-        for (index, conflict) in conflicts.iter().enumerate() {
-            let row = adw::ActionRow::builder()
-                .use_markup(false)
-                .title(printable(&format!("/{}", conflict.path)))
-                .subtitle(blocker_text(conflict))
-                .css_classes(["monospace"])
-                .visible(index < VISIBLE_CONFLICTS)
-                .build();
-            list.append(&row);
-        }
-        let hidden = conflicts.len().saturating_sub(VISIBLE_CONFLICTS);
-        if hidden > 0 {
-            let more =
-                adw::ButtonRow::builder().title(tr!("gui-conflicts-more", count = hidden)).build();
-            let rows = list.clone();
-            more.connect_activated(move |more| {
-                let mut child = rows.first_child();
-                while let Some(row) = child {
-                    row.set_visible(true);
-                    child = row.next_sibling();
-                }
-                more.set_visible(false);
-            });
-            list.append(&more);
-        }
-        files.append(&list);
-        container.append(&files);
-
-        if overwrite {
-            let remedy = section(&tr!("gui-conflicts-remedy"), None);
-            let list = boxed_list();
-            let row = adw::ActionRow::builder()
-                .use_markup(false)
-                .title(tr!("gui-conflicts-overwrite"))
-                .subtitle(tr!("gui-conflicts-overwrite-detail", count = total))
-                .build();
-            let button = gtk::Button::builder()
-                .label(tr!("gui-conflicts-overwrite-button"))
-                .valign(gtk::Align::Center)
-                .css_classes(["pill", "destructive-action"])
-                .build();
+    /// What the user can do about the refusal of `outcome` with one click: a row for each option
+    /// that can make the same request succeed.
+    fn offers(&self, outcome: &Outcome<'_>) -> Vec<adw::ActionRow> {
+        let mut offers = Vec::new();
+        if outcome.overwrite {
+            let total = outcome.conflicts.1;
             let input = self.input.clone();
-            button.connect_clicked(move |button| confirm_overwrite(button, total, &input));
-            row.add_suffix(&button);
-            list.append(&row);
-            remedy.append(&list);
-            container.append(&remedy);
+            offers.push(offer(
+                &tr!("gui-conflicts-overwrite"),
+                &tr!("gui-conflicts-overwrite-detail", count = total),
+                &tr!("gui-conflicts-overwrite-button"),
+                &["pill", "destructive-action"],
+                move |button| confirm_overwrite(button, total, &input),
+            ));
         }
-        container
+        // The plan shows the packages for review, so the offer asks for no confirmation of its own.
+        if outcome.cascade {
+            let input = self.input.clone();
+            offers.push(offer(
+                &tr!("gui-cascade"),
+                &tr!("gui-cascade-detail"),
+                &tr!("gui-cascade-button"),
+                &["pill"],
+                move |_| input.emit(TransactionInput::Cascade),
+            ));
+        }
+        if outcome.broken_links {
+            let input = self.input.clone();
+            offers.push(offer(
+                &tr!("gui-broken-links"),
+                &tr!("gui-broken-links-detail"),
+                &tr!("gui-broken-links-button"),
+                &["pill", "destructive-action"],
+                move |_| input.emit(TransactionInput::BreakLinks),
+            ));
+        }
+        offers
     }
 
     /// Shows why the service could not be asked.
@@ -1157,6 +1079,62 @@ pub(crate) fn ask(
     dialog.present(Some(parent));
 }
 
+/// The paths that refused the commit, a few at first.
+fn conflicts(conflicts: &[Conflict], total: u64) -> gtk::Box {
+    let count = gtk::Label::builder()
+        .label(tr!("gui-conflicts-count", count = total))
+        .css_classes(["dim-label"])
+        .build();
+    let files = section(&tr!("gui-conflicts-title"), Some(&count));
+    let list = boxed_list();
+    for (index, conflict) in conflicts.iter().enumerate() {
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(printable(&format!("/{}", conflict.path)))
+            .subtitle(blocker_text(conflict))
+            .css_classes(["monospace"])
+            .visible(index < VISIBLE_CONFLICTS)
+            .build();
+        list.append(&row);
+    }
+    let hidden = conflicts.len().saturating_sub(VISIBLE_CONFLICTS);
+    if hidden > 0 {
+        let more =
+            adw::ButtonRow::builder().title(tr!("gui-conflicts-more", count = hidden)).build();
+        let rows = list.clone();
+        more.connect_activated(move |more| {
+            let mut child = rows.first_child();
+            while let Some(row) = child {
+                row.set_visible(true);
+                child = row.next_sibling();
+            }
+            more.set_visible(false);
+        });
+        list.append(&more);
+    }
+    files.append(&list);
+    files
+}
+
+/// A row that offers to try the request again: its button runs `retry`.
+fn offer(
+    title: &str,
+    detail: &str,
+    label: &str,
+    classes: &[&str],
+    retry: impl Fn(&gtk::Button) + 'static,
+) -> adw::ActionRow {
+    let row = adw::ActionRow::builder().use_markup(false).title(title).subtitle(detail).build();
+    let button = gtk::Button::builder()
+        .label(label)
+        .valign(gtk::Align::Center)
+        .css_classes(classes.to_vec())
+        .build();
+    button.connect_clicked(retry);
+    row.add_suffix(&button);
+    row
+}
+
 /// Asks the user to confirm that the paths of the refusal are overwritten, and then tries the
 /// request again with them.
 fn confirm_overwrite(parent: &gtk::Button, total: u64, input: &Sender<TransactionInput>) {
@@ -1260,11 +1238,6 @@ fn refresh_page(input: &Sender<TransactionInput>) -> (gtk::Box, gtk::ListBox, gt
 /// The top of the end page of `outcome`: its icon, the style class of the icon, its title, the
 /// sentence under it, and whether the transaction did what the user asked.
 fn headline(outcome: &Outcome<'_>) -> (&'static str, &'static str, String, String, bool) {
-    let first_error = outcome
-        .notices
-        .iter()
-        .find(|(level, _)| level == piko_dbus::level::ERROR)
-        .map(|(_, text)| text.clone());
     let refresh = matches!(outcome.request, Request::Refresh { .. });
     match outcome.outcome {
         piko_dbus::outcome::COMMITTED if refresh => (
@@ -1299,7 +1272,7 @@ fn headline(outcome: &Outcome<'_>) -> (&'static str, &'static str, String, Strin
         piko_dbus::outcome::REFUSED => (
             "dialog-error-symbolic",
             "error",
-            first_error.unwrap_or_else(|| tr!("gui-end-refused")),
+            tr!("gui-end-refused"),
             tr!("gui-end-refused-detail"),
             false,
         ),
@@ -1392,31 +1365,22 @@ fn databases(refreshed: &[(String, String)]) -> gtk::Box {
 }
 
 /// A section for each level of notice that `outcome` has: the errors, the facts, the remedies,
-/// the warnings and the notes.
-fn notice_sections(outcome: &Outcome<'_>) -> Vec<gtk::Box> {
-    // The first error is the title of a refusal; the others are listed.
-    let skip_first = outcome.outcome == piko_dbus::outcome::REFUSED;
-    let errors_list = rows_of(
-        &outcome
-            .notices
-            .iter()
-            .filter(|(level, _)| level == piko_dbus::level::ERROR)
-            .skip(usize::from(skip_first))
-            .cloned()
-            .collect::<Vec<_>>(),
-        piko_dbus::level::ERROR,
-        "dialog-error-symbolic",
-    );
+/// the warnings and the notes. `offers` are rows that follow the remedies, in the same list.
+fn notice_sections(outcome: &Outcome<'_>, offers: &[adw::ActionRow]) -> Vec<gtk::Box> {
+    let mut remedies = rows_of(outcome.notices, piko_dbus::level::REMEDY, "go-next-symbolic");
+    for offer in offers {
+        remedies.get_or_insert_with(boxed_list).append(offer);
+    }
     [
-        (errors_list, tr!("gui-end-errors")),
+        (
+            rows_of(outcome.notices, piko_dbus::level::ERROR, "dialog-error-symbolic"),
+            tr!("gui-end-errors"),
+        ),
         (
             rows_of(outcome.notices, piko_dbus::level::FACT, "dialog-information-symbolic"),
             tr!("gui-end-facts"),
         ),
-        (
-            rows_of(outcome.notices, piko_dbus::level::REMEDY, "go-next-symbolic"),
-            tr!("gui-end-remedies"),
-        ),
+        (remedies, tr!("gui-end-remedies")),
         (
             rows_of(outcome.notices, piko_dbus::level::WARNING, "dialog-warning-symbolic"),
             tr!("gui-end-warnings"),
@@ -1772,9 +1736,14 @@ fn log_expander(buffer: &gtk::TextBuffer) -> gtk::Expander {
 
 /// The body of the notification of a transaction that ended with `outcome`: `detail`, the
 /// sentence under the title of the end page, unless that sentence tells the user to read the
-/// messages below it. A notification has no such messages, and the history keeps the changes.
-fn notification_body(outcome: &str, detail: String) -> String {
+/// messages below it. A notification has no such messages, and the history keeps the changes. A
+/// refusal is not in the history, so its body is the first error of `notices`.
+fn notification_body(outcome: &str, detail: String, notices: &[(String, String)]) -> String {
     match outcome {
+        piko_dbus::outcome::REFUSED => notices
+            .iter()
+            .find(|(level, _)| level == piko_dbus::level::ERROR)
+            .map_or(detail, |(_, text)| text.clone()),
         piko_dbus::outcome::PART_WAY | piko_dbus::outcome::INCOMPLETE => {
             tr!("gui-notification-see-history")
         }
@@ -1983,11 +1952,24 @@ mod tests {
     #[test]
     fn a_notification_points_to_the_history_instead_of_the_messages_of_the_end_page() {
         let detail = || "Nothing changed on the system.".to_owned();
+        let body = |outcome| notification_body(outcome, detail(), &[]);
         let history = tr!("gui-notification-see-history");
-        assert_eq!(notification_body(piko_dbus::outcome::PART_WAY, detail()), history);
-        assert_eq!(notification_body(piko_dbus::outcome::INCOMPLETE, detail()), history);
-        assert_eq!(notification_body(piko_dbus::outcome::COMMITTED, detail()), detail());
-        assert_eq!(notification_body(piko_dbus::outcome::REFUSED, detail()), detail());
+        assert_eq!(body(piko_dbus::outcome::PART_WAY), history);
+        assert_eq!(body(piko_dbus::outcome::INCOMPLETE), history);
+        assert_eq!(body(piko_dbus::outcome::COMMITTED), detail());
+        assert_eq!(body(piko_dbus::outcome::REFUSED), detail());
+    }
+
+    /// The end page lists the errors under a title that names none of them. A notification has no
+    /// list, so it says the reason itself.
+    #[test]
+    fn a_notification_says_why_a_transaction_is_refused() {
+        let notices = [
+            (piko_dbus::level::WARNING.to_owned(), "a warning".to_owned()),
+            (piko_dbus::level::ERROR.to_owned(), "the reason".to_owned()),
+        ];
+        let detail = "Nothing changed on the system.".to_owned();
+        assert_eq!(notification_body(piko_dbus::outcome::REFUSED, detail, &notices), "the reason");
     }
 
     #[test]

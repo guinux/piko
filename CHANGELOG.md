@@ -78,6 +78,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The page of a refusal in `piko-gui` has a short title. The reason, which was the title, is under
+  "Errors", and a notification still says it.
 - piko refuses an install, an update or a downgrade that breaks a dependency of an installed
   package, as pacman does, and names the dependency. It no longer proposes to remove the packages
   that need it. A package in a conflict with a target can still be removed.

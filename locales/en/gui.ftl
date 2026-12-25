@@ -841,7 +841,6 @@ gui-conflicts-target = also shipped by { $package }
 gui-conflicts-unowned = owned by no package
 gui-conflicts-owned = owned by { $package }
 gui-conflicts-unreachable = { $path } is a link or not a directory
-gui-conflicts-remedy = What to do?
 gui-conflicts-overwrite = Overwrite these files
 gui-conflicts-overwrite-detail = { $count ->
     [one] The package replaces the file listed above, and no other.
@@ -859,6 +858,8 @@ gui-cascade-button = Include them in the plan
 gui-broken-links = Continue anyway
 gui-broken-links-detail = The packages above stop working until an update brings a version that agrees.
 gui-broken-links-button = Continue and retry
+# Replaces txn-remedy-update, which names a command. $screen is gui-screen-updates.
+gui-remedy-update = The usual remedy is to update the whole system from the “{ $screen }” screen
 gui-merge-choose = Choose a file
 gui-merge-choose-detail = A package shipped a new version of a configuration file you changed. Choose a file to compare the two versions and decide what to keep. Reading the two files asks for an administrator password.
 

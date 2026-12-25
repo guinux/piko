@@ -868,7 +868,6 @@ gui-conflicts-target = aussi livré par { $package }
 gui-conflicts-unowned = aucun propriétaire
 gui-conflicts-owned = appartient à { $package }
 gui-conflicts-unreachable = { $path } est un lien ou n'est pas un répertoire
-gui-conflicts-remedy = Que faire ?
 gui-conflicts-overwrite = Écraser ces fichiers
 gui-conflicts-overwrite-detail = { $count ->
     [one] Le paquet remplace le fichier listé ci-dessus, et aucun autre.
@@ -886,6 +885,8 @@ gui-cascade-button = Inclure ces paquets dans le plan
 gui-broken-links = Continuer malgré tout
 gui-broken-links-detail = Les paquets ci-dessus ne fonctionneront plus jusqu'à une mise à jour qui les accorde.
 gui-broken-links-button = Continuer et réessayer
+# Replaces txn-remedy-update, which names a command. $screen is gui-screen-updates.
+gui-remedy-update = Le remède habituel est de mettre à jour tout le système, depuis l'écran «{" "}{ $screen }{" "}»
 gui-merge-choose = Choisissez un fichier
 gui-merge-choose-detail = Un paquet a livré une nouvelle version d'un fichier de configuration que vous avez modifié. Choisissez un fichier pour comparer les deux versions et décider quoi garder. Lire les deux fichiers demande une authentification administrateur.
 

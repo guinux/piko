@@ -54,6 +54,13 @@ const LOCKED: &str = "dbw-error-database-locked";
 /// same for every such package, so the end page drops it when it shows the offer.
 const ALLOW_REMOVAL: &str = "solve-remedy-allow-removal";
 
+/// The identifier of the refusal that names the packages that would lose a library. The plan of
+/// the retry shows it again.
+const BROKEN_LINKS: &str = "txn-error-broken-links";
+
+/// The identifier of the remedy that names the command `piko update`.
+const UPDATE: &str = "txn-remedy-update";
+
 #[derive(Debug)]
 pub(crate) struct TransactionDialog {
     /// The system, once it is read.
@@ -74,6 +81,9 @@ pub(crate) struct TransactionDialog {
     cascade: bool,
     /// Whether the last refusal can be tried again with `allow-broken-links`.
     broken_links: bool,
+    /// The packages that lose a library, as the refusal named them, while the last request goes on
+    /// with `allow-broken-links`. Each plan of that request shows it.
+    accepted: Option<String>,
     /// The services that still run a file the last transaction replaced. The end page offers to
     /// restart them.
     stale: Vec<String>,
@@ -126,6 +136,8 @@ struct Run {
     restart: Vec<String>,
     /// The services that still run a file the commit replaced.
     stale: Vec<String>,
+    /// The rendered refusal that names the packages that would lose a library.
+    broken: Option<String>,
     /// The rendered remedies that the cascade offer replaces.
     cascade_remedies: Vec<String>,
     /// The state of the review page's switch that removes the dependencies nothing else needs,
@@ -157,6 +169,7 @@ impl Run {
             left: Vec::new(),
             restart: Vec::new(),
             stale: Vec::new(),
+            broken: None,
             cascade_remedies: Vec::new(),
         }
     }
@@ -320,6 +333,7 @@ impl Component for TransactionDialog {
             released: Vec::new(),
             cascade: false,
             broken_links: false,
+            accepted: None,
             stale: Vec::new(),
             replan: None,
         };
@@ -477,6 +491,9 @@ impl TransactionDialog {
         self.released.clear();
         self.cascade = false;
         self.broken_links = false;
+        if !options.allow_broken_links {
+            self.accepted = None;
+        }
         self.stale.clear();
         self.replan = None;
         self.optional_for.clear();
@@ -550,27 +567,29 @@ impl TransactionDialog {
                 // The warning shows on this plan alone: it is not a notice of the transaction,
                 // which the end page and its report list. A dismissed authentication dialog is
                 // the user's choice, and shows the plan with no warning.
-                let mut notices = run.notices.clone();
                 let warning = match failure {
                     Failure::Dismissed => None,
                     Failure::NotAuthorized => Some(tr!("gui-commit-not-authorized")),
                     other => Some(pages::failure_text(&other)),
                 };
-                if let Some(warning) = warning {
-                    notices.push((piko_dbus::level::WARNING.to_owned(), warning));
-                }
-                if let Some(planned) = &run.planned {
-                    pages.plan(
-                        &run.request,
-                        planned,
-                        &run.summary,
-                        &notices,
-                        run.differs,
-                        run.recursive,
-                    );
-                }
+                self.review(pages, warning);
             }
         }
+    }
+
+    /// Shows the plan for review, with `warning` on this page alone.
+    fn review(&self, pages: &Pages, warning: Option<String>) {
+        let Some(run) = &self.run else { return };
+        let Some(planned) = &run.planned else { return };
+        let notices: Vec<_> = self
+            .accepted
+            .clone()
+            .into_iter()
+            .map(|text| (piko_dbus::level::WARNING.to_owned(), text))
+            .chain(run.notices.iter().cloned())
+            .chain(warning.map(|text| (piko_dbus::level::WARNING.to_owned(), text)))
+            .collect();
+        pages.plan(&run.request, planned, &run.summary, &notices, run.differs, run.recursive);
     }
 
     /// Plans the removal again with `recursive`: the plan that waits is cancelled, and the
@@ -654,19 +673,11 @@ impl TransactionDialog {
             Some(details) => plan::summarize(&details),
             None => plan::summarize_steps(&planned.steps),
         };
-        if !at_once {
-            pages.plan(
-                &run.request,
-                &planned,
-                &run.summary,
-                &run.notices,
-                run.differs,
-                run.recursive,
-            );
-        }
         run.planned = Some(planned);
         if at_once {
             self.commit(pages, sender);
+        } else {
+            self.review(pages, None);
         }
     }
 
@@ -698,14 +709,14 @@ impl TransactionDialog {
                 if let Some(message) = &message {
                     run.locked = run.locked.take().or_else(|| lock_path(message));
                 }
-                let replaced =
-                    message.as_ref().is_some_and(|message| message.id() == ALLOW_REMOVAL);
-                let text = message.map_or_else(
-                    || tr!("gui-transaction-unreadable"),
-                    |message| i18n::render(&message),
-                );
-                if replaced && level == piko_dbus::level::REMEDY {
-                    run.cascade_remedies.push(text.clone());
+                let text =
+                    message.as_ref().map_or_else(|| tr!("gui-transaction-unreadable"), notice_text);
+                match message.as_ref().map(Message::id) {
+                    Some(ALLOW_REMOVAL) if level == piko_dbus::level::REMEDY => {
+                        run.cascade_remedies.push(text.clone());
+                    }
+                    Some(BROKEN_LINKS) => run.broken = Some(text.clone()),
+                    _ => {}
                 }
                 pages.log(&text);
                 run.notices.push((level, text));
@@ -830,6 +841,9 @@ impl TransactionDialog {
                 .last
                 .as_ref()
                 .is_some_and(|(_, asked)| plan::breaks_links(&run.request, asked, &run.retry));
+        if self.broken_links {
+            self.accepted = run.broken.take();
+        }
         if self.cascade {
             run.notices.retain(|(level, text)| {
                 level != piko_dbus::level::REMEDY || !run.cascade_remedies.contains(text)
@@ -894,6 +908,15 @@ impl TransactionDialog {
     }
 }
 
+/// What `message` says in the window: the remedy that names a command names the screen that does
+/// the same, and any other message is rendered as it is.
+fn notice_text(message: &Message) -> String {
+    if message.id() == UPDATE {
+        return tr!("gui-remedy-update", screen = tr!("gui-screen-updates"));
+    }
+    i18n::render(message)
+}
+
 /// The lock path `message` names when it is the local database's lock refusal, or a message
 /// that quotes it.
 fn lock_path(message: &Message) -> Option<String> {
@@ -920,6 +943,15 @@ mod tests {
         let quoted = Message::new("txn-error-lock").arg("reason", locked);
         assert_eq!(lock_path(&quoted).as_deref(), Some("/var/lib/pacman/db.lck"));
         assert_eq!(lock_path(&Message::new("txn-error-other")), None);
+    }
+
+    #[test]
+    fn the_remedy_of_an_update_names_the_screen_and_no_command() {
+        let text = notice_text(&Message::new(UPDATE)).replace(['\u{2068}', '\u{2069}'], "");
+        assert!(text.contains("“Updates”"), "{text}");
+        assert!(!text.contains("piko"), "{text}");
+        let other = Message::new("txn-remedy-unfinished");
+        assert_eq!(notice_text(&other), i18n::render(&other));
     }
 
     /// The user can ask again only when nothing was restarted: a service that did not start again
