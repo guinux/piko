@@ -3,8 +3,16 @@
 # English is the source language. Each message renders exactly as the `Display` of the
 # `piko-db` type it describes, and `piko-db`'s tests compare the two.
 #
-# Every value is a string a frontend already escaped: a package as the planner prints it,
-# with its version and its origin, or a `%DEPENDS%` entry, verbatim.
+# Every value is a string a frontend already escaped: a package name with its version, the name
+# of a repository, or a `%DEPENDS%` entry, verbatim. A package in a sentence is one of the
+# `solve-candidate-` messages, unless the sentence states its origin.
+
+## Candidate: how a package prints in the messages below, with its origin.
+
+solve-candidate-installed = { $package } (installed)
+solve-candidate-repository = { $package } ({ $repository })
+solve-candidate-file = { $package } (file)
+solve-candidate-unknown = <unknown>
 
 ## Fact: one clause of the unsatisfiable core.
 

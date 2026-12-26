@@ -43,7 +43,7 @@ use crate::solve::clause::{ClauseId, ClauseKind, Lit, Problem};
 use crate::solve::glob::{Expansion, ExpansionFailure, expand_installable_targets};
 use crate::solve::solver::Solution;
 use crate::solve::universe::LookupBudget;
-use crate::solve::{Origin, Solvable, SolvableId, Universe};
+use crate::solve::{CandidateLabel, Origin, Solvable, SolvableId, Universe};
 use crate::{Error, Limits, Result};
 
 /// What the user asked for.
@@ -472,7 +472,7 @@ pub enum TargetResolutionFailure {
         /// `None` when no candidate carries the name at all. The two call for different
         /// reading: one says the version asked for is not there, the other says the name is
         /// wrong.
-        nearest: Option<String>,
+        nearest: Option<CandidateLabel>,
     },
     /// A glob target could not be expanded into names.
     ///
@@ -2687,8 +2687,8 @@ mod tests {
         assert!(
             matches!(
                 &failure,
-                TargetResolutionFailure::NotFound { target, nearest }
-                    if target == "app>=2.0" && nearest.as_deref() == Some("app 1.0.0-1 (core)")
+                TargetResolutionFailure::NotFound { target, nearest: Some(nearest) }
+                    if target == "app>=2.0" && nearest.to_string() == "app 1.0.0-1 (core)"
             ),
             "{failure:?}"
         );

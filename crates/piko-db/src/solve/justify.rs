@@ -283,7 +283,7 @@ fn notable(
             && seen.insert(divergence.preferred)
         {
             found.push(Alternative {
-                package: describe_candidate(universe, divergence.preferred),
+                package: describe_candidate(universe, divergence.preferred).to_string(),
                 verdict: Verdict::Preferred,
             });
         }
@@ -296,7 +296,7 @@ fn notable(
         for provider in &ambiguity.providers {
             if seen.insert(*provider) {
                 found.push(Alternative {
-                    package: describe_candidate(universe, *provider),
+                    package: describe_candidate(universe, *provider).to_string(),
                     verdict: Verdict::UnaskedProvider,
                 });
             }

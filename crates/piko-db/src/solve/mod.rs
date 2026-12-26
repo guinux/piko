@@ -20,6 +20,7 @@ mod file;
 mod glob;
 mod install;
 mod justify;
+mod label;
 mod plan;
 mod removal;
 mod solver;
@@ -41,7 +42,7 @@ pub use encode::{
 pub use encode::{BrokenDependency, Divergence, Encoded, FidelityReport, RemovalCause, Sysupgrade};
 pub use explain::Derivation;
 pub use explain::Fact;
-pub use explain::{Diagnosis, Remedy, Shape, describe_candidate};
+pub use explain::{Diagnosis, Remedy, Shape};
 pub use file::FilePackage;
 pub use glob::{Expansion, ExpansionFailure, Side};
 #[doc(hidden)]
@@ -52,6 +53,7 @@ pub use install::{
 };
 pub use justify::Alternative;
 pub use justify::{Cause, PlanExplanation, Verdict, describe_cause, explain_plan};
+pub use label::{CandidateLabel, describe_candidate};
 pub use plan::{Change, Plan, PlanDiagnostic, Step};
 pub use removal::NamedRemoval;
 pub use removal::{

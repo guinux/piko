@@ -74,7 +74,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_db::solve::Universe::resolvable` lists the packages that a dependency can bring in.
     `Universe::satisfiers` now also lists a package that satisfies the dependency through its own
     name in its `%PROVIDES%`;
-  - `piko_db::with_causes` renders an error with every cause in its chain.
+  - `piko_db::with_causes` renders an error with every cause in its chain;
+  - `piko_db::solve::CandidateLabel` is how a package prints, with its origin.
+    `piko_db::solve::describe_candidate` returns it in place of a `String`, and the packages in
+    `Fact`, `Shape`, `Remedy` and `TargetResolutionFailure::NotFound` are of this type. `Display`
+    writes the English text, and its message is translated.
 
 ### Changed
 
@@ -91,6 +95,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   "nothing satisfies libvirt=12.10.0" while `libvirt 1:12.10.0-2` was installed.
 - The removal of such a package is refused, or cascades with `-c`, when an installed package needs
   it. "Required By" lists that package.
+- The explanation of a refusal translates the origin of a package, "installed" or "file", and no
+  longer says that an installed package "(installed) is installed".
 - A warning or an error about a file that piko could not read, write or remove says why, as in
   "Read-only file system". The scriptlets, the hooks, the files that a removal leaves, `piko merge`
   and the reason of a failure in `piko history` gave only the path.

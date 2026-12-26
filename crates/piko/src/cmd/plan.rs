@@ -17,6 +17,7 @@ use piko_txn::session::{
 };
 
 use piko_db::{resolve::IgnoreList, solve::NoCache};
+use piko_i18n::Localize;
 use piko_txn::CacheDirSource;
 
 use crate::cli::Cli;
@@ -128,7 +129,7 @@ pub(crate) fn report_target_resolution_failure(failure: &TargetResolutionFailure
             // The name is right and the version is not. Saying so is the difference between
             // the reader checking their spelling and the reader checking their constraint.
             if let Some(nearest) = nearest {
-                eprintln!("  {}", tr!("plan-closest-candidate", nearest = nearest.to_string()));
+                eprintln!("  {}", tr!("plan-closest-candidate", nearest = nearest.message()));
             }
         }
         TargetResolutionFailure::Pattern(failure) => report_expansion_failure(failure),

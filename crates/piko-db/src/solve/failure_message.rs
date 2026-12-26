@@ -98,7 +98,7 @@ impl Localize for TargetResolutionFailure {
             Self::NotFound { target, nearest: Some(nearest) } => {
                 Message::new("solve-target-not-found-nearest")
                     .arg("target", target)
-                    .arg("nearest", nearest)
+                    .arg("nearest", nearest.message())
             }
             Self::Pattern(failure) => failure.message(),
             Self::Ignored { target, .. } => {
@@ -209,6 +209,7 @@ impl Localize for NamedRemovalFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solve::CandidateLabel;
 
     /// One value of every variant, each with its English `Display`.
     fn every_failure() -> Vec<(String, Message)> {
@@ -224,7 +225,7 @@ mod tests {
             TargetResolutionFailure::NotFound { target: "foo".to_owned(), nearest: None },
             TargetResolutionFailure::NotFound {
                 target: "foo>=2".to_owned(),
-                nearest: Some("foo-1.0-1".to_owned()),
+                nearest: Some(CandidateLabel::installed("foo 1.0-1")),
             },
             TargetResolutionFailure::Pattern(ExpansionFailure::Versioned("a*>1".to_owned())),
             TargetResolutionFailure::Ignored { target: "linux".to_owned(), candidates: Vec::new() },

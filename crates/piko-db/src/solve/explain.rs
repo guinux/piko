@@ -14,7 +14,7 @@
 //! ```text
 //! cannot remove bubblewrap:
 //!   bubblewrap 0.11.2-1 (installed) cannot be selected
-//!   glycin 2.1.5-2 (installed) is installed and must remain
+//!   glycin 2.1.5-2 is installed and must remain
 //!   glycin 2.1.5-2 (installed) requires bubblewrap
 //! ```
 //!
@@ -41,7 +41,10 @@ use piko_i18n::{Localize, Message};
 use crate::Limits;
 use crate::solve::clause::{ClauseKind, Lit};
 use crate::solve::justify::relation_text;
-use crate::solve::{Outcome, Problem, SolvableId, Solver, Universe, Unsatisfiable};
+use crate::solve::{
+    CandidateLabel, Outcome, Problem, SolvableId, Solver, Universe, Unsatisfiable,
+    describe_candidate,
+};
 
 /// One clause from the core, in terms of packages rather than candidate ids.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,38 +53,39 @@ pub enum Fact {
     /// A package was requested.
     Requested {
         /// How the package prints, including its origin.
-        package: String,
+        package: CandidateLabel,
     },
     /// A package cannot be selected — the user asked for it to go.
     Excluded {
         /// How the package prints.
-        package: String,
+        package: CandidateLabel,
     },
     /// A package is installed and this transaction does not remove it.
     MustRemain {
-        /// How the package prints.
-        package: String,
+        /// How the package prints. The sentence of this fact leaves out the origin, which it
+        /// already states.
+        package: CandidateLabel,
     },
     /// A package needs something.
     Requires {
         /// The package with the dependency.
-        package: String,
+        package: CandidateLabel,
         /// The `%DEPENDS%` entry, verbatim, so the version constraint is visible.
         relation: String,
     },
     /// Two packages cannot both be present.
     Conflicts {
         /// The package whose `%CONFLICTS%` names the other.
-        package: String,
+        package: CandidateLabel,
         /// The package named — possibly matched through `%PROVIDES%`.
-        other: String,
+        other: CandidateLabel,
     },
     /// One package replaces another.
     Replaces {
         /// The incoming package.
-        package: String,
+        package: CandidateLabel,
         /// The installed package it displaces.
-        replaced: String,
+        replaced: CandidateLabel,
     },
     /// A `%DEPENDS%` entry had a satisfier in a repository, and `IgnorePkg`/`IgnoreGroup`
     /// removed it from the candidate set.
@@ -108,7 +112,7 @@ pub enum Fact {
         /// The `%DEPENDS%` entry nothing satisfies.
         relation: String,
         /// The highest-versioned candidate carrying that name.
-        nearest: String,
+        nearest: CandidateLabel,
     },
     /// A caller answered `ALPM_QUESTION_SELECT_PROVIDER`, so one provider satisfies a
     /// `%DEPENDS%` entry and the others no longer do.
@@ -119,18 +123,18 @@ pub enum Fact {
     /// misreading [`Fact::Ignored`] exists to prevent.
     Chose {
         /// The package with the dependency.
-        package: String,
+        package: CandidateLabel,
         /// The `%DEPENDS%` entry, verbatim.
         relation: String,
         /// The provider the answer named.
-        chosen: String,
+        chosen: CandidateLabel,
     },
     /// Two candidates are versions of the same package, so at most one can be chosen.
     SameName {
         /// The first candidate.
-        first: String,
+        first: CandidateLabel,
         /// The second candidate.
-        second: String,
+        second: CandidateLabel,
     },
 }
 
@@ -140,7 +144,7 @@ impl fmt::Display for Fact {
             Self::Requested { package } => write!(f, "{package} was requested"),
             Self::Excluded { package } => write!(f, "{package} cannot be selected"),
             Self::MustRemain { package } => {
-                write!(f, "{package} is installed and must remain")
+                write!(f, "{} is installed and must remain", package.package())
             }
             Self::Requires { package, relation } => write!(f, "{package} requires {relation}"),
             Self::Conflicts { package, other } => {
@@ -167,37 +171,37 @@ impl Localize for Fact {
     fn message(&self) -> Message {
         match self {
             Self::Requested { package } => {
-                Message::new("solve-fact-requested").arg("package", package.as_str())
+                Message::new("solve-fact-requested").arg("package", package.message())
             }
             Self::Excluded { package } => {
-                Message::new("solve-fact-excluded").arg("package", package.as_str())
+                Message::new("solve-fact-excluded").arg("package", package.message())
             }
             Self::MustRemain { package } => {
-                Message::new("solve-fact-must-remain").arg("package", package.as_str())
+                Message::new("solve-fact-must-remain").arg("package", package.package())
             }
             Self::Requires { package, relation } => Message::new("solve-fact-requires")
-                .arg("package", package.as_str())
+                .arg("package", package.message())
                 .arg("relation", relation.as_str()),
             Self::Conflicts { package, other } => Message::new("solve-fact-conflicts")
-                .arg("package", package.as_str())
-                .arg("other", other.as_str()),
+                .arg("package", package.message())
+                .arg("other", other.message()),
             Self::Replaces { package, replaced } => Message::new("solve-fact-replaces")
-                .arg("package", package.as_str())
-                .arg("replaced", replaced.as_str()),
+                .arg("package", package.message())
+                .arg("replaced", replaced.message()),
             Self::Ignored { relation, candidate, reason } => Message::new("solve-fact-ignored")
                 .arg("relation", relation.as_str())
                 .arg("candidate", candidate.as_str())
                 .arg("reason", reason.as_str()),
             Self::NoVersion { relation, nearest } => Message::new("solve-fact-no-version")
                 .arg("relation", relation.as_str())
-                .arg("nearest", nearest.as_str()),
+                .arg("nearest", nearest.message()),
             Self::Chose { package, relation, chosen } => Message::new("solve-fact-chose")
-                .arg("package", package.as_str())
+                .arg("package", package.message())
                 .arg("relation", relation.as_str())
-                .arg("chosen", chosen.as_str()),
+                .arg("chosen", chosen.message()),
             Self::SameName { first, second } => Message::new("solve-fact-same-name")
-                .arg("first", first.as_str())
-                .arg("second", second.as_str()),
+                .arg("first", first.message())
+                .arg("second", second.message()),
         }
     }
 }
@@ -229,19 +233,19 @@ pub enum Shape {
         /// The entry the answer was about.
         relation: String,
         /// The provider the answer named.
-        chosen: String,
+        chosen: CandidateLabel,
     },
     /// Two candidates that cannot both be present are both needed.
     Conflict {
         /// The candidate whose `%CONFLICTS%` names the other.
-        first: String,
+        first: CandidateLabel,
         /// The candidate named.
-        second: String,
+        second: CandidateLabel,
     },
     /// A package the caller asked to remove is one the installed set still needs.
     Removal {
         /// The package that cannot go.
-        package: String,
+        package: CandidateLabel,
     },
     /// The rules above do not name this core.
     Unclassified,
@@ -280,13 +284,13 @@ impl Localize for Shape {
             Self::ChosenProvider { relation, chosen } => {
                 Message::new("solve-shape-chosen-provider")
                     .arg("relation", relation.as_str())
-                    .arg("chosen", chosen.as_str())
+                    .arg("chosen", chosen.message())
             }
             Self::Conflict { first, second } => Message::new("solve-shape-conflict")
-                .arg("first", first.as_str())
-                .arg("second", second.as_str()),
+                .arg("first", first.message())
+                .arg("second", second.message()),
             Self::Removal { package } => {
-                Message::new("solve-shape-removal").arg("package", package.as_str())
+                Message::new("solve-shape-removal").arg("package", package.message())
             }
             Self::Unclassified => Message::new("solve-shape-unclassified"),
         }
@@ -345,19 +349,19 @@ pub enum Remedy {
     /// Dropping this target leaves a solution.
     DropTarget {
         /// The target to drop.
-        package: String,
+        package: CandidateLabel,
     },
     /// Letting this installed package go leaves a solution.
     AllowRemoval {
         /// The package that would have to be removed.
-        package: String,
+        package: CandidateLabel,
     },
     /// Answering a provider question with this candidate instead leaves a solution.
     ChooseOther {
         /// The `%DEPENDS%` entry the answer is about.
         relation: String,
         /// A provider the re-solve actually selected, not merely one that was available.
-        provider: String,
+        provider: CandidateLabel,
     },
     /// An `IgnorePkg`/`IgnoreGroup` entry covers the only candidate.
     ///
@@ -391,14 +395,14 @@ impl Localize for Remedy {
     fn message(&self) -> Message {
         match self {
             Self::DropTarget { package } => {
-                Message::new("solve-remedy-drop-target").arg("package", package.as_str())
+                Message::new("solve-remedy-drop-target").arg("package", package.message())
             }
             Self::AllowRemoval { package } => {
-                Message::new("solve-remedy-allow-removal").arg("package", package.as_str())
+                Message::new("solve-remedy-allow-removal").arg("package", package.message())
             }
             Self::ChooseOther { relation, provider } => Message::new("solve-remedy-choose-other")
                 .arg("relation", relation.as_str())
-                .arg("provider", provider.as_str()),
+                .arg("provider", provider.message()),
             Self::Unignore { package, reason } => Message::new("solve-remedy-unignore")
                 .arg("package", package.as_str())
                 .arg("reason", reason.as_str()),
@@ -883,31 +887,6 @@ fn fact(universe: &Universe<'_>, kind: ClauseKind) -> Option<Fact> {
     }
 }
 
-/// `name version (origin)`, the form every fact refers to a package by.
-///
-/// The origin matters. "glibc (installed)" and "glibc (core)" are different candidates. An
-/// explanation that could not tell them apart would be unreadable exactly when it matters.
-///
-/// This is public because a frontend sometimes names a candidate outside an explanation, in a
-/// prompt listing the providers of a dependency. It must spell it the same way, or the two
-/// drift.
-#[must_use]
-pub fn describe_candidate(universe: &Universe<'_>, id: SolvableId) -> String {
-    universe.get(id).map_or_else(
-        || "<unknown>".to_owned(),
-        |solvable| {
-            let origin = match solvable.origin() {
-                crate::solve::Origin::Installed => "installed".to_owned(),
-                crate::solve::Origin::Repository(index) => universe
-                    .repository_name(index)
-                    .map_or_else(|| "?".to_owned(), ToString::to_string),
-                crate::solve::Origin::File(_) => "file".to_owned(),
-            };
-            format!("{} {} ({origin})", solvable.name(), solvable.version())
-        },
-    )
-}
-
 #[cfg(test)]
 #[expect(
     clippy::unwrap_used,
@@ -1010,7 +989,7 @@ mod tests {
             derivation.facts().iter().any(|fact| matches!(
                 fact,
                 Fact::NoVersion { relation, nearest }
-                    if relation == "lib=12" && nearest == "lib 1:12-1 (core)"
+                    if relation == "lib=12" && nearest.to_string() == "lib 1:12-1 (core)"
             )),
             "{derivation}"
         );
@@ -1056,7 +1035,7 @@ mod tests {
             derivation.facts().iter().any(|fact| matches!(
                 fact,
                 Fact::NoVersion { relation, nearest }
-                    if relation == "leaf>=2.0" && nearest == "leaf 1.0.0-1 (core)"
+                    if relation == "leaf>=2.0" && nearest.to_string() == "leaf 1.0.0-1 (core)"
             )),
             "{rendered}"
         );
@@ -1300,9 +1279,9 @@ mod tests {
         let Shape::Conflict { first, second } = diagnosis.shape() else {
             panic!("expected a conflict: {:?}", diagnosis.shape());
         };
-        let named = [first.as_str(), second.as_str()];
-        assert!(named.contains(&"new-thing 1.0.0-1 (core)"), "{named:?}");
-        assert!(named.contains(&"old-thing 1.0.0-1 (installed)"), "{named:?}");
+        let named = [first.to_string(), second.to_string()];
+        assert!(named.contains(&"new-thing 1.0.0-1 (core)".to_owned()), "{named:?}");
+        assert!(named.contains(&"old-thing 1.0.0-1 (installed)".to_owned()), "{named:?}");
     }
 
     /// A version dead-end is a different failure from a conflict, and must not borrow its
@@ -1372,7 +1351,7 @@ mod tests {
     /// never consults the shape to decide what to print.
     #[test]
     fn a_core_the_rules_do_not_name_falls_back() {
-        let facts = [Fact::MustRemain { package: "held 1.0.0-1 (installed)".to_owned() }];
+        let facts = [Fact::MustRemain { package: CandidateLabel::installed("held 1.0.0-1") }];
 
         assert_eq!(Shape::of(&facts), Shape::Unclassified);
         assert!(Shape::of(&facts).to_string().contains("no solution"));
@@ -1406,16 +1385,16 @@ mod tests {
         let encoded = encode(&universe, &request, &limits, &Default::default()).unwrap();
 
         let diagnosis = encoded.diagnose(&universe, &limits);
-        let dropped: Vec<&str> = diagnosis
+        let dropped: Vec<String> = diagnosis
             .remedies()
             .iter()
             .filter_map(|remedy| match remedy {
-                Remedy::DropTarget { package } => Some(package.as_str()),
+                Remedy::DropTarget { package } => Some(package.to_string()),
                 _ => None,
             })
             .collect();
-        assert!(dropped.contains(&"one 1.0.0-1 (core)"), "{dropped:?}");
-        assert!(dropped.contains(&"two 1.0.0-1 (core)"), "{dropped:?}");
+        assert!(dropped.contains(&"one 1.0.0-1 (core)".to_owned()), "{dropped:?}");
+        assert!(dropped.contains(&"two 1.0.0-1 (core)".to_owned()), "{dropped:?}");
         assert_eq!(diagnosis.probes_dropped(), 0);
     }
 
@@ -1527,7 +1506,7 @@ mod tests {
         assert!(
             diagnosis.remedies().iter().any(|remedy| matches!(
                 remedy,
-                Remedy::ChooseOther { provider, .. } if provider == "good 1.0.0-1 (core)"
+                Remedy::ChooseOther { provider, .. } if provider.to_string() == "good 1.0.0-1 (core)"
             )),
             "{:?}",
             diagnosis.remedies()
@@ -1604,34 +1583,40 @@ mod tests {
     /// so a message that swaps two variables renders differently from `Display`.
     fn every_message() -> Vec<(String, piko_i18n::Message)> {
         let text = |value: &str| value.to_owned();
+        let label = CandidateLabel::installed;
+        let other = |value: &str| CandidateLabel::in_repository(value, "core");
         let facts = [
-            Fact::Requested { package: text("a 1-1") },
-            Fact::Excluded { package: text("a 1-1") },
-            Fact::MustRemain { package: text("a 1-1") },
-            Fact::Requires { package: text("a 1-1"), relation: text("b>=2") },
-            Fact::Conflicts { package: text("a 1-1"), other: text("b 2-1") },
-            Fact::Replaces { package: text("a 1-1"), replaced: text("b 2-1") },
+            Fact::Requested { package: label("a 1-1") },
+            Fact::Excluded { package: label("a 1-1") },
+            Fact::MustRemain { package: label("a 1-1") },
+            Fact::Requires { package: label("a 1-1"), relation: text("b>=2") },
+            Fact::Conflicts { package: label("a 1-1"), other: other("b 2-1") },
+            Fact::Replaces { package: label("a 1-1"), replaced: other("b 2-1") },
             Fact::Ignored {
                 relation: text("b>=2"),
                 candidate: text("b 2-1"),
                 reason: text("IgnorePkg = b"),
             },
-            Fact::NoVersion { relation: text("b>=3"), nearest: text("b 2-1") },
-            Fact::Chose { package: text("a 1-1"), relation: text("sh"), chosen: text("dash 1-1") },
-            Fact::SameName { first: text("a 1-1"), second: text("a 2-1") },
+            Fact::NoVersion { relation: text("b>=3"), nearest: other("b 2-1") },
+            Fact::Chose {
+                package: label("a 1-1"),
+                relation: text("sh"),
+                chosen: other("dash 1-1"),
+            },
+            Fact::SameName { first: label("a 1-1"), second: other("a 2-1") },
         ];
         let shapes = [
             Shape::Unsatisfied { relation: text("b>=3") },
             Shape::IgnoredOnly { relation: text("b>=2") },
-            Shape::ChosenProvider { relation: text("sh"), chosen: text("dash 1-1") },
-            Shape::Conflict { first: text("a 1-1"), second: text("b 2-1") },
-            Shape::Removal { package: text("a 1-1") },
+            Shape::ChosenProvider { relation: text("sh"), chosen: other("dash 1-1") },
+            Shape::Conflict { first: label("a 1-1"), second: other("b 2-1") },
+            Shape::Removal { package: label("a 1-1") },
             Shape::Unclassified,
         ];
         let remedies = [
-            Remedy::DropTarget { package: text("a 1-1") },
-            Remedy::AllowRemoval { package: text("a 1-1") },
-            Remedy::ChooseOther { relation: text("sh"), provider: text("bash 5-1") },
+            Remedy::DropTarget { package: label("a 1-1") },
+            Remedy::AllowRemoval { package: label("a 1-1") },
+            Remedy::ChooseOther { relation: text("sh"), provider: other("bash 5-1") },
             Remedy::Unignore { package: text("b 2-1"), reason: text("IgnorePkg = b") },
         ];
         // A match with no wildcard arm: a new variant fails to compile here until it has a
@@ -1673,6 +1658,13 @@ mod tests {
         all.extend(shapes.iter().map(|each| (each.to_string(), each.message())));
         all.extend(remedies.iter().map(|each| (each.to_string(), each.message())));
         all
+    }
+
+    /// The sentence says that the package is installed, so the label must not say it again.
+    #[test]
+    fn a_package_that_must_remain_is_said_to_be_installed_once() {
+        let fact = Fact::MustRemain { package: CandidateLabel::installed("held 1.0.0-1") };
+        assert_eq!(fact.to_string(), "held 1.0.0-1 is installed and must remain");
     }
 
     #[test]

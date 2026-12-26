@@ -1,7 +1,15 @@
 # Le planificateur de transactions : pourquoi une demande n'a pas de solution.
 #
-# Chaque valeur est déjà échappée par l'interface : un paquet tel que le planificateur
-# l'affiche (version et origine comprises), ou une entrée %DEPENDS% telle quelle.
+# Chaque valeur est déjà échappée par l'interface : un nom de paquet avec sa version, le nom d'un
+# dépôt, ou une entrée %DEPENDS% telle quelle. Un paquet dans une phrase est l'un des messages
+# `solve-candidate-`, sauf si la phrase dit son origine.
+
+## Candidate : comment un paquet s'affiche dans les messages ci-dessous, avec son origine.
+
+solve-candidate-installed = { $package } (installé)
+solve-candidate-repository = { $package } ({ $repository })
+solve-candidate-file = { $package } (fichier)
+solve-candidate-unknown = <inconnu>
 
 ## Fact : une clause du noyau insatisfiable.
 
