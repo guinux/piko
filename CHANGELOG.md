@@ -118,6 +118,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A warning or an error about a file that piko could not read, write or remove says why, as in
   "Read-only file system". The scriptlets, the hooks, the files that a removal leaves, `piko merge`
   and the reason of a failure in `piko history` gave only the path.
+- `piko-gui` says that the piko service stopped when it crashes or is killed during a transaction,
+  and reads the system again. It waited for ever.
 
 ## [1.2.1] - 2026-12-24
 

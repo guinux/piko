@@ -847,7 +847,7 @@ impl Pages {
         offers
     }
 
-    /// Shows why the service could not be asked.
+    /// Shows why the service could not be asked, or that it stopped.
     pub(crate) fn failed(&self, failure: &Failure) -> Ending {
         clear(&self.end);
         self.optional_box.replace(None);
@@ -858,6 +858,7 @@ impl Pages {
             Failure::Dismissed => (tr!("gui-failed-dismissed"), tr!("gui-failed-nothing-changed")),
             Failure::Busy => (tr!("gui-locked-title"), tr!("gui-locked-busy")),
             Failure::Unavailable(reason) => (tr!("gui-failed-unavailable"), printable(reason)),
+            Failure::Stopped => (tr!("gui-failed-stopped"), tr!("gui-failed-stopped-detail")),
             Failure::File(path, reason) => (
                 tr!("gui-failed-file", path = printable(&path.display().to_string())),
                 printable(reason),
@@ -982,6 +983,7 @@ pub(crate) fn failure_text(failure: &Failure) -> String {
         Failure::Busy => tr!("gui-locked-busy"),
         Failure::NotAuthorized => tr!("gui-failed-not-authorized"),
         Failure::Dismissed => tr!("gui-failed-dismissed"),
+        Failure::Stopped => tr!("gui-failed-stopped"),
         Failure::Unavailable(reason) | Failure::Other(reason) | Failure::File(_, reason) => {
             printable(reason)
         }

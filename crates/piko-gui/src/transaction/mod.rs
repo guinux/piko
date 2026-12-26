@@ -871,7 +871,7 @@ impl TransactionDialog {
         let _ = sender.output(TransactionOutput::Ended { changed, ending: Some(ending) });
     }
 
-    /// Ends the transaction because the service could not be asked.
+    /// Ends the transaction because the service could not be asked, or stopped answering.
     fn fail(
         &mut self,
         pages: &Pages,
@@ -881,8 +881,10 @@ impl TransactionDialog {
     ) {
         let queued = self.replan.take();
         let Some(run) = self.run.take() else { return };
+        // A service that stops in the middle of its work leaves what it did.
+        let changed = run.unattended();
         if run.dismissed {
-            let _ = sender.output(TransactionOutput::Ended { changed: false, ending: None });
+            let _ = sender.output(TransactionOutput::Ended { changed, ending: None });
             match queued {
                 Some((request, options)) => self.start(pages, request, options, sender),
                 None => pages.idle(),
@@ -904,7 +906,7 @@ impl TransactionDialog {
             return;
         }
         let ending = pages.failed(failure);
-        let _ = sender.output(TransactionOutput::Ended { changed: false, ending: Some(ending) });
+        let _ = sender.output(TransactionOutput::Ended { changed, ending: Some(ending) });
     }
 }
 

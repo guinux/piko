@@ -652,11 +652,13 @@ gui-background-keep = Keep the window
 gui-background-close = Close the window
 gui-notification-see-history = The history of piko shows what the transaction changed.
 
-# The service could not be asked.
+# The service could not be asked, or stopped.
 gui-failed-not-authorized = The authorization was refused
 gui-failed-dismissed = The authentication was cancelled
 gui-failed-nothing-changed = Nothing changed on the system.
 gui-failed-unavailable = The piko service is not available
+gui-failed-stopped = The piko service stopped before the end of the transaction
+gui-failed-stopped-detail = If the transaction had started to change the system, it is not finished: run `piko report` to see how to finish it.
 gui-failed-file = The package file { $path } cannot be opened
 gui-failed-other = The service cannot run the transaction
 gui-failed-retry = Try again

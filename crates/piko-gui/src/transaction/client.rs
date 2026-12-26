@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::task::Poll;
 
 use piko_dbus::{ManagerProxy, TransactionProxy, WireMessage, decode_message};
 use piko_i18n::Message;
@@ -169,6 +170,8 @@ pub(crate) enum Failure {
     Dismissed,
     /// The service cannot be reached: the reason, in English, as the bus gives it.
     Unavailable(String),
+    /// The service left the bus before the end of the transaction: it crashed, or was killed.
+    Stopped,
     /// A package file cannot be opened: its path and the reason.
     File(PathBuf, String),
     /// Any other error of the bus or the service, in English, as it is given.
@@ -221,32 +224,63 @@ pub(crate) enum Event {
 /// Asks the service for `request`, with `options`, and gives each event of the transaction to
 /// `out`, up to and including `Finished` or `Failed`.
 pub(crate) async fn run(request: Request, options: Options, out: impl Fn(Event)) {
-    if let Err(failure) = converse(&request, options, &out).await {
+    let ended = match zbus::Connection::system().await {
+        Ok(connection) => converse(&connection, &request, options, &out).await,
+        Err(error) => Err(unavailable(error)),
+    };
+    if let Err(failure) = ended {
         out(Event::Failed(failure));
     }
 }
 
 async fn converse(
+    connection: &zbus::Connection,
     request: &Request,
     options: Options,
     out: &impl Fn(Event),
 ) -> Result<(), Failure> {
-    let connection = zbus::Connection::system().await.map_err(unavailable)?;
-    let manager = ManagerProxy::new(&connection).await.map_err(unavailable)?;
+    let manager = ManagerProxy::new(connection).await.map_err(unavailable)?;
     let path = call(&manager, request, options).await?;
-    let service = owner(&connection, manager.inner().destination()).await?;
+    let bus = zbus::fdo::DBusProxy::new(connection).await.map_err(failure)?;
+    let service = owner(&bus, manager.inner().destination()).await?;
 
-    // Subscribed before `Start`, so no signal is missed.
+    // Both are subscribed before `Start`, so no signal is missed. A service that left before the
+    // second one makes `Start` fail.
     let rule = signals_of(&service, &path).map_err(failure)?;
-    let mut signals =
-        MessageStream::for_match_rule(rule, &connection, None).await.map_err(failure)?;
+    let signals = MessageStream::for_match_rule(rule, connection, None).await.map_err(failure)?;
+    // A unique name never comes back, so any change of its owner is its end.
+    let departure = bus
+        .receive_name_owner_changed_with_args(&[(0, service.as_str())])
+        .await
+        .map_err(failure)?;
     let transaction =
-        TransactionProxy::builder(&connection).path(path).build().await.map_err(failure)?;
+        TransactionProxy::builder(connection).path(path).build().await.map_err(failure)?;
     out(Event::Opened(transaction.clone()));
     transaction.start().await.map_err(failure)?;
+    follow(signals, departure, out).await
+}
 
+/// Gives the event of each of `signals` to `out`, up to and including `Finished`.
+///
+/// `departure` yields when the service leaves the bus. The bus stays open then, so `signals`
+/// alone would wait for ever.
+async fn follow(
+    mut signals: impl Stream<Item = zbus::Result<zbus::Message>> + Unpin,
+    mut departure: impl Stream + Unpin,
+    out: &impl Fn(Event),
+) -> Result<(), Failure> {
+    let mut left = false;
     loop {
-        let next = std::future::poll_fn(|context| Pin::new(&mut signals).poll_next(context)).await;
+        let next = std::future::poll_fn(|context| {
+            // Asked before the signals: zbus queues the messages in the order of the bus, so each
+            // signal the service sent before it left, `Finished` too, is then in the queue.
+            left = left || Pin::new(&mut departure).poll_next(context).is_ready();
+            match Pin::new(&mut signals).poll_next(context) {
+                Poll::Pending if left => Poll::Ready(Err(Failure::Stopped)),
+                signal => signal.map(Ok),
+            }
+        })
+        .await?;
         let Some(message) = next else {
             return Err(Failure::Unavailable("the connection to the system bus closed".to_owned()));
         };
@@ -264,10 +298,9 @@ async fn converse(
 /// The unique name of the connection that owns `name` now: the service that answered the call,
 /// and that owns the transaction it created.
 async fn owner(
-    connection: &zbus::Connection,
+    bus: &zbus::fdo::DBusProxy<'_>,
     name: &BusName<'_>,
 ) -> Result<OwnedUniqueName, Failure> {
-    let bus = zbus::fdo::DBusProxy::new(connection).await.map_err(failure)?;
     bus.get_name_owner(name.clone()).await.map_err(|error| failure(error.into()))
 }
 
@@ -465,7 +498,53 @@ pub(crate) fn unavailable(error: zbus::Error) -> Failure {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
     use super::*;
+
+    /// A stream that yields what it holds, then waits for ever.
+    struct Queue<T>(VecDeque<T>);
+
+    impl<T: Unpin> Stream for Queue<T> {
+        type Item = T;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<T>> {
+            self.0.pop_front().map_or(Poll::Pending, |item| Poll::Ready(Some(item)))
+        }
+    }
+
+    /// What [`follow`] answers at once to `signals`, and how many events it gave.
+    fn followed(signals: &[zbus::Message], left: bool) -> (Poll<Result<(), Failure>>, usize) {
+        let signals = Queue(signals.iter().cloned().map(Ok).collect());
+        let departure = Queue(left.then_some(()).into_iter().collect());
+        let events = Cell::new(0_usize);
+        let out = |_| events.set(events.get().saturating_add(1));
+        let answer = std::pin::pin!(follow(signals, departure, &out))
+            .poll(&mut Context::from_waker(Waker::noop()));
+        (answer, events.into_inner())
+    }
+
+    /// A service that dies sends no `Finished`. One that sends it, then leaves, did not stop
+    /// part-way.
+    #[test]
+    fn a_service_that_leaves_the_bus_ends_the_wait() {
+        let path = "/org/manjaro/Piko1/Transaction/1";
+        let signal = |member| zbus::Message::signal(path, piko_dbus::TRANSACTION_INTERFACE, member);
+        let line = signal("HookLine").build(&("hook", "line")).unwrap();
+        let finished = signal("Finished").build(&(piko_dbus::outcome::COMMITTED,)).unwrap();
+
+        assert_eq!(followed(std::slice::from_ref(&line), false), (Poll::Pending, 1));
+        assert_eq!(
+            followed(std::slice::from_ref(&line), true),
+            (Poll::Ready(Err(Failure::Stopped)), 1)
+        );
+        assert_eq!(followed(&[line, finished], true), (Poll::Ready(Ok(())), 2));
+    }
 
     /// A signal another program sends to the path of the transaction is not followed: only the
     /// service that created the transaction is.
@@ -484,5 +563,84 @@ mod tests {
         assert!(rule.matches(&finished(":1.7", "/org/manjaro/Piko1/Transaction/1")).unwrap());
         assert!(!rule.matches(&finished(":1.99", "/org/manjaro/Piko1/Transaction/1")).unwrap());
         assert!(!rule.matches(&finished(":1.7", "/org/manjaro/Piko1/Transaction/2")).unwrap());
+    }
+
+    /// A private bus, stopped when this is dropped.
+    struct Bus(Child, String);
+
+    impl Bus {
+        fn start() -> Self {
+            let mut daemon = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut address = String::new();
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
+            Self(daemon, address.trim().to_owned())
+        }
+
+        fn connect(&self) -> zbus::Connection {
+            zbus::block_on(zbus::connection::Builder::address(self.1.as_str()).build()).unwrap()
+        }
+    }
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    const TRANSACTION: &str = "/org/manjaro/Piko1/Transaction/1";
+
+    /// A stand-in for the manager of the service.
+    struct Manager;
+
+    #[zbus::interface(name = "org.manjaro.Piko1.Manager")]
+    impl Manager {
+        fn undo(&self, _options: HashMap<String, zbus::OwnedVariant>) -> OwnedObjectPath {
+            ObjectPath::try_from(TRANSACTION).unwrap().into()
+        }
+    }
+
+    /// A stand-in for a transaction that never ends. `Start` tells the test.
+    struct Transaction(std::sync::mpsc::Sender<()>);
+
+    #[zbus::interface(name = "org.manjaro.Piko1.Transaction")]
+    impl Transaction {
+        fn start(&self) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    /// The bus itself says that the service died, and the wait ends.
+    #[test]
+    #[ignore = "starts a dbus-daemon"]
+    fn a_service_that_dies_on_a_real_bus_ends_the_wait() {
+        let bus = Bus::start();
+        let (started, start) = std::sync::mpsc::channel();
+        let service = bus.connect();
+        zbus::block_on(async {
+            service.object_server().at(piko_dbus::MANAGER_PATH, Manager).await?;
+            service.object_server().at(TRANSACTION, Transaction(started)).await?;
+            service.request_name(piko_dbus::BUS_NAME).await
+        })
+        .unwrap();
+
+        let client = bus.connect();
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let options = Options::default();
+            let answer = zbus::block_on(converse(&client, &Request::Undo, options, &|_| {}));
+            let _ = ended.send(answer);
+        });
+        let patience = Duration::from_secs(10);
+        start.recv_timeout(patience).unwrap();
+        // The reply to `Start` leaves before the service does.
+        assert!(end.recv_timeout(Duration::from_millis(200)).is_err());
+        zbus::block_on(service.close()).unwrap();
+
+        assert_eq!(end.recv_timeout(patience).unwrap(), Err(Failure::Stopped));
     }
 }
