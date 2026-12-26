@@ -1,5 +1,7 @@
 //! `piko check`: directory-name/`desc` consistency plus the `pacman -Qkk`-equivalent
-//! file-vs-`ALPM-MTREE` comparison ([`piko_db::local::LocalPackage::verify_files`]).
+//! file-vs-`ALPM-MTREE` comparison ([`piko_db::local::LocalPackage::verify_files`]). With
+//! `--database`, the comparison of the entries with each other instead
+//! ([`piko_db::solve::check_installed`]), as `pacman -Dk` does.
 //!
 //! # Several packages at a time
 //!
@@ -78,6 +80,76 @@ pub fn check_all(
 
     let with_problems = print_checked(&steplist, &checked, out);
     summary(packages.len(), with_problems, out)
+}
+
+/// Checks the database alone: each entry, then the entries against each other.
+///
+/// It reads no file of a package, so it takes about a second for a whole system.
+pub fn check_database(db: &LocalDatabase, out: &mut impl std::io::Write) -> ExitCode {
+    let found = match piko_db::solve::check_installed(db, &piko_db::Limits::default()) {
+        Ok(found) => found,
+        Err(error) => {
+            crate::output::report(&error);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut problems = 0_usize;
+    for package in db {
+        problems = problems.saturating_add(check_entry(package, out, &mut std::io::stderr()));
+    }
+    for (_, error) in &found.unreadable_files {
+        crate::output::report(&**error);
+    }
+    if !found.unreadable_desc.is_empty() {
+        let names: Vec<String> =
+            found.unreadable_desc.iter().map(|(name, _)| name.to_string()).collect();
+        crate::i18n::print_warning!("check-relations-not-checked", packages = names.join(", "));
+    }
+    for each in &found.unsatisfied {
+        let line = crate::i18n::tr!(
+            "check-unsatisfied",
+            package = each.package.to_string(),
+            dependency = crate::output::escaped(&each.dependency)
+        );
+        emit!(out, "{line}");
+    }
+    for each in &found.conflicts {
+        let line = crate::i18n::tr!(
+            "check-conflict",
+            package = each.package.to_string(),
+            other = each.other.to_string(),
+            conflict = crate::output::escaped(&each.conflict)
+        );
+        emit!(out, "{line}");
+    }
+    for each in &found.shared_files {
+        let owners: Vec<String> = each.owners.iter().map(ToString::to_string).collect();
+        let line = crate::i18n::tr!(
+            "check-shared-file",
+            path = piko_db::printable(&format!("/{}", each.path)),
+            packages = owners.join(", ")
+        );
+        emit!(out, "{line}");
+    }
+
+    let problems = [
+        problems,
+        found.unreadable_files.len(),
+        found.unsatisfied.len(),
+        found.conflicts.len(),
+        found.shared_files.len(),
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add);
+    // An unreadable `desc` is one of the problems of its entry. The second test keeps the exit code
+    // right if the check of the entry ever accepts one that the other check refuses.
+    if problems == 0 && found.unreadable_desc.is_empty() {
+        return summary(db.len(), 0, out);
+    }
+    let line = crate::i18n::tr!("check-database-problems", total = db.len(), problems = problems);
+    emit!(out, "{line}");
+    ExitCode::FAILURE
 }
 
 /// One package's verdict, rendered and waiting to be printed.
@@ -209,36 +281,8 @@ fn check(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> ExitCode {
-    let mut failed = false;
-
-    match package.check_consistency() {
-        Ok(found) => {
-            for item in found {
-                emit!(out, "{}: {}", package.name(), crate::output::escaped(item));
-                failed = true;
-            }
-        }
-        Err(error) => {
-            write_report(err, &*error);
-            failed = true;
-        }
-    }
-
     // An unreadable `files` is left to `verify_files` below, which reads it too and reports it.
-    if let Ok(files) = package.files() {
-        for defect in files.defects() {
-            emit!(out, "{}: {}", package.name(), crate::output::escaped(defect));
-            failed = true;
-        }
-        if files.defects_dropped() > 0 {
-            let line = crate::i18n::tr!(
-                "check-defects-not-shown",
-                package = package.name().to_string(),
-                count = files.defects_dropped()
-            );
-            emit!(out, "{line}");
-        }
-    }
+    let mut failed = check_entry(package, out, err) > 0;
 
     match package.verify_files(root, no_extract) {
         Ok(None) => emit!(
@@ -285,6 +329,46 @@ fn check(
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
+/// Checks what the entry of one package says of itself, and answers how many problems it has.
+///
+/// An unreadable `files` is not one of them: the caller reports it. A failed write is ignored
+/// here, as in [`print_checked`], because the summary's `emit!` catches a dead stdout.
+fn check_entry(
+    package: &LocalPackage,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> usize {
+    let mut problems = 0_usize;
+    match package.check_consistency() {
+        Ok(found) => {
+            for item in &found {
+                let _ = writeln!(out, "{}: {}", package.name(), crate::output::escaped(item));
+            }
+            problems = problems.saturating_add(found.len());
+        }
+        Err(error) => {
+            write_report(err, &*error);
+            problems = problems.saturating_add(1);
+        }
+    }
+    if let Ok(files) = package.files() {
+        for defect in files.defects() {
+            let _ = writeln!(out, "{}: {}", package.name(), crate::output::escaped(defect));
+        }
+        if files.defects_dropped() > 0 {
+            let line = crate::i18n::tr!(
+                "check-defects-not-shown",
+                package = package.name().to_string(),
+                count = files.defects_dropped()
+            );
+            let _ = writeln!(out, "{line}");
+        }
+        problems =
+            problems.saturating_add(files.defects().len()).saturating_add(files.defects_dropped());
+    }
+    problems
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
@@ -321,6 +405,52 @@ mod tests {
             out.contains("foo: etc (permissions differ: 755 on disk, 700 in the package)"),
             "{out}"
         );
+    }
+
+    /// Each problem is a line that names its packages, and the summary counts them all. The defect
+    /// of an entry is one of them. A path is escaped: the package chose it.
+    #[test]
+    fn a_database_check_names_and_counts_each_problem() {
+        use piko_db::fixture::PackageSpec;
+        let db = piko_db::fixture::DbFixture::new();
+        let add = |package: PackageSpec, files: &str| {
+            db.package(&package.entry()).desc(&package.local_desc()).files(files).build();
+        };
+        let shared = "%FILES%\netc/\netc/a\u{1b}b\n\n";
+        add(PackageSpec::new("aaa", "1-1").depends(["gone>=2"]), shared);
+        add(PackageSpec::new("bbb", "1-1").conflicts(["aaa<3"]), shared);
+        let run = || {
+            let local = LocalDatabase::open(db.path()).unwrap();
+            let mut out = Vec::new();
+            let code = check_database(&local, &mut out);
+            (code, String::from_utf8(out).unwrap())
+        };
+
+        let (code, out) = run();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            out,
+            "aaa: requires gone>=2, which no installed package satisfies\n\
+             bbb: conflicts with aaa (aaa<3)\n\
+             /etc/a\\u{1b}b: owned by aaa, bbb\n\
+             2 packages checked, 3 problems found\n"
+        );
+
+        add(PackageSpec::new("ccc", "1-1"), "%FILES%\nusr/bin/c\n\n");
+        let (code, out) = run();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.contains("ccc: "), "{out}");
+        assert!(out.ends_with("3 packages checked, 4 problems found\n"), "{out}");
+    }
+
+    #[test]
+    fn a_database_check_with_no_problem_succeeds() {
+        let scenario = piko_db::fixture::Scenario::new()
+            .installed(piko_db::fixture::PackageSpec::new("aaa", "1-1"))
+            .build();
+        let mut out = Vec::new();
+        assert_eq!(check_database(scenario.local(), &mut out), ExitCode::SUCCESS);
+        assert_eq!(String::from_utf8(out).unwrap(), "1 package checked, no problems found\n");
     }
 
     /// A `files` defect that does not refuse the file is named, and fails the check.

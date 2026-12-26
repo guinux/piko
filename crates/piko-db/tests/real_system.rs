@@ -272,3 +272,59 @@ fn every_url_is_reported_exactly_as_the_desc_holds_it() {
         db.len()
     );
 }
+
+/// `pacman -Dk` is the oracle. The database of a working system has no problem, which proves
+/// little, so a part of it is copied: the packages then miss most of their dependencies.
+#[test]
+#[ignore = "requires a real ALPM local database"]
+fn missing_dependencies_are_the_ones_pacman_reports() -> std::io::Result<()> {
+    let Some(db) = open_system_db() else { return Ok(()) };
+    let dir = tempfile::tempdir()?;
+    let local = dir.path().join("local");
+    std::fs::create_dir(&local)?;
+    std::fs::copy(Path::new(LOCAL_DB).join("ALPM_DB_VERSION"), local.join("ALPM_DB_VERSION"))?;
+    for package in db.iter().step_by(4) {
+        let entry = package.entry().as_str();
+        std::fs::create_dir(local.join(entry))?;
+        for file in ["desc", "files"] {
+            std::fs::copy(
+                Path::new(LOCAL_DB).join(entry).join(file),
+                local.join(entry).join(file),
+            )?;
+        }
+    }
+
+    let output = std::process::Command::new("pacman")
+        .env("LC_ALL", "C")
+        .args(["-Dk", "--dbpath"])
+        .arg(dir.path())
+        .output()?;
+    let mut expected: Vec<String> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("error: missing "))
+        .map(str::to_owned)
+        .collect();
+
+    let copy = match LocalDatabase::open(&local) {
+        Ok(copy) => copy,
+        Err(error) => panic!("failed to open the copy: {error}"),
+    };
+    let found = match piko_db::solve::check_installed(&copy, &piko_db::Limits::default()) {
+        Ok(found) => found,
+        Err(error) => panic!("failed to check the copy: {error}"),
+    };
+    let mut actual: Vec<String> = found
+        .unsatisfied
+        .iter()
+        .map(|each| {
+            format!("error: missing '{}' dependency for '{}'", each.dependency, each.package)
+        })
+        .collect();
+
+    expected.sort();
+    actual.sort();
+    println!("{} missing dependencies in {} packages", actual.len(), copy.len());
+    assert!(!actual.is_empty());
+    assert_eq!(actual, expected);
+    Ok(())
+}

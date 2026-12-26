@@ -214,6 +214,21 @@ check-problems =
         [one] 1 package with problems
        *[other] { $problems } packages with problems
     }
+check-database-problems =
+    { $total ->
+        [one] 1 package checked
+       *[other] { $total } packages checked
+    }, { $problems ->
+        [one] 1 problem found
+       *[other] { $problems } problems found
+    }
+# $dependency is a dependency as the package writes it, such as foo>=2.
+check-unsatisfied = { $package }: requires { $dependency }, which no installed package satisfies
+# $conflict is the conflict as the package writes it, such as foo<2.
+check-conflict = { $package }: conflicts with { $other } ({ $conflict })
+# $packages is a list separated by commas.
+check-shared-file = { $path }: owned by { $packages }
+check-relations-not-checked = the dependencies and the conflicts were not checked, because an entry cannot be read: { $packages }
 check-defects-not-shown =
     { $package }: { $count ->
         [one] 1 further files defect

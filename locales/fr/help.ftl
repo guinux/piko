@@ -115,8 +115,12 @@ help-check-long-about =
     Vérifie que les entrées concordent avec leurs fichiers `desc`, et que les fichiers installés correspondent à leurs données `ALPM-MTREE`.
 
     Pour chaque fichier d'un paquet, la commande compare sept propriétés aux données `mtree` du paquet{" "}: l'existence, le type, le propriétaire, le mode, la date de modification, la taille et l'empreinte SHA-256. Pour un lien symbolique, elle compare la cible du lien au lieu de l'empreinte. Un paquet sans fichier `mtree` est signalé et sauté, pas compté comme un échec. La date de modification, la taille ou l'empreinte d'un fichier `%BACKUP%` peuvent différer, parce qu'un fichier de configuration modifié est censé différer. Toute autre différence reste un échec, fichier de sauvegarde ou non. Un fichier manquant qui correspond à `NoExtract` n'est pas signalé du tout.
+
+    Avec `--database`, la commande compare plutôt les entrées de la base entre elles, comme `pacman -Dk`. Elle nomme chaque dépendance qu'aucun paquet installé ne satisfait, chaque paire de paquets installés en conflit, et chaque fichier qui appartient à plusieurs paquets. Aucun fichier d'un paquet n'est lu.
 help-check-arg-packages =
     Les noms des paquets à vérifier. Vérifie chaque paquet installé si aucun n'est donné
+help-check-arg-database =
+    Vérifie les dépendances, les conflits et les listes de fichiers de toute la base, et aucun fichier installé
 help-search-about =
     Cherche parmi les paquets installés et disponibles
 help-search-long-about =

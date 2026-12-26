@@ -212,6 +212,18 @@ check-problems =
         [one] { $problems } paquet avec des problèmes
        *[other] { $problems } paquets avec des problèmes
     }
+check-database-problems =
+    { $total ->
+        [one] { $total } paquet vérifié
+       *[other] { $total } paquets vérifiés
+    }, { $problems ->
+        [one] { $problems } problème trouvé
+       *[other] { $problems } problèmes trouvés
+    }
+check-unsatisfied = { $package }{"\u00A0"}: demande { $dependency }, qu'aucun paquet installé ne satisfait
+check-conflict = { $package }{"\u00A0"}: en conflit avec { $other } ({ $conflict })
+check-shared-file = { $path }{"\u00A0"}: appartient à { $packages }
+check-relations-not-checked = les dépendances et les conflits n'ont pas été vérifiés, car une entrée est illisible{"\u00A0"}: { $packages }
 check-defects-not-shown =
     { $package }{"\u00A0"}: { $count ->
         [one] { $count } autre défaut du fichier files

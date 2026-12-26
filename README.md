@@ -45,7 +45,7 @@ Read databases. None of these write anything:
 | `piko owns <paths>...` | | Name the installed package that owns a file, like `pacman -Qo`. |
 | `piko info <packages>... [-i\|--repo <name>]` | `if` | Show one or more packages' metadata, from the installed database or a repository. |
 | `piko search <terms>... [-i\|--repos\|--repo <name>]` | `se` | Search installed packages, repositories, or both together. A term can be a glob pattern. |
-| `piko check [packages]...` | | Check that each entry agrees with its `desc`, and that installed files match their `ALPM-MTREE` data. |
+| `piko check [packages]...` | | Check that each entry agrees with its `desc`, and that installed files match their `ALPM-MTREE` data. `--database` checks the dependencies, the conflicts and the file owners of the whole database instead, like `pacman -Dk`. |
 | `piko check-updates` | `cu` | List pending upgrades, like `checkupdates`. It refreshes copies of the databases in your cache directory, never those of the system, and needs no root. `--norefresh` downloads nothing. |
 | `piko why <package>` | | Show the shortest dependency chain that keeps a package installed. |
 | `piko resolve <dependency>` | | Print the repository package(s) that satisfy a dependency string. |

@@ -259,9 +259,18 @@ pub enum Command {
     /// `%BACKUP%` file's own modification time, size, or digest may differ, because an edited
     /// config file is expected to differ. Every other mismatch still fails, backup file or not. A
     /// missing file matching `NoExtract` is not reported at all.
+    ///
+    /// With `--database`, this checks the entries of the database against each other instead, as
+    /// `pacman -Dk` does. It names each dependency that no installed package satisfies, each pair of
+    /// installed packages in conflict, and each file that several packages own. No file of a package
+    /// is read.
     Check {
         /// The package name(s) to check. Checks every installed package when omitted.
         packages: Vec<String>,
+        /// Check the dependencies, the conflicts and the file lists of the whole database, and no
+        /// installed file.
+        #[arg(long, conflicts_with = "packages")]
+        database: bool,
     },
 
     /// Search installed and available packages.

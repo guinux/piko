@@ -202,7 +202,10 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 cmd::info::installed_then_repos(&local, &dbs, packages, zone, &mut out)
             }
         },
-        Command::Check { packages } => {
+        Command::Check { packages: _, database: true } => {
+            cmd::check::check_database(&open_local_db(cli, &config)?, &mut out)
+        }
+        Command::Check { packages, database: false } => {
             let root = resolve_root_dir(cli, &config);
             let patterns = path_patterns(cli, &config);
             let no_extract = &patterns.no_extract;

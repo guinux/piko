@@ -21,6 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko mark --asdeps` and `piko mark --asexplicit` change why installed packages are installed, like
   `pacman -D`. When one of the names is not installed, nothing is changed. `piko history` shows the
   change, and `piko undo` keeps it when it undoes an older transaction.
+- `piko check --database` checks the installed packages against each other, like `pacman -Dk`. It names
+  each dependency that no installed package satisfies, each pair of packages in conflict, and each
+  file that several packages own.
 - `piko report` gives `piko undo` to finish an undo that was interrupted.
 - The history of `piko-gui` undoes the last transaction, and marks each one that was undone. It
   shows the plan, and what does not come back, before it asks for a password.
@@ -64,6 +67,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_txn::history::Former` is a package as it was before a transaction, and
     `piko_txn::history::Record` has `former`, `marked`, `undoes` and `destroyed`. Code that builds
     a `Record` must set them;
+  - `piko_db::solve::check_installed` checks the installed packages against each other;
   - `piko_txn::session::mark` changes install reasons, and `piko_txn::history::Marked` is one such
     change. Its `Record` has no action, so a list of transactions leaves it out;
   - `piko_txn::progress::StepOutcome` has `former`;

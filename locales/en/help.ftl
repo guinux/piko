@@ -115,8 +115,12 @@ help-check-long-about =
     Check that entries agree with their `desc` files, and that installed files match their `ALPM-MTREE` data.
 
     For every file a package owns, this compares seven things against the package's recorded `mtree` data. Those are existence, type, ownership, mode, modification time, size, and SHA-256 digest. For a symlink it compares the symlink target instead of the digest. A package with no `mtree` file is reported and skipped, not treated as a failure. A `%BACKUP%` file's own modification time, size, or digest may differ, because an edited config file is expected to differ. Every other mismatch still fails, backup file or not. A missing file matching `NoExtract` is not reported at all.
+
+    With `--database`, this checks the entries of the database against each other instead, as `pacman -Dk` does. It names each dependency that no installed package satisfies, each pair of installed packages in conflict, and each file that several packages own. No file of a package is read.
 help-check-arg-packages =
     The package name(s) to check. Checks every installed package when omitted
+help-check-arg-database =
+    Check the dependencies, the conflicts and the file lists of the whole database, and no installed file
 help-search-about =
     Search installed and available packages
 help-search-long-about =

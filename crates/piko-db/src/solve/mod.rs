@@ -19,6 +19,7 @@ mod failure_message;
 mod file;
 mod glob;
 mod install;
+mod integrity;
 mod justify;
 mod label;
 mod plan;
@@ -51,6 +52,7 @@ pub use install::{
     BrokenRequirement, BrokenRequirements, Defaults, InstallFailure, InstallOptions, InstallPlan,
     InstallQuestions, ResolutionNotes, plan_install,
 };
+pub use integrity::{InstalledConflict, Integrity, SharedFile, Unsatisfied, check_installed};
 pub use justify::Alternative;
 pub use justify::{Cause, PlanExplanation, Verdict, describe_cause, explain_plan};
 pub use label::{CandidateLabel, describe_candidate};
