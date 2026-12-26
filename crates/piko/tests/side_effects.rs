@@ -3652,6 +3652,21 @@ impl Sandbox {
             .unwrap()
     }
 
+    fn run_mark(&self, args: &[&str]) -> Output {
+        piko_command()
+            .arg("mark")
+            .arg("--config")
+            .arg(self.path("pacman.conf"))
+            .arg("--root")
+            .arg(self.path("root"))
+            .arg("--dbpath")
+            .arg(self.path("db"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
     /// Runs `piko undo`, which must succeed.
     fn undone(&self) -> String {
         let output = self.run_undo(&[]);
@@ -3726,6 +3741,51 @@ fn successive_undos_lead_back_through_each_state() {
 
     let seen = text(&run_history(&sandbox, &["--quiet"]));
     assert_eq!(seen.matches("(undone)").count(), 3, "{seen}");
+}
+
+/// The upgrade recorded that `foo` was a dependency. The user marked it as explicit since, and an
+/// undo that brought the old reason back would let `foo` be removed as an orphan.
+#[test]
+fn an_undo_keeps_the_reason_of_a_package_marked_since() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package(&cache, "1.0.0-1", None);
+    write_package(&cache, "2.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &["--asdeps"]).status.success());
+    assert!(sandbox.install("2.0.0-1", &["--asdeps"]).status.success());
+
+    let marked = sandbox.run_mark(&["--asexplicit", "foo"]);
+    assert!(marked.status.success(), "{}", text(&marked));
+    assert!(text(&marked).contains("foo: marked as explicitly installed"), "{}", text(&marked));
+    let seen = text(&run_history(&sandbox, &["--package", "foo"]));
+    assert!(seen.contains("    foo: marked as explicitly installed"), "{seen}");
+
+    sandbox.undone();
+
+    let desc = std::fs::read_to_string(sandbox.path("db/local/foo-1.0.0-1/desc")).unwrap();
+    assert!(!desc.contains("%REASON%"), "{desc}");
+}
+
+/// `mark` takes exactly one reason, and says which names stopped it.
+#[test]
+fn a_mark_names_what_it_did_or_why_it_refused() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &[]).status.success());
+    let before = sandbox.state();
+
+    for args in [&["foo"][..], &["--asdeps", "--asexplicit", "foo"], &["--asdeps"]] {
+        assert_eq!(sandbox.run_mark(args).status.code(), Some(2), "{args:?}");
+    }
+    let refused = sandbox.run_mark(&["--asdeps", "foo", "nosuch", "fo*"]);
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains("Error: not installed: nosuch, fo*"), "{}", text(&refused));
+    assert_eq!(sandbox.state(), before);
+
+    let already = sandbox.run_mark(&["--asexplicit", "foo"]);
+    assert!(already.status.success());
+    let seen = text(&already);
+    assert!(seen.contains("foo: already marked as explicitly installed"), "{seen}");
 }
 
 /// A removed package comes back with the reason it had. Its edited configuration stays in the

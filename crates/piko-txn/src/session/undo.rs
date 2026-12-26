@@ -68,7 +68,8 @@ pub struct Undo {
     /// The `.pacnew` and `.pacsave` files the transaction left and that are still there, inside
     /// the root. An undo changes none of them.
     pub left: Vec<PathBuf>,
-    /// The install reason of each file in [`Undo::files`] that the history holds, by name.
+    /// The install reason of each file in [`Undo::files`] that the history holds, by name. A
+    /// package marked since is left out.
     reasons: HashMap<String, PackageInstallReason>,
 }
 
@@ -227,6 +228,13 @@ struct Selected<'a> {
     /// Whether an undo of it stopped part way.
     resumed: bool,
     changes: Vec<Change<'a>>,
+}
+
+impl Selected<'_> {
+    /// Whether the install reason of `name` was changed outside a transaction since.
+    fn marked(&self, name: &str) -> bool {
+        self.since.iter().flat_map(|record| &record.marked).any(|marked| marked.name == name)
+    }
 }
 
 /// The packages `records` changed, in the order first met, with the version each had before the
@@ -439,6 +447,9 @@ pub fn find_undo(
             .map_err(|_| UndoFailure::NotRecorded)?;
         let former = record.former.iter().find(|former| former.entry == entry);
         match former {
+            // The user marked it after the transaction, so the installed version has the reason
+            // to keep.
+            Some(_) if change.after.is_some() && selected.marked(change.name) => {}
             Some(former) => {
                 reasons.insert(change.name.to_owned(), former.reason);
             }
@@ -561,8 +572,8 @@ impl PreparedUndo<'_> {
     /// The transaction that makes the undo, for [`super::execute`]. It is recorded as the undo, and
     /// brings back [`Undo::restored`].
     ///
-    /// Each package takes the install reason it had. When the history does not hold it, a package
-    /// that is still installed keeps the reason it has.
+    /// Each package takes the install reason it had. When the history does not hold it, or the
+    /// user marked the package since, a package that is still installed keeps the reason it has.
     ///
     /// # Errors
     ///
@@ -631,6 +642,7 @@ mod tests {
             undoes: None,
             actions,
             former: Vec::new(),
+            marked: Vec::new(),
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),

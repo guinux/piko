@@ -425,6 +425,24 @@ help-remove-arg-noconfirm-long =
     Assume "yes" to the confirmation prompt instead of asking.
 
     pacman's flag of the same name. The plan is printed either way. This flag only skips waiting for an answer, for scripted or automated use.
+help-mark-about =
+    Change why installed packages are installed
+help-mark-long-about =
+    Change why installed packages are installed.
+
+    Equivalent to `pacman -D --asdeps` and `pacman -D --asexplicit`. Only the install reason in the database changes. `piko list --orphans` and `piko remove -s` read it: a package installed as a dependency, which nothing requires any more, is an orphan.
+
+    When one of the names is not installed, nothing is changed. A name is a package name, never a group or a glob pattern.
+
+    `piko history` shows the change, and `piko undo` keeps the new reason when it undoes an older transaction. To go back, run the command again with the other option.
+help-mark-arg-root =
+    Where the packages are installed. Use `/` for the running system
+help-mark-arg-packages =
+    The installed package names
+help-mark-arg-asdeps =
+    Record the packages as dependencies
+help-mark-arg-asexplicit =
+    Record the packages as explicitly installed
 help-undo-about =
     Undo the last transaction
 help-undo-long-about =

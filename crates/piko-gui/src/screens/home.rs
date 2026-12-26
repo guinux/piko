@@ -628,6 +628,7 @@ mod tests {
             undoes: None,
             actions: vec![Action::Removed { name: "vim".to_owned(), version: "1-1".to_owned() }],
             former: Vec::new(),
+            marked: Vec::new(),
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),

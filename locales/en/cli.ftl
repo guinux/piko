@@ -516,6 +516,14 @@ txn-nothing-changed = nothing was changed; no step of the transaction ran
 txn-cancelled-recorded = the steps that ran are recorded; run `piko report` to see them, and the commands that finish the transaction
 txn-stopped-part-way = the transaction stopped part-way; run `piko report` to see what was applied
 
+## piko mark. $package is a package name.
+
+mark-explicit = { $package }: marked as explicitly installed
+mark-depend = { $package }: marked as a dependency
+mark-already-explicit = { $package }: already marked as explicitly installed
+mark-already-depend = { $package }: already marked as a dependency
+mark-stopped = { $package } and the packages after it were not marked
+
 ## piko undo.
 
 # $when is a date. $command is a command line.

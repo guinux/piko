@@ -27,6 +27,10 @@
 //! A `destroyed <path>` line names a file that the transaction destroyed and no package holds. With
 //! no path, it says that there is none.
 //!
+//! A `marked <name> <reason>` line names a package whose install reason changed outside a transaction.
+//! Its block has no line of a step, so a build that does not know the keyword reads an entry that
+//! changed no package.
+//!
 //! There is no file header. A block carries its own format version, so a block written by a
 //! future build is skipped without making the rest of the file unreadable, and a block cut
 //! short by a full disk is skipped without taking a neighbour with it.
@@ -42,7 +46,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{Action, Entry, Former, LocalZone, Outcome, time_fmt};
+use super::{Action, Entry, Former, LocalZone, Marked, Outcome, time_fmt};
 
 /// The history's file name, inside the database path.
 pub(crate) const HISTORY_FILE: &str = "piko-history";
@@ -108,6 +112,10 @@ pub fn render(entry: &Entry, zone: LocalZone) -> String {
     }
     for former in &entry.former {
         block.push_str(&former.store_line());
+        block.push('\n');
+    }
+    for marked in &entry.marked {
+        block.push_str(&marked.store_line());
         block.push('\n');
     }
     match entry.destroyed.as_deref() {
@@ -239,6 +247,7 @@ pub fn parse(text: &str) -> Vec<Entry> {
                         undoes: None,
                         actions: Vec::new(),
                         former: Vec::new(),
+                        marked: Vec::new(),
                         destroyed: None,
                         pacnew: Vec::new(),
                         pacsave: Vec::new(),
@@ -290,6 +299,7 @@ fn apply(entry: &mut Entry, line: &str) {
         "command" => entry.command = Some(value.to_owned()),
         "undoes" => entry.undoes = Some(value.to_owned()),
         "former" => entry.former.extend(Former::parse_store_line(line)),
+        "marked" => entry.marked.extend(Marked::parse_store_line(line)),
         "destroyed" => {
             let destroyed = entry.destroyed.get_or_insert_default();
             if !value.is_empty() {
@@ -367,6 +377,10 @@ mod tests {
                     reason: alpm_types::PackageInstallReason::Explicit,
                 },
             ],
+            marked: vec![Marked {
+                name: "qux".to_owned(),
+                reason: alpm_types::PackageInstallReason::Explicit,
+            }],
             destroyed: Some(vec![PathBuf::from("etc/foo.conf")]),
             pacnew: vec![PathBuf::from("/etc/foo.conf.pacnew")],
             pacsave: vec![PathBuf::from("/etc/baz.conf.pacsave")],

@@ -63,6 +63,7 @@ Transaction:
 | `piko update [targets]...` | `up` | Refresh the databases, then upgrade the system, like `pacman -Syu`. `--norefresh` skips the refresh. |
 | `piko undo` | | Undo the last transaction from the package cache. Run it again to undo the one before. `piko plan --undo` previews it. `--clear-stash` deletes the files kept for an undo. |
 | `piko remove <packages>...` | `rm` | Remove packages. Supports `-s`/`--recursive`, `-c`/`--cascade`. |
+| `piko mark --asdeps\|--asexplicit <packages>...` | | Change why installed packages are installed, like `pacman -D`. A dependency that nothing requires any more is an orphan. |
 | `piko merge [paths]...` | `mg` | Resolve the `.pacnew` and `.pacsave` files that transactions left, like `pacdiff`. It can merge the two files change by change. `-o` lists them and changes nothing. |
 
 Keyring management (`piko key`, like `pacman-key`):

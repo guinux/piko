@@ -19,6 +19,8 @@
 //! confirm, before [`execute`] runs it. [`find_undo`] and [`prepare_undo`] do the same for the undo
 //! of the newest transaction. [`clear_stash`] deletes the files kept for one.
 //!
+//! [`mark`] changes why packages are installed, with no transaction.
+//!
 //! [`clean_kept_modules`] deletes the modules of a kernel that does not run any more.
 //!
 //! [`Settings::from_config`] reads what `pacman.conf` decides about a transaction, with
@@ -56,6 +58,7 @@
 //! ```
 
 mod check;
+mod mark;
 mod prepare;
 mod refresh;
 mod repositories;
@@ -68,6 +71,7 @@ use piko_db::local::LocalDatabase;
 use piko_db_write::DbLock;
 
 pub use check::{CheckFailure, UpdateCheck};
+pub use mark::{Marking, mark};
 pub use prepare::{
     Catalog, InstallRequest, PrepareFailure, PreparedInstall, PreparedRemoval, Refusal, Removable,
     RemovalRefusal, RemovalRequest, Solved, held, prepare_install, prepare_removal,

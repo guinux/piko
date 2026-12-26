@@ -425,6 +425,24 @@ help-remove-arg-noconfirm-long =
     Répond «{" "}oui{" "}» à la demande de confirmation au lieu de la poser.
 
     L'option de pacman du même nom. Le plan est affiché dans tous les cas. Cette option ne fait que ne pas attendre de réponse, pour un usage scripté ou automatisé.
+help-mark-about =
+    Change la raison pour laquelle des paquets sont installés
+help-mark-long-about =
+    Change la raison pour laquelle des paquets sont installés.
+
+    Équivaut à `pacman -D --asdeps` et à `pacman -D --asexplicit`. Seule la raison d'installation change dans la base. `piko list --orphans` et `piko remove -s` la lisent{" "}: un paquet installé comme dépendance, et dont plus rien n'a besoin, est orphelin.
+
+    Quand l'un des noms n'est pas installé, rien n'est changé. Un nom est un nom de paquet, jamais un groupe ni un motif glob.
+
+    `piko history` montre le changement, et `piko undo` garde la nouvelle raison quand il annule une transaction plus ancienne. Pour revenir en arrière, relancez la commande avec l'autre option.
+help-mark-arg-root =
+    Où les paquets sont installés. Utilisez `/` pour le système en cours
+help-mark-arg-packages =
+    Les noms des paquets installés
+help-mark-arg-asdeps =
+    Enregistre les paquets comme dépendances
+help-mark-arg-asexplicit =
+    Enregistre les paquets comme installés explicitement
 help-undo-about =
     Annule la dernière transaction
 help-undo-long-about =

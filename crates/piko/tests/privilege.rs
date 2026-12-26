@@ -65,6 +65,10 @@ fn a_transaction_into_slash_is_refused_even_with_dbpath_named() {
         };
         assert_refused(&output, command, "/");
     }
+    let args = ["mark", "--asdeps", "--root", "/", "--dbpath", db, "foo"];
+    if let Some(output) = run_unprivileged(&args) {
+        assert_refused(&output, "mark", "/");
+    }
 }
 
 #[test]

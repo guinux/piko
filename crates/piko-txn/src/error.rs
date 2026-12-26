@@ -500,6 +500,13 @@ pub enum Error {
         reason: String,
     },
 
+    /// No installed package has these names, and the operation takes only installed packages.
+    #[error("not installed: {}", said(&names.join(", ")))]
+    NotInstalled {
+        /// Every name that no installed package has.
+        names: Vec<String>,
+    },
+
     /// A `PreTransaction` hook with `AbortOnFail` did not succeed.
     ///
     /// The system is untouched: this is raised from the pre-transaction phase, before the

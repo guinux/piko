@@ -72,7 +72,7 @@ const NAMED: [(Names, ValueHint, &str, &str); 4] = [
 /// What the positional argument of `command` names, for a command that takes a name.
 fn names(command: &str) -> Option<Names> {
     match command {
-        "check" | "remove" | "why" => Some(Names::Installed),
+        "check" | "mark" | "remove" | "why" => Some(Names::Installed),
         "install" | "plan" | "resolve" | "update" => Some(Names::Available),
         "files" | "info" => Some(Names::Any),
         "refresh" => Some(Names::Repository),
@@ -440,7 +440,7 @@ mod tests {
                 assert!(arguments.contains(&format!(":_piko_{function}'")), "zsh: {spelling}");
             }
         }
-        assert_eq!(found, 10, "a command of `names` does not exist");
+        assert_eq!(found, 11, "a command of `names` does not exist");
         for (_, _, written, _) in NAMED {
             assert!(!zsh.contains(&format!(":{written}")), "{written} is left in the zsh script");
         }

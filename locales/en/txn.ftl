@@ -48,6 +48,8 @@ txn-error-broken-links =
     }:
     {"  "}{ $list }
 txn-error-unreadable-entry = the installed entry { $entry } cannot be read: { $reason }
+# $names is a list of names, separated by commas.
+txn-error-not-installed = not installed: { $names }
 # $output is empty, or what the hook printed, each line on a line of its own.
 txn-error-hook-aborted = the transaction was stopped by the hook { $hook }, which sets AbortOnFail: it { $reason }{ $output }
 # $problems is each problem on a line of its own.

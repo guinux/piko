@@ -434,6 +434,22 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 &mut out,
             )
         }
+        Command::Mark { root, packages, asdeps, asexplicit: _ } => {
+            let root = root.clone().unwrap_or_else(|| resolve_root_dir(cli, &config));
+            require_transaction_root("mark", cli, &config, &root)?;
+            // The fallback of a `DBPath` that cannot be read names another database.
+            require_pacman_config(cli, &config)?;
+            let dbpath = resolve_dbpath(cli, &config);
+            let record = recording(cli, &config, &dbpath, zone);
+            cmd::txn::note_running(&record);
+            // clap requires one of the two flags, and refuses both.
+            let reason = if *asdeps {
+                alpm_types::PackageInstallReason::Depend
+            } else {
+                alpm_types::PackageInstallReason::Explicit
+            };
+            cmd::mark::mark(&root, &dbpath, packages, reason, &record, &mut out)
+        }
         Command::Undo { root, overwrite, noscriptlet, hookdir, noconfirm, clear_stash } => {
             let root = root.clone().unwrap_or_else(|| resolve_root_dir(cli, &config));
             require_transaction_root("undo", cli, &config, &root)?;

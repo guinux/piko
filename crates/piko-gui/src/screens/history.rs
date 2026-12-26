@@ -775,10 +775,14 @@ fn newest_entries(records: &[Record], count: usize) -> Vec<Entry> {
 }
 
 /// Every transaction of `system`, oldest first. The older ones decide what the next undo takes.
+///
+/// A change of install reasons made with `piko mark` is no transaction, and no undo takes it.
 fn records(system: &System) -> Result<Vec<Record>, String> {
     let store = history::store::path(&system.dbpath);
-    history::read(Some(&system.log_file), Some(&store), &Query::default())
-        .map_err(|problem| problem.to_string())
+    let mut records = history::read(Some(&system.log_file), Some(&store), &Query::default())
+        .map_err(|problem| problem.to_string())?;
+    records.retain(|record| record.marked.is_empty());
+    Ok(records)
 }
 
 /// The text of one transaction. `today` names the days of today and yesterday.
@@ -1022,6 +1026,7 @@ mod tests {
                 undoes: None,
                 actions: vec![installed("a")],
                 former: Vec::new(),
+                marked: Vec::new(),
                 destroyed: None,
                 hooks: Vec::new(),
                 pacnew: Vec::new(),
@@ -1051,6 +1056,7 @@ mod tests {
             undoes: None,
             actions: vec![upgraded("Linux-Firmware"), installed("mesa")],
             former: Vec::new(),
+            marked: Vec::new(),
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),
@@ -1086,6 +1092,7 @@ mod tests {
             undoes: None,
             actions: vec![removed("gedit")],
             former: Vec::new(),
+            marked: Vec::new(),
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),

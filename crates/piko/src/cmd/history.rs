@@ -6,7 +6,8 @@
 
 use std::{path::Path, process::ExitCode};
 
-use piko_txn::history::{Action, Outcome, Query, Record};
+use alpm_types::PackageInstallReason;
+use piko_txn::history::{Action, Marked, Outcome, Query, Record};
 
 use crate::output::{emit, report as report_error};
 use crate::style::{ChangeKind, checkmark};
@@ -129,6 +130,14 @@ fn shown_actions<'a>(record: &'a Record, options: &'a Options) -> impl Iterator<
     })
 }
 
+/// The packages of `record` whose install reason changed, narrowed as [`shown_actions`] is.
+fn shown_marks<'a>(record: &'a Record, options: &'a Options) -> impl Iterator<Item = &'a Marked> {
+    record
+        .marked
+        .iter()
+        .filter(|marked| options.packages.is_empty() || options.packages.contains(&marked.name))
+}
+
 /// Prints one transaction.
 ///
 /// Returns an [`ExitCode`] rather than nothing, following the convention
@@ -156,7 +165,7 @@ fn print_record(
     // under `--quiet`, and under `--package`, which narrows the detail to what was asked
     // about.
     let hidden = options.quiet || !options.packages.is_empty();
-    let count = match record.actions.len() {
+    let count = match record.actions.len().saturating_add(record.marked.len()) {
         count if hidden && count > 1 => {
             format!("  ({})", crate::i18n::tr!("history-packages", count = count))
         }
@@ -215,6 +224,17 @@ fn print_record(
         let prefix = kind.prefix(&format!("{:<verb_width$}", verb(action)));
         let name = piko_db::printable(action.name());
         emit!(out, "  {prefix} {name:name_width$} {}", versions(action, kind));
+    }
+
+    for marked in shown_marks(record, options) {
+        let package = piko_db::printable(&marked.name);
+        let line = match marked.reason {
+            PackageInstallReason::Explicit => {
+                crate::i18n::tr!("mark-explicit", package = package)
+            }
+            PackageInstallReason::Depend => crate::i18n::tr!("mark-depend", package = package),
+        };
+        emit!(out, "    {line}");
     }
 
     if let Outcome::Failed { reason } = &record.outcome {
@@ -464,6 +484,7 @@ mod tests {
             undoes: None,
             actions,
             former: Vec::new(),
+            marked: Vec::new(),
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),

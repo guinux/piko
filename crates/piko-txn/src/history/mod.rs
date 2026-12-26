@@ -256,6 +256,35 @@ impl Former {
     }
 }
 
+/// A package whose install reason was changed outside a transaction. See [`crate::session::mark`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Marked {
+    /// The package name.
+    pub name: String,
+    /// The reason it has since.
+    pub reason: PackageInstallReason,
+}
+
+impl Marked {
+    /// The history store's line for this package.
+    #[must_use]
+    pub fn store_line(&self) -> String {
+        format!("marked {} {}", self.name, crate::journal::reason_word(self.reason))
+    }
+
+    /// Parses what [`Marked::store_line`] wrote.
+    #[must_use]
+    pub fn parse_store_line(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "marked" {
+            return None;
+        }
+        let name = fields.next()?.to_owned();
+        let reason = crate::journal::parse_reason(fields.next()?)?;
+        fields.next().is_none().then_some(Self { name, reason })
+    }
+}
+
 /// How a transaction ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
@@ -327,7 +356,7 @@ pub enum Problem {
     },
 }
 
-/// One transaction, as the history store records it.
+/// One transaction, or one change of install reasons, as the history store records it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Entry {
@@ -351,6 +380,9 @@ pub struct Entry {
     ///
     /// A package whose `desc` could not be read is missing here, and its action is still listed.
     pub former: Vec<Former>,
+    /// The packages whose install reason it changed, for a change made outside a transaction. Such
+    /// an entry has no action.
+    pub marked: Vec<Marked>,
     /// The files it destroyed and no package holds, relative to the root. See
     /// [`crate::Report::destroyed`]. `None` when the build that wrote the entry did not record
     /// them.
@@ -421,6 +453,8 @@ pub struct Record {
     /// The packages it replaced or removed. Only the store records these, and a build of piko
     /// that did not know them recorded none: compare with [`Record::actions`].
     pub former: Vec<Former>,
+    /// The packages whose install reason it changed. See [`Entry::marked`].
+    pub marked: Vec<Marked>,
     /// The files it destroyed and no package holds. See [`Entry::destroyed`].
     pub destroyed: Option<Vec<PathBuf>>,
     /// The hooks it ran, in order.
@@ -436,11 +470,16 @@ pub struct Record {
 }
 
 impl Record {
-    /// Whether this transaction touched a package named in `names`.
+    /// Whether this record touched a package named in `names`.
     #[must_use]
     pub fn touches(&self, names: &[String]) -> bool {
         names.is_empty()
-            || self.actions.iter().any(|action| names.iter().any(|name| name == action.name()))
+            || self
+                .actions
+                .iter()
+                .map(Action::name)
+                .chain(self.marked.iter().map(|marked| marked.name.as_str()))
+                .any(|touched| names.iter().any(|name| name == touched))
     }
 }
 
@@ -562,6 +601,7 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
             undoes: session.undoes,
             actions: session.actions,
             former: Vec::new(),
+            marked: Vec::new(),
             destroyed: None,
             hooks: session.hooks,
             pacnew: Vec::new(),
@@ -585,6 +625,7 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
         // consistent rather than interleaving two orderings.
         actions: detail.actions,
         former: detail.former,
+        marked: detail.marked,
         destroyed: detail.destroyed,
         hooks: detail.hooks,
         pacnew: detail.pacnew,
@@ -606,6 +647,7 @@ impl From<Entry> for Record {
             undoes: entry.undoes,
             actions: entry.actions,
             former: entry.former,
+            marked: entry.marked,
             destroyed: entry.destroyed,
             hooks: entry.hooks,
             pacnew: entry.pacnew,
@@ -694,6 +736,7 @@ impl Recorder {
                 undoes: None,
                 actions: Vec::new(),
                 former: Vec::new(),
+                marked: Vec::new(),
                 destroyed: None,
                 pacnew: Vec::new(),
                 pacsave: Vec::new(),

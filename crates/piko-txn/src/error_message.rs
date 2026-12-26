@@ -158,6 +158,9 @@ impl Localize for Error {
             Self::UnreadableEntry { entry, reason } => Message::new("txn-error-unreadable-entry")
                 .arg("entry", entry.as_str())
                 .arg("reason", said(reason)),
+            Self::NotInstalled { names } => {
+                Message::new("txn-error-not-installed").arg("names", said(&names.join(", ")))
+            }
             Self::HookAborted { hook, reason, output } => {
                 let output: String = output.iter().map(|line| format!("\n  {line}")).collect();
                 Message::new("txn-error-hook-aborted")
@@ -899,6 +902,7 @@ mod tests {
                 updates_system: false,
             },
             Error::UnreadableEntry { entry: "foo-1-1".to_owned(), reason: "bad".to_owned() },
+            Error::NotInstalled { names: vec!["foo".to_owned(), "bar".to_owned()] },
             Error::HookAborted {
                 hook: "a.hook".to_owned(),
                 reason: "failed".to_owned(),
@@ -1061,6 +1065,7 @@ mod tests {
                 | Error::FileConflicts { .. }
                 | Error::BrokenLinks { .. }
                 | Error::UnreadableEntry { .. }
+                | Error::NotInstalled { .. }
                 | Error::HookAborted { .. }
                 | Error::HooksUnusable { .. }
                 | Error::Cancelled { .. }

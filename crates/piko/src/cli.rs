@@ -752,6 +752,33 @@ pub enum Command {
         noconfirm: bool,
     },
 
+    /// Change why installed packages are installed.
+    ///
+    /// Equivalent to `pacman -D --asdeps` and `pacman -D --asexplicit`. Only the install reason in
+    /// the database changes. `piko list --orphans` and `piko remove -s` read it: a package installed
+    /// as a dependency, which nothing requires any more, is an orphan.
+    ///
+    /// When one of the names is not installed, nothing is changed. A name is a package name, never a
+    /// group or a glob pattern.
+    ///
+    /// `piko history` shows the change, and `piko undo` keeps the new reason when it undoes an older
+    /// transaction. To go back, run the command again with the other option.
+    #[command(group = clap::ArgGroup::new("reason").args(["asdeps", "asexplicit"]).required(true))]
+    Mark {
+        /// Where the packages are installed. Use `/` for the running system.
+        #[arg(long, value_parser = resolved_path)]
+        root: Option<PathBuf>,
+        /// The installed package names.
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Record the packages as dependencies.
+        #[arg(long)]
+        asdeps: bool,
+        /// Record the packages as explicitly installed.
+        #[arg(long)]
+        asexplicit: bool,
+    },
+
     /// Undo the last transaction.
     ///
     /// Installs again each version the transaction replaced or removed, from the package cache,

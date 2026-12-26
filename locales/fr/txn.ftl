@@ -42,6 +42,7 @@ txn-error-broken-links =
     }{"\u00A0"}:
     {"  "}{ $list }
 txn-error-unreadable-entry = l'entrée installée { $entry } est illisible{" "}: { $reason }
+txn-error-not-installed = non installé{" "}: { $names }
 txn-error-hook-aborted = la transaction a été arrêtée par le hook { $hook }, qui définit AbortOnFail{" "}: il { $reason }{ $output }
 txn-error-hooks-unusable = la transaction n'a pas commencé, car les hooks PreTransaction n'ont pas tous pu être lus{" "}:{ $problems }
 txn-error-not-recorded = { $error }{" "}; les paquets précédents n'ont pas tous pu être enregistrés comme installés{" "}: { $record }

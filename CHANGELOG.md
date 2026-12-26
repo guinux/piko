@@ -18,6 +18,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `piko undo --clear-stash` deletes them. A copy that cannot be made is a warning, and the
   transaction goes on.
 - `piko history` marks each transaction that was undone.
+- `piko mark --asdeps` and `piko mark --asexplicit` change why installed packages are installed, like
+  `pacman -D`. When one of the names is not installed, nothing is changed. `piko history` shows the
+  change, and `piko undo` keeps it when it undoes an older transaction.
 - `piko report` gives `piko undo` to finish an undo that was interrupted.
 - The history of `piko-gui` undoes the last transaction, and marks each one that was undone. It
   shows the plan, and what does not come back, before it asks for a password.
@@ -59,8 +62,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `piko_txn::session::clean_kept_modules` deletes the modules, and
     `piko_txn::conflict::FilesystemContext` has `kept_module`;
   - `piko_txn::history::Former` is a package as it was before a transaction, and
-    `piko_txn::history::Record` has `former`, `undoes` and `destroyed`. Code that builds a
-    `Record` must set them;
+    `piko_txn::history::Record` has `former`, `marked`, `undoes` and `destroyed`. Code that builds
+    a `Record` must set them;
+  - `piko_txn::session::mark` changes install reasons, and `piko_txn::history::Marked` is one such
+    change. Its `Record` has no action, so a list of transactions leaves it out;
   - `piko_txn::progress::StepOutcome` has `former`;
   - `piko_txn::journal::Journal::begin` takes the id of the transaction that this one undoes, and
     `piko_txn::journal::Record` has it as `undoes`;
