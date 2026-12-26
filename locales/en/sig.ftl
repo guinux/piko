@@ -31,6 +31,11 @@ sig-rejection-weak-key = the signing key { $key } is a { $bits }-bit { $algorith
 sig-rejection-weak-primary-key = the signing key { $key } belongs to a { $bits }-bit { $algorithm } primary key, which is too weak
 sig-rejection-invalid = the signature is invalid
 
+# What to do when the signing key is not in the keyring. Both are shown, one below the other: the
+# first for a key of the distribution, the second for the key of any other repository.
+sig-remedy-key-of-distribution = If the key belongs to your distribution, install the newest version of its keyring package alone (such as archlinux-keyring), then try again
+sig-remedy-key-of-other = If the key belongs to another repository, get it from the site of that repository and check its fingerprint. Then run `piko key add` and `piko key lsign-key` as root
+
 # What GnuPG found about one signature. Each follows "Signature: " or "Signature from <key>: ".
 sig-status-valid = valid
 sig-status-key-expired = valid, but the signing key has expired

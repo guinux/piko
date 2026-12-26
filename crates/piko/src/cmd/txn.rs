@@ -592,6 +592,7 @@ fn download_only(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report_error(&error);
+            report_remedies(&error);
             ExitCode::FAILURE
         }
     }
@@ -1171,9 +1172,7 @@ fn stop_note(error: &piko_txn::Error, left: Left) -> Option<String> {
 /// Either way the user is sent to `piko report`, which prints what that run did.
 fn report_refusal(error: &piko_txn::Error, root: &Path) {
     report_error(error);
-    for remedy in error.remedies() {
-        eprintln!("{}", crate::i18n::render(&remedy));
-    }
+    report_remedies(error);
     if let piko_txn::Error::FileConflicts { conflicts } = error
         && let Some(options) = overwrite_options(conflicts, root)
     {
@@ -1181,6 +1180,13 @@ fn report_refusal(error: &piko_txn::Error, root: &Path) {
     }
     if matches!(error, piko_txn::Error::BrokenLinks { .. }) {
         crate::i18n::print_note!("txn-broken-links-hint");
+    }
+}
+
+/// Prints what the user can do about `error`, one remedy on each line.
+fn report_remedies(error: &piko_txn::Error) {
+    for remedy in error.remedies() {
+        eprintln!("{}", crate::i18n::render(&remedy));
     }
 }
 

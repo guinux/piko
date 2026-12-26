@@ -106,6 +106,23 @@ impl Localize for Rejection {
     }
 }
 
+impl Rejection {
+    /// What the user can do about this refusal, as messages to show after it: none for most.
+    ///
+    /// An unknown key has two: one for a key of the distribution, whose keyring package brings
+    /// it, and one for any other key, which the user has to check before trusting it.
+    #[must_use]
+    pub fn remedies(&self) -> Vec<Message> {
+        match self {
+            Self::KeyUnknown { .. } => vec![
+                Message::new("sig-remedy-key-of-distribution"),
+                Message::new("sig-remedy-key-of-other"),
+            ],
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Localize for Status {
     fn message(&self) -> Message {
         match self {
@@ -295,5 +312,20 @@ mod tests {
                 assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_unknown_key_alone_has_remedies_and_each_language_renders_them() {
+        let remedies = Rejection::KeyUnknown { fingerprint: None }.remedies();
+        assert_eq!(remedies.len(), 2);
+        for language in Language::ALL {
+            let catalog = Catalog::new(*language, Placeables::Plain);
+            for remedy in &remedies {
+                let rendered = catalog.try_format(remedy);
+                assert!(rendered.is_ok(), "{language:?}: {rendered:?}");
+            }
+        }
+        // A bad signature is not a missing key: importing one must not be proposed.
+        assert!(Rejection::Invalid.remedies().is_empty());
     }
 }

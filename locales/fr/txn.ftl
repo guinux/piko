@@ -55,6 +55,7 @@ txn-error-cancelled =
        *[other] { $completed } étapes
     } sur { $total }
 txn-error-signature-rejected = { $package }{" "}: { $reason }{ $discarded }
+txn-error-signature-rejected-in-repository = { $package } (dépôt { $repository }){" "}: { $reason }{ $discarded }
 txn-error-signature-uncheckable = impossible de vérifier la signature de { $package }{" "}: { $reason }
 txn-error-checksum-mismatch = { $package }{" "}: son SHA-256 est { $found }, mais la base de données du dépôt publie { $published }{ $discarded }
 txn-error-local-database-unreadable = impossible d'ouvrir la base locale { $path }

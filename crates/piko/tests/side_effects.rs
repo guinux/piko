@@ -2068,36 +2068,42 @@ fn download_only_refuses_an_unsigned_package() {
 }
 
 /// A package whose signature is read and refused is removed from the cache with its `.sig`, as
-/// pacman's `prompt_to_delete` removes it. Here the key that signed it is not in the keyring.
+/// pacman's `prompt_to_delete` removes it. Here the key that signed it is not in the keyring,
+/// and the refusal says what to do, with `--downloadonly` too.
 #[test]
 fn a_package_whose_signature_is_refused_is_removed_from_the_cache() {
     let Some(stranger) = gpg_home() else { return };
-    let sandbox = Sandbox::new();
-    write_package(&sandbox.path("cache"), "1.0.0-1", None);
-    sandbox.write_repo(&[("foo", "1.0.0-1", &[])]);
-    sandbox.require_signatures();
-    let package = sandbox.path("cache/foo-1.0.0-1-x86_64.pkg.tar");
-    let signature = sandbox.path("cache/foo-1.0.0-1-x86_64.pkg.tar.sig");
-    let signed = Command::new("gpg")
-        .arg("--homedir")
-        .arg(stranger.path())
-        .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
-        .arg("--output")
-        .arg(&signature)
-        .arg("--detach-sign")
-        .arg(&package)
-        .output()
-        .unwrap();
-    assert!(signed.status.success(), "{}", String::from_utf8_lossy(&signed.stderr));
+    for extra in [&[][..], &["--downloadonly"]] {
+        let sandbox = Sandbox::new();
+        write_package(&sandbox.path("cache"), "1.0.0-1", None);
+        sandbox.write_repo(&[("foo", "1.0.0-1", &[])]);
+        sandbox.require_signatures();
+        let package = sandbox.path("cache/foo-1.0.0-1-x86_64.pkg.tar");
+        let signature = sandbox.path("cache/foo-1.0.0-1-x86_64.pkg.tar.sig");
+        let signed = Command::new("gpg")
+            .arg("--homedir")
+            .arg(stranger.path())
+            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+            .arg("--output")
+            .arg(&signature)
+            .arg("--detach-sign")
+            .arg(&package)
+            .output()
+            .unwrap();
+        assert!(signed.status.success(), "{}", String::from_utf8_lossy(&signed.stderr));
 
-    let output = sandbox.run_install(&["foo"], &[]);
-    let seen = text(&output);
+        let output = sandbox.run_install(&["foo"], extra);
+        let seen = text(&output);
 
-    assert!(!output.status.success(), "the install should have been refused:\n{seen}");
-    assert!(seen.contains("not in the keyring"), "{seen}");
-    assert!(!package.exists(), "the refused file stayed in the cache:\n{seen}");
-    assert!(!signature.exists(), "its .sig stayed in the cache:\n{seen}");
-    assert!(!sandbox.path("root/usr/bin/foo").exists(), "files were written anyway");
+        assert!(!output.status.success(), "the install should have been refused:\n{seen}");
+        assert!(seen.contains("not in the keyring"), "{seen}");
+        assert!(seen.contains("(repository test): the signing key"), "{seen}");
+        assert!(seen.contains("such as archlinux-keyring"), "no remedy was printed:\n{seen}");
+        assert!(seen.contains("`piko key lsign-key`"), "no remedy was printed:\n{seen}");
+        assert!(!package.exists(), "the refused file stayed in the cache:\n{seen}");
+        assert!(!signature.exists(), "its .sig stayed in the cache:\n{seen}");
+        assert!(!sandbox.path("root/usr/bin/foo").exists(), "files were written anyway");
+    }
 }
 
 /// A GnuPG home with one generated signing key, or `None` if `gpg` is unavailable.

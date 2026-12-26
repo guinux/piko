@@ -370,6 +370,7 @@ impl Worker {
         let date = |at: u64| {
             piko_txn::history::render_timestamp(i64::try_from(at).unwrap_or(i64::MAX), zone)
         };
+        let mut remedies = Vec::new();
         for database in &report.databases {
             let result = match &database.result {
                 Ok(done) => {
@@ -393,10 +394,19 @@ impl Worker {
                 }
                 Err(error) => {
                     self.emitter.notice(level::WARNING, &error.message());
+                    // Several databases can lack the same key: each remedy is sent once.
+                    for remedy in error.remedies() {
+                        if !remedies.contains(&remedy) {
+                            remedies.push(remedy);
+                        }
+                    }
                     refreshed::FAILED
                 }
             };
             self.emitter.database_refreshed(&database.file_name(), result);
+        }
+        for remedy in &remedies {
+            self.emitter.notice(level::REMEDY, remedy);
         }
         if let Some(error) = &report.lock_not_removed {
             self.emitter.notice(level::WARNING, &error.message());

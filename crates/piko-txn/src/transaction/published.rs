@@ -4,7 +4,7 @@ use std::path::Path;
 
 use alpm_types::{Base64OpenPGPSignature, Sha256Checksum};
 use base64::Engine as _;
-use piko_db::repo::RepoDescView;
+use piko_db::repo::{RepoDescView, RepoName};
 use sha2::Digest as _;
 
 use crate::error::{Error, IoAction, Result};
@@ -19,6 +19,7 @@ use crate::error::{Error, IoAction, Result};
 pub struct Published {
     sha256: Sha256Checksum,
     signature: Option<Base64OpenPGPSignature>,
+    repository: Option<RepoName>,
 }
 
 impl Published {
@@ -31,7 +32,19 @@ impl Published {
     /// A checksum and, if the database has one, a signature.
     #[must_use]
     pub const fn new(sha256: Sha256Checksum, signature: Option<Base64OpenPGPSignature>) -> Self {
-        Self { sha256, signature }
+        Self { sha256, signature, repository: None }
+    }
+
+    /// Names the repository of the database, for the refusal of a signature to say.
+    #[must_use]
+    pub fn in_repository(mut self, repository: RepoName) -> Self {
+        self.repository = Some(repository);
+        self
+    }
+
+    /// The repository of the database, when [`Published::in_repository`] named it.
+    pub(crate) const fn repository(&self) -> Option<&RepoName> {
+        self.repository.as_ref()
     }
 
     /// Whether the database publishes a signature.
@@ -52,6 +65,7 @@ impl Published {
         base64::engine::general_purpose::STANDARD.decode(signature.as_str()).map(Some).map_err(
             |error| Error::SignatureRejected {
                 package: package.to_path_buf(),
+                repository: self.repository.clone().map(Box::new),
                 refusal: crate::SignatureRefusal::NotBase64 { reason: error.to_string() },
                 discarded: crate::Discarded::No,
                 unsigned: false,

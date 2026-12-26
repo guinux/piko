@@ -28,6 +28,9 @@ sig-rejection-weak-key = la clé de signature { $key } est une clé { $algorithm
 sig-rejection-weak-primary-key = la clé de signature { $key } dépend d'une clé primaire { $algorithm } de { $bits } bits, trop faible
 sig-rejection-invalid = la signature est invalide
 
+sig-remedy-key-of-distribution = Si la clé est celle de votre distribution, installez d'abord la dernière version de son paquet de trousseau, et lui seul (comme archlinux-keyring), puis réessayez
+sig-remedy-key-of-other = Si la clé est celle d'un autre dépôt, récupérez-la sur le site de ce dépôt et vérifiez son empreinte. Lancez ensuite `piko key add` et `piko key lsign-key` en tant que root
+
 sig-status-valid = valide
 sig-status-key-expired = valide, mais la clé de signature a expiré
 sig-status-signature-expired = expirée

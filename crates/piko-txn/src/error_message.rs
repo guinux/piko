@@ -188,8 +188,13 @@ impl Localize for Error {
                     .arg("error", caused(error))
                     .arg("journal", caused(journal))
             }
-            Self::SignatureRejected { package, refusal, discarded, .. } => {
-                Message::new("txn-error-signature-rejected")
+            Self::SignatureRejected { package, repository, refusal, discarded, .. } => {
+                let message = match repository {
+                    Some(name) => Message::new("txn-error-signature-rejected-in-repository")
+                        .arg("repository", said(name.as_str())),
+                    None => Message::new("txn-error-signature-rejected"),
+                };
+                message
                     .arg("package", shown(package))
                     .arg("reason", refusal.message())
                     .arg("discarded", discarded.message())
@@ -319,6 +324,9 @@ impl Error {
             }
             Self::UnfinishedTransaction { .. } | Self::JournalUnreadable { .. } => {
                 vec![Message::new("txn-remedy-unfinished")]
+            }
+            Self::SignatureRejected { refusal: SignatureRefusal::Policy(rejection), .. } => {
+                rejection.remedies()
             }
             _ => Vec::new(),
         }
@@ -939,12 +947,14 @@ mod tests {
             },
             Error::SignatureRejected {
                 package: path(),
+                repository: None,
                 refusal: SignatureRefusal::Policy(piko_sig::Rejection::MissingRequired),
                 discarded: Discarded::No,
                 unsigned: true,
             },
             Error::SignatureRejected {
                 package: path(),
+                repository: piko_db::repo::RepoName::parse("extra").ok().map(Box::new),
                 refusal: SignatureRefusal::Policy(piko_sig::Rejection::KeyUnknown {
                     fingerprint: Some("ABCD".to_owned()),
                 }),
@@ -953,6 +963,7 @@ mod tests {
             },
             Error::SignatureRejected {
                 package: path(),
+                repository: None,
                 refusal: SignatureRefusal::NotBase64 { reason: "bad byte".to_owned() },
                 discarded: Discarded::Failed { reason: "denied".to_owned() },
                 unsigned: false,

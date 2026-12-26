@@ -107,6 +107,7 @@ pub fn render(
 
     let mut failed = false;
     let mut notes = Vec::new();
+    let mut remedies = Vec::new();
     for (index, database) in refreshed.databases.iter().enumerate() {
         let (name, kind) = (database.repository.as_str(), database.kind);
         let file = database.file_name();
@@ -140,6 +141,12 @@ pub fn render(
                     row.finish();
                 }
                 steps.suspend(|| report(error));
+                // Several databases can lack the same key: each remedy is printed once.
+                for remedy in error.remedies() {
+                    if !remedies.contains(&remedy) {
+                        remedies.push(remedy);
+                    }
+                }
                 failed = true;
             }
         }
@@ -148,6 +155,9 @@ pub fn render(
     // the middle of the rows would split the list the user reads for what was refreshed.
     for line in &notes {
         steps.suspend(|| eprintln!("{line}"));
+    }
+    for remedy in &remedies {
+        steps.suspend(|| eprintln!("{}", crate::i18n::render(remedy)));
     }
 
     // Through `suspend`, as every other line this function prints. The finished rows still

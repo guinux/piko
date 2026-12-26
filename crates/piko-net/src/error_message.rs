@@ -84,6 +84,17 @@ impl Localize for Error {
     }
 }
 
+impl Error {
+    /// What the user can do about this error, as messages to show after it: none for most.
+    #[must_use]
+    pub fn remedies(&self) -> Vec<Message> {
+        match self {
+            Self::SignatureRejected { reason, .. } => reason.remedies(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Localize for Uncheckable {
     fn message(&self) -> Message {
         match self {

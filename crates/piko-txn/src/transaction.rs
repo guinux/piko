@@ -460,6 +460,7 @@ pub fn validate_package(
         }
         Verdict::Rejected(rejection) => Err(Error::SignatureRejected {
             package: package.to_path_buf(),
+            repository: published.and_then(Published::repository).cloned().map(Box::new),
             unsigned: rejection == piko_sig::Rejection::MissingRequired,
             refusal: crate::SignatureRefusal::Policy(rejection),
             discarded: crate::Discarded::No,
@@ -493,7 +494,7 @@ impl Rules<'_> {
 
 /// What [`prepare`] answers: the package and its target, or its refusal, with `true` when the
 /// file must be removed from the cache.
-type Preparation = std::result::Result<(Prepared, conflict::Target), (Error, bool)>;
+type Preparation = std::result::Result<(Prepared, conflict::Target), (Box<Error>, bool)>;
 
 /// Why the packages of a plan were refused, before its error is built.
 enum Refused {
@@ -1446,7 +1447,12 @@ impl Transaction<Planned> {
             Err(Refused::Package(index)) => {
                 return Err(match checks.nth(index) {
                     Some((candidate, preparation)) => {
-                        self::refusal(source, candidate, preparation.and_then(Result::err))
+                        let unusable = preparation.and_then(Result::err);
+                        self::refusal(
+                            source,
+                            candidate,
+                            unusable.map(|(error, remove)| (*error, remove)),
+                        )
                     }
                     None => self::not_located(),
                 });
@@ -1771,7 +1777,7 @@ fn prepare(
     location: &crate::source::Location,
     validation: Validation,
 ) -> Preparation {
-    let plain = |error| (error, false);
+    let plain = |error| (Box::new(error), false);
     let path = location.path().to_path_buf();
     let expected = expectations.get(&package.to_string());
     // Bounded by the size the plan declares, so an archive that inflates past it is refused
@@ -1780,7 +1786,8 @@ fn prepare(
         expected.map_or(limits, |expected| limits.with_declared_size(expected.installed_size()));
     let conflict::LoadedPackage { target, info, footprint, links, .. } =
         conflict::load_package(&path, &limits).map_err(plain)?;
-    self::matches_plan(package, expected, &path, &info).map_err(|refusal| (refusal, true))?;
+    self::matches_plan(package, expected, &path, &info)
+        .map_err(|refusal| (Box::new(refusal), true))?;
     let entry = self::entry_name(&path, &info).map_err(plain)?;
     // Before anything is extracted: a value the entry format cannot hold refuses the package
     // here, rather than after its files are already in the root.

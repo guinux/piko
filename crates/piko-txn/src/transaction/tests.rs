@@ -3636,6 +3636,7 @@ fn a_package_whose_sig_is_refused_is_removed_from_the_cache() {
         matches!(refusal, crate::SignatureRefusal::Policy(piko_sig::Rejection::KeyUnknown { .. })),
         "{refusal:?}"
     );
+    assert_eq!(error.remedies().len(), 2, "an unknown key comes with what to do");
     assert_eq!(*discarded, crate::Discarded::Removed);
     assert!(!file.exists(), "the refused file stayed in the cache");
     assert!(!piko_sig::signature_path(&file).exists(), "its .sig stayed in the cache");

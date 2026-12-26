@@ -453,7 +453,14 @@ fn published(universe: &Universe<'_>, built: &Plan) -> Result<HashMap<String, Pu
             name: solvable.name().to_string(),
             source,
         })?;
-        published.insert(desc.file_name().to_string(), Published::of(&desc));
+        let Origin::Repository(index) = solvable.origin() else { continue };
+        let Some(repository) = universe.repository_name(index) else {
+            return Err(Error::PlanInconsistent { id: candidate });
+        };
+        published.insert(
+            desc.file_name().to_string(),
+            Published::of(&desc).in_repository(repository.clone()),
+        );
     }
     Ok(published)
 }

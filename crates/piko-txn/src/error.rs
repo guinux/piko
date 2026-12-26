@@ -8,6 +8,8 @@
 
 use std::{fmt, path::PathBuf};
 
+use piko_db::repo::RepoName;
+
 /// A [`Result`](std::result::Result) with this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -26,6 +28,11 @@ pub(crate) fn shown(path: &std::path::Path) -> String {
 /// A reason in a message, escaped as [`shown`] escapes a path.
 pub(crate) fn said(reason: &str) -> String {
     piko_db::printable(reason)
+}
+
+/// The clause that names the repository of a package after its path, or nothing.
+fn of_repository(repository: Option<&RepoName>) -> String {
+    repository.map_or_else(String::new, |name| format!(" (repository {})", said(name.as_str())))
 }
 
 /// `error` inside the message of another error, with its causes: `error` is not the source of
@@ -623,10 +630,13 @@ pub enum Error {
     /// The package is intact as far as piko knows. What failed is the *policy*. This is
     /// distinct from [`Error::SignatureUncheckable`] because the two call for opposite
     /// responses. This one means do not install the package. That one means fix the keyring.
-    #[error("{}: {refusal}{discarded}", shown(package))]
+    #[error("{}{}: {refusal}{discarded}", shown(package), of_repository(repository.as_deref()))]
     SignatureRejected {
         /// The package file that was refused.
         package: PathBuf,
+        /// The repository it comes from, which tells whose key is concerned. `None` for a package
+        /// file that the caller named, and for a cached one that an undo installs again.
+        repository: Option<Box<RepoName>>,
         /// Which rule refused it, and which key was involved.
         refusal: SignatureRefusal,
         /// What became of the file in the cache.

@@ -48,7 +48,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   has a copy of, and for `piko undo` and `piko remove`. piko keeps the libraries that each package needs in
   `<dbpath>/piko-links`, about 200 KiB, so that it does not read every program again. The file can be
   deleted: the next transaction that removes a library makes it again.
+- When a package or a database is signed with a key that is not in the keyring, piko says what to do:
+  install the keyring package of the distribution first, or add and locally sign the key of another
+  repository. `piko-gui` shows it under "What to do". The refusal of the signature of a package names
+  its repository.
 - For a frontend:
+  - `piko_sig::Rejection` and `piko_net::Error` have `remedies`, and `piko_txn::Error::remedies` now
+    answers for an unknown key. The D-Bus service sends them as notices of the level `remedy`, after
+    a refresh too;
+  - `piko_txn::Error::SignatureRejected` has `repository`, and `piko_txn::Published::in_repository`
+    sets it;
   - `piko_txn::Transaction` has `link_problems` and `allow_broken_links`, and
     `piko_txn::links::Problem` is one such package. The refusal is `piko_txn::Error::BrokenLinks`.
     `piko_txn::progress::VerifyEvent` has `LinkCheckStarted`, and the D-Bus service sends `Progress`

@@ -64,6 +64,8 @@ txn-error-caused = { $error }: { $cause }
 # $reason is a sig-rejection message or txn-refusal-not-base64, and $discarded is a
 # txn-discarded message.
 txn-error-signature-rejected = { $package }: { $reason }{ $discarded }
+# The same for a package of a repository, which $repository names.
+txn-error-signature-rejected-in-repository = { $package } (repository { $repository }): { $reason }{ $discarded }
 # $reason is a sig-error message.
 txn-error-signature-uncheckable = cannot check the signature of { $package }: { $reason }
 # $found and $published are SHA-256 digests, in hexadecimal.
