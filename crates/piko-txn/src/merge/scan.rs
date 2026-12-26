@@ -135,7 +135,7 @@ pub fn scan(root: &RootDir, db: &LocalDatabase, limits: &ScanLimits) -> Scan {
                 found.note(
                     Problem::UnreadableEntry {
                         package: package.entry().as_str().to_owned(),
-                        reason: error.to_string(),
+                        reason: piko_db::with_causes(&error),
                     },
                     limits,
                 );
@@ -151,7 +151,7 @@ pub fn scan(root: &RootDir, db: &LocalDatabase, limits: &ScanLimits) -> Scan {
                     found.note(
                         Problem::OutsideRoot {
                             path: target.to_path_buf(),
-                            reason: error.to_string(),
+                            reason: piko_db::with_causes(&error),
                         },
                         limits,
                     );
@@ -228,7 +228,10 @@ fn describe(
             Ok(None) => Verdict::TargetMissing,
             Err(error) => {
                 found.note(
-                    Problem::Uncomparable { path: pacfile.clone(), reason: error.to_string() },
+                    Problem::Uncomparable {
+                        path: pacfile.clone(),
+                        reason: piko_db::with_causes(&error),
+                    },
                     limits,
                 );
                 Verdict::Unreadable
@@ -448,7 +451,8 @@ mod tests {
         let found = run(&dir, &db);
         assert_eq!(found.pending().first().unwrap().verdict, Verdict::Unreadable);
         assert!(
-            matches!(found.problems().first(), Some(Problem::Uncomparable { .. })),
+            matches!(found.problems().first(), Some(Problem::Uncomparable { reason, .. })
+                if reason.contains("Too many levels of symbolic links")),
             "{:?}",
             found.problems()
         );
@@ -614,7 +618,8 @@ mod tests {
         let found = run(&dir, &db);
         assert_eq!(found.pending().len(), 1, "{:?}", found.pending());
         assert!(
-            matches!(found.problems().first(), Some(Problem::UnreadableEntry { .. })),
+            matches!(found.problems().first(), Some(Problem::UnreadableEntry { reason, .. })
+                if reason.contains("\"not a backup line\" is not a backup entry")),
             "{:?}",
             found.problems()
         );

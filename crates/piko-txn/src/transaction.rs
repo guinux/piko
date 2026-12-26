@@ -1678,7 +1678,7 @@ pub(crate) fn discard(
     let removal = || match source.discard(location) {
         Ok(true) => crate::Discarded::Removed,
         Ok(false) => crate::Discarded::No,
-        Err(error) => crate::Discarded::Failed { reason: error.to_string() },
+        Err(error) => crate::Discarded::Failed { reason: piko_db::with_causes(&error) },
     };
     match &mut refusal {
         Error::ChecksumMismatch { discarded, .. }
@@ -1733,7 +1733,10 @@ fn entry_name(package: &Path, info: &PkgInfo) -> Result<EntryName> {
     let (name, version) = crate::pkginfo::name_and_version(info);
     EntryName::new(name, version).map_err(|error| Error::UnusableSource {
         path: package.to_path_buf(),
-        reason: format!("its name and version do not form an entry: {error}"),
+        reason: format!(
+            "its name and version do not form an entry: {}",
+            piko_db::with_causes(&error)
+        ),
     })
 }
 
@@ -1845,7 +1848,7 @@ fn installed_state(entry: &EntryName, package: &LocalPackage) -> Result<Supersed
         .file_list()
         .map_err(|error| Error::UnreadableEntry {
             entry: entry.as_str().to_owned(),
-            reason: format!("its file list is unreadable: {error}"),
+            reason: format!("its file list is unreadable: {}", piko_db::with_causes(&error)),
         })?
         .map(PathBuf::from)
         .collect();
@@ -1853,7 +1856,7 @@ fn installed_state(entry: &EntryName, package: &LocalPackage) -> Result<Supersed
         .backups()
         .map_err(|error| Error::UnreadableEntry {
             entry: entry.as_str().to_owned(),
-            reason: format!("its backup list is unreadable: {error}"),
+            reason: format!("its backup list is unreadable: {}", piko_db::with_causes(&error)),
         })?
         .iter()
         // A `(null)` entry has no hash to compare against: it names a file the package does
@@ -2190,7 +2193,7 @@ impl Transaction<Staged<'_>> {
                 {
                     HistoryOutcome::Cancelled
                 }
-                Err(error) => HistoryOutcome::Failed { reason: error.to_string() },
+                Err(error) => HistoryOutcome::Failed { reason: piko_db::with_causes(error) },
             };
             report.history_problems =
                 recorder.finish(outcome, &report.destroyed, crate::history::now());
@@ -2376,10 +2379,9 @@ impl Transaction<Staged<'_>> {
             commit.report,
             commit.progress,
         ) {
-            commit
-                .report
-                .hook_problems
-                .push(hook::Problem::PostTransactionNotRun { reason: error.to_string() });
+            commit.report.hook_problems.push(hook::Problem::PostTransactionNotRun {
+                reason: piko_db::with_causes(&error),
+            });
         }
 
         commit.report.restart_advised =

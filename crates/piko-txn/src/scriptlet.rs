@@ -289,7 +289,7 @@ pub fn run(
     let outcome =
         start(runner, root, script, kind, version, old_version, on_line).unwrap_or_else(|error| {
             Outcome {
-                status: Status::NotStarted(error.to_string()),
+                status: Status::NotStarted(piko_db::with_causes(&error)),
                 output: Vec::new(),
                 truncated: false,
             }
@@ -473,6 +473,28 @@ mod tests {
 
         assert!(matches!(outcome.status, Status::NotStarted(_)), "{outcome:?}");
         assert!(outcome.describe().contains("could not be started"), "{}", outcome.describe());
+    }
+
+    /// The reason holds what the system said, not only the path that failed.
+    #[test]
+    fn a_scriptlet_that_cannot_be_staged_says_why() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return; // root creates a directory where everyone else is refused.
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let dir = RootDir::open(root.path()).unwrap();
+        let runner = Runner::new(root.path()).unwrap();
+
+        let script = b"post_install() { :; }\n";
+        let outcome =
+            run(&runner, &dir, script, Kind::PostInstall, "1.0.0-1", None, &mut |_| {}).unwrap();
+
+        assert!(outcome.describe().contains("Permission denied"), "{}", outcome.describe());
     }
 
     /// A version that could reach the shell as code is refused the same way: the script does

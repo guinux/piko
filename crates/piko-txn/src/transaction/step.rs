@@ -565,9 +565,10 @@ fn out_of_reach(root: &RootDir, path: &Path, error: &Error) -> Option<RemovalPro
         // A file in the place of a directory holds nothing.
         Error::PathEscapesRoot { reason: Obstacle::NotADirectory, .. } => None,
         Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => None,
-        error => {
-            Some(RemovalProblem::Refused { path: path.to_path_buf(), reason: error.to_string() })
-        }
+        error => Some(RemovalProblem::Refused {
+            path: path.to_path_buf(),
+            reason: piko_db::with_causes(error),
+        }),
     }
 }
 
@@ -715,6 +716,16 @@ mod tests {
         let root = RootDir::open(dir.path()).unwrap();
         let resolved = root.resolve_parent(Path::new("etc/foo.conf")).unwrap();
         (dir, root, resolved)
+    }
+
+    #[test]
+    fn a_file_the_removal_cannot_reach_says_why() {
+        let (_dir, root, _) = resolved_target(&[]);
+        let path = Path::new("etc/foo.conf");
+        let source = std::io::Error::from(rustix::io::Errno::ACCESS);
+        let problem = out_of_reach(&root, path, &Error::io(path, crate::IoAction::Open, source));
+        let said = problem.unwrap().to_string();
+        assert!(said.contains("Permission denied"), "{said}");
     }
 
     #[test]

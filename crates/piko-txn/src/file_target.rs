@@ -92,7 +92,7 @@ pub fn load(path: &Path, policy: Policy, limits: &PackageLimits) -> Result<FileT
     let fields = Fields::of(&info);
 
     let entry = EntryName::new(fields.name, fields.version).map_err(|error| {
-        Error::UnusableSource { path: path.to_path_buf(), reason: error.to_string() }
+        Error::UnusableSource { path: path.to_path_buf(), reason: piko_db::with_causes(&error) }
     })?;
     let file_name = PackageFileName::new(
         fields.name.clone(),

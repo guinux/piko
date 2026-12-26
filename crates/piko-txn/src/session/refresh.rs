@@ -157,7 +157,10 @@ pub fn refresh(
         if !checks.is_empty()
             && let Err(error) = sync::record(dbpath, &checks, zone)
         {
-            problems.push(Problem::Sync { path: sync::path(dbpath), reason: error.to_string() });
+            problems.push(Problem::Sync {
+                path: sync::path(dbpath),
+                reason: piko_db::with_causes(&error),
+            });
         }
     }
     let lock_not_removed = lock.release().err();

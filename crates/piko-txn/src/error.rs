@@ -28,6 +28,20 @@ pub(crate) fn said(reason: &str) -> String {
     piko_db::printable(reason)
 }
 
+/// `error` inside the message of another error, with its causes: `error` is not the source of
+/// that other error, so a reporter that walks the chain never reaches them.
+fn caused(error: &Error) -> String {
+    match nested_cause(error) {
+        Some(cause) => format!("{error}: {cause}"),
+        None => error.to_string(),
+    }
+}
+
+/// The causes of `error` as one text, escaped, or `None` when it has none.
+pub(crate) fn nested_cause(error: &Error) -> Option<String> {
+    std::error::Error::source(error).map(|cause| said(&piko_db::with_causes(cause)))
+}
+
 /// The filesystem operation that failed.
 ///
 /// This mirrors `piko_db::IoAction`, and is separate for the same reason the error type is.
@@ -549,7 +563,11 @@ pub enum Error {
     /// of the step that stopped it. When that fails too, both causes are kept: `error` names the
     /// package that stopped the transaction, and `record` says why the journal leaves steps
     /// before it outstanding.
-    #[error("{error}; the packages before it could not all be recorded as installed: {record}")]
+    #[error(
+        "{}; the packages before it could not all be recorded as installed: {}",
+        caused(error),
+        caused(record)
+    )]
     NotRecorded {
         /// Why the transaction stopped.
         error: Box<Error>,
@@ -561,7 +579,12 @@ pub enum Error {
     /// contents could not be put back.
     ///
     /// `path` now holds a part of either one. `copy` holds the merged file, whole.
-    #[error("{} is damaged: {error}; the merged file is whole in {}", shown(path), shown(copy))]
+    #[error(
+        "{} is damaged: {}; the merged file is whole in {}",
+        shown(path),
+        caused(error),
+        shown(copy)
+    )]
     MergeCutShort {
         /// The configuration file, relative to the root.
         path: PathBuf,
@@ -576,7 +599,11 @@ pub enum Error {
     /// Nothing changed. But the journal refuses the next transaction until it is removed, so
     /// both causes are kept: `error` says why the transaction stopped, and `journal` names the
     /// file that is left.
-    #[error("{error}; nothing changed, but the journal is still there: {journal}")]
+    #[error(
+        "{}; nothing changed, but the journal is still there: {}",
+        caused(error),
+        caused(journal)
+    )]
     JournalNotRemoved {
         /// Why the transaction stopped.
         error: Box<Error>,

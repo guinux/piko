@@ -865,7 +865,7 @@ impl Named {
 /// file or a symlink there.
 fn copy_bounded(from: &Path, to: &Path, max: u64, limit: crate::PackageLimit) -> Result<u64> {
     let source = piko_db::fs_util::open_following_symlinks(from).map_err(|error| {
-        Error::UnusableSource { path: from.to_path_buf(), reason: error.to_string() }
+        Error::UnusableSource { path: from.to_path_buf(), reason: piko_db::with_causes(&error) }
     })?;
     let mut destination = std::fs::File::options()
         .write(true)
@@ -1214,6 +1214,15 @@ mod tests {
     use super::*;
 
     const PACKAGE: &str = "foo-1.0.0-1-x86_64.pkg.tar.zst";
+
+    #[test]
+    fn a_named_file_that_cannot_be_opened_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = crate::PackageLimit::CompressedSize;
+        let error = copy_bounded(&dir.path().join("absent"), &dir.path().join("copy"), 1, limit)
+            .unwrap_err();
+        assert!(error.to_string().contains("No such file or directory"), "{error}");
+    }
 
     /// A named file wins over a copy of the same package in a cache directory.
     ///

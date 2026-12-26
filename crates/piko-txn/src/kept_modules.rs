@@ -312,7 +312,7 @@ pub(crate) fn delete(
         }
         let files = package.file_list().map_err(|error| Error::UnreadableEntry {
             entry: package.entry().as_str().to_owned(),
-            reason: format!("its file list is unreadable: {error}"),
+            reason: format!("its file list is unreadable: {}", piko_db::with_causes(&error)),
         })?;
         // Without the `/` of a directory: `PathBuf` compares by component.
         owned.extend(files.filter(|path| path.starts_with(&prefix)).map(PathBuf::from));

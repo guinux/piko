@@ -73,13 +73,13 @@ impl MountTable {
             Err(piko_db::Error::Io { .. }) => {
                 read(fallback).map_err(|second| Error::MountTableUnreadable {
                     path: fallback.to_path_buf(),
-                    reason: second.to_string(),
+                    reason: piko_db::with_causes(&second),
                 })?
             }
             Err(first) => {
                 return Err(Error::MountTableUnreadable {
                     path: primary.to_path_buf(),
-                    reason: first.to_string(),
+                    reason: piko_db::with_causes(&first),
                 });
             }
         };

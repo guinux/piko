@@ -47,6 +47,7 @@ txn-error-hooks-unusable = la transaction n'a pas commencé, car les hooks PreTr
 txn-error-not-recorded = { $error }{" "}; les paquets précédents n'ont pas tous pu être enregistrés comme installés{" "}: { $record }
 txn-error-merge-cut-short = { $path } est abîmé{" "}: { $reason }{" "}; le fichier fusionné est entier dans { $copy }
 txn-error-journal-not-removed = { $error }{" "}; rien n'a été modifié, mais le journal est toujours là{" "}: { $journal }
+txn-error-caused = { $error }{" "}: { $cause }
 txn-error-cancelled =
     la transaction a été annulée après { $completed ->
         [one] { $completed } étape

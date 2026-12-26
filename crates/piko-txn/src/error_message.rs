@@ -35,6 +35,16 @@ fn listed<T: ToString>(texts: impl IntoIterator<Item = T>, separator: &str) -> S
     texts.into_iter().map(|each| each.to_string()).collect::<Vec<_>>().join(separator)
 }
 
+/// The message of an `error` that another error holds, with its causes.
+fn caused(error: &Error) -> Message {
+    match crate::error::nested_cause(error) {
+        Some(cause) => {
+            Message::new("txn-error-caused").arg("error", error.message()).arg("cause", cause)
+        }
+        None => error.message(),
+    }
+}
+
 /// The items of a list cut at [`MAX_SHOWN`], and a last item that counts the rest.
 fn bounded(mut items: Vec<Message>, total: usize) -> Vec<Message> {
     let more = total.saturating_sub(MAX_SHOWN);
@@ -164,16 +174,16 @@ impl Localize for Error {
                 .arg("completed", *completed)
                 .arg("total", *total),
             Self::NotRecorded { error, record } => Message::new("txn-error-not-recorded")
-                .arg("error", error.message())
-                .arg("record", record.message()),
+                .arg("error", caused(error))
+                .arg("record", caused(record)),
             Self::MergeCutShort { path, copy, error } => Message::new("txn-error-merge-cut-short")
                 .arg("path", shown(path))
                 .arg("copy", shown(copy))
-                .arg("reason", error.message()),
+                .arg("reason", caused(error)),
             Self::JournalNotRemoved { error, journal } => {
                 Message::new("txn-error-journal-not-removed")
-                    .arg("error", error.message())
-                    .arg("journal", journal.message())
+                    .arg("error", caused(error))
+                    .arg("journal", caused(journal))
             }
             Self::SignatureRejected { package, refusal, discarded, .. } => {
                 Message::new("txn-error-signature-rejected")
@@ -909,6 +919,15 @@ mod tests {
                 path: path(),
                 copy: path(),
                 error: Box::new(Error::NotARemoval),
+            },
+            Error::MergeCutShort {
+                path: path(),
+                copy: path(),
+                error: Box::new(Error::io(
+                    path(),
+                    IoAction::Write,
+                    std::io::Error::other("No space left on device"),
+                )),
             },
             Error::JournalNotRemoved {
                 error: Box::new(Error::NotARemoval),

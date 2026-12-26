@@ -158,10 +158,10 @@ pub fn record(dbpath: &Path, checks: &[Check], zone: LocalZone) -> std::io::Resu
             )
         })
         .collect();
-    let mut file = piko_db_write::AtomicFile::create(&self::path(dbpath))
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut file =
+        piko_db_write::AtomicFile::create(&self::path(dbpath)).map_err(std::io::Error::other)?;
     file.write_all(text.as_bytes())?;
-    file.commit().map_err(|error| std::io::Error::other(error.to_string()))
+    file.commit().map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
@@ -190,6 +190,16 @@ mod tests {
             read(dir.path()).unwrap(),
             [check("core.db", 1_000, Checked::UpToDate), check("extra.db", 2_000, Checked::Failed)]
         );
+    }
+
+    /// The error of a record that cannot be written keeps its causes.
+    #[test]
+    fn a_record_that_cannot_be_written_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let checks = [check("core.db", 1_000, Checked::UpToDate)];
+        let error = record(&dir.path().join("absent"), &checks, LocalZone::UTC).unwrap_err();
+        let said = piko_db::with_causes(&error);
+        assert!(said.contains("No such file or directory"), "{said}");
     }
 
     /// A damaged line does not stop the record: the next refresh writes the file without it.

@@ -638,7 +638,7 @@ pub fn read(dbpath: &Path) -> Result<Option<Record>> {
             return Err(Error::io(&path, IoAction::Read, source));
         }
         Err(other) => {
-            return Err(Error::io(&path, IoAction::Read, std::io::Error::other(other.to_string())));
+            return Err(Error::io(&path, IoAction::Read, std::io::Error::other(other)));
         }
     };
     let parsed =

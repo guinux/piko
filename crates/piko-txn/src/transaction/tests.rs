@@ -2179,6 +2179,7 @@ fn commit_with_an_unusable_hook(db_mode: u32) -> (tempfile::TempDir, tempfile::T
     )
     .ownership(Ownership::Inherit)
     .hook_dirs(vec![hooks.path().to_path_buf()])
+    .recording(crate::history::Recording::new(db.path(), None, crate::history::LocalZone::UTC))
     .verify(&lock, &source)
     .unwrap()
     .stage()
@@ -2205,6 +2206,44 @@ fn a_pre_transaction_hook_that_cannot_run_leaves_no_journal() {
     assert!(matches!(error, Error::LocalDatabaseUnreadable { .. }), "got {error:?}");
     assert!(crate::journal::read(db.path()).unwrap().is_none(), "a journal was left");
     assert!(!root.path().join("usr/bin/foo").exists(), "the step ran anyway");
+
+    let store = crate::history::store::path(db.path());
+    let records =
+        crate::history::read(None, Some(&store), &crate::history::Query::default()).unwrap();
+    let Some(crate::history::Outcome::Failed { reason }) = records.last().map(|it| &it.outcome)
+    else {
+        panic!("the history has no failure: {records:?}");
+    };
+    assert!(reason.contains("cannot be opened: "), "{reason}");
+    assert!(reason.contains("Not a directory"), "{reason}");
+}
+
+/// The report of a refused file says why the file could not be removed from the cache.
+#[test]
+fn a_failed_discard_says_why() {
+    #[derive(Debug)]
+    struct Stuck;
+    impl crate::source::PackageSource for Stuck {
+        fn locate(&self, _: &alpm_types::PackageFileName) -> Result<crate::source::Location> {
+            Err(Error::NotARemoval)
+        }
+        fn discard(&self, location: &crate::source::Location) -> Result<bool> {
+            let source = std::io::Error::from(rustix::io::Errno::ROFS);
+            Err(Error::io(location.path(), crate::IoAction::Remove, source))
+        }
+    }
+    let name = "foo-1.0.0-1-x86_64.pkg.tar";
+    let cache = cache_with_package(name, &[]);
+    let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+    let location = crate::source::PackageSource::locate(&source, &name.parse().unwrap()).unwrap();
+    let refusal = Error::ChecksumMismatch {
+        package: location.path().to_path_buf(),
+        found: String::new(),
+        published: String::new(),
+        discarded: crate::Discarded::No,
+    };
+    let said = super::discard(&Stuck, &location, refusal).to_string();
+    assert!(said.contains(&format!("{name}: Read-only file system")), "{said}");
 }
 
 /// A journal that cannot be removed does not hide why the transaction was refused, and it
@@ -2215,6 +2254,8 @@ fn a_journal_that_cannot_be_removed_does_not_hide_the_refusal() {
         return; // root removes a file from a directory that refuses everyone else.
     }
     let (_root, db, error) = commit_with_an_unusable_hook(0o555);
+    let said = error.to_string();
+    assert!(said.contains("Not a directory") && said.contains("Permission denied"), "{said}");
     let Error::JournalNotRemoved { error, journal } = error else {
         panic!("one of the two failures is missing: {error:?}");
     };
@@ -2322,11 +2363,11 @@ fn a_post_transaction_hook_that_cannot_run_is_reported_and_the_transaction_compl
 
     assert!(root.path().join("usr/bin/foo").exists());
     assert!(report.hooks.is_empty(), "{:?}", report.hooks);
-    assert!(
-        matches!(report.hook_problems.as_slice(), [hook::Problem::PostTransactionNotRun { .. }]),
-        "{:?}",
-        report.hook_problems
-    );
+    let [problem @ hook::Problem::PostTransactionNotRun { .. }] = report.hook_problems.as_slice()
+    else {
+        panic!("{:?}", report.hook_problems);
+    };
+    assert!(problem.to_string().contains("Not a directory"), "{problem}");
     assert!(crate::journal::read(db.path()).unwrap().is_none(), "a journal was left");
 }
 

@@ -487,7 +487,10 @@ pub fn read(
             Ok(lines) => pacman_log::sessions(&lines),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => {
-                return Err(Problem::Log { path: path.to_path_buf(), reason: error.to_string() });
+                return Err(Problem::Log {
+                    path: path.to_path_buf(),
+                    reason: piko_db::with_causes(&error),
+                });
             }
         },
         None => Vec::new(),
@@ -498,7 +501,7 @@ pub fn read(
         // bound. Trimming here would drop detail for a session the log still shows.
         Some(path) => {
             store::read_last(path, usize::MAX, store::DEFAULT_TAIL_BYTES).map_err(|error| {
-                Problem::Store { path: path.to_path_buf(), reason: error.to_string() }
+                Problem::Store { path: path.to_path_buf(), reason: piko_db::with_causes(&error) }
             })?
         }
         None => Vec::new(),
@@ -958,7 +961,7 @@ pub(crate) fn open_for_append(path: &Path, mode: u32) -> std::io::Result<std::fs
 pub(crate) fn open_for_reading(path: &Path) -> std::io::Result<std::fs::File> {
     piko_db::fs_util::open_following_symlinks(path).map_err(|error| match error {
         piko_db::Error::Io { source, .. } => source,
-        other => std::io::Error::other(other.to_string()),
+        other => std::io::Error::other(other),
     })
 }
 

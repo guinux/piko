@@ -71,7 +71,10 @@ impl Published {
     /// [`Error::Io`] if the file cannot be read.
     pub(crate) fn check_checksum(&self, package: &Path) -> Result<()> {
         let mut file = piko_db::fs_util::open_following_symlinks(package).map_err(|error| {
-            Error::UnusableSource { path: package.to_path_buf(), reason: error.to_string() }
+            Error::UnusableSource {
+                path: package.to_path_buf(),
+                reason: piko_db::with_causes(&error),
+            }
         })?;
         let mut hasher = sha2::Sha256::new();
         std::io::copy(&mut file, &mut hasher)
@@ -128,6 +131,13 @@ mod tests {
         assert_eq!(published, PACKAGE_SHA256);
         assert_eq!(found.len(), PACKAGE_SHA256.len());
         assert_ne!(found, published);
+    }
+
+    #[test]
+    fn a_package_that_cannot_be_opened_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = published(PACKAGE_SHA256).check_checksum(&dir.path().join("foo")).unwrap_err();
+        assert!(error.to_string().contains("No such file or directory"), "{error}");
     }
 
     /// A FIFO in place of the package is refused without blocking on it.

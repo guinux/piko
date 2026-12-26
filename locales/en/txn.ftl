@@ -57,6 +57,8 @@ txn-error-cancelled = the transaction was cancelled after { $completed } of { $t
 txn-error-not-recorded = { $error }; the packages before it could not all be recorded as installed: { $record }
 txn-error-merge-cut-short = { $path } is damaged: { $reason }; the merged file is whole in { $copy }
 txn-error-journal-not-removed = { $error }; nothing changed, but the journal is still there: { $journal }
+# An error inside one of the three messages above, and $cause the text of its causes.
+txn-error-caused = { $error }: { $cause }
 # $reason is a sig-rejection message or txn-refusal-not-base64, and $discarded is a
 # txn-discarded message.
 txn-error-signature-rejected = { $package }: { $reason }{ $discarded }

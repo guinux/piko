@@ -310,7 +310,10 @@ fn walk_members(
                 path: path.to_path_buf(),
                 reason: "not a regular file".to_owned(),
             },
-            other => Error::UnusableSource { path: path.to_path_buf(), reason: other.to_string() },
+            other => Error::UnusableSource {
+                path: path.to_path_buf(),
+                reason: piko_db::with_causes(&other),
+            },
         })?;
 
     let metadata = file.metadata().map_err(|source| Error::io(path, IoAction::Metadata, source))?;

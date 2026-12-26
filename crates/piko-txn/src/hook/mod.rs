@@ -293,7 +293,7 @@ fn read_directory(directory: &Path) -> std::result::Result<Vec<String>, Option<P
         Err(error) => {
             return Err(Some(Problem::UnreadableDirectory {
                 path: directory.to_path_buf(),
-                reason: error.to_string(),
+                reason: piko_db::with_causes(&error),
             }));
         }
     }
@@ -354,7 +354,7 @@ fn read_hook(path: &Path, name: &str) -> std::result::Result<Option<Hook>, Probl
         Err(error) => {
             return Err(Problem::UnreadableHook {
                 path: path.to_path_buf(),
-                reason: error.to_string(),
+                reason: piko_db::with_causes(&error),
             });
         }
     }
@@ -372,7 +372,7 @@ fn read_hook(path: &Path, name: &str) -> std::result::Result<Option<Hook>, Probl
         Err(error) => {
             return Err(Problem::UnreadableHook {
                 path: path.to_path_buf(),
-                reason: error.to_string(),
+                reason: piko_db::with_causes(&error),
             });
         }
     };
@@ -678,6 +678,23 @@ Exec = /bin/true
         let (hooks, problems) = Hooks::collect(&[PathBuf::from("/nonexistent/hooks")]);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(hooks.all().is_empty());
+    }
+
+    /// A link to itself stands for a file the system refuses to open, and a file on the way to
+    /// a directory for a directory it refuses to list.
+    #[test]
+    fn an_unreadable_hook_or_directory_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("loop.hook", dir.path().join("loop.hook")).unwrap();
+        write(dir.path(), "file", "");
+
+        let (_, problems) =
+            Hooks::collect(&[dir.path().to_path_buf(), dir.path().join("file/hooks")]);
+        let said =
+            |wanted: &str| problems.iter().any(|problem| problem.to_string().contains(wanted));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(said("Too many levels of symbolic links"), "{problems:?}");
+        assert!(said("not a directory"), "{problems:?}");
     }
 
     /// One unparseable file must not hide the ones that are fine.
