@@ -84,9 +84,6 @@ pub(crate) struct TransactionDialog {
     /// The packages that lose a library, as the refusal named them, while the last request goes on
     /// with `allow-broken-links`. Each plan of that request shows it.
     accepted: Option<String>,
-    /// The services that still run a file the last transaction replaced. The end page offers to
-    /// restart them.
-    stale: Vec<String>,
     /// The request to plan once the transaction that runs ends: the user changed an option of
     /// its plan, or asked for another request after closing the dialog.
     replan: Option<(Request, Options)>,
@@ -217,8 +214,8 @@ pub(crate) enum TransactionInput {
     History,
     /// Show this pending file, absolute, on the `.pacnew` screen.
     ShowPending(String),
-    /// Restart the services that the end page names.
-    RestartServices,
+    /// Restart these services, which the user chose on the end page.
+    RestartServices(Vec<String>),
     /// Copy what the service said about the transaction.
     CopyReport,
 }
@@ -334,7 +331,6 @@ impl Component for TransactionDialog {
             cascade: false,
             broken_links: false,
             accepted: None,
-            stale: Vec::new(),
             replan: None,
         };
         ComponentParts { model, widgets: pages }
@@ -440,7 +436,9 @@ impl Component for TransactionDialog {
                 pages.idle();
                 let _ = sender.output(TransactionOutput::ShowPending(path));
             }
-            TransactionInput::RestartServices => self.restart_services(pages, &sender),
+            TransactionInput::RestartServices(services) => {
+                self.restart_services(pages, services, &sender);
+            }
             TransactionInput::CopyReport => pages.copy_report(root),
         }
         pages.set_unattended(self.run.as_ref().is_some_and(Run::unattended));
@@ -494,7 +492,6 @@ impl TransactionDialog {
         if !options.allow_broken_links {
             self.accepted = None;
         }
-        self.stale.clear();
         self.replan = None;
         self.optional_for.clear();
         self.run = Some(Run::new(request.clone(), &options));
@@ -523,14 +520,16 @@ impl TransactionDialog {
         });
     }
 
-    /// Asks the service to restart the services that the end page names. It asks polkit first. The
-    /// user can close the dialog meanwhile: the service goes on.
-    fn restart_services(&self, pages: &Pages, sender: &ComponentSender<Self>) {
-        if self.stale.is_empty() {
-            return;
-        }
+    /// Asks the service to restart `services`. It asks polkit first. The user can close the dialog
+    /// meanwhile: the service goes on.
+    fn restart_services(
+        &self,
+        pages: &Pages,
+        services: Vec<String>,
+        sender: &ComponentSender<Self>,
+    ) {
         pages.restarting(&Restart::Running);
-        let (generation, services) = (self.generation, self.stale.clone());
+        let generation = self.generation;
         sender.command(move |out, _| async move {
             let answer = service::restart_services(services).await;
             let _ = out.send(Command::Restarted(generation, Restart::of(answer)));
@@ -867,7 +866,6 @@ impl TransactionDialog {
             restart: &run.restart,
             stale: &run.stale,
         });
-        self.stale = run.stale;
         let _ = sender.output(TransactionOutput::Ended { changed, ending: Some(ending) });
     }
 

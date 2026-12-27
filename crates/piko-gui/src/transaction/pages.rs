@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use piko_db::printable;
@@ -56,7 +57,7 @@ struct StageRow {
     spinner: adw::Spinner,
 }
 
-/// The row of the end page that restarts the services.
+/// The rows of the end page that restart the services.
 #[derive(Debug)]
 struct ServicesRow {
     /// The row, whose title and subtitle say where the restart is.
@@ -65,8 +66,11 @@ struct ServicesRow {
     button: gtk::Button,
     /// The spinner that takes the place of the button while the services restart.
     spinner: adw::Spinner,
-    /// The names of the services, as the row shows them.
-    names: String,
+    /// The name of the service when there is one, which the row then shows. Empty for several: each
+    /// has a row of its own.
+    name: String,
+    /// The rows that choose among several services.
+    choices: Vec<adw::ActionRow>,
 }
 
 /// The row of one database of a refresh.
@@ -718,13 +722,17 @@ impl Pages {
     }
 
     /// The services that still run a file the commit replaced, with the button that restarts them.
+    /// Several services have a check box each. All are checked, because nothing restarts before the
+    /// user presses the button.
     fn services(&self, services: &[String]) -> gtk::ListBox {
-        let names: Vec<String> = services.iter().map(|name| printable(name).to_string()).collect();
-        let names = names.join(", ");
+        let name = match services {
+            [service] => printable(service).to_string(),
+            _ => String::new(),
+        };
         let row = adw::ActionRow::builder()
             .use_markup(false)
             .title(tr!("gui-services-stale", count = services.len()))
-            .subtitle(&names)
+            .subtitle(&name)
             .build();
         let icon = accessible::icon("view-refresh-symbolic");
         row.add_prefix(&icon);
@@ -733,29 +741,58 @@ impl Pages {
             .valign(gtk::Align::Center)
             .css_classes(["pill"])
             .build();
-        let input = self.input.clone();
-        button.connect_clicked(move |_| input.emit(TransactionInput::RestartServices));
         let spinner = adw::Spinner::builder().visible(false).build();
         row.add_suffix(&spinner);
         row.add_suffix(&button);
         let list = boxed_list();
         list.append(&row);
-        self.services_row.replace(Some(ServicesRow { row, icon, button, spinner, names }));
+        let chosen = Rc::new(RefCell::new(vec![true; services.len()]));
+        let mut choices = Vec::new();
+        if services.len() > 1 {
+            for (index, service) in services.iter().enumerate() {
+                let (choice, check) = check_row(service, true);
+                let (chosen, button) = (Rc::clone(&chosen), button.downgrade());
+                check.connect_toggled(move |check| {
+                    let mut chosen = chosen.borrow_mut();
+                    if let Some(chosen) = chosen.get_mut(index) {
+                        *chosen = check.is_active();
+                    }
+                    if let Some(button) = button.upgrade() {
+                        button.set_sensitive(chosen.contains(&true));
+                    }
+                });
+                list.append(&choice);
+                choices.push(choice);
+            }
+        }
+        let (input, services) = (self.input.clone(), services.to_vec());
+        button.connect_clicked(move |_| {
+            let chosen = chosen.borrow();
+            let chosen = services.iter().zip(chosen.iter()).filter(|(_, chosen)| **chosen);
+            let chosen = chosen.map(|(service, _)| service.clone()).collect();
+            input.emit(TransactionInput::RestartServices(chosen));
+        });
+        self.services_row.replace(Some(ServicesRow { row, icon, button, spinner, name, choices }));
         list
     }
 
     /// Shows where the restart of the services is, on the end page that offered it.
     pub(crate) fn restarting(&self, state: &Restart) {
         let shown = self.services_row.borrow();
-        let Some(ServicesRow { row, icon, button, spinner, names }) = shown.as_ref() else {
+        let Some(ServicesRow { row, icon, button, spinner, name, choices }) = shown.as_ref() else {
             return;
         };
+        let asks = matches!(state, Restart::Refused(_));
         spinner.set_visible(*state == Restart::Running);
-        button.set_visible(matches!(state, Restart::Refused(_)));
+        button.set_visible(asks);
+        // The boxes go on showing which services the restart was for.
+        for choice in choices {
+            choice.set_sensitive(asks);
+        }
         match state {
             Restart::Running => {
                 row.set_title(&tr!("gui-services-restarting"));
-                row.set_subtitle(names);
+                row.set_subtitle(name);
             }
             Restart::Done => {
                 icon.set_icon_name(Some("object-select-symbolic"));
@@ -768,8 +805,8 @@ impl Pages {
             }
             Restart::Refused(reason) => {
                 row.set_title(&tr!("gui-services-not-restarted"));
-                let reason = reason.as_ref().map(|reason| format!("{reason}\n{names}"));
-                row.set_subtitle(reason.as_ref().unwrap_or(names));
+                let lines = [reason.as_deref().unwrap_or_default(), name];
+                row.set_subtitle(lines.join("\n").trim());
             }
         }
     }
@@ -1016,6 +1053,18 @@ pub(crate) fn confirm_held(
     dialog.present(Some(parent));
 }
 
+/// A row that chooses `choice` with the check box it starts with.
+fn check_row(choice: &str, active: bool) -> (adw::ActionRow, gtk::CheckButton) {
+    let check = gtk::CheckButton::builder().active(active).valign(gtk::Align::Center).build();
+    let row = adw::ActionRow::builder()
+        .use_markup(false)
+        .title(printable(choice))
+        .activatable_widget(&check)
+        .build();
+    row.add_prefix(&check);
+    (row, check)
+}
+
 /// Asks `question` of the user, and sends the answer, or a cancel.
 pub(crate) fn ask(
     question: &Question,
@@ -1037,16 +1086,10 @@ pub(crate) fn ask(
     let mut buttons: Vec<gtk::CheckButton> = Vec::with_capacity(question.choices.len());
     for (index, choice) in question.choices.iter().enumerate() {
         let chosen = u32::try_from(index).is_ok_and(|index| question.defaults.contains(&index));
-        let button = gtk::CheckButton::builder().active(chosen).valign(gtk::Align::Center).build();
+        let (row, button) = check_row(choice, chosen);
         if provider && let Some(first) = buttons.first() {
             button.set_group(Some(first));
         }
-        let row = adw::ActionRow::builder()
-            .use_markup(false)
-            .title(printable(choice))
-            .activatable_widget(&button)
-            .build();
-        row.add_prefix(&button);
         list.append(&row);
         buttons.push(button);
     }

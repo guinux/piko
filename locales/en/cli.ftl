@@ -597,10 +597,15 @@ report-lock-held = A running piko or pacman can hold this lock. Remove it only i
 ## Further messages of a transaction.
 
 txn-restart-advised = Restart advised: the system runs the old version of { $packages } until it restarts.
-services-stale = These services still run the old version of files that this transaction replaced:
-services-prompt = Restart these services? [y/N]
+services-stale =
+    { $count ->
+        [one] This service still runs the old version of a file that this transaction replaced:
+       *[other] These services still run the old version of files that this transaction replaced:
+    }
+services-prompt = Enter the numbers of the services to restart, or y for all (default=none):
+services-prompt-one = Restart this service? [y/N]
 services-command = To restart them: { $command }
-services-restarted = The services run the new version.
+services-restarted = The restarted services run the new version.
 # In the log of the system unit that runs when the system starts.
 clean-modules-deleted = deleted the modules of the kernel { $release }, which does not run any more
 txn-siglevel-never-hint = set SigLevel = Never in pacman.conf to install without checking signatures

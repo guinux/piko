@@ -1,5 +1,5 @@
 //! The services that still run old versions after a transaction: their list, and the question
-//! that restarts them.
+//! about which ones to restart.
 
 use std::{io::Write, path::Path};
 
@@ -10,14 +10,14 @@ use crate::{cmd::txn::shell_word, i18n::tr};
 /// Whether [`offer`] can ask, or only shows the command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
-    /// Ask. The default answer is no: a restart cuts the connections of a service.
+    /// Ask which ones. The default answer is none: a restart cuts the connections of a service.
     Ask,
     /// Show the command that restarts the services. `--noconfirm` answers the question about the
     /// packages, not one about the services that run.
     Show,
 }
 
-/// Names the services of `stale`, and restarts them when the user says so.
+/// Names the services of `stale`, and restarts the ones that the user chooses.
 ///
 /// The transaction is complete, so nothing here changes the exit code: a service that does not
 /// start again is a warning.
@@ -25,9 +25,15 @@ pub(crate) fn offer(stale: &Stale, mode: Mode, root: &Path, out: &mut impl Write
     if stale.services.is_empty() {
         return;
     }
-    let _ = writeln!(out, "\n{}", tr!("services-stale"));
-    for service in &stale.services {
-        let _ = writeln!(out, "  {service}");
+    let _ = writeln!(out, "\n{}", tr!("services-stale", count = stale.services.len()));
+    // A number is the answer to the question about several services.
+    let numbered = mode == Mode::Ask && stale.services.len() > 1;
+    for (index, service) in stale.services.iter().enumerate() {
+        if numbered {
+            let _ = writeln!(out, "   {}) {service}", index.saturating_add(1));
+        } else {
+            let _ = writeln!(out, "  {service}");
+        }
     }
     match mode {
         Mode::Show => {
@@ -36,13 +42,26 @@ pub(crate) fn offer(stale: &Stale, mode: Mode, root: &Path, out: &mut impl Write
             let _ = writeln!(out, "{}", tr!("services-command", command = command));
         }
         Mode::Ask => {
-            let prompt = format!("{} ", tr!("services-prompt"));
-            if crate::output::confirm(out, &prompt, false) {
-                self::restart(root, &stale.services, out);
+            let chosen = self::ask(&stale.services, out);
+            if !chosen.is_empty() {
+                self::restart(root, &chosen, out);
             }
         }
     }
     let _ = out.flush();
+}
+
+/// Asks which of `services`, listed above the question, to restart. One service is a yes or no.
+fn ask(services: &[String], out: &mut impl Write) -> Vec<String> {
+    if let [service] = services {
+        let prompt = format!("{} ", tr!("services-prompt-one"));
+        let agreed = crate::output::confirm(out, &prompt, false);
+        return agreed.then(|| service.clone()).into_iter().collect();
+    }
+    let prompt = format!("{} ", tr!("services-prompt"));
+    let selected = crate::output::multiselect_or_none(out, &prompt, services.len());
+    let chosen = services.iter().zip(&selected).filter(|(_, chosen)| **chosen);
+    chosen.map(|(service, _)| service.clone()).collect()
 }
 
 /// Restarts `services`, and shows what `systemctl` prints.

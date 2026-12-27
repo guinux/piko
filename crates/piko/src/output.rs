@@ -252,18 +252,42 @@ pub fn select(out: &mut impl std::io::Write, prompt: &str, count: usize, default
 /// as checkboxes, and parses no text at all. What a group expands to, and what an answer does
 /// to it, are `piko_db::solve`'s (`GroupTarget`, `Request::choose_group`).
 pub fn multiselect(out: &mut impl std::io::Write, prompt: &str, count: usize) -> Box<[bool]> {
+    ask_selection(out, prompt, count, true, parse_multiselect)
+}
+
+/// Asks as [`multiselect`] does, for an act that nothing calls for: no answer selects nothing.
+///
+/// An empty line and a closed stdin select nothing, as [`confirm`] declines. A word that means yes
+/// selects every entry, and any other answer with no number declines. A line with a number has the
+/// grammar of [`multiselect`].
+pub fn multiselect_or_none(
+    out: &mut impl std::io::Write,
+    prompt: &str,
+    count: usize,
+) -> Box<[bool]> {
+    ask_selection(out, prompt, count, false, parse_multiselect_or_none)
+}
+
+/// Asks until `parse` reads the answer. `absent` is the flag of each entry when nobody answers.
+fn ask_selection(
+    out: &mut impl std::io::Write,
+    prompt: &str,
+    count: usize,
+    absent: bool,
+    parse: fn(&str, usize) -> Option<Box<[bool]>>,
+) -> Box<[bool]> {
     if count == 0 {
         return Box::default();
     }
     loop {
         if write!(out, "{prompt}").and_then(|()| out.flush()).is_err() {
-            return vec![true; count].into();
+            return vec![absent; count].into();
         }
         let mut line = String::new();
         if read_answer(&mut line) == 0 {
-            return vec![true; count].into();
+            return vec![absent; count].into();
         }
-        if let Some(selected) = parse_multiselect(&line, count) {
+        if let Some(selected) = parse(&line, count) {
             return selected;
         }
         eprintln!("{}", tr!("cli-invalid-selection", count = count));
@@ -364,6 +388,14 @@ fn parse_multiselect(line: &str, count: usize) -> Option<Box<[bool]>> {
         }
     }
     Some(selected.into())
+}
+
+/// Reads one answered line of [`multiselect_or_none`], or `None` if it was malformed.
+fn parse_multiselect_or_none(line: &str, count: usize) -> Option<Box<[bool]>> {
+    if line.contains(|character: char| character.is_ascii_digit()) {
+        return parse_multiselect(line, count);
+    }
+    Some(vec![crate::i18n::is_yes(line.trim()); count].into())
 }
 
 /// What one answered line of [`select`] meant.
@@ -731,6 +763,22 @@ mod tests {
         assert!(parse_multiselect("1-4\n", 3).is_none());
         assert!(parse_multiselect("3-1\n", 3).is_none());
         assert!(parse_multiselect("^0\n", 3).is_none());
+    }
+
+    /// Nothing is selected unless the answer says so, and `n` does not ask again.
+    #[test]
+    fn a_selection_with_no_default_starts_from_nothing() {
+        let selected = |line: &str| parse_multiselect_or_none(line, 3).map(Vec::from);
+        for line in ["\n", "  \n", "n\n", "no\n", "^\n"] {
+            assert_eq!(selected(line), Some(vec![false; 3]), "{line:?}");
+        }
+        for line in ["y\n", " YES \n", "1-3\n"] {
+            assert_eq!(selected(line), Some(vec![true; 3]), "{line:?}");
+        }
+        assert_eq!(selected("1 3\n"), Some(vec![true, false, true]));
+        assert_eq!(selected("^2\n"), Some(vec![true, false, true]));
+        assert_eq!(selected("4\n"), None);
+        assert_eq!(selected("y1\n"), None);
     }
 
     #[test]

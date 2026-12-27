@@ -657,7 +657,7 @@ gui-services-stale = { $count ->
 }
 gui-services-restart = Relancer
 gui-services-restarting = Relance des services
-gui-services-restarted = Les services utilisent la nouvelle version
+gui-services-restarted = Les services relancés utilisent la nouvelle version
 gui-services-failed = Des services n'ont pas redémarré
 gui-services-not-restarted = Les services utilisent encore l'ancienne version
 gui-end-pending = { $count ->

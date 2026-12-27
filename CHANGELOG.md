@@ -36,8 +36,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with another kernel. A package of piko installs this unit and its link in
   `multi-user.target.wants`, as `just install` does.
 - After a transaction, piko names the services that still run the old version of a file it replaced,
-  and asks whether to restart them. The default answer is no. With `--noconfirm`, it only shows the
-  `systemctl` command. The end page of a transaction in `piko-gui` has a button that restarts them.
+  and asks which ones to restart. The default answer is none. With `--noconfirm`, it only shows the
+  `systemctl` command. The end page of a transaction in `piko-gui` has a check box for each service,
+  and a button that restarts the checked ones.
   The display manager, the login prompts and the system bus are never restarted: piko says to log out
   or to restart the system. A service that runs one job (`Type=oneshot`), such as a backup, and one
   that systemd refuses to stop are not restarted either.
