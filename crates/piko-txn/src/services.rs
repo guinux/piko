@@ -24,6 +24,11 @@
 //! `systemd-logind`, the service piko runs in, and every program of a session. A service with no
 //! unit file on disk is one of them too. `systemd-run` made it, or its package was removed, and
 //! systemd cannot start it again.
+//!
+//! `systemctl show` names two more. A `Type=oneshot` service does one job, such as a backup, and a
+//! restart cuts the job and runs it again. systemd refuses to stop a service with
+//! `RefuseManualStop=yes`, such as `auditd`. A drop-in can set both, so piko asks systemd and does
+//! not read the unit file. A service that systemd does not describe is not restarted.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -114,18 +119,38 @@ pub fn restart(
     if services.is_empty() {
         return Ok(None);
     }
+    let answer = self::describe(root, &services)?;
+    let services = self::restartable(services, &answer.output);
+    if services.is_empty() {
+        // `None` says that nothing runs an old version, which a failed question does not show.
+        return Ok((!answer.succeeded()).then_some(answer));
+    }
     let command = Command::new(SYSTEMCTL).arg("restart").arg("--");
     let command = services.into_iter().fold(command, Command::arg);
     Runner::new(root)?.run(&command, on_line).map(Some)
 }
 
-/// The programs that run a file `transaction` replaced or removed, on the system at `root`.
+/// The programs that run a file `transaction` replaced or removed, on the running system, whose
+/// root is `root`.
+pub(crate) fn left_by(transaction: &Summary, root: &Path) -> Stale {
+    let Stale { services, others } = self::found(transaction, root);
+    if services.is_empty() {
+        return Stale { services, others };
+    }
+    let count = services.len();
+    // Without an answer no service is offered: `systemctl` could not restart it either.
+    let answer = self::describe(root, &services).map(|answer| answer.output).unwrap_or_default();
+    let services = self::restartable(services, &answer);
+    Stale { others: others || services.len() < count, services }
+}
+
+/// What [`left_by`] finds before it asks systemd about the services.
 ///
 /// Only the files of this transaction count. Otherwise each transaction would ask again about a
 /// service that the user chose to leave alone, and the one after an update of `glibc` would name
 /// every service. An update of `glibc` or `systemd` itself calls for a restart of the system, and
 /// a transaction that installs nothing leaves no new version to run.
-pub(crate) fn left_by(transaction: &Summary, root: &Path) -> Stale {
+fn found(transaction: &Summary, root: &Path) -> Stale {
     let added = &transaction.added;
     if added.is_empty() || crate::restart::concerns_every_program(added) {
         return Stale::default();
@@ -146,6 +171,33 @@ pub(crate) fn left_by(transaction: &Summary, root: &Path) -> Stale {
 /// Those of the services of `stale` that `asked` names.
 fn chosen(stale: Stale, asked: &[String]) -> Vec<String> {
     stale.services.into_iter().filter(|service| asked.contains(service)).collect()
+}
+
+/// Asks systemd for the properties of `services` that [`restartable`] reads.
+fn describe(root: &Path, services: &[String]) -> Result<Outcome> {
+    let command = Command::new(SYSTEMCTL).arg("show").arg("--property=Id,Type,RefuseManualStop");
+    let command = services.iter().fold(command.arg("--"), Command::arg);
+    Runner::new(root)?.run(&command, &mut |_| {})
+}
+
+/// Those of `services` that `answer`, the lines of [`describe`], says a restart does not harm: not
+/// a `Type=oneshot` service, and one that systemd agrees to stop.
+///
+/// systemd separates the services with an empty line, and gives the properties in its own order. It
+/// leaves `Type` empty for a unit that it did not load.
+fn restartable(services: Vec<String>, answer: &[String]) -> Vec<String> {
+    let accepted: HashSet<&str> = answer
+        .split(|line| line.is_empty())
+        .filter_map(|properties| {
+            let value = |name: &str| {
+                properties.iter().find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            };
+            let kind = value("Type").filter(|kind| !kind.is_empty())?;
+            let accepts = kind != "oneshot" && value("RefuseManualStop") == Some("no");
+            value("Id").filter(|_| accepts)
+        })
+        .collect();
+    services.into_iter().filter(|service| accepted.contains(service.as_str())).collect()
 }
 
 /// Reads the processes of the system at `root`, and keeps those that run a deleted file below
@@ -439,7 +491,7 @@ mod tests {
         let removed = Removed { name: "libressl".to_owned(), files: files("usr/lib/libssl.so.3") };
         let left = |added: Vec<Added>, removed: Vec<Removed>| {
             let transaction = Summary { added, removed, ..Summary::default() };
-            left_by(&transaction, system.0.path()).services
+            found(&transaction, system.0.path()).services
         };
 
         assert_eq!(left(vec![update("usr/lib/libssl.so.3")], vec![]), ["sshd.service"]);
@@ -459,6 +511,24 @@ mod tests {
 
         let asked = ["sshd.service".to_owned()];
         assert!(restart(system.0.path(), &asked, &mut |_| {}).unwrap().is_none());
+    }
+
+    /// A restart cuts the job of a oneshot service, and systemd refuses the one of `auditd`.
+    #[test]
+    fn a_oneshot_service_and_one_that_systemd_does_not_stop_are_not_restarted() {
+        let answer = "Id=auditd.service\nRefuseManualStop=yes\nType=forking\n\n\
+                      Id=backup.service\nRefuseManualStop=no\nType=oneshot\n\n\
+                      Id=broken.service\nRefuseManualStop=no\nType=\n\n\
+                      Type=notify\nRefuseManualStop=no\nId=nginx.service\n\n\
+                      Id=sshd.service\nRefuseManualStop=no\nType=notify-reload";
+        let answer: Vec<String> = answer.lines().map(str::to_owned).collect();
+        let services = ["auditd", "backup", "broken", "nginx", "sshd", "unknown"]
+            .map(|n| format!("{n}.service"));
+
+        let kept = restartable(services.to_vec(), &answer);
+        assert_eq!(kept, ["nginx.service", "sshd.service"]);
+        let failed = ["Failed to connect to system scope bus: Connection refused".to_owned()];
+        assert!(restartable(services.to_vec(), &failed).is_empty());
     }
 
     /// The names come from a caller, so only the ones of the last scan reach `systemctl`.

@@ -39,7 +39,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and asks whether to restart them. The default answer is no. With `--noconfirm`, it only shows the
   `systemctl` command. The end page of a transaction in `piko-gui` has a button that restarts them.
   The display manager, the login prompts and the system bus are never restarted: piko says to log out
-  or to restart the system.
+  or to restart the system. A service that runs one job (`Type=oneshot`), such as a backup, and one
+  that systemd refuses to stop are not restarted either.
 - piko refuses an install or an update that leaves a package without a shared library: one that needs a
   library the transaction removes, or another version of a library than the system has. Nothing is
   changed, and the usual remedy is `piko update`. `--allow-broken-links` goes on anyway, and `piko-gui`

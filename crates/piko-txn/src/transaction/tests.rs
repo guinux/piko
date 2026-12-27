@@ -3963,9 +3963,10 @@ fn the_other_programs_are_mentioned_only_without_an_advice_to_restart() {
     assert!(!note(false, &[]));
 }
 
-/// A service that maps the file an update replaced is named, and only on the running system.
+/// A service that maps the file an update replaced is found, and only on the running system. No
+/// systemd describes the services of this root, so the service is counted and not offered.
 #[test]
-fn the_report_names_the_services_that_run_a_replaced_file() {
+fn the_report_counts_a_service_that_systemd_does_not_describe() {
     let (cache, db, root) = (tempfile::tempdir().unwrap(), dbpath(), tempfile::tempdir().unwrap());
     let below = |path: &str| root.path().join(path);
     std::fs::create_dir_all(below("proc/4000101")).unwrap();
@@ -3982,10 +3983,12 @@ fn the_report_names_the_services_that_run_a_replaced_file() {
             Some(running) => run_steps_on(running, cache.path(), db.path(), root.path(), steps),
             None => run_steps(cache.path(), db.path(), root.path(), steps),
         };
-        report.unwrap().stale.services
+        let stale = report.unwrap().stale;
+        assert!(stale.services.is_empty(), "{stale:?}");
+        stale.others
     };
 
-    assert!(update("1-1", Some(RUNNING)).is_empty(), "nothing was replaced");
-    assert_eq!(update("2-1", Some(RUNNING)), ["sshd.service"]);
-    assert!(update("3-1", None).is_empty(), "nothing runs in another root");
+    assert!(!update("1-1", Some(RUNNING)), "nothing was replaced");
+    assert!(update("2-1", Some(RUNNING)));
+    assert!(!update("3-1", None), "nothing runs in another root");
 }
