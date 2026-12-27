@@ -63,6 +63,20 @@ pub enum Error {
         /// What GnuPG said, as text.
         message: String,
     },
+
+    /// GnuPG was given a signature, and stopped before it judged it.
+    ///
+    /// The signature may be good or bad. A user who cannot write the keyring meets this when
+    /// GnuPG has to recompute the validity of the keys, which `piko key updatedb` does as root.
+    #[error(
+        "GnuPG stopped before it judged the signature of {}; run `piko key updatedb` as root, \
+         then try again",
+        path.display()
+    )]
+    NoResult {
+        /// The file the signature covers.
+        path: PathBuf,
+    },
 }
 
 #[cfg(test)]

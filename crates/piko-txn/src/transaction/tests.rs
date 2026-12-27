@@ -3425,13 +3425,13 @@ fn published_for(file: &Path, signature: Option<&[u8]>) -> Published {
     Published::new(sha256, signature)
 }
 
-/// A GnuPG home with one generated signing key, or `None` if `gpg` is unavailable.
+/// A GnuPG home with one generated signing key.
 ///
 /// A key generated locally is ultimately trusted, so `TrustedOnly` accepts its signatures.
-fn signing_keyring() -> Option<tempfile::TempDir> {
+fn signing_keyring() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
-    let home = tempfile::tempdir().ok()?;
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let output = std::process::Command::new("gpg")
         .arg("--homedir")
         .arg(home.path())
@@ -3439,12 +3439,9 @@ fn signing_keyring() -> Option<tempfile::TempDir> {
         .args(["--quick-generate-key", "piko test <test@example.invalid>", "ed25519"])
         .args(["sign", "never"])
         .output()
-        .ok()?;
-    if !output.status.success() {
-        eprintln!("skipping: no test key: {}", String::from_utf8_lossy(&output.stderr));
-        return None;
-    }
-    Some(home)
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    home
 }
 
 /// A detached signature of `file`, made with the key in `home`.
@@ -3580,7 +3577,7 @@ fn a_package_matching_its_database_checksum_records_sha256() {
 /// at all changes nothing. The checksum is not compared: the signature covers the file.
 #[test]
 fn a_database_signature_is_checked_in_place_of_the_sig_beside_the_file() {
-    let Some(keys) = signing_keyring() else { return };
+    let keys = signing_keyring();
     let name = "foo-1.0.0-1-x86_64.pkg.tar";
     let cache = cache_with_package(name, &[("usr/bin/foo", b"binary")]);
     let file = cache.path().join(name);
@@ -3596,7 +3593,7 @@ fn a_database_signature_is_checked_in_place_of_the_sig_beside_the_file() {
 /// beside it. The file and its `.sig` are removed from the cache.
 #[test]
 fn a_database_signature_that_does_not_match_refuses_the_package() {
-    let Some(keys) = signing_keyring() else { return };
+    let keys = signing_keyring();
     let name = "foo-1.0.0-1-x86_64.pkg.tar";
     let cache = cache_with_package(name, &[("usr/bin/foo", b"binary")]);
     let file = cache.path().join(name);
@@ -3620,8 +3617,8 @@ fn a_database_signature_that_does_not_match_refuses_the_package() {
 /// its `.sig` are removed from the cache, as `prompt_to_delete` removes them.
 #[test]
 fn a_package_whose_sig_is_refused_is_removed_from_the_cache() {
-    let Some(keys) = signing_keyring() else { return };
-    let Some(stranger) = signing_keyring() else { return };
+    let keys = signing_keyring();
+    let stranger = signing_keyring();
     let name = "foo-1.0.0-1-x86_64.pkg.tar";
     let cache = cache_with_package(name, &[("usr/bin/foo", b"binary")]);
     let file = cache.path().join(name);
@@ -3646,7 +3643,7 @@ fn a_package_whose_sig_is_refused_is_removed_from_the_cache() {
 /// compared too.
 #[test]
 fn without_a_database_signature_the_sig_and_the_checksum_are_both_checked() {
-    let Some(keys) = signing_keyring() else { return };
+    let keys = signing_keyring();
     let name = "foo-1.0.0-1-x86_64.pkg.tar";
     let cache = cache_with_package(name, &[("usr/bin/foo", b"binary")]);
     let file = cache.path().join(name);

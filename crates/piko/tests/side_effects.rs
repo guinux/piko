@@ -2072,7 +2072,7 @@ fn download_only_refuses_an_unsigned_package() {
 /// and the refusal says what to do, with `--downloadonly` too.
 #[test]
 fn a_package_whose_signature_is_refused_is_removed_from_the_cache() {
-    let Some(stranger) = gpg_home() else { return };
+    let stranger = gpg_home();
     for extra in [&[][..], &["--downloadonly"]] {
         let sandbox = Sandbox::new();
         write_package(&sandbox.path("cache"), "1.0.0-1", None);
@@ -2106,11 +2106,11 @@ fn a_package_whose_signature_is_refused_is_removed_from_the_cache() {
     }
 }
 
-/// A GnuPG home with one generated signing key, or `None` if `gpg` is unavailable.
-fn gpg_home() -> Option<tempfile::TempDir> {
+/// A GnuPG home with one generated signing key.
+fn gpg_home() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
-    let home = tempfile::tempdir().ok()?;
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let output = Command::new("gpg")
         .arg("--homedir")
         .arg(home.path())
@@ -2118,12 +2118,9 @@ fn gpg_home() -> Option<tempfile::TempDir> {
         .args(["--quick-generate-key", "piko test <test@example.invalid>", "ed25519"])
         .args(["sign", "never"])
         .output()
-        .ok()?;
-    if !output.status.success() {
-        eprintln!("skipping: no test key: {}", String::from_utf8_lossy(&output.stderr));
-        return None;
-    }
-    Some(home)
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    home
 }
 
 /// `--root /` skips the `chroot(2)` call, as libalpm does, to run with fewer capabilities. The

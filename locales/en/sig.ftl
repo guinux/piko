@@ -3,6 +3,7 @@
 sig-error-keyring-unusable = the keyring at { $home } cannot be used: { $reason }
 # $action is a sig-op or sig-admin-op message, and $message what GnuPG said, in English.
 sig-error-gpgme = failed to { $action } { $path }: { $message }
+sig-error-no-result = GnuPG stopped before it judged the signature of { $path }; run `piko key updatedb` as root, then try again
 sig-error-no-master-key = the keyring at { $home } has no piko master key; run `piko key init` first
 sig-error-key-not-found = the key { $keyid } is not in the keyring at { $home }
 sig-error-key-ambiguous = more than one key in the keyring at { $home } matches { $keyid }; name the key by its fingerprint
@@ -96,6 +97,7 @@ sig-admin-op-write-conf-file = write a keyring configuration file
 # Why `piko key populate` skips a line of a trust list. $key is a fingerprint.
 sig-skip-not-in-keyring = { $key } is not in the keyring
 sig-skip-disabled = { $key } is disabled
+sig-skip-revoked = { $key } is revoked
 sig-skip-missing-fingerprint = missing fingerprint field
 sig-skip-not-hexadecimal = not a hex fingerprint
 sig-skip-not-full-fingerprint = not a full fingerprint (40 or 64 hex digits)

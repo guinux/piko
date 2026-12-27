@@ -34,6 +34,9 @@ impl Localize for Error {
                 .arg("action", action.message())
                 .arg("path", path.display().to_string())
                 .arg("message", message.as_str()),
+            Self::NoResult { path } => {
+                Message::new("sig-error-no-result").arg("path", path.display().to_string())
+            }
         }
     }
 }
@@ -169,10 +172,13 @@ mod tests {
     /// arguments distinct from each other, so a message that swaps two variables renders
     /// differently from `Display`.
     fn every_message() -> Vec<(String, Message)> {
-        let mut errors = vec![Error::KeyringUnusable {
-            home: PathBuf::from("/etc/pacman.d/gnupg"),
-            reason: "not a directory".to_owned(),
-        }];
+        let mut errors = vec![
+            Error::KeyringUnusable {
+                home: PathBuf::from("/etc/pacman.d/gnupg"),
+                reason: "not a directory".to_owned(),
+            },
+            Error::NoResult { path: PathBuf::from("/a/core.db") },
+        ];
         errors.extend(
             [
                 Operation::ReadSignature,
@@ -217,7 +223,7 @@ mod tests {
         // sample above.
         for error in &errors {
             match error {
-                Error::KeyringUnusable { .. } | Error::Gpgme { .. } => {}
+                Error::KeyringUnusable { .. } | Error::Gpgme { .. } | Error::NoResult { .. } => {}
             }
         }
         for rejection in &rejections {

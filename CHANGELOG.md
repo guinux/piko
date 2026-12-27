@@ -106,7 +106,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_db::solve::CandidateLabel` is how a package prints, with its origin.
     `piko_db::solve::describe_candidate` returns it in place of a `String`, and the packages in
     `Fact`, `Shape`, `Remedy` and `TargetResolutionFailure::NotFound` are of this type. `Display`
-    writes the English text, and its message is translated.
+    writes the English text, and its message is translated;
+  - `piko_sig::Error` has `NoResult`, for a signature that GnuPG stopped before judging, and
+    `piko_sig_write::SkipReason` has `Revoked`.
 
 ### Changed
 
@@ -122,6 +124,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko_db_write::LocalDbWriter::new` refuses a database that holds something but has no
   `ALPM_DB_VERSION`, as `piko_db::local::LocalDatabase::open` does. It wrote a new one.
 - The file lists of a repository take 4 bytes less for each path, which is 39 MiB for `extra`.
+- The first `piko key populate` of the Arch Linux keyring takes 5 s, where it took 10 s. Most of what
+  is left is the import by GnuPG.
 
 ### Fixed
 
@@ -158,6 +162,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko search` finds a package whose metadata cannot be read by a part of its name.
 - `piko-gui` says that the piko service stopped when it crashes or is killed during a transaction,
   and reads the system again. It waited for ever.
+- A signature that GnuPG stops before judging is an error. piko read the file as unsigned, so a
+  `SigLevel` with `Optional` accepted it, even when it had been changed.
+- A user who is not root can check signatures right after `piko key populate`, `add`, `lsign-key` or
+  `delete`. The check failed until root ran GnuPG again.
+- `piko key delete --secret` deletes the key when GnuPG can ask nothing, as in a script or a container,
+  and says so when the key is still there. It said that the key was deleted, and kept it. GnuPG no
+  longer asks a second question.
+- `piko key populate` reads the lists of trusted and revoked keys before it imports the keys. When the
+  list of revoked keys could not be read, a new key that it names was imported, and could be valid.
+- `piko key populate` skips a revoked key of the list of trusted keys, and names it. It stopped there,
+  and trusted none of the keys that follow.
+- `piko key populate` with no name fails when it cannot read the name of a keyring. It left that keyring
+  out.
+- `piko key add` fails for a file that holds no key, or a truncated one. It said that no key was
+  imported, and exited with success.
+- piko can open a keyring that it created or changed under a umask of `002`.
+- A file that does not match its signature is refused as such when the key is disabled too. The
+  reason was the disabled key.
 
 ## [1.2.1] - 2026-12-24
 

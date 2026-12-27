@@ -1,8 +1,8 @@
 //! What happens when a mirror answers a `.sig` request oddly, or has none at all.
 //!
 //! Hermetic: a `TcpListener` on `127.0.0.1:0` runs in a background thread, and a `TempDir`
-//! serves as the sync directory. One test needs `gpg` on `PATH` to build a throwaway keyring.
-//! It skips rather than fails when `gpg` is absent, the same way `piko-sig`'s own tests do.
+//! serves as the sync directory. Two tests need `gpg` on `PATH` to build a throwaway keyring, and
+//! fail when it is absent: a skipped test reads as one that passed.
 //!
 //! # What these exist for
 //!
@@ -116,10 +116,10 @@ fn database(label: &str) -> Vec<u8> {
 
 /// A throwaway GnuPG home. It lets the test reach "the database is unsigned and that is
 /// allowed". `install` insists on a keyring whenever the policy checks at all.
-fn keyring() -> Option<(tempfile::TempDir, Keyring)> {
-    let home = tempfile::tempdir().ok()?;
+fn keyring() -> (tempfile::TempDir, Keyring) {
+    let home = tempfile::tempdir().unwrap();
     std::fs::set_permissions(home.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .ok()?;
+        .unwrap();
     let output = Command::new("gpg")
         .arg("--homedir")
         .arg(home.path())
@@ -137,13 +137,10 @@ fn keyring() -> Option<(tempfile::TempDir, Keyring)> {
             "never",
         ])
         .output()
-        .ok()?;
-    if !output.status.success() {
-        eprintln!("skipping: could not create a test key");
-        return None;
-    }
-    let opened = Keyring::open(home.path()).ok()?;
-    Some((home, opened))
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let opened = Keyring::open(home.path()).unwrap();
+    (home, opened)
 }
 
 /// A `304` to a signature request is refused, and the message must name the status.
@@ -179,7 +176,7 @@ fn an_empty_signature_body_is_refused_rather_than_handed_to_the_verifier() {
 /// The stale `.sig` must go when the server says there is none.
 #[test]
 fn a_signature_from_a_previous_refresh_is_removed_when_the_server_has_none() {
-    let Some((_home, keyring)) = keyring() else { return };
+    let (_home, keyring) = keyring();
     let dir = SyncDir::new();
     std::fs::write(dir.path().join("core.db.sig"), b"a signature for the previous database")
         .unwrap();
@@ -204,7 +201,7 @@ fn a_signature_from_a_previous_refresh_is_removed_when_the_server_has_none() {
 /// The second mirror's bytes are what must land.
 #[test]
 fn a_mirror_that_cannot_supply_a_signature_hands_the_whole_file_to_the_next_one() {
-    let Some((_home, keyring)) = keyring() else { return };
+    let (_home, keyring) = keyring();
     let dir = SyncDir::new();
 
     // The first mirror answers the database, then fails the `.sig` with a server error.

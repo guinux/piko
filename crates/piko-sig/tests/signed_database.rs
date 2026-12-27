@@ -20,8 +20,8 @@
 //!   a repository rotates its signing key.
 //!
 //! It is hermetic: a `tempfile::TempDir` for everything, and no network. It does need `gpg` on
-//! `PATH` to create the key, and it skips rather than fails when `gpg` is absent, the same way
-//! every other environment-dependent test here does.
+//! `PATH` to create the key, and it fails when `gpg` does not run: a skipped test of a signature
+//! check reads as one that passed. GPGME needs `gpg` to verify anything in any case.
 
 #![expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 
@@ -46,9 +46,16 @@ struct Signer {
     home: tempfile::TempDir,
 }
 
+/// Runs `command`, and fails the test with what it wrote to its standard error if it fails.
+fn succeed(command: &mut Command) {
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{command:?} failed: {stderr}");
+}
+
 impl Signer {
-    /// Creates a keyring and a signing key inside it, or `None` if gpg is unavailable.
-    fn new() -> Option<Self> {
+    /// Creates a keyring and a signing key inside it.
+    fn new() -> Self {
         Self::generate(&[], "never")
     }
 
@@ -56,67 +63,64 @@ impl Signer {
     ///
     /// Returns the key's creation time too. A signature made shortly after it is one made
     /// while the key was valid.
-    fn expired() -> Option<(Self, u64)> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
-        let created = now.as_secs().checked_sub(2 * 365 * 24 * 3_600)?;
-        let signer = Self::generate(&["--faked-system-time", &format!("{created}!")], "1y")?;
-        Some((signer, created))
+    fn expired() -> (Self, u64) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let created = now.as_secs().checked_sub(2 * 365 * 24 * 3_600).unwrap();
+        let signer = Self::generate(&["--faked-system-time", &format!("{created}!")], "1y");
+        (signer, created)
     }
 
     /// As [`Signer::new`], with a key of `algorithm`, spelled as `--quick-generate-key` takes it.
-    fn with_algorithm(algorithm: &str) -> Option<Self> {
+    fn with_algorithm(algorithm: &str) -> Self {
         Self::generate_with(algorithm, &[], "never")
     }
 
     /// Creates a keyring with one signing key expiring after `expiry`, with `extra` gpg options.
-    fn generate(extra: &[&str], expiry: &str) -> Option<Self> {
+    fn generate(extra: &[&str], expiry: &str) -> Self {
         // ed25519 so key creation does not wait on entropy.
         Self::generate_with("ed25519", extra, expiry)
     }
 
     /// As [`Signer::generate`], with a key of `algorithm`.
-    fn generate_with(algorithm: &str, extra: &[&str], expiry: &str) -> Option<Self> {
-        let home = tempfile::tempdir().ok()?;
+    fn generate_with(algorithm: &str, extra: &[&str], expiry: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
         // 0700: gpg refuses to use a world-readable home, and says so only in a warning.
         std::fs::set_permissions(home.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .ok()?;
+            .unwrap();
+        let signer = Self { home };
+        succeed(signer.gpg().args(extra).args([
+            "--quick-generate-key",
+            "piko test signer <test@example.invalid>",
+            algorithm,
+            "sign",
+            expiry,
+        ]));
+        signer
+    }
 
-        let output = Command::new("gpg")
-            .args(["--homedir"])
-            .arg(home.path())
-            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
-            .args(extra)
-            .args([
-                "--quick-generate-key",
-                "piko test signer <test@example.invalid>",
-                algorithm,
-                "sign",
-                expiry,
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            eprintln!(
-                "skipping: could not create a test key: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return None;
-        }
-        Some(Self { home })
+    /// A `gpg` over this keyring, which asks for no passphrase.
+    fn gpg(&self) -> Command {
+        let mut command = Command::new("gpg");
+        command.arg("--homedir").arg(self.path()).args([
+            "--batch",
+            "--yes",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+        ]);
+        command
     }
 
     /// Adds a signing subkey of `algorithm` to the key. GnuPG signs with it from then on.
-    fn add_signing_subkey(&self, algorithm: &str) -> bool {
-        let mut context = piko_sig::open_context(self.home.path()).unwrap();
+    fn add_signing_subkey(&self, algorithm: &str) {
+        let mut context = piko_sig::open_context(self.path()).unwrap();
         let key = context.find_secret_keys(["test@example.invalid"]).unwrap().next().unwrap();
-        Command::new("gpg")
-            .args(["--homedir"])
-            .arg(self.home.path())
-            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
-            .args(["--quick-add-key", key.unwrap().fingerprint().unwrap()])
-            .args([algorithm, "sign", "never"])
-            .output()
-            .is_ok_and(|output| output.status.success())
+        succeed(
+            self.gpg()
+                .args(["--quick-add-key", key.unwrap().fingerprint().unwrap()])
+                .args([algorithm, "sign", "never"]),
+        );
     }
 
     fn path(&self) -> &Path {
@@ -124,40 +128,44 @@ impl Signer {
     }
 
     /// Writes a detached signature for `file`, beside it.
-    fn sign(&self, file: &Path) -> bool {
-        self.sign_with(file, &[])
+    fn sign(&self, file: &Path) {
+        self.sign_with(file, &[]);
     }
 
     /// As [`Signer::sign`], with the signature's creation time fixed to `unix_seconds`.
     ///
     /// gpg's `--faked-system-time <seconds>!` freezes its clock, which is how a test makes an
     /// older and a newer signature of one repository without waiting between them.
-    fn sign_at(&self, file: &Path, unix_seconds: u64) -> bool {
-        self.sign_with(file, &["--faked-system-time", &format!("{unix_seconds}!")])
+    fn sign_at(&self, file: &Path, unix_seconds: u64) {
+        self.sign_with(file, &["--faked-system-time", &format!("{unix_seconds}!")]);
+    }
+
+    fn sign_with(&self, file: &Path, extra: &[&str]) {
+        let signature = signature_path(file);
+        succeed(
+            self.gpg().args(extra).arg("--output").arg(signature).arg("--detach-sign").arg(file),
+        );
     }
 
     /// Disables the signing key, as `piko key populate` does for a `-revoked` entry.
-    fn disable(&self) -> bool {
-        self.edit_key("disable\nquit\n")
+    fn disable(&self) {
+        self.edit_key("disable\nquit\n");
     }
 
     /// Runs `script` through `gpg --edit-key` on the signing key.
-    fn edit_key(&self, script: &str) -> bool {
+    fn edit_key(&self, script: &str) {
         use std::io::Write as _;
-        let Ok(mut child) = Command::new("gpg")
-            .args(["--homedir"])
-            .arg(self.home.path())
+        let mut child = Command::new("gpg")
+            .arg("--homedir")
+            .arg(self.path())
             .args(["--batch", "--command-fd", "0", "--edit-key", "test@example.invalid"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-        else {
-            return false;
-        };
-        let written =
-            child.stdin.take().is_some_and(|mut stdin| stdin.write_all(script.as_bytes()).is_ok());
-        written && child.wait().is_ok_and(|status| status.success())
+            .unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success(), "gpg --edit-key failed on {script:?}");
     }
 
     /// Revokes the signing key with the revocation certificate GnuPG wrote when it created
@@ -165,37 +173,12 @@ impl Signer {
     ///
     /// GnuPG prefixes that certificate's armor header with `:` so it cannot be imported by
     /// accident. Removing the prefix is the documented way to use it.
-    fn revoke(&self) -> bool {
-        let Ok(mut entries) = std::fs::read_dir(self.home.path().join("openpgp-revocs.d")) else {
-            return false;
-        };
-        let Some(Ok(entry)) = entries.next() else { return false };
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { return false };
-        let certificate = self.home.path().join("revoke.asc");
-        if std::fs::write(&certificate, text.replace(":-----BEGIN", "-----BEGIN")).is_err() {
-            return false;
-        }
-        Command::new("gpg")
-            .args(["--homedir"])
-            .arg(self.home.path())
-            .args(["--batch", "--import"])
-            .arg(&certificate)
-            .output()
-            .is_ok_and(|output| output.status.success())
-    }
-
-    fn sign_with(&self, file: &Path, extra: &[&str]) -> bool {
-        Command::new("gpg")
-            .args(["--homedir"])
-            .arg(self.home.path())
-            .args(["--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", ""])
-            .args(extra)
-            .arg("--output")
-            .arg(signature_path(file))
-            .arg("--detach-sign")
-            .arg(file)
-            .output()
-            .is_ok_and(|output| output.status.success())
+    fn revoke(&self) {
+        let mut certificates = std::fs::read_dir(self.path().join("openpgp-revocs.d")).unwrap();
+        let text = std::fs::read_to_string(certificates.next().unwrap().unwrap().path()).unwrap();
+        let certificate = self.path().join("revoke.asc");
+        std::fs::write(&certificate, text.replace(":-----BEGIN", "-----BEGIN")).unwrap();
+        succeed(self.gpg().arg("--import").arg(&certificate));
     }
 }
 
@@ -214,10 +197,10 @@ fn required() -> Policy {
 
 #[test]
 fn a_signed_database_is_accepted_and_reports_that_it_verified() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\nnot really a database\n");
-    assert!(signer.sign(&db), "signing failed");
+    signer.sign(&db);
 
     let keyring = Keyring::open(signer.path()).unwrap();
     assert_eq!(keyring.check(&db, required()).unwrap(), Verdict::Accepted { verified: true });
@@ -227,19 +210,19 @@ fn a_signed_database_is_accepted_and_reports_that_it_verified() {
 /// SHA-1 collisions let one signature cover two files. The same key over SHA-256 is accepted.
 #[test]
 fn a_signature_over_a_weak_digest_is_refused() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\nnot really a database\n");
     let keyring = Keyring::open(signer.path()).unwrap();
 
-    assert!(signer.sign_with(&db, &["--digest-algo", "SHA1"]), "signing failed");
+    signer.sign_with(&db, &["--digest-algo", "SHA1"]);
     let verdict = keyring.check(&db, required()).unwrap();
     assert!(
         matches!(&verdict, Verdict::Rejected(Rejection::WeakDigest { algorithm: "SHA1", .. })),
         "got {verdict:?}"
     );
 
-    assert!(signer.sign_with(&db, &["--digest-algo", "SHA256"]), "signing failed");
+    signer.sign_with(&db, &["--digest-algo", "SHA256"]);
     assert_eq!(keyring.check(&db, required()).unwrap(), Verdict::Accepted { verified: true });
 }
 
@@ -248,10 +231,10 @@ fn a_signature_over_a_weak_digest_is_refused() {
 #[test]
 fn a_signature_from_a_weak_key_is_refused() {
     for (algorithm, name, bits) in [("rsa1024", "RSA", 1024), ("dsa2048", "DSA", 2048)] {
-        let Some(signer) = Signer::with_algorithm(algorithm) else { return };
+        let signer = Signer::with_algorithm(algorithm);
         let work = tempfile::tempdir().unwrap();
         let db = database(work.path(), b"%FILES%\nnot really a database\n");
-        assert!(signer.sign(&db), "signing failed");
+        signer.sign(&db);
 
         let verdict = Keyring::open(signer.path()).unwrap().check(&db, required()).unwrap();
         assert!(
@@ -264,10 +247,10 @@ fn a_signature_from_a_weak_key_is_refused() {
         );
     }
 
-    let Some(signer) = Signer::with_algorithm("rsa2048") else { return };
+    let signer = Signer::with_algorithm("rsa2048");
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\nnot really a database\n");
-    assert!(signer.sign(&db), "signing failed");
+    signer.sign(&db);
     let keyring = Keyring::open(signer.path()).unwrap();
     assert_eq!(keyring.check(&db, required()).unwrap(), Verdict::Accepted { verified: true });
 }
@@ -277,12 +260,12 @@ fn a_signature_from_a_weak_key_is_refused() {
 #[test]
 fn a_signature_from_a_strong_subkey_of_a_weak_primary_key_is_refused() {
     for (primary, refused) in [("rsa1024", true), ("rsa2048", false)] {
-        let Some(signer) = Signer::with_algorithm(primary) else { return };
-        assert!(signer.add_signing_subkey("ed25519"), "could not add a subkey");
+        let signer = Signer::with_algorithm(primary);
+        signer.add_signing_subkey("ed25519");
         let work = tempfile::tempdir().unwrap();
         let db = database(work.path(), b"%FILES%\nnot really a database\n");
         // GnuPG signs with the newest signing subkey, here the ed25519 one.
-        assert!(signer.sign(&db), "signing failed");
+        signer.sign(&db);
 
         let verdict = Keyring::open(signer.path()).unwrap().check(&db, required()).unwrap();
         if refused {
@@ -306,10 +289,10 @@ fn a_signature_from_a_strong_subkey_of_a_weak_primary_key_is_refused() {
 /// The case that matters: a mirror serving a modified database with the original signature.
 #[test]
 fn a_tampered_database_is_rejected() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\nnot really a database\n");
-    assert!(signer.sign(&db), "signing failed");
+    signer.sign(&db);
 
     // The signature stays. The database changes underneath it.
     std::fs::write(&db, b"%FILES%\nsomething else entirely\n").unwrap();
@@ -327,11 +310,11 @@ fn a_tampered_database_is_rejected() {
 /// The message decides whether the user imports a key or suspects an attack.
 #[test]
 fn a_database_signed_by_an_unknown_key_is_rejected_as_unknown() {
-    let Some(signer) = Signer::new() else { return };
-    let Some(stranger) = Signer::new() else { return };
+    let signer = Signer::new();
+    let stranger = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\ncontents\n");
-    assert!(stranger.sign(&db), "signing failed");
+    stranger.sign(&db);
 
     // Verified against the *other* keyring, which does not hold the signing key.
     let keyring = Keyring::open(signer.path()).unwrap();
@@ -346,11 +329,11 @@ fn a_database_signed_by_an_unknown_key_is_rejected_as_unknown() {
 /// verifies. A check answers from the keyring alone, whatever `gpg.conf` says.
 #[test]
 fn a_check_never_contacts_a_keyserver() {
-    let Some(signer) = Signer::new() else { return };
-    let Some(stranger) = Signer::new() else { return };
+    let signer = Signer::new();
+    let stranger = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\ncontents\n");
-    assert!(stranger.sign(&db), "signing failed");
+    stranger.sign(&db);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let server = format!("keyserver hkp://{}\n", listener.local_addr().unwrap());
@@ -381,7 +364,7 @@ fn a_check_never_contacts_a_keyserver() {
 /// which is why an unsigned `core.db` does not stop the world on a stock system.
 #[test]
 fn an_unsigned_database_follows_the_policy() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\ncontents\n");
     let keyring = Keyring::open(signer.path()).unwrap();
@@ -399,7 +382,7 @@ fn an_unsigned_database_follows_the_policy() {
 /// signature is outright bad. This is the observable difference from `Optional`.
 #[test]
 fn a_disabled_policy_does_not_consult_the_keyring() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\ncontents\n");
     std::fs::write(signature_path(&db), b"this is not a signature").unwrap();
@@ -414,13 +397,13 @@ fn a_disabled_policy_does_not_consult_the_keyring() {
 /// the check exactly as the signer set it.
 #[test]
 fn an_accepted_signature_reports_when_it_was_made() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"a database signed at a known time\n");
     // The key must exist at the faked time, so the time is after the key was generated.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let signed = now + 3_600;
-    assert!(signer.sign_at(&db, signed), "signing failed");
+    signer.sign_at(&db, signed);
 
     let checked = verify_database_dated(&db, signer.path(), SigLevel::DATABASE).unwrap();
     assert_eq!(checked.verdict, Verdict::Accepted { verified: true });
@@ -434,7 +417,7 @@ fn an_accepted_signature_reports_when_it_was_made() {
 /// signature to take one from.
 #[test]
 fn an_unsigned_database_has_no_signature_time() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"unsigned\n");
 
@@ -451,14 +434,14 @@ fn an_unsigned_database_has_no_signature_time() {
 /// the flag off the key (`signing.c:695`), and so must piko.
 #[test]
 fn a_signature_from_a_disabled_key_is_rejected() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"signed, then the key is disabled\n");
-    assert!(signer.sign(&db), "signing failed");
+    signer.sign(&db);
     let keyring = Keyring::open(signer.path()).unwrap();
     assert_eq!(keyring.check(&db, required()).unwrap(), Verdict::Accepted { verified: true });
 
-    assert!(signer.disable(), "disabling the key failed");
+    signer.disable();
 
     // The most permissive policy that still checks: nothing may excuse a disabled key.
     let permissive = Policy { check: true, optional: true, marginal_ok: true, unknown_ok: true };
@@ -478,15 +461,15 @@ fn a_signature_from_a_disabled_key_is_rejected() {
 /// again, so a key disabled since then is refused.
 #[test]
 fn a_signing_key_is_looked_up_once_for_each_open_keyring() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"%FILES%\ncontents\n");
-    assert!(signer.sign(&db), "signing failed");
+    signer.sign(&db);
 
     let keyring = Keyring::open(signer.path()).unwrap();
     let accepted = Verdict::Accepted { verified: true };
     assert_eq!(keyring.check(&db, required()).unwrap(), accepted);
-    assert!(signer.disable(), "could not disable the key");
+    signer.disable();
 
     assert_eq!(keyring.clone().check(&db, required()).unwrap(), accepted, "the key is kept");
     let reopened = Keyring::open(signer.path()).unwrap().check(&db, required()).unwrap();
@@ -496,14 +479,70 @@ fn a_signing_key_is_looked_up_once_for_each_open_keyring() {
     );
 }
 
+/// A file that does not match its signature is named so, whatever became of the key. A disabled key
+/// would send the user to the keyring, away from a tampered file.
+#[test]
+fn a_bad_signature_from_a_disabled_key_is_invalid() {
+    let signer = Signer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = database(dir.path(), b"the real database");
+    signer.sign(&file);
+    signer.disable();
+    std::fs::write(&file, b"another database").unwrap();
+
+    let verdict = Keyring::open(signer.path()).unwrap().check(&file, required()).unwrap();
+    assert_eq!(verdict, Verdict::Rejected(Rejection::Invalid));
+}
+
+/// GnuPG dies when it has to recompute the validity of the keys and cannot write the result, as for
+/// a user who is not root. GPGME then reports success and no signature. That is no answer: read as
+/// an unsigned file, `Optional` accepts it, even a tampered one.
+#[test]
+fn a_check_gnupg_does_not_finish_is_an_error_not_an_unsigned_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let signer = Signer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = database(dir.path(), b"the real database");
+    signer.sign(&file);
+    // A change of trust leaves the validity of the keys to recompute.
+    signer.edit_key("trust\n4\nquit\n");
+    let chmod = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let trustdb = signer.path().join("trustdb.gpg");
+    chmod(&trustdb, 0o444);
+    chmod(signer.path(), 0o555);
+    // The modes have no effect for root.
+    let writable = std::fs::File::options().write(true).open(&trustdb).is_ok();
+
+    let keyring = Keyring::open(signer.path()).unwrap();
+    let signature = std::fs::read(signature_path(&file)).unwrap();
+    let optional = Policy { optional: true, ..required() };
+    let mut verdicts = vec![
+        keyring.check(&file, required()),
+        keyring.check(&file, optional),
+        keyring.check_bytes(&file, &signature, optional),
+    ];
+    std::fs::write(&file, b"another database").unwrap();
+    verdicts.push(keyring.check(&file, optional));
+    chmod(signer.path(), 0o700);
+
+    if writable {
+        return;
+    }
+    for verdict in verdicts {
+        assert!(matches!(verdict, Err(piko_sig::Error::NoResult { .. })), "{verdict:?}");
+    }
+}
+
 /// A revoked key is refused, and named as revoked rather than as an invalid signature.
 #[test]
 fn a_signature_from_a_revoked_key_is_rejected_as_revoked() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"signed, then the key is revoked\n");
-    assert!(signer.sign(&db), "signing failed");
-    assert!(signer.revoke(), "revoking the key failed");
+    signer.sign(&db);
+    signer.revoke();
 
     let keyring = Keyring::open(signer.path()).unwrap();
     let verdict = keyring.check(&db, required()).unwrap();
@@ -514,11 +553,11 @@ fn a_signature_from_a_revoked_key_is_rejected_as_revoked() {
 }
 
 /// The peak resident set size of this process, in bytes, from `/proc/self/status`.
-fn peak_rss() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    kib.checked_mul(1024)
+fn peak_rss() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+    let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kib.checked_mul(1024).unwrap()
 }
 
 /// Verifying streams the file into GnuPG. A mirror chooses how large a package is, up to
@@ -528,17 +567,17 @@ fn peak_rss() -> Option<u64> {
 #[test]
 fn verifying_a_large_file_does_not_hold_it_in_memory() {
     const SIZE: u64 = 256 * 1024 * 1024;
-    let Some(signer) = Signer::new() else { return };
-    let Some(before) = peak_rss() else { return };
+    let signer = Signer::new();
+    let before = peak_rss();
     let work = tempfile::tempdir().unwrap();
     let db = work.path().join("large.db");
     std::fs::File::create(&db).unwrap().set_len(SIZE).unwrap();
-    assert!(signer.sign(&db), "signing failed");
+    signer.sign(&db);
 
     let keyring = Keyring::open(signer.path()).unwrap();
     assert_eq!(keyring.check(&db, required()).unwrap(), Verdict::Accepted { verified: true });
 
-    let grown = peak_rss().unwrap().saturating_sub(before);
+    let grown = peak_rss().saturating_sub(before);
     assert!(grown < SIZE / 4, "verifying a {SIZE}-byte file raised the peak by {grown} bytes");
 }
 
@@ -546,15 +585,12 @@ fn verifying_a_large_file_does_not_hold_it_in_memory() {
 /// a writer appears.
 #[test]
 fn a_fifo_in_place_of_the_signed_file_is_refused_without_blocking() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"signed\n");
-    assert!(signer.sign(&db), "signing failed");
+    signer.sign(&db);
     std::fs::remove_file(&db).unwrap();
-    let made = Command::new("mkfifo").arg(&db).status().is_ok_and(|status| status.success());
-    if !made {
-        return;
-    }
+    succeed(Command::new("mkfifo").arg(&db));
 
     let keyring = Keyring::open(signer.path()).unwrap();
     // A regression hangs here rather than failing, and the test harness reports the hang.
@@ -566,7 +602,7 @@ fn a_fifo_in_place_of_the_signed_file_is_refused_without_blocking() {
 /// under `Optional` reading it as "none" would accept the file unverified.
 #[test]
 fn a_signature_path_that_is_not_a_file_is_an_error_not_an_absence() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"unsigned, with a directory for a signature\n");
     std::fs::create_dir(signature_path(&db)).unwrap();
@@ -582,10 +618,10 @@ fn a_signature_path_that_is_not_a_file_is_an_error_not_an_absence() {
 /// the verdict. `TrustedOnly` refuses it, and only a policy that accepts unknown trust takes it.
 #[test]
 fn an_expired_key_is_refused_by_trusted_only_and_accepted_by_trust_all() {
-    let Some((signer, created)) = Signer::expired() else { return };
+    let (signer, created) = Signer::expired();
     let work = tempfile::tempdir().unwrap();
     let db = database(work.path(), b"signed the hour after the key was made\n");
-    assert!(signer.sign_at(&db, created + 3_600), "signing failed");
+    signer.sign_at(&db, created + 3_600);
 
     let keyring = Keyring::open(signer.path()).unwrap();
     let verdict = keyring.check(&db, required()).unwrap();
@@ -603,7 +639,7 @@ fn an_expired_key_is_refused_by_trusted_only_and_accepted_by_trust_all() {
 fn package_signed_in_memory(signer: &Signer, dir: &Path, bytes: &[u8]) -> (PathBuf, Vec<u8>) {
     let package = dir.join("foo-1.0.0-1-x86_64.pkg.tar.zst");
     std::fs::write(&package, bytes).unwrap();
-    assert!(signer.sign(&package), "signing failed");
+    signer.sign(&package);
     let signature = std::fs::read(signature_path(&package)).unwrap();
     std::fs::remove_file(signature_path(&package)).unwrap();
     (package, signature)
@@ -613,7 +649,7 @@ fn package_signed_in_memory(signer: &Signer, dir: &Path, bytes: &[u8]) -> (PathB
 /// signature over changed bytes is refused.
 #[test]
 fn a_signature_held_in_memory_verifies_the_file_it_signs() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let (package, signature) = package_signed_in_memory(&signer, work.path(), b"package");
     let keyring = Keyring::open(signer.path()).unwrap();
@@ -633,13 +669,13 @@ fn a_signature_held_in_memory_verifies_the_file_it_signs() {
 /// make up for a signature in memory that does not match.
 #[test]
 fn a_signature_held_in_memory_ignores_the_sig_beside_the_file() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let work = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let (_, signature_of_other) = package_signed_in_memory(&signer, other.path(), b"other");
     let package = work.path().join("foo-1.0.0-1-x86_64.pkg.tar.zst");
     std::fs::write(&package, b"package").unwrap();
-    assert!(signer.sign(&package), "signing failed");
+    signer.sign(&package);
     let keyring = Keyring::open(signer.path()).unwrap();
     let policy = Policy::for_package(SigLevel::PACKAGE);
 

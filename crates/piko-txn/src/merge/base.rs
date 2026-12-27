@@ -546,11 +546,11 @@ mod tests {
         assert!(found.base.is_none());
     }
 
-    /// A keyring holding one fresh, fully trusted signing key, or `None` without `gpg`.
-    fn signing_keyring() -> Option<tempfile::TempDir> {
+    /// A keyring holding one fresh, fully trusted signing key.
+    fn signing_keyring() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt as _;
-        let home = tempfile::tempdir().ok()?;
-        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let output = std::process::Command::new("gpg")
             .arg("--homedir")
             .arg(home.path())
@@ -558,12 +558,9 @@ mod tests {
             .args(["--quick-generate-key", "piko test <test@example.invalid>", "ed25519"])
             .args(["sign", "never"])
             .output()
-            .ok()?;
-        if !output.status.success() {
-            eprintln!("skipping: no test key: {}", String::from_utf8_lossy(&output.stderr));
-            return None;
-        }
-        Some(home)
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        home
     }
 
     /// Writes `file.sig`, a detached signature of `file` by the key in `home`.
@@ -585,7 +582,7 @@ mod tests {
     /// newest build that verifies is, and the ones passed over are named, newest first.
     #[test]
     fn a_base_needs_a_signature_the_keyring_accepts() {
-        let Some(home) = signing_keyring() else { return };
+        let home = signing_keyring();
         let dir = cache(&[
             "foo-1.0.0-1-x86_64.pkg.tar.zst",
             "foo-1.5.0-1-x86_64.pkg.tar.zst",
@@ -619,7 +616,7 @@ mod tests {
     /// `PackageOptional` does not let an unsigned build through: a base is optional itself.
     #[test]
     fn an_optional_policy_still_refuses_an_unsigned_base() {
-        let Some(home) = signing_keyring() else { return };
+        let home = signing_keyring();
         let dir = cache(&["foo-1.0.0-1-x86_64.pkg.tar.zst"]);
         let level = SigLevel::PACKAGE.union(SigLevel::PACKAGE_OPTIONAL);
         let check = BaseCheck::new(level, home.path()).unwrap();
@@ -645,7 +642,7 @@ mod tests {
     /// The signature checks are bounded: each one hashes a whole package.
     #[test]
     fn the_signature_checks_are_bounded() {
-        let Some(home) = signing_keyring() else { return };
+        let home = signing_keyring();
         let dir = cache(&[
             "foo-1.0.0-1-x86_64.pkg.tar.zst",
             "foo-1.1.0-1-x86_64.pkg.tar.zst",

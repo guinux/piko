@@ -221,14 +221,14 @@ impl Keyring {
     /// symlink is followed, as for a repository archive, but a FIFO or device node is refused
     /// rather than read.
     ///
-    /// An empty result means GnuPG found no signature at all. This is
-    /// [`decide`](crate::decide)'s "missing" case, not an error here. Whether that is fatal
-    /// is the policy's decision, not this function's.
+    /// The result is never empty. [`decide`](crate::decide) reads an empty list as an unsigned
+    /// file, which `Optional` accepts, and the caller has a signature here.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Gpgme`] if GnuPG could not be run, the files could not be opened or are
-    /// not regular files, or a signing key could not be looked up.
+    /// not regular files, `signature` holds no signature, or a signing key could not be looked up.
+    /// Returns [`Error::NoResult`] if GnuPG stopped before it judged the signature.
     pub fn verify_detached(&self, path: &Path, signature: &Path) -> Result<Vec<SignatureOutcome>> {
         self.verify_against(path, stream(signature, Operation::ReadSignature)?)
     }
@@ -270,12 +270,21 @@ impl Keyring {
             message: source.to_string(),
         })?;
 
-        result.signatures().map(|signature| self.describe(&mut context, path, &signature)).collect()
+        let outcomes = result
+            .signatures()
+            .map(|signature| self.describe(&mut context, path, &signature))
+            .collect::<Result<Vec<_>>>()?;
+        // GPGME reports success, with no signature, when `gpg` dies half-way.
+        if outcomes.is_empty() {
+            return Err(Error::NoResult { path: path.to_path_buf() });
+        }
+        Ok(outcomes)
     }
 
     /// Translates one GPGME signature into piko's own vocabulary.
     ///
-    /// The status mapping is `signing.c:675`'s, and so is the disabled-key test after it.
+    /// The status mapping is `signing.c:675`'s, and so is the disabled-key test after it, except
+    /// that a bad signature stays [`Status::Invalid`] whatever its key.
     ///
     /// # Errors
     ///
@@ -326,6 +335,10 @@ impl Keyring {
 
         let status = if unknown {
             Status::KeyUnknown
+        } else if status == Status::Invalid {
+            // Before the flags of the key: a file that does not match its signature is the news,
+            // whatever became of the key.
+            Status::Invalid
         } else if key.as_ref().is_some_and(|key| key.disabled) {
             // GnuPG reports a signature from a disabled key as good, with the key's usual
             // validity: a disabled key is only noted, never refused, by `gpg --verify`. So the
@@ -402,7 +415,8 @@ impl Keyring {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Gpgme`] if a signature is present but GnuPG could not be run over it.
+    /// Returns [`Error::Gpgme`] or [`Error::NoResult`] if a signature is present but GnuPG could
+    /// not judge it.
     pub fn check(&self, path: &Path, policy: Policy) -> Result<Verdict> {
         self.check_dated(path, policy).map(|checked| checked.verdict)
     }
@@ -437,7 +451,7 @@ impl Keyring {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Gpgme`] if GnuPG could not be run over the signature.
+    /// Returns [`Error::Gpgme`] or [`Error::NoResult`] if GnuPG could not judge the signature.
     pub fn check_bytes(&self, path: &Path, signature: &[u8], policy: Policy) -> Result<Verdict> {
         if !policy.check {
             return Ok(Verdict::Accepted { verified: false });
@@ -497,8 +511,9 @@ fn is_unsigned(signature: &Path) -> bool {
 /// # Errors
 ///
 /// Returns [`Error::KeyringUnusable`] if the policy demands a check and `gpg_dir` cannot be opened.
-/// Returns [`Error::Gpgme`] if a signature is present but GnuPG could not run. A signature that was
-/// checked and refused is not an error here. See [`Verdict::Rejected`].
+/// Returns [`Error::Gpgme`] or [`Error::NoResult`] if a signature is present but GnuPG could not
+/// judge it. A signature that was checked and refused is not an error here. See
+/// [`Verdict::Rejected`].
 pub fn verify_database(archive: &Path, gpg_dir: &Path, sig_level: SigLevel) -> Result<Verdict> {
     verify_database_dated(archive, gpg_dir, sig_level).map(|checked| checked.verdict)
 }

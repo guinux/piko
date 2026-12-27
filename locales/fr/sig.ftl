@@ -4,6 +4,7 @@
 
 sig-error-keyring-unusable = le trousseau { $home } est inutilisable{" "}: { $reason }
 sig-error-gpgme = impossible de { $action } { $path }{" "}: { $message }
+sig-error-no-result = GnuPG s'est arrêté avant de juger la signature de { $path }{" "}; lancez `piko key updatedb` en tant que root, puis réessayez
 sig-error-no-master-key = le trousseau { $home } n'a pas de clé maîtresse piko{" "}; lancez d'abord `piko key init`
 sig-error-key-not-found = la clé { $keyid } n'est pas dans le trousseau { $home }
 sig-error-key-ambiguous = plusieurs clés du trousseau { $home } correspondent à { $keyid }{" "}; désignez la clé par son empreinte
@@ -87,6 +88,7 @@ sig-admin-op-write-conf-file = écrire un fichier de configuration du trousseau
 
 sig-skip-not-in-keyring = { $key } n'est pas dans le trousseau
 sig-skip-disabled = { $key } est désactivée
+sig-skip-revoked = { $key } est révoquée
 sig-skip-missing-fingerprint = il manque l'empreinte
 sig-skip-not-hexadecimal = ce n'est pas une empreinte hexadécimale
 sig-skip-not-full-fingerprint = ce n'est pas une empreinte complète (40 ou 64 chiffres hexadécimaux)

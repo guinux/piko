@@ -11,8 +11,8 @@
 //!
 //! Hermetic: a throwaway GnuPG home builds the key and signs with `--faked-system-time`, so an
 //! older and a newer signature exist without waiting between them. Each mirror is a
-//! `TcpListener` on `127.0.0.1:0`. The tests skip rather than fail when `gpg` is absent, as
-//! `signature_download.rs` does.
+//! `TcpListener` on `127.0.0.1:0`. The tests fail when `gpg` is absent: a skipped test reads as one
+//! that passed.
 
 #![expect(
     clippy::unwrap_used,
@@ -60,11 +60,11 @@ struct Signer {
 }
 
 impl Signer {
-    fn new() -> Option<Self> {
-        let home = tempfile::tempdir().ok()?;
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
         std::fs::set_permissions(home.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .ok()?;
-        let created = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+            .unwrap();
+        let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let output = Command::new("gpg")
             .arg("--homedir")
             .arg(home.path())
@@ -81,12 +81,9 @@ impl Signer {
                 "never",
             ])
             .output()
-            .ok()?;
-        if !output.status.success() {
-            eprintln!("skipping: could not create a test key");
-            return None;
-        }
-        Some(Self { home, created })
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        Self { home, created }
     }
 
     fn keyring(&self) -> Keyring {
@@ -204,7 +201,7 @@ fn refresh(
 /// passes, and the signature's date is what refuses it.
 #[test]
 fn a_replayed_older_signed_database_is_refused() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let sync = SyncDir::new();
     // The archive dates agree with the signatures here. The next test separates them.
     let old = database("old", STAMP - 86_400);
@@ -233,7 +230,7 @@ fn a_replayed_older_signed_database_is_refused() {
 /// date, and it could not have written the signature date.
 #[test]
 fn a_signed_database_is_dated_by_its_signature_not_its_archive() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let sync = SyncDir::new();
     let current = database("current", STAMP);
     install(sync.path(), &current, Some(&signer.sign(&current, 2_000)));
@@ -251,7 +248,7 @@ fn a_signed_database_is_dated_by_its_signature_not_its_archive() {
 /// incomparable, and so acceptable, dropping the `.sig` would bypass the whole check.
 #[test]
 fn leaving_out_the_signature_does_not_bypass_the_check() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let sync = SyncDir::new();
     let current = database("current", STAMP);
     install(sync.path(), &current, Some(&signer.sign(&current, 2_000)));
@@ -281,7 +278,7 @@ fn leaving_out_the_signature_does_not_bypass_the_check() {
 /// A newer signed database is accepted: the check refuses a step back, not a step forward.
 #[test]
 fn a_newer_signed_database_is_installed() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let sync = SyncDir::new();
     let current = database("current", STAMP);
     install(sync.path(), &current, Some(&signer.sign(&current, 1_000)));
@@ -305,7 +302,7 @@ fn a_newer_signed_database_is_installed() {
 /// its databases.
 #[test]
 fn an_unsigned_database_with_a_forged_date_is_accepted() {
-    let Some(signer) = Signer::new() else { return };
+    let signer = Signer::new();
     let sync = SyncDir::new();
     install(sync.path(), &database("current", STAMP), None);
     let forged = database("old content, forged date", STAMP + 86_400);

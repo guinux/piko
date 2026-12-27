@@ -1,6 +1,7 @@
 //! Creating a keyring, importing keys into it, and granting or revoking their trust.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read as _, Write as _},
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
@@ -346,9 +347,13 @@ impl KeyringAdmin {
         // a keyring whose `trustdb.gpg` it cannot read, and a fresh home has none until
         // something writes trust.
         let trustdb = admin.home.join(TRUSTDB);
-        if !piko_db::fs_util::exists_no_follow(&trustdb) {
+        if outcome.master_key_created
+            || outcome.master_key_expiry_removed
+            || !piko_db::fs_util::exists_no_follow(&trustdb)
+        {
             admin.update_trustdb()?;
         }
+        admin.restrict_modes()?;
         // Over an existing keyring too: GnuPG creates this file at `0600` whenever it is absent, and
         // no other user can then verify a signature.
         if piko_db::fs_util::exists_no_follow(&trustdb) {
@@ -459,25 +464,73 @@ impl KeyringAdmin {
         self.find_master_key(context)?.ok_or_else(|| Error::NoMasterKey { home: self.home.clone() })
     }
 
-    /// Imports OpenPGP key material from `path` (armored or binary).
+    /// Brings the keyring to the state every user can verify against, after `change` ran: the
+    /// validity of the keys is recomputed, and no file is left writable by another user.
+    ///
+    /// It runs whether or not `change` failed, since a change that stopped half-way still changed
+    /// the keyring. The error of `change` comes first.
+    ///
+    /// GnuPG recomputes the validity at its next run, and dies when it cannot write the result. So
+    /// a check by a user who cannot write the keyring would get no answer until root ran GnuPG.
+    /// `pacman-key` runs `--check-trustdb` after each change for the same reason.
+    pub(crate) fn settled<T>(&self, change: Result<T>) -> Result<T> {
+        let settled = self.update_trustdb().and_then(|()| self.restrict_modes());
+        let value = change?;
+        settled?;
+        Ok(value)
+    }
+
+    /// Clears the write bits of the group and of others on each file directly in the keyring.
+    ///
+    /// GnuPG creates some of its files with the mode the umask gives. Under a umask of `002`,
+    /// they are writable by the group, and [`Self::open`] then refuses the keyring.
+    fn restrict_modes(&self) -> Result<()> {
+        let failed = |path: &Path, source: std::io::Error| {
+            Error::gpgme(path, Operation::SetKeyringFileMode, source)
+        };
+        for entry in std::fs::read_dir(&self.home).map_err(|source| failed(&self.home, source))? {
+            let path = entry.map_err(|source| failed(&self.home, source))?.path();
+            let writable = std::fs::symlink_metadata(&path).and_then(|metadata| {
+                let mode = metadata.permissions().mode() & 0o7777;
+                if !metadata.is_file() || mode & OTHERS_WRITE == 0 {
+                    return Ok(None);
+                }
+                no_follow(File::options().read(true)).open(&path).map(|file| Some((file, mode)))
+            });
+            match writable {
+                Ok(None) => {}
+                Ok(Some((file, mode))) => {
+                    fchmod(&file, &path, mode & !OTHERS_WRITE, Operation::SetKeyringFileMode)?;
+                }
+                // GnuPG removed its own lock or temporary file.
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(failed(&path, source)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Imports OpenPGP key material from `path` (armored or binary): keys, or the revocation
+    /// certificate of a key.
     ///
     /// # Errors
     ///
-    /// [`Error::Gpgme`] if `path` cannot be read or does not hold key material GnuPG accepts.
+    /// [`Error::Gpgme`] if `path` cannot be read, or if GnuPG finds no key and no new revocation
+    /// in it.
     pub fn import(&self, path: &Path) -> Result<ImportSummary> {
         // The open refuses a FIFO or device node rather than blocking on it or reading it
         // without end.
         let file = piko_db::fs_util::open_following_symlinks(path)
             .map_err(|source| Error::gpgme(path, Operation::Read, source))?;
-        self.import_file(file, path)
+        self.settled(self.import_file(file, path))
     }
 
-    /// Imports OpenPGP key material from `file`, already opened from `path` and checked by the
-    /// caller.
+    /// As [`Self::import`], from `file`, already opened from `path` and checked by the caller,
+    /// who also calls [`Self::settled`].
     ///
     /// # Errors
     ///
-    /// [`Error::Gpgme`] if `file` cannot be read or does not hold key material GnuPG accepts.
+    /// As [`Self::import`].
     pub(crate) fn import_file(&self, file: std::fs::File, path: &Path) -> Result<ImportSummary> {
         let mut context = self.context()?;
         // Streamed, not loaded: `gpgme::Data::load` allocates the whole file up front, and the
@@ -491,6 +544,16 @@ impl KeyringAdmin {
             .map_err(|wrapped| describe(wrapped.error().to_string()))?;
         let result =
             context.import(data).map_err(|source| Error::gpgme(path, Operation::Import, source))?;
+        // GPGME reports success for a file that is no key at all, and for a truncated one. Each key
+        // GnuPG took, an unchanged one too, is in `imports`. A revocation certificate is not.
+        let took_a_key = result.imports().any(|import| import.result().is_ok());
+        if !took_a_key && result.new_revocations() == 0 {
+            return Err(Error::gpgme(
+                path,
+                Operation::Import,
+                "GnuPG found no key and no new revocation in it",
+            ));
+        }
         Ok(ImportSummary::from_gpgme(&result))
     }
 
@@ -515,38 +578,42 @@ impl KeyringAdmin {
     /// # Errors
     ///
     /// [`Error::NoMasterKey`] if [`Self::init`] was never run. [`Error::KeyNotFound`] if
-    /// `fingerprint` is not in the keyring.
+    /// `fingerprint` is not in the keyring. [`Error::Gpgme`] if GnuPG does not sign the key, as
+    /// when it is revoked.
     pub fn lsign(&self, fingerprint: &str) -> Result<bool> {
-        let mut context = self.context()?;
-        // GPGME does not fetch a key's certifications by default. `UserId::signatures()` is
-        // silently empty without this. The idempotency check below would then always say "not yet
-        // signed", and pile up a duplicate local signature on every `populate`.
-        context
-            .set_key_list_mode(gpgme::KeyListMode::LOCAL | gpgme::KeyListMode::SIGS)
-            .map_err(|source| Error::gpgme(&self.home, Operation::SetKeyListMode, source))?;
-        let master = self.master_key(&mut context)?;
-        let target = self.get_key(&mut context, fingerprint)?;
+        self.settled(self.certify(fingerprint))
+    }
 
-        // `UserId::signature` returns only a usable certification. It already drops a bad
-        // one, a revocation, and one whose status is not `NO_ERROR` (`gpgme-0.11.0`
-        // `keys.rs:622`). Its presence alone answers "already signed".
-        let already_signed =
-            target.user_ids().next().is_some_and(|uid| uid.signature(&master).is_some());
-        if already_signed {
+    fn certify(&self, fingerprint: &str) -> Result<bool> {
+        let mut context = self.certifications_context()?;
+        let master = self.master_key(&mut context)?;
+        let mut target = Target::new(self.get_key(&mut context, fingerprint)?);
+        self.certify_target(&mut context, &master, &mut target)
+    }
+
+    /// As [`Self::lsign`], for a `target` listed by a [`Self::certifications_context`].
+    pub(crate) fn certify_target(
+        &self,
+        context: &mut gpgme::Context,
+        master: &gpgme::Key,
+        target: &mut Target,
+    ) -> Result<bool> {
+        if target.is_certified_by(master) {
             return Ok(false);
         }
-
+        context.clear_signers();
         context
-            .add_signer(&master)
+            .add_signer(master)
             .map_err(|source| self.agent_error(Operation::SelectSigner, &source))?;
         context
             .sign_key_with_flags(
-                &target,
+                &target.key,
                 std::iter::empty::<String>(),
                 Duration::ZERO,
                 gpgme::KeySigningFlags::LOCAL,
             )
             .map_err(|source| self.agent_error(Operation::LocallySign, &source))?;
+        target.certified = true;
         Ok(true)
     }
 
@@ -555,11 +622,8 @@ impl KeyringAdmin {
     /// A no-op if the key already carries `level`. It then returns `false` rather than setting it
     /// again, as [`Self::lsign`] and [`Self::disable`] do.
     ///
-    /// Each call that is not a no-op drives a whole `gpgme_op_interact` session. `populate` calls
-    /// this once per `-trusted` line on every run. So an already-populated keyring runs none of
-    /// those sessions: on a five-key fixture, a second `populate` takes 112 ms with this check
-    /// and 295 ms without. The no-op is also what makes `PopulateSummary::trust_set` count keys
-    /// the call changed, rather than lines it read.
+    /// The no-op saves a whole `gpgme_op_interact` session, and is what makes
+    /// `PopulateSummary::trust_set` count the keys a call changed, rather than the lines it read.
     ///
     /// # Errors
     ///
@@ -567,14 +631,33 @@ impl KeyringAdmin {
     /// is [`OwnerTrust::Unknown`] or [`OwnerTrust::Undefined`]. Neither is settable through
     /// GnuPG's trust menu.
     pub fn set_owner_trust(&self, fingerprint: &str, level: OwnerTrust) -> Result<bool> {
-        let digit = level.interactive_digit()?;
+        self.settled(self.assign_owner_trust(fingerprint, level))
+    }
+
+    fn assign_owner_trust(&self, fingerprint: &str, level: OwnerTrust) -> Result<bool> {
+        // A level the menu does not offer is refused before the key is looked up.
+        level.interactive_digit()?;
         let mut context = self.context()?;
-        let target = self.get_key(&mut context, fingerprint)?;
-        if OwnerTrust::from_gpgme(target.owner_trust()) == level {
+        let mut target = Target::new(self.get_key(&mut context, fingerprint)?);
+        self.trust_target(&mut context, &mut target, level)
+    }
+
+    /// As [`Self::set_owner_trust`], for a `target` already listed.
+    pub(crate) fn trust_target(
+        &self,
+        context: &mut gpgme::Context,
+        target: &mut Target,
+        level: OwnerTrust,
+    ) -> Result<bool> {
+        if target.owner_trust == level {
             return Ok(false);
         }
-        let script = ScriptedInteractor::set_owner_trust(digit, level == OwnerTrust::Ultimate);
-        self.interact(&mut context, &target, script, Operation::SetOwnertrust)?;
+        let script = ScriptedInteractor::set_owner_trust(
+            level.interactive_digit()?,
+            level == OwnerTrust::Ultimate,
+        );
+        self.interact(context, &target.key, script, Operation::SetOwnertrust)?;
+        target.owner_trust = level;
         Ok(true)
     }
 
@@ -610,32 +693,83 @@ impl KeyringAdmin {
     ///
     /// [`Error::KeyNotFound`] if `fingerprint` is not in the keyring.
     pub fn disable(&self, fingerprint: &str) -> Result<bool> {
+        self.settled(self.disable_key(fingerprint))
+    }
+
+    fn disable_key(&self, fingerprint: &str) -> Result<bool> {
         let mut context = self.context()?;
-        let target = self.get_key(&mut context, fingerprint)?;
-        let trusted =
-            OwnerTrust::from_gpgme(target.owner_trust()).rank() > OwnerTrust::Never.rank();
+        let mut target = Target::new(self.get_key(&mut context, fingerprint)?);
+        self.disable_target(&mut context, &mut target)
+    }
+
+    /// As [`Self::disable`], for a `target` already listed.
+    pub(crate) fn disable_target(
+        &self,
+        context: &mut gpgme::Context,
+        target: &mut Target,
+    ) -> Result<bool> {
+        let trusted = target.owner_trust.rank() > OwnerTrust::Never.rank();
         if trusted {
-            let digit = OwnerTrust::Never.interactive_digit()?;
-            let script = ScriptedInteractor::set_owner_trust(digit, false);
-            self.interact(&mut context, &target, script, Operation::SetOwnertrust)?;
+            self.trust_target(context, target, OwnerTrust::Never)?;
         }
-        let enabled = !target.is_disabled();
+        let enabled = !target.disabled;
         if enabled {
             let script = ScriptedInteractor::disable();
-            self.interact(&mut context, &target, script, Operation::Disable)?;
+            self.interact(context, &target.key, script, Operation::Disable)?;
+            target.disabled = true;
         }
         Ok(trusted || enabled)
     }
 
-    pub(crate) fn is_disabled(&self, fingerprint: &str) -> Result<bool> {
+    /// The keys `fingerprints` name, in one listing, by a [`Self::certifications_context`].
+    ///
+    /// For the 43 keys that the lists of `archlinux-keyring` name, this listing takes 0.06 s, and
+    /// one listing for each key 0.40 s.
+    pub(crate) fn targets(
+        &self,
+        context: &mut gpgme::Context,
+        fingerprints: &[String],
+    ) -> Result<Targets> {
+        let mut targets = Targets::default();
+        // GnuPG takes the fingerprints as arguments, and the kernel bounds those of one program.
+        for some in fingerprints.chunks(MAX_LISTED_FINGERPRINTS) {
+            let keys = context
+                .find_keys(some.iter().map(String::as_str))
+                .map_err(|source| Error::gpgme(&self.home, Operation::ListKeys, source))?;
+            for key in keys {
+                targets.insert(self.readable(key)?);
+            }
+        }
+        // GnuPG leaves a key it does not hold out of the listing, and GPGME does not say that a
+        // listing stopped half-way. Only a lookup of its own tells the two apart.
+        for fingerprint in fingerprints {
+            if targets.find(fingerprint).is_none() {
+                match self.get_key(context, fingerprint) {
+                    Ok(key) => targets.insert(key),
+                    Err(Error::KeyNotFound { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    /// A context that lists the certifications of each key.
+    ///
+    /// GPGME leaves them out by default, with no error: every key then reads as not signed yet.
+    pub(crate) fn certifications_context(&self) -> Result<gpgme::Context> {
         let mut context = self.context()?;
-        Ok(self.get_key(&mut context, fingerprint)?.is_disabled())
+        context
+            .set_key_list_mode(gpgme::KeyListMode::LOCAL | gpgme::KeyListMode::SIGS)
+            .map_err(|source| Error::gpgme(&self.home, Operation::SetKeyListMode, source))?;
+        Ok(context)
     }
 
     /// Deletes the public key `fingerprint`.
     ///
     /// `allow_secret` must be `true` to also delete a matching secret key. That covers piko's own
-    /// master key, so it is never removed by accident.
+    /// master key, so it is never removed by accident. This call asks nothing: the caller has the
+    /// answer of the user.
     ///
     /// piko decides this refusal, rather than GnuPG. GPGME rejects the same case on its own,
     /// but reports only `GPG_ERR_CONFLICT`. That message names neither the key nor the next
@@ -650,21 +784,46 @@ impl KeyringAdmin {
     ///
     /// [`Error::KeyNotFound`] if `fingerprint` is not in the keyring.
     /// [`Error::SecretKeyRefused`] if the key has a secret key and `allow_secret` is `false`.
+    /// [`Error::Gpgme`] if the key is still there afterwards.
     pub fn delete(&self, fingerprint: &str, allow_secret: bool) -> Result<()> {
         let mut context = self.context()?;
         let target = self.get_key(&mut context, fingerprint)?;
         let mut flags = gpgme::DeleteKeyFlags::empty();
         if allow_secret {
-            flags |= gpgme::DeleteKeyFlags::ALLOW_SECRET;
+            // Without `FORCE`, the agent of GnuPG asks its own question in a window or on the
+            // terminal, and refuses when it can open neither.
+            flags |= gpgme::DeleteKeyFlags::ALLOW_SECRET | gpgme::DeleteKeyFlags::FORCE;
         } else if self.has_secret_key(&mut context, &target)? {
             return Err(Error::SecretKeyRefused {
                 home: self.home.clone(),
                 keyid: fingerprint.to_owned(),
             });
         }
-        context
+        let deleted = context
             .delete_key_with_flags(&target, flags)
             .map_err(|source| Error::gpgme(&self.home, Operation::Delete, source))
+            .and_then(|()| self.ensure_absent(&mut context, &target));
+        self.settled(deleted)
+    }
+
+    /// Fails if `key` is in the keyring. GPGME reports success for a deletion that the agent of
+    /// GnuPG refused.
+    fn ensure_absent(&self, context: &mut gpgme::Context, key: &gpgme::Key) -> Result<()> {
+        let fingerprint = self.fingerprint_of(key)?;
+        match self.get_key(context, fingerprint) {
+            Err(Error::KeyNotFound { .. }) => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(Error::gpgme(
+                fingerprint,
+                Operation::Delete,
+                "GnuPG left the key in the keyring",
+            )),
+        }
+    }
+
+    fn fingerprint_of<'key>(&self, key: &'key gpgme::Key) -> Result<&'key str> {
+        key.fingerprint()
+            .map_err(|_| Error::gpgme(&self.home, Operation::ReadFingerprint, "not valid UTF-8"))
     }
 
     /// Every public key currently in the keyring.
@@ -692,11 +851,8 @@ impl KeyringAdmin {
     ///
     /// [`Error::Gpgme`] if GnuPG cannot be run.
     pub fn find_keys(&self, patterns: &[String]) -> Result<Vec<KeyInfo>> {
-        let mut context = self.context()?;
         // The certifications tell a key the master key signed from one it did not.
-        context
-            .set_key_list_mode(gpgme::KeyListMode::LOCAL | gpgme::KeyListMode::SIGS)
-            .map_err(|source| Error::gpgme(&self.home, Operation::SetKeyListMode, source))?;
+        let mut context = self.certifications_context()?;
         let keys = context
             .find_keys(patterns.iter().map(String::as_str))
             .map_err(|source| Error::gpgme(&self.home, Operation::ListKeys, source))?;
@@ -741,10 +897,7 @@ impl KeyringAdmin {
     /// [`Error::KeyNotFound`] if `keyid` matches no key, and [`Error::KeyAmbiguous`] if it matches
     /// more than one.
     pub fn describe_key(&self, keyid: &str) -> Result<KeyInfo> {
-        let mut context = self.context()?;
-        context
-            .set_key_list_mode(gpgme::KeyListMode::LOCAL | gpgme::KeyListMode::SIGS)
-            .map_err(|source| Error::gpgme(&self.home, Operation::SetKeyListMode, source))?;
+        let mut context = self.certifications_context()?;
         let key = self.get_key(&mut context, keyid)?;
         let masters = self.master_key_ids()?;
         self.describe_among(&key, &masters)
@@ -766,9 +919,7 @@ impl KeyringAdmin {
     /// Describes `key`, listed with its certifications. `masters` are the long key IDs of
     /// [`Self::master_key_ids`].
     fn describe_among(&self, key: &gpgme::Key, masters: &[String]) -> Result<KeyInfo> {
-        let fingerprint = key
-            .fingerprint()
-            .map_err(|_| Error::gpgme(&self.home, Operation::ReadFingerprint, "not valid UTF-8"))?;
+        let fingerprint = self.fingerprint_of(key)?;
         let primary = key.primary_key();
         let validity = key
             .user_ids()
@@ -852,10 +1003,7 @@ impl KeyringAdmin {
     }
 
     fn has_secret_key(&self, context: &mut gpgme::Context, key: &gpgme::Key) -> Result<bool> {
-        let fingerprint = key
-            .fingerprint()
-            .map_err(|_| Error::gpgme(&self.home, Operation::ReadFingerprint, "not valid UTF-8"))?;
-        match context.get_secret_key(fingerprint) {
+        match context.get_secret_key(self.fingerprint_of(key)?) {
             Ok(_) => Ok(true),
             Err(source) if source.code() == gpgme::Error::EOF.code() => Ok(false),
             Err(source) => Err(Error::gpgme(&self.home, Operation::LookUpKey, source)),
@@ -869,6 +1017,71 @@ fn master_key_id(key: &gpgme::Key) -> Option<String> {
     let ultimate = OwnerTrust::from_gpgme(key.owner_trust()) == OwnerTrust::Ultimate;
     ultimate.then(|| key.id().ok().map(str::to_owned)).flatten()
 }
+
+/// The most fingerprints one listing names: 66 KB of arguments, for the longest fingerprint.
+const MAX_LISTED_FINGERPRINTS: usize = 1000;
+
+/// A key to change, as the last listing or the last change left it.
+pub(crate) struct Target {
+    key: gpgme::Key,
+    pub(crate) disabled: bool,
+    owner_trust: OwnerTrust,
+    /// Whether the master key certified it since the listing.
+    certified: bool,
+}
+
+impl Target {
+    fn new(key: gpgme::Key) -> Self {
+        Self {
+            disabled: key.is_disabled(),
+            owner_trust: OwnerTrust::from_gpgme(key.owner_trust()),
+            certified: false,
+            key,
+        }
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.key.is_revoked()
+    }
+
+    /// `UserId::signature` returns only a usable certification. It already drops a bad one, a
+    /// revocation, and one whose status is not `NO_ERROR` (`gpgme-0.11.0` `keys.rs:622`). Its
+    /// presence alone answers "already signed".
+    fn is_certified_by(&self, master: &gpgme::Key) -> bool {
+        self.certified
+            || self.key.user_ids().next().is_some_and(|uid| uid.signature(master).is_some())
+    }
+}
+
+/// The keys of [`KeyringAdmin::targets`].
+#[derive(Default)]
+pub(crate) struct Targets {
+    keys: Vec<Target>,
+    /// The index of each key in `keys`, by the fingerprint of each of its subkeys. GnuPG finds a
+    /// key by any of them, and the primary key is one.
+    by_fingerprint: HashMap<String, usize>,
+}
+
+impl Targets {
+    fn insert(&mut self, key: gpgme::Key) {
+        let index = self.keys.len();
+        for subkey in key.subkeys() {
+            if let Ok(fingerprint) = subkey.fingerprint() {
+                self.by_fingerprint.insert(fingerprint.to_ascii_uppercase(), index);
+            }
+        }
+        self.keys.push(Target::new(key));
+    }
+
+    /// The key `fingerprint` names, or `None` when the keyring does not hold it.
+    pub(crate) fn find(&mut self, fingerprint: &str) -> Option<&mut Target> {
+        let index = *self.by_fingerprint.get(&fingerprint.to_ascii_uppercase())?;
+        self.keys.get_mut(index)
+    }
+}
+
+/// The write bits of the group and of others.
+const OTHERS_WRITE: u32 = 0o022;
 
 /// The trust database `pacman-key`'s `check_keyring` insists on reading.
 const TRUSTDB: &str = "trustdb.gpg";
@@ -1088,7 +1301,7 @@ fn create_keyring_dir(home: &Path) -> Result<bool> {
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use super::*;
-    use crate::throwaway::{ThrowawayAdmin, private_dir};
+    use crate::throwaway::{ThrowawayAdmin, Vendor, private_dir, read_only};
 
     /// `pacman-key`'s `check_keyring` (`pacman-key.sh.in:262`) refuses a keyring whose
     /// `pubring.gpg` or `trustdb.gpg` it cannot read. Without both, `archlinux-keyring`'s
@@ -1096,7 +1309,7 @@ mod tests {
     /// root then ends up with an empty keyring, and cannot verify any later package.
     #[test]
     fn init_lays_down_the_layout_pacman_key_insists_on() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         let home = admin.home().to_path_buf();
         for name in ["pubring.gpg", "secring.gpg", "gpg.conf", "gpg-agent.conf"] {
             std::fs::remove_file(home.join(name)).ok();
@@ -1185,9 +1398,9 @@ mod tests {
     /// the [`ThrowawayAdmin`]'s keyring. It is a "foreign" key to import, sign, and trust. It
     /// stands in for a vendor's packager key the way `archlinux.gpg`'s keys stand in for real
     /// ones.
-    fn foreign_public_key() -> Option<(tempfile::TempPath, String)> {
-        let home = private_dir()?;
-        let mut context = piko_sig::open_context(home.path()).ok()?;
+    fn foreign_public_key() -> (tempfile::TempPath, String) {
+        let home = private_dir();
+        let mut context = piko_sig::open_context(home.path()).unwrap();
         let generated = context
             .create_key_with_flags(
                 "foreign test key <foreign@example.invalid>",
@@ -1195,15 +1408,15 @@ mod tests {
                 Duration::ZERO,
                 gpgme::CreateKeyFlags::SIGN | gpgme::CreateKeyFlags::NOPASSWD,
             )
-            .ok()?;
-        let fingerprint = generated.fingerprint().ok()?.to_owned();
-        let key = context.get_key(&fingerprint).ok()?;
-        let mut exported = gpgme::Data::new().ok()?;
-        context.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).ok()?;
+            .unwrap();
+        let fingerprint = generated.fingerprint().unwrap().to_owned();
+        let key = context.get_key(&fingerprint).unwrap();
+        let mut exported = gpgme::Data::new().unwrap();
+        context.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).unwrap();
         // Outside the keyring, which is removed here: its agent exits with it.
-        let path = tempfile::NamedTempFile::new().ok()?.into_temp_path();
-        std::fs::write(&path, exported.try_into_bytes()?).ok()?;
-        Some((path, fingerprint))
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&path, exported.try_into_bytes().unwrap()).unwrap();
+        (path, fingerprint)
     }
 
     /// As [`foreign_public_key`], but with a second user ID.
@@ -1217,9 +1430,9 @@ mod tests {
     /// idempotency shows up only across separate processes, each with a fresh `gpg-agent`
     /// interaction — not within one already-warmed-up test process. Run `piko key lsign-key`
     /// twice from a shell to see that half.
-    fn foreign_public_key_with_two_uids() -> Option<(tempfile::TempPath, String)> {
-        let home = private_dir()?;
-        let mut context = piko_sig::open_context(home.path()).ok()?;
+    fn foreign_public_key_with_two_uids() -> (tempfile::TempPath, String) {
+        let home = private_dir();
+        let mut context = piko_sig::open_context(home.path()).unwrap();
         let generated = context
             .create_key_with_flags(
                 "foreign multi-uid key <foreign@example.invalid>",
@@ -1227,24 +1440,24 @@ mod tests {
                 Duration::ZERO,
                 gpgme::CreateKeyFlags::SIGN | gpgme::CreateKeyFlags::NOPASSWD,
             )
-            .ok()?;
-        let fingerprint = generated.fingerprint().ok()?.to_owned();
-        let key = context.get_key(&fingerprint).ok()?;
-        context.add_uid(&key, "foreign multi-uid key (second) <foreign2@example.invalid>").ok()?;
-        let key = context.get_key(&fingerprint).ok()?;
+            .unwrap();
+        let fingerprint = generated.fingerprint().unwrap().to_owned();
+        let key = context.get_key(&fingerprint).unwrap();
+        context.add_uid(&key, "foreign multi-uid key (second) <foreign2@example.invalid>").unwrap();
+        let key = context.get_key(&fingerprint).unwrap();
         assert_eq!(key.user_ids().count(), 2, "fixture must actually carry two user IDs");
-        let mut exported = gpgme::Data::new().ok()?;
-        context.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).ok()?;
+        let mut exported = gpgme::Data::new().unwrap();
+        context.export_keys([&key], gpgme::ExportMode::empty(), &mut exported).unwrap();
         // Outside the keyring, which is removed here: its agent exits with it.
-        let path = tempfile::NamedTempFile::new().ok()?.into_temp_path();
-        std::fs::write(&path, exported.try_into_bytes()?).ok()?;
-        Some((path, fingerprint))
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&path, exported.try_into_bytes().unwrap()).unwrap();
+        (path, fingerprint)
     }
 
     #[test]
     fn lsign_converges_on_a_key_with_more_than_one_user_id() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key_with_two_uids() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key_with_two_uids();
         admin.import(&foreign_path).unwrap();
 
         assert!(admin.lsign(&fingerprint).unwrap(), "the first lsign should be new");
@@ -1254,8 +1467,8 @@ mod tests {
 
     #[test]
     fn a_key_can_be_imported_signed_trusted_disabled_and_deleted() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key();
 
         let imported = admin.import(&foreign_path).unwrap();
         assert_eq!(imported.imported, 1);
@@ -1284,49 +1497,14 @@ mod tests {
         assert!(after.iter().all(|key| key.fingerprint != fingerprint));
     }
 
-    /// A vendor's master key and a packager key it certifies, exported to one file: the file, then
-    /// the fingerprint of each.
-    fn vendor_keys() -> Option<(tempfile::TempPath, String, String)> {
-        let home = private_dir()?;
-        let mut context = piko_sig::open_context(home.path()).ok()?;
-        let mut keys = Vec::new();
-        for (user_id, usage) in [
-            ("vendor master <master@example.invalid>", gpgme::CreateKeyFlags::CERT),
-            ("packager <packager@example.invalid>", gpgme::CreateKeyFlags::SIGN),
-        ] {
-            let flags = usage | gpgme::CreateKeyFlags::NOPASSWD;
-            let generated =
-                context.create_key_with_flags(user_id, "ed25519", Duration::ZERO, flags).ok()?;
-            let fingerprint = generated.fingerprint().ok()?.to_owned();
-            keys.push((context.get_key(&fingerprint).ok()?, fingerprint));
-        }
-        let [(master, master_fingerprint), (packager, packager_fingerprint)] =
-            <[_; 2]>::try_from(keys).ok()?;
-        context.add_signer(&master).ok()?;
-        context
-            .sign_key_with_flags(
-                &packager,
-                std::iter::empty::<String>(),
-                Duration::ZERO,
-                gpgme::KeySigningFlags::empty(),
-            )
-            .ok()?;
-        let mut exported = gpgme::Data::new().ok()?;
-        context
-            .export_keys([&master, &packager], gpgme::ExportMode::empty(), &mut exported)
-            .ok()?;
-        let path = tempfile::NamedTempFile::new().ok()?.into_temp_path();
-        std::fs::write(&path, exported.try_into_bytes()?).ok()?;
-        Some((path, master_fingerprint, packager_fingerprint))
-    }
-
     /// GnuPG counts the certifications of a disabled key as long as it has ownertrust. A vendor
     /// master key that `-revoked` names would then still make packager keys valid.
     #[test]
     fn a_disabled_key_makes_no_other_key_valid() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((path, master, packager)) = vendor_keys() else { return };
-        admin.import(&path).unwrap();
+        let admin = ThrowawayAdmin::new();
+        let vendor = Vendor::new();
+        let (master, packager) = (vendor.master.clone(), vendor.packager.clone());
+        admin.import(&vendor.exported(&[&master, &packager])).unwrap();
         admin.lsign(&master).unwrap();
         admin.set_owner_trust(&master, OwnerTrust::Full).unwrap();
         let validity = |fingerprint: &str| admin.describe_key(fingerprint).unwrap().validity;
@@ -1344,12 +1522,133 @@ mod tests {
         assert_eq!(validity(&packager), OwnerTrust::Unknown);
     }
 
+    /// A user who is not root checks signatures against a keyring only root writes. GnuPG dies when
+    /// it has to recompute the validity of the keys there, so each change has to do it.
+    #[test]
+    fn a_user_who_cannot_write_the_keyring_verifies_after_each_change() {
+        let admin = ThrowawayAdmin::new();
+        let vendor = Vendor::new();
+        let (master, packager) = (vendor.master.as_str(), vendor.packager.as_str());
+        let signed = vendor.signed_file();
+        let policy = piko_sig::Policy::for_package(piko_db::config::SigLevel::PACKAGE);
+        let verdict = || {
+            read_only(admin.home(), || {
+                piko_sig::Keyring::open(admin.home()).unwrap().check(&signed.path(), policy)
+            })
+        };
+        let untrusted = |change: &str| {
+            let verdict = verdict();
+            assert!(
+                matches!(
+                    verdict,
+                    Ok(piko_sig::Verdict::Rejected(piko_sig::Rejection::UnknownTrust { .. }))
+                ),
+                "{change}: {verdict:?}"
+            );
+        };
+
+        admin.import(&vendor.exported(&[master, packager])).unwrap();
+        untrusted("import");
+        admin.lsign(master).unwrap();
+        untrusted("lsign");
+        admin.set_owner_trust(master, OwnerTrust::Full).unwrap();
+        assert_eq!(verdict().unwrap(), piko_sig::Verdict::Accepted { verified: true });
+        admin.disable(master).unwrap();
+        untrusted("disable");
+        admin.lsign(packager).unwrap();
+        assert_eq!(verdict().unwrap(), piko_sig::Verdict::Accepted { verified: true });
+        admin.delete(master, false).unwrap();
+        assert_eq!(verdict().unwrap(), piko_sig::Verdict::Accepted { verified: true });
+    }
+
+    /// GnuPG creates some files with the mode the umask gives, and a file its group can write makes
+    /// the keyring unusable.
+    #[test]
+    fn a_change_leaves_no_file_its_group_can_write() {
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, _) = foreign_public_key();
+        let left_by_gnupg = admin.home().join(".gpg-v21-migrated");
+        std::fs::write(&left_by_gnupg, "").unwrap();
+        std::fs::set_permissions(&left_by_gnupg, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(KeyringAdmin::open(admin.home()).is_err(), "the fixture must be refused");
+
+        admin.import(&foreign_path).unwrap();
+
+        KeyringAdmin::open(admin.home()).unwrap();
+        let mode = std::fs::metadata(&left_by_gnupg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    /// GPGME reports success for each of these files.
+    #[test]
+    fn import_refuses_a_file_with_no_key_and_takes_a_revocation_certificate() {
+        let admin = ThrowawayAdmin::new();
+        let vendor = Vendor::new();
+        let exported = vendor.exported(&[&vendor.packager]);
+        let key = std::fs::read(&exported).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let half = key.len().checked_div(2).unwrap();
+        for contents in [&b""[..], b"<html>404</html>", key.get(..half).unwrap()] {
+            std::fs::write(&file, contents).unwrap();
+            let error = admin.import(&file).unwrap_err();
+            assert!(
+                matches!(error, Error::Gpgme { action: Operation::Import, .. }),
+                "{contents:?}: {error:?}"
+            );
+        }
+
+        admin.import(&exported).unwrap();
+        assert_eq!(admin.import(&exported).unwrap().unchanged, 1, "a known key is no error");
+        std::fs::write(&file, vendor.revocation_certificate(&vendor.packager)).unwrap();
+        assert_eq!(admin.import(&file).unwrap().new_revocations, 1);
+        assert!(admin.describe_key(&vendor.packager).unwrap().is_revoked);
+    }
+
+    /// The agent of GnuPG asks its own question before it deletes a secret key. Here it can open no
+    /// window, as in a script or a container.
+    #[test]
+    fn delete_removes_a_secret_key_without_asking_again() {
+        let admin = ThrowawayAdmin::with_agent_conf("pinentry-program /bin/false\n");
+        let master = admin.list_keys().unwrap().remove(0).fingerprint;
+
+        admin.delete(&master, true).unwrap();
+
+        assert!(admin.list_keys().unwrap().is_empty());
+        let mut context = admin.context().unwrap();
+        assert!(admin.own_secret_keys(&mut context).unwrap().is_empty());
+    }
+
+    /// GPGME reports success for a deletion that the agent of GnuPG refused.
+    #[test]
+    fn a_deletion_gnupg_did_not_make_is_an_error() {
+        let admin = ThrowawayAdmin::new();
+        let master = admin.list_keys().unwrap().remove(0).fingerprint;
+        let secrets = admin.home().join("private-keys-v1.d");
+        let chmod = |mode| {
+            std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        chmod(0o500);
+        // The mode has no effect for root.
+        if std::fs::write(secrets.join("probe"), "").is_ok() {
+            return;
+        }
+
+        let result = admin.delete(&master, true);
+
+        chmod(0o700);
+        assert!(
+            matches!(result, Err(Error::Gpgme { action: Operation::Delete, .. })),
+            "{result:?}"
+        );
+        assert_eq!(admin.list_keys().unwrap().len(), 1);
+    }
+
     /// Ultimate is the one level GnuPG asks an extra confirmation for. No other test drives
     /// that prompt, so this is what checks `edit_ownertrust.set_ultimate.okay`'s own name.
     #[test]
     fn ultimate_answers_gnupgs_extra_confirmation() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key();
         admin.import(&foreign_path).unwrap();
 
         assert!(admin.set_owner_trust(&fingerprint, OwnerTrust::Ultimate).unwrap());
@@ -1363,8 +1662,8 @@ mod tests {
     /// A second call must drive no `gpgme_op_interact` session at all.
     #[test]
     fn set_owner_trust_is_idempotent() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key();
         admin.import(&foreign_path).unwrap();
 
         assert!(
@@ -1381,7 +1680,7 @@ mod tests {
 
     #[test]
     fn lsign_and_set_owner_trust_refuse_a_key_that_is_not_in_the_keyring() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         let absent = "0".repeat(40);
         let err = admin.lsign(&absent).unwrap_err();
         assert!(matches!(err, Error::KeyNotFound { .. }), "{err:?}");
@@ -1394,8 +1693,8 @@ mod tests {
     /// record the key as a skipped line.
     #[test]
     fn a_gnupg_failure_is_never_reported_as_a_missing_key() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key();
         admin.import(&foreign_path).unwrap();
         let conf = admin.home().join("gpg.conf");
         std::fs::write(&conf, "not-an-option-gnupg-knows\n").unwrap();
@@ -1417,9 +1716,9 @@ mod tests {
     /// the keyring holds no such key.
     #[test]
     fn an_identifier_two_keys_match_is_ambiguous() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         for _ in 0..2 {
-            let Some((foreign_path, _)) = foreign_public_key() else { return };
+            let (foreign_path, _) = foreign_public_key();
             admin.import(&foreign_path).unwrap();
         }
 
@@ -1456,8 +1755,8 @@ mod tests {
     /// `update_trustdb` returns nothing, so all there is to check is that the walk succeeds.
     #[test]
     fn update_trustdb_walks_the_keyring() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, _)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, _) = foreign_public_key();
         admin.import(&foreign_path).unwrap();
 
         admin.update_trustdb().unwrap();
@@ -1474,7 +1773,7 @@ mod tests {
 
     #[test]
     fn init_is_idempotent() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         // `init` against an already-initialized keyring must find it, rather than generate a
         // second master key. `fast_admin`'s own ed25519 key stands in for a real one here.
         let (_, outcome) = KeyringAdmin::init(admin.home()).unwrap();
@@ -1485,8 +1784,8 @@ mod tests {
     /// as a master key: `lsign` would call a key "already signed" that no signature verifies from.
     #[test]
     fn a_master_key_that_lost_its_trust_is_not_the_master_key() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key();
         admin.import(&foreign_path).unwrap();
         assert!(admin.lsign(&fingerprint).unwrap());
 
@@ -1500,7 +1799,7 @@ mod tests {
     /// Only the key GnuPG generated here has ultimate ownertrust.
     #[test]
     fn an_imported_secret_key_with_piko_s_identity_is_not_the_master_key() {
-        let Some(planted) = ThrowawayAdmin::new() else { return };
+        let planted = ThrowawayAdmin::new();
         let mut context = planted.context().unwrap();
         let key = planted.master_key(&mut context).unwrap();
         let mut exported = gpgme::Data::new().unwrap();
@@ -1508,7 +1807,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         std::fs::write(&file, exported.try_into_bytes().unwrap()).unwrap();
 
-        let Some(home) = private_dir() else { return };
+        let home = private_dir();
         let admin = KeyringAdmin::open(home.path()).unwrap();
         admin.import(&file).unwrap();
         let mut context = admin.context().unwrap();
@@ -1522,7 +1821,7 @@ mod tests {
     /// file. `init` runs as root; followed, either link writes wherever its owner points it.
     #[test]
     fn init_refuses_a_symlinked_configuration_file_and_touches_nothing_outside() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         let home = admin.home().to_path_buf();
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim");
@@ -1642,7 +1941,7 @@ mod tests {
     /// link planted there must not carry the `0644` to the file it names.
     #[test]
     fn init_does_not_remode_the_target_of_a_symlinked_trust_database() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         let home = admin.home().to_path_buf();
         KeyringAdmin::init(&home).unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -1683,7 +1982,7 @@ mod tests {
     /// carries GnuPG's default expiry. `init` must remove it once, and report that it did.
     #[test]
     fn init_removes_an_expiry_date_from_an_existing_master_key() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         assert!(!master_never_expires(&admin), "the fixture must start with an expiring key");
 
         let (_, first) = KeyringAdmin::init(admin.home()).unwrap();
@@ -1698,16 +1997,10 @@ mod tests {
     /// opened for a read that blocks until a writer appears.
     #[test]
     fn import_refuses_a_fifo_without_blocking() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("keys.gpg");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .is_ok_and(|status| status.success());
-        if !made {
-            return;
-        }
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         let err = admin.import(&fifo).unwrap_err();
         assert!(matches!(err, Error::Gpgme { .. }), "{err:?}");
     }
@@ -1716,7 +2009,7 @@ mod tests {
     /// alone. The default keyring is pacman's own, at mode `0755`. See [`create_keyring_dir`].
     #[test]
     fn init_does_not_remode_an_existing_keyring() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
+        let admin = ThrowawayAdmin::new();
         std::fs::set_permissions(admin.home(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
         KeyringAdmin::init(admin.home()).unwrap();
@@ -1740,8 +2033,8 @@ mod tests {
     /// one of them must not hide what the other one signed.
     #[test]
     fn a_local_signature_is_reported_whatever_the_patterns() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key();
         admin.import(&foreign_path).unwrap();
         admin.lsign(&fingerprint).unwrap();
         let pacman = "pacman@localhost";
@@ -1770,24 +2063,20 @@ mod tests {
     #[test]
     fn a_user_id_that_is_not_utf_8_is_listed() {
         use std::process::{Command, Stdio};
-        let Some(home) = private_dir() else { return };
+        let home = private_dir();
         // `--charset utf-8` makes GnuPG store the byte as it is given.
-        let Ok(mut gpg) = Command::new("gpg")
+        let mut gpg = Command::new("gpg")
             .arg("--homedir")
             .arg(home.path())
             .args(["--batch", "--charset", "utf-8", "--generate-key"])
             .stdin(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-        else {
-            return;
-        };
+            .unwrap();
         let parameters = b"%no-protection\nKey-Type: eddsa\nKey-Curve: ed25519\nKey-Usage: sign\n\
             Name-Real: J\xf6rg\nName-Email: j@example.invalid\nExpire-Date: 0\n%commit\n";
         gpg.stdin.take().unwrap().write_all(parameters).unwrap();
-        if !gpg.wait().unwrap().success() {
-            return;
-        }
+        assert!(gpg.wait().unwrap().success());
 
         let keys = KeyringAdmin::open(home.path()).unwrap().list_keys().unwrap();
         let user_ids: Vec<_> = keys.iter().flat_map(|key| &key.user_ids).collect();
@@ -1798,8 +2087,8 @@ mod tests {
     /// prompt must name the same key `lsign` and `delete` will change.
     #[test]
     fn describe_key_resolves_the_same_identifiers_the_operations_do() {
-        let Some(admin) = ThrowawayAdmin::new() else { return };
-        let Some((foreign_path, fingerprint)) = foreign_public_key() else { return };
+        let admin = ThrowawayAdmin::new();
+        let (foreign_path, fingerprint) = foreign_public_key();
         admin.import(&foreign_path).unwrap();
 
         let by_fingerprint = admin.describe_key(&fingerprint).unwrap();

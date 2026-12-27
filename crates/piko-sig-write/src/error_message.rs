@@ -88,6 +88,7 @@ impl Localize for SkipReason {
         match self {
             Self::NotInKeyring { fingerprint } => named("sig-skip-not-in-keyring", fingerprint),
             Self::Disabled { fingerprint } => named("sig-skip-disabled", fingerprint),
+            Self::Revoked { fingerprint } => named("sig-skip-revoked", fingerprint),
             Self::MissingFingerprint => Message::new("sig-skip-missing-fingerprint"),
             Self::NotHexadecimal => Message::new("sig-skip-not-hexadecimal"),
             Self::NotFullFingerprint => Message::new("sig-skip-not-full-fingerprint"),
@@ -222,7 +223,8 @@ mod tests {
         let fingerprint = "A".repeat(40);
         let reasons = [
             SkipReason::NotInKeyring { fingerprint: fingerprint.clone() },
-            SkipReason::Disabled { fingerprint },
+            SkipReason::Disabled { fingerprint: fingerprint.clone() },
+            SkipReason::Revoked { fingerprint },
             SkipReason::MissingFingerprint,
             SkipReason::NotHexadecimal,
             SkipReason::NotFullFingerprint,
@@ -238,6 +240,7 @@ mod tests {
             match &reason {
                 SkipReason::NotInKeyring { .. }
                 | SkipReason::Disabled { .. }
+                | SkipReason::Revoked { .. }
                 | SkipReason::MissingFingerprint
                 | SkipReason::NotHexadecimal
                 | SkipReason::NotFullFingerprint
