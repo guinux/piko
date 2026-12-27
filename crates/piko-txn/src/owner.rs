@@ -295,9 +295,7 @@ fn canonicalize_partially(path: &str) -> String {
         return std::fs::canonicalize(as_path).map_or_else(|_| path.to_owned(), display);
     };
 
-    let parent = as_path.parent().filter(|parent| !parent.as_os_str().is_empty());
-    let parent = parent.unwrap_or_else(|| Path::new("."));
-    std::fs::canonicalize(parent)
+    std::fs::canonicalize(piko_db::fs_util::directory_of(as_path))
         .map_or_else(|_| path.to_owned(), |parent| display(parent.join(base)))
 }
 

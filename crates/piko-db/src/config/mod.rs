@@ -154,9 +154,10 @@ pub struct Options {
     pub clean_method: CleanMethod,
     /// `CheckSpace`.
     pub check_space: bool,
-    /// Whether the bare `Color` directive was present. piko does not resolve this to an
-    /// on/off state itself. That is an `isatty` decision `conf.c` makes at parse time; piko
-    /// does not colorize output.
+    /// Whether the bare `Color` directive was present.
+    ///
+    /// This does not say whether to print color. pacman resolves the directive with `isatty`
+    /// while it parses, and prints no color without it. The parser here makes no such test.
     pub color: bool,
     /// `NoProgressBar`.
     pub no_progress_bar: bool,

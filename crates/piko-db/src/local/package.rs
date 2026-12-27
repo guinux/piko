@@ -12,6 +12,7 @@ use alpm_types::{
 };
 
 use crate::{
+    compression::GzipMembers,
     desc_compat::{UnknownSection, UnknownSectionPolicy},
     eager::DescFieldError,
     entry_name::EntryName,
@@ -21,7 +22,7 @@ use crate::{
     limits::{Limit, Limits},
     local::desc::{DescView, LocalDesc},
     meta::{
-        desc::typed_comparable,
+        desc::{scalar_of, typed_comparable},
         files::{Backup, FilePaths, LocalFiles},
         section::Sections,
     },
@@ -62,8 +63,8 @@ pub enum Inconsistency {
     },
     /// The `desc` file contained a section this build does not recognise.
     UnknownDescSection(UnknownSection),
-    /// A section that is shown only, such as `%LICENSE%`, holds an invalid value. The rest of
-    /// the `desc` is still read.
+    /// A section that decides nothing, such as `%LICENSE%` or `%SIZE%`, holds an invalid value.
+    /// The rest of the `desc` is still read.
     InvalidField {
         /// The reason, naming the section.
         reason: String,
@@ -112,11 +113,21 @@ struct LoadedEager {
     relations: crate::eager::Relations,
     /// `%REASON%`. Absent means [`PackageInstallReason::Explicit`], which is how libalpm
     /// writes an explicitly installed package (`be_local.c:1029`).
-    install_reason: PackageInstallReason,
-    /// `%SIZE%`, the installed size in bytes. Eager because `crate::solve::Plan` reports the
-    /// size delta of a transaction. Forcing the typed parse for that alone would undo the
-    /// split for every package the plan touches.
-    installed_size: InstalledSize,
+    install_reason: std::result::Result<PackageInstallReason, DescFieldError>,
+    /// `%SIZE%`, the installed size in bytes. Absent means zero, which libalpm does not write
+    /// (`be_local.c:1032`). Eager because `crate::solve::Plan` reports the size delta of a
+    /// transaction. Forcing the typed parse for that alone would undo the split for every package
+    /// the plan touches.
+    installed_size: std::result::Result<InstalledSize, DescFieldError>,
+}
+
+impl LoadedEager {
+    /// Each scalar that did not convert, as a sentence. It costs only itself: an entry that cannot
+    /// be read refuses every plan.
+    fn invalid_fields(&self) -> impl Iterator<Item = String> {
+        let errors = [self.install_reason.as_ref().err(), self.installed_size.as_ref().err()];
+        errors.into_iter().flatten().map(ToString::to_string)
+    }
 }
 
 /// The `desc` sections available without the full typed parse.
@@ -160,15 +171,36 @@ impl<'a> EagerView<'a> {
     }
 
     /// `%REASON%`: whether the user asked for this package or it arrived as a dependency.
+    ///
+    /// [`PackageInstallReason::Explicit`] when the section is absent or unusable. Such a package
+    /// is never taken for an orphan. [`LocalPackage::check_consistency`] reports an unusable one.
     #[must_use]
     pub const fn install_reason(&self) -> PackageInstallReason {
-        self.inner.install_reason
+        match &self.inner.install_reason {
+            Ok(reason) => *reason,
+            Err(_) => PackageInstallReason::Explicit,
+        }
+    }
+
+    /// `%REASON%` as the `desc` records it, or `None` when the section is unusable.
+    ///
+    /// For a caller that writes the section: [`Self::install_reason`] reads an unusable one as
+    /// explicit, and a mark as explicit must still repair it.
+    #[must_use]
+    pub fn recorded_install_reason(&self) -> Option<PackageInstallReason> {
+        self.inner.install_reason.as_ref().ok().copied()
     }
 
     /// `%SIZE%`, the installed size in bytes.
+    ///
+    /// Zero when the section is absent or unusable. [`LocalPackage::check_consistency`] reports an
+    /// unusable one.
     #[must_use]
     pub const fn installed_size(&self) -> InstalledSize {
-        self.inner.installed_size
+        match &self.inner.installed_size {
+            Ok(size) => *size,
+            Err(_) => 0,
+        }
     }
 
     /// `%OPTDEPENDS%`, one entry at a time: an invalid line is an error of its own, and the
@@ -190,6 +222,11 @@ impl<'a> EagerView<'a> {
     /// The whole `desc` text.
     pub(crate) fn text(&self) -> &'a str {
         &self.inner.text
+    }
+
+    /// Why `%REASON%` or `%SIZE%` is unusable, one sentence for each.
+    pub(crate) fn invalid_fields(&self) -> impl Iterator<Item = String> + use<'a> {
+        self.inner.invalid_fields()
     }
 }
 
@@ -482,8 +519,9 @@ impl LocalPackage {
                 }
                 inconsistencies.extend(unknown.into_iter().map(Inconsistency::UnknownDescSection));
                 inconsistencies.extend(
-                    desc.invalid_fields()
-                        .into_iter()
+                    eager
+                        .invalid_fields()
+                        .chain(desc.invalid_fields())
                         .map(|reason| Inconsistency::InvalidField { reason }),
                 );
 
@@ -502,27 +540,11 @@ impl LocalPackage {
             self.limits.get(Limit::Desc),
         )?;
 
-        // libalpm writes no `%REASON%` for an explicitly installed package (`be_local.c:1029`).
-        let mut install_reason = PackageInstallReason::Explicit;
-        let mut installed_size = 0;
+        let mut scalars = Vec::new();
         // No relation budget: `Limits::desc_bytes` bounds this text. See `crate::eager::scan`.
         let relations = crate::eager::scan(&text, crate::eager::Depends::Eager, None, |section| {
-            for line in section.values() {
-                match section.keyword.as_bytes() {
-                    b"REASON" => {
-                        install_reason = match crate::eager::scalar::<u8>(line, "REASON")? {
-                            0 => PackageInstallReason::Explicit,
-                            1 => PackageInstallReason::Depend,
-                            _ => {
-                                return Err(crate::eager::DescFieldError::invalid_size(
-                                    "REASON", line,
-                                ));
-                            }
-                        };
-                    }
-                    b"SIZE" => installed_size = crate::eager::scalar(line, "SIZE")?,
-                    _ => {}
-                }
+            if matches!(section.keyword, "REASON" | "SIZE") {
+                scalars.push(*section);
             }
             Ok(())
         })
@@ -534,6 +556,15 @@ impl LocalPackage {
                 Error::TooManyRelations { path: path.clone(), max }
             }
         })?;
+        let scalar = |keyword| scalar_of(scalars.iter().copied(), keyword);
+        // The two values `_read_pkgreason` knows (`be_local.c:657`).
+        let install_reason = scalar("REASON").and_then(|value| match value {
+            None | Some("0") => Ok(PackageInstallReason::Explicit),
+            Some("1") => Ok(PackageInstallReason::Depend),
+            Some(other) => Err(DescFieldError::invalid_value("REASON", other)),
+        });
+        let installed_size = scalar("SIZE")
+            .and_then(|value| value.map_or(Ok(0), |value| crate::eager::scalar(value, "SIZE")));
 
         Ok(LoadedEager { text: text.into_boxed_str(), relations, install_reason, installed_size })
     }
@@ -590,10 +621,11 @@ impl LocalPackage {
         Mtree::from_str(&text).map(Some).map_err(|source| Error::Mtree { path, source })
     }
 
-    /// Gzip-decompresses `raw`, refusing output larger than the configured limit.
+    /// Gzip-decompresses `raw`, every member of it, refusing output larger than the configured
+    /// limit.
     fn inflate(&self, path: &Path, raw: &[u8]) -> Result<String> {
         let max = self.limits.get(Limit::MtreeInflated);
-        let mut decoder = flate2::read::GzDecoder::new(raw).take(max.saturating_add(1));
+        let mut decoder = GzipMembers::new(raw).take(max.saturating_add(1));
         let mut inflated = Vec::new();
 
         decoder
@@ -712,6 +744,17 @@ mod tests {
 
     /// libalpm treats a missing `mtree` as absent, not as a failure.
     #[test]
+    fn an_mtree_of_several_gzip_members_is_read_whole() {
+        let half = MINIMAL_MTREE_V2.len() / 2;
+        let (first, second) = MINIMAL_MTREE_V2.as_bytes().split_at(half);
+        let members = [first, second].map(crate::fixture::gzip).concat();
+        let db = DbFixture::new();
+        db.package("foo-1.0.0-1").with_defaults().mtree_raw(&members).build();
+        let whole: Mtree = MINIMAL_MTREE_V2.parse().unwrap();
+        assert_eq!(package_at(&db, "foo-1.0.0-1").mtree().unwrap(), Some(&whole));
+    }
+
+    #[test]
     fn a_missing_mtree_is_absent_not_an_error() {
         let db = DbFixture::new();
         db.package("foo-1.0.0-1").desc(MINIMAL_DESC_V1).files(MINIMAL_FILES).build();
@@ -800,20 +843,17 @@ mod tests {
     }
 
     /// `%REASON%` is absent for an explicitly installed package. That is not a parse failure,
-    /// and must not be reported as one. A value that is neither 0 nor 1 still is.
+    /// and must not be reported as one.
     #[test]
-    fn an_absent_reason_is_explicit_and_a_bogus_one_is_an_error() {
+    fn an_absent_reason_is_explicit_and_no_defect() {
         let db = DbFixture::new();
         db.package("foo-1.0.0-1").desc(MINIMAL_DESC_V1).build();
-        assert_eq!(
-            package_at(&db, "foo-1.0.0-1").eager().unwrap().install_reason(),
-            PackageInstallReason::Explicit,
-        );
+        let pkg = package_at(&db, "foo-1.0.0-1");
 
-        let db = DbFixture::new();
-        db.package("bar-1.0.0-1").desc(&format!("{MINIMAL_DESC_V1}%REASON%\n7\n\n")).build();
-        let error = package_at(&db, "bar-1.0.0-1").eager().unwrap_err();
-        assert!(matches!(&*error, Error::DescFields { .. }), "got {error:?}");
+        let eager = pkg.eager().unwrap();
+        assert_eq!(eager.install_reason(), PackageInstallReason::Explicit);
+        assert_eq!(eager.recorded_install_reason(), Some(PackageInstallReason::Explicit));
+        assert_eq!(pkg.check_consistency().unwrap(), []);
     }
 
     #[test]
@@ -897,6 +937,40 @@ mod tests {
             matches!(found.first(), Some(Inconsistency::VersionMismatch { .. })),
             "got {found:?}"
         );
+    }
+
+    /// An unusable `%SIZE%` or `%REASON%` decides nothing about the entry, so the entry stays
+    /// readable, and a plan stays possible. Each one is reported.
+    #[test]
+    fn an_invalid_size_or_reason_costs_only_itself() {
+        let size = "%SIZE%\n123\n";
+        assert!(MINIMAL_DESC_V1.contains(size));
+        for (bad_size, bad_reason) in [
+            ("%SIZE%\n12x\n", "%REASON%\n7\n"),
+            ("%SIZE%\n-1\n", "%REASON%\n\n"),
+            ("%SIZE%\n1\n2\n", "%REASON%\n1\n1\n"),
+            ("%SIZE%\n1\n\n%SIZE%\n2\n", "%REASON%\n1\n\n%REASON%\n1\n"),
+        ] {
+            let db = DbFixture::new();
+            let desc = MINIMAL_DESC_V1.replace(size, &format!("{bad_size}\n{bad_reason}"));
+            db.package("foo-1.0.0-1").desc(&desc).build();
+            let pkg = package_at(&db, "foo-1.0.0-1");
+
+            let eager = pkg.eager().unwrap();
+            assert_eq!(eager.installed_size(), 0, "{bad_size:?}");
+            assert_eq!(eager.install_reason(), PackageInstallReason::Explicit, "{bad_reason:?}");
+            assert_eq!(eager.recorded_install_reason(), None, "{bad_reason:?}");
+
+            let found = pkg.check_consistency().unwrap();
+            for section in ["%SIZE%", "%REASON%"] {
+                assert!(
+                    found.iter().any(|each| matches!(each, Inconsistency::InvalidField { reason }
+                        if reason.contains(section))),
+                    "{section} is not in {found:?}"
+                );
+            }
+            assert_eq!(pkg.desc().unwrap().invalid_fields().len(), 2);
+        }
     }
 
     #[test]

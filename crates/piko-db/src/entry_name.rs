@@ -19,10 +19,20 @@ use std::fmt;
 
 use alpm_types::{FullVersion, Name};
 
+/// The most bytes a directory name can have on Linux.
+///
+/// A repository archive can name a member with more. No such package can be installed, and an open
+/// database would keep the name in memory and in its diagnostics, whatever its length.
+const NAME_MAX: usize = 255;
+
 /// Why a directory name is not a valid database entry name.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EntryNameError {
+    /// The name is longer than the 255 bytes a directory name can have on Linux.
+    #[error("the name is longer than {NAME_MAX} bytes")]
+    TooLong,
+
     /// The name contains fewer than the two `-` separators the format requires.
     ///
     /// This is what rejects `ALPM_DB_VERSION`, `db.lck` and other stray filenames.
@@ -111,6 +121,9 @@ impl EntryName {
     ///
     /// Returns [`EntryNameError`] if `raw` is not a canonical `<name>-<pkgver>-<pkgrel>`.
     pub fn parse(raw: &str) -> Result<Self, EntryNameError> {
+        if raw.len() > NAME_MAX {
+            return Err(EntryNameError::TooLong);
+        }
         let name_len = raw
             .rmatch_indices('-')
             .nth(1)
@@ -309,6 +322,13 @@ mod tests {
     fn rejects_a_version_holding_a_control_character() {
         let parsed = EntryName::parse("foo-1\u{1b}]0;PWNED\u{7}-1");
         assert!(matches!(parsed, Err(EntryNameError::InvalidVersion { .. })), "got {parsed:?}");
+    }
+
+    #[test]
+    fn rejects_a_name_no_directory_can_have() {
+        let longest = format!("{}-1-1", "a".repeat(NAME_MAX - 4));
+        assert_eq!(EntryName::parse(&longest).unwrap().as_str(), longest);
+        assert!(matches!(EntryName::parse(&format!("a{longest}")), Err(EntryNameError::TooLong)));
     }
 
     /// Two directories must never denote the same package. A zero-padded pkgrel parses to the

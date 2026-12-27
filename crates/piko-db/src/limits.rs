@@ -16,10 +16,10 @@
 //! # A byte bound does not bound what a parse builds
 //!
 //! A relation line of two bytes (`a` and a newline) becomes an 88-byte `RelationOrSoname` plus its
-//! own allocation. So a `desc` member at the 64 MiB member bound parses into 3.7 GiB, from an
-//! archive of 59 KiB. The entries a parse builds are therefore counted too, across the whole
-//! archive ([`Limits::repo_max_relations`], [`Limits::repo_max_paths`]), and the length of a file
-//! list is checked before its parse ([`Limits::repo_entry_paths`]).
+//! own allocation. So 64 MiB of `desc` text parses into 3.7 GiB, from an archive of 59 KiB. The
+//! entries a parse builds are therefore counted too, across the whole archive
+//! ([`Limits::repo_max_relations`], [`Limits::repo_max_paths`]), and the length of a file list is
+//! checked before its parse ([`Limits::repo_entry_paths`]).
 
 use std::fmt;
 
@@ -30,7 +30,8 @@ const MIB: u64 = 1024 * KIB;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Limit {
-    /// The maximum size of an entry's `desc` file.
+    /// The maximum size of one `desc`: the file of a local entry, or a member of a repository
+    /// archive.
     Desc,
     /// The maximum size of an entry's `files` file.
     Files,
@@ -44,8 +45,10 @@ pub enum Limit {
     RepoCompressed,
     /// The maximum total size of a repository database archive after decompression.
     RepoInflated,
-    /// The maximum size of a single member (`desc` or `files`) inside a repository archive.
+    /// The maximum size of a single `files` member inside a repository archive.
     RepoEntry,
+    /// The maximum total size of the `desc` members of one repository archive.
+    RepoDescs,
     /// The maximum size of one tar extension header inside a repository archive: a GNU long
     /// name or a PAX record list.
     RepoExtension,
@@ -83,6 +86,7 @@ impl Limit {
             Self::RepoCompressed => "compressed repository archive",
             Self::RepoInflated => "inflated repository archive",
             Self::RepoEntry => "repository archive member",
+            Self::RepoDescs => "repository archive desc total",
             Self::RepoExtension => "repository archive extension header",
             Self::PacmanConf => "pacman.conf file",
             Self::Hook => "hook file",
@@ -118,7 +122,8 @@ impl fmt::Display for Limit {
 // bound, and `#[non_exhaustive]` forbids it outside this crate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
-    /// Maximum size in bytes of a `desc` file. The largest observed is 4 KiB.
+    /// Maximum size in bytes of one `desc`, in a local entry or in a repository archive. The
+    /// largest observed is 4 KiB in an entry, and 31 KB in `extra`.
     pub desc_bytes: u64,
     /// Maximum size in bytes of a `files` file. The largest observed is 2.0 MiB (`code`).
     pub files_bytes: u64,
@@ -163,13 +168,25 @@ pub struct Limits {
     /// wrapped around the decoder enforces it; see `repo::archive::BoundedReader`.
     ///
     /// Defaults to exactly [`u32::MAX`]. The files arena indexes paths with `u32` offsets
-    /// into a single `String` (measured 538 MiB against ~800 MiB for `Vec<PathBuf>` on
+    /// into a single `String` (measured 556 MiB against ~800 MiB for `Vec<PathBuf>` on
     /// `extra`). So this is also the hard ceiling that arithmetic can address, not just a
     /// size policy. The largest observed is `extra.files`, at 581 MB.
     pub repo_inflated_bytes: u64,
-    /// Maximum size in bytes of a single member (`desc` or `files`) inside a repository
-    /// archive. The largest observed is the `files` of `gstreamer-docs`, at 12.7 MB.
+    /// Maximum size in bytes of a single `files` member inside a repository archive. The largest
+    /// observed is the one of `gstreamer-docs`, at 12.7 MB. [`Limits::desc_bytes`] bounds a `desc`
+    /// member.
     pub repo_entry_bytes: u64,
+    /// Maximum total size in bytes of the `desc` members of a repository archive.
+    ///
+    /// An open database keeps the text of each package's `desc`, to back the fields it parses on
+    /// demand. [`Limits::repo_inflated_bytes`] leaves room for the file lists, which a `desc` never
+    /// needs, so it would let an archive of a few hundred KiB keep 4 GiB.
+    ///
+    /// Exceeding this is a hard error ([`crate::Error::LimitExceeded`]).
+    ///
+    /// Measured on the machine this was developed against: 18.2 MB in `extra`. The default leaves
+    /// a headroom of 14.
+    pub repo_descs_bytes: u64,
     /// Maximum size in bytes of one tar extension header inside a repository archive: a GNU
     /// long name, a GNU long link name, or a PAX record list.
     ///
@@ -181,19 +198,26 @@ pub struct Limits {
     /// in this machine's repositories is 88 bytes, and `repo-add` writes no extension header
     /// for a path that fits the 255 bytes of a `ustar` header. The default is far above both.
     pub repo_extension_bytes: u64,
-    /// Maximum number of packages a repository database archive may contain.
+    /// Maximum number of packages a repository database archive may name.
+    ///
+    /// The `desc` members and the `files` members are counted apart, and each one counts, whether
+    /// it parses or not. An empty `files` member still costs an entry of the file-list index.
     ///
     /// Exceeding this is a hard error, for the same reason as [`Limits::max_entries`]. It is
     /// detected **during** the archive walk rather than after it. The bound exists to stop
     /// the allocation, so it must fire before every `desc` in an oversized archive is parsed.
-    /// The largest observed is `extra`, with 14 885 packages.
+    ///
+    /// Measured on the machine this was developed against: 15 364 packages in `extra`. The default
+    /// leaves a headroom of 8. An entry of the file-list index takes about 500 bytes, and an empty
+    /// member compresses to a few, so a bound of a million would let an archive of 7 MiB take
+    /// 506 MiB.
     pub repo_max_packages: usize,
     /// Maximum number of relation entries a repository database archive may carry, across all
     /// its packages.
     ///
     /// A relation entry is one value line of `%DEPENDS%`, `%PROVIDES%`, `%CONFLICTS%`,
     /// `%REPLACES%` or `%GROUPS%`. Each one becomes a parsed value of about 100 bytes, from as
-    /// little as two bytes of text. So [`Limits::repo_entry_bytes`] and
+    /// little as two bytes of text. So [`Limits::repo_descs_bytes`] and
     /// [`Limits::repo_inflated_bytes`] do not bound the memory these values take, and
     /// [`Limits::repo_compressed_bytes`] bounds it even less.
     ///
@@ -211,9 +235,9 @@ pub struct Limits {
     /// Maximum number of file-list paths a repository database archive may carry, across all
     /// its packages.
     ///
-    /// The files arena stores each path's bytes once, plus 8 bytes of offsets that
-    /// [`Limits::repo_inflated_bytes`] does not count. A path of one byte then costs nine. This
-    /// bound caps the offsets at 256 MiB.
+    /// The files arena stores each path's bytes once, plus a 4-byte offset that
+    /// [`Limits::repo_inflated_bytes`] does not count. A path of one byte then costs five. This
+    /// bound caps the offsets at 128 MiB.
     ///
     /// Exceeding this is a hard error ([`crate::Error::TooManyPaths`]).
     ///
@@ -390,8 +414,9 @@ impl Default for Limits {
             repo_compressed_bytes: 256 * MIB,
             repo_inflated_bytes: u64::from(u32::MAX),
             repo_entry_bytes: 64 * MIB,
+            repo_descs_bytes: 256 * MIB,
             repo_extension_bytes: 64 * KIB,
-            repo_max_packages: 1 << 20,
+            repo_max_packages: 1 << 17,
             repo_max_relations: 1 << 21,
             repo_max_paths: 1 << 25,
             repo_entry_paths: 1 << 20,
@@ -430,6 +455,7 @@ impl Limits {
             Limit::RepoCompressed => self.repo_compressed_bytes,
             Limit::RepoInflated => self.repo_inflated_bytes,
             Limit::RepoEntry => self.repo_entry_bytes,
+            Limit::RepoDescs => self.repo_descs_bytes,
             Limit::RepoExtension => self.repo_extension_bytes,
             Limit::PacmanConf => self.pacman_conf_bytes,
             Limit::Hook => self.hook_bytes,
@@ -451,7 +477,8 @@ mod tests {
     #[test]
     fn defaults_accommodate_observed_real_world_sizes() {
         let limits = Limits::default();
-        assert!(limits.desc_bytes > 4 * KIB, "largest observed desc is 4 KiB");
+        assert!(limits.desc_bytes > 31 * KIB, "largest observed desc is 31 KB (extra)");
+        assert!(limits.repo_descs_bytes > 18 * MIB, "the desc members of extra are 18.2 MB");
         assert!(limits.files_bytes > 2 * MIB, "largest observed files is 2.0 MiB (code)");
         assert!(
             limits.mtree_compressed_bytes > MIB,
@@ -471,7 +498,11 @@ mod tests {
             limits.repo_entry_bytes > 13 * MIB,
             "largest observed archive member (gstreamer-docs) is 12.7 MB"
         );
-        assert!(limits.repo_max_packages > 14_885, "extra.db has 14 885 packages");
+        assert!(limits.repo_max_packages > 15_364, "extra.db has 15 364 packages");
+        assert!(
+            limits.repo_max_packages <= 1 << 17,
+            "an empty files member costs about 500 bytes, from a few in the archive"
+        );
         assert!(limits.repo_max_relations > 86_910, "extra.db has 86 910 relation entries");
         assert!(limits.repo_max_paths > 7_720_161, "extra.files has 7 720 161 paths");
         assert!(
@@ -509,6 +540,7 @@ mod tests {
         assert_eq!(limits.get(Limit::RepoCompressed), limits.repo_compressed_bytes);
         assert_eq!(limits.get(Limit::RepoInflated), limits.repo_inflated_bytes);
         assert_eq!(limits.get(Limit::RepoEntry), limits.repo_entry_bytes);
+        assert_eq!(limits.get(Limit::RepoDescs), limits.repo_descs_bytes);
         assert_eq!(limits.get(Limit::RepoExtension), limits.repo_extension_bytes);
         assert_eq!(limits.get(Limit::PacmanConf), limits.pacman_conf_bytes);
     }

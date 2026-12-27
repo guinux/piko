@@ -74,6 +74,8 @@ pub(crate) enum Depends {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DescFieldError {
+    /// The member of a repository archive is not UTF-8.
+    NotUtf8(std::str::Utf8Error),
     /// A section every `desc` must carry was absent.
     MissingSection {
         /// The `%KEYWORD%` name, without the percent signs.
@@ -148,6 +150,7 @@ impl DescFieldError {
 impl std::fmt::Display for DescFieldError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotUtf8(source) => write!(f, "not valid UTF-8: {source}"),
             Self::MissingSection { section } => write!(f, "missing mandatory section %{section}%"),
             Self::InvalidEntry { section, value, source } => {
                 write!(f, "%{section}%: {value:?} is not valid: {source}")
@@ -173,6 +176,7 @@ impl std::error::Error for DescFieldError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidEntry { source, .. } => Some(source),
+            Self::NotUtf8(source) => Some(source),
             Self::MissingSection { .. }
             | Self::InvalidSize { .. }
             | Self::InvalidValue { .. }
@@ -414,7 +418,7 @@ fn entry<T>(
     parse_one(value).map_err(|source| DescFieldError::invalid_entry(section, value, source))
 }
 
-/// Parses a decimal scalar section such as `%CSIZE%`, `%ISIZE%` or `%REASON%`.
+/// Parses a decimal scalar section such as `%CSIZE%`, `%ISIZE%` or `%SIZE%`.
 ///
 /// # Errors
 ///
@@ -554,6 +558,7 @@ mod tests {
                 &crate::limits::Limits::default(),
                 |item| {
                     let ArchiveItem::Desc { entry, text } = item else { return Ok(()) };
+                    let text = text.unwrap();
                     let mut inside = false;
                     for line in text.lines() {
                         if let Some(keyword) =

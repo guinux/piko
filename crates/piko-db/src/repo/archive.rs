@@ -24,6 +24,7 @@ use std::{
     collections::HashSet,
     io::Read as _,
     path::{Component, Path, PathBuf},
+    str::Utf8Error,
     sync::Arc,
 };
 
@@ -39,11 +40,17 @@ use crate::{
 
 /// One parsed `desc` or `files` member from a repository archive.
 pub(crate) enum ArchiveItem {
-    /// A `<name>-<version>/desc` member, with its UTF-8 text.
-    Desc { entry: EntryName, text: String },
-    /// A `<name>-<version>/files` member, with its UTF-8 text.
-    Files { entry: EntryName, text: String },
+    /// A `<name>-<version>/desc` member.
+    Desc { entry: EntryName, text: MemberText },
+    /// A `<name>-<version>/files` member.
+    Files { entry: EntryName, text: MemberText },
 }
+
+/// The text of one member, or why it is not UTF-8.
+///
+/// A member that is not UTF-8 is one bad package, like a member that does not parse. So it goes to
+/// the caller, which reports it, and it does not fail the walk.
+pub(crate) type MemberText = std::result::Result<String, Utf8Error>;
 
 /// Why a tar member was not turned into an [`ArchiveItem`].
 pub(crate) enum SkipReason {
@@ -88,6 +95,8 @@ pub(crate) struct Skipped {
 ///   or an uncompressed tar.
 /// - [`Error::LimitExceeded`] if the archive's compressed size, its total inflated size, or a
 ///   single member's size exceeds the configured [`Limits`].
+/// - [`Error::TooManyEntries`] if more than [`Limits::repo_max_packages`] packages have a `desc`
+///   member, or a `files` member.
 /// - [`Error::Io`] for any other read failure, including a malformed tar stream.
 /// - Whatever `on_item` returns, on the first failure.
 pub(crate) fn walk(
@@ -105,7 +114,8 @@ pub(crate) fn walk(
     // entry directory name plus which member it is. A path spelled differently but denoting the
     // same member, with an interior `.` component say, would slip past a raw-string key. The
     // duplicate check would then disagree with the identity everything downstream uses.
-    let mut seen: HashSet<(Box<str>, Member)> = HashSet::new();
+    let mut seen_descs: HashSet<Box<str>> = HashSet::new();
+    let mut seen_files: HashSet<Box<str>> = HashSet::new();
 
     let mut extensions = Extensions::default();
 
@@ -148,19 +158,28 @@ pub(crate) fn walk(
             }
         };
 
-        if !seen.insert((entry_name.as_str().into(), member)) {
+        let seen = match member {
+            Member::Desc => &mut seen_descs,
+            Member::Files => &mut seen_files,
+        };
+        if !seen.insert(entry_name.as_str().into()) {
             on_skip(Skipped {
                 path: format!("{}/{}", entry_name.as_str(), member.as_str()),
                 reason: SkipReason::Duplicate,
             });
             continue;
         }
-
-        let text = read_member(&mut entry, path, &bounds, limits)?;
-
-        if member == Member::Files {
-            check_file_list_length(path, &entry_name, &text, limits)?;
+        // Each member costs the caller an entry even when it is empty or does not parse, so the
+        // count covers them all. Detected here, so the rest of an oversized archive is never
+        // decompressed or parsed.
+        if seen.len() > limits.repo_max_packages {
+            return Err(Error::TooManyEntries {
+                path: path.to_path_buf(),
+                max: limits.repo_max_packages,
+            });
         }
+
+        let text = read_member(&mut entry, member, &entry_name, path, &bounds, limits)?;
 
         on_item(match member {
             Member::Desc => ArchiveItem::Desc { entry: entry_name, text },
@@ -185,7 +204,7 @@ pub(crate) fn walk(
 ///
 /// # Errors
 ///
-/// As [`walk`], except that no member is read, so [`Limits::repo_entry_bytes`] never applies.
+/// As [`walk`], except that no member is read, so no bound on a member ever applies.
 pub(crate) fn newest_member_time(path: &Path, limits: &Limits) -> Result<Option<u64>> {
     let (mut archive, bounds) = open_bounded(path, limits)?;
     let classify = |source: std::io::Error| classify_io_error(path, source, &bounds, limits);
@@ -346,7 +365,7 @@ pub(crate) fn walk_matching(
     path: &Path,
     limits: &Limits,
     wanted: &HashSet<&Name>,
-    mut on_item: impl FnMut(EntryName, String) -> Result<()>,
+    mut on_item: impl FnMut(EntryName, MemberText) -> Result<()>,
 ) -> Result<()> {
     if wanted.is_empty() {
         return Ok(());
@@ -388,9 +407,7 @@ pub(crate) fn walk_matching(
             continue;
         }
 
-        let text = read_member(&mut entry, path, &bounds, limits)?;
-
-        check_file_list_length(path, &entry_name, &text, limits)?;
+        let text = read_member(&mut entry, Member::Files, &entry_name, path, &bounds, limits)?;
         on_item(entry_name, text)?;
 
         if still_wanted.is_empty() {
@@ -401,18 +418,28 @@ pub(crate) fn walk_matching(
     Ok(())
 }
 
-/// Reads one member whole, as text, refusing one larger than [`Limits::repo_entry_bytes`].
+/// Reads one member whole, as text.
 ///
-/// See `read_bounded` for how the bound is applied.
+/// A `desc` is refused past [`Limits::desc_bytes`]. A `files` is refused past
+/// [`Limits::repo_entry_bytes`] or [`Limits::repo_entry_paths`]. See `read_bounded` for how a
+/// byte bound is applied.
 fn read_member(
     entry: &mut tar::Entry<'_, BoundedReader<Decoder>>,
+    member: Member,
+    entry_name: &EntryName,
     path: &Path,
     bounds: &Bounds,
     limits: &Limits,
-) -> Result<String> {
-    let buf = read_bounded(entry, path, bounds, limits, Limit::RepoEntry)?;
-    String::from_utf8(buf)
-        .map_err(|error| Error::NotUtf8 { path: path.to_path_buf(), source: error.utf8_error() })
+) -> Result<MemberText> {
+    let buf = match member {
+        Member::Desc => read_bounded(entry, path, bounds, limits, Limit::Desc)?,
+        Member::Files => {
+            let buf = read_bounded(entry, path, bounds, limits, Limit::RepoEntry)?;
+            check_file_list_length(path, entry_name, &buf, limits)?;
+            buf
+        }
+    };
+    Ok(String::from_utf8(buf).map_err(|error| error.utf8_error()))
 }
 
 /// Reads the body of one tar entry whole, refusing one larger than `limit` allows.
@@ -581,12 +608,12 @@ fn reported_path(raw: &Path) -> String {
 fn check_file_list_length(
     path: &Path,
     entry: &EntryName,
-    text: &str,
+    text: &[u8],
     limits: &Limits,
 ) -> Result<()> {
-    let newlines = text.bytes().filter(|&byte| byte == b'\n').count();
+    let newlines = text.iter().filter(|&&byte| byte == b'\n').count();
     // A last line with no newline is a line too.
-    let lines = newlines.saturating_add(usize::from(!text.is_empty() && !text.ends_with('\n')));
+    let lines = newlines.saturating_add(usize::from(!text.is_empty() && !text.ends_with(b"\n")));
     if lines > limits.repo_entry_paths {
         return Err(Error::TooManyEntryPaths {
             path: path.to_path_buf(),
@@ -808,13 +835,10 @@ mod tests {
         let bytes = gzip_tar(&[("foo-1.0.0-1/desc", &vec![b'x'; 1024])]);
         let path = write_archive(dir.path(), "core.db", &bytes);
 
-        let limits = Limits { repo_entry_bytes: 16, ..Limits::default() };
+        let limits = Limits { desc_bytes: 16, ..Limits::default() };
         let err = walk(&path, &limits, |_| Ok(()), |_| {}).unwrap_err();
 
-        assert!(
-            matches!(&err, Error::LimitExceeded { limit: Limit::RepoEntry, .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(&err, Error::LimitExceeded { limit: Limit::Desc, .. }), "got {err:?}");
     }
 
     /// An archive of one extension header of `kind` holding `body`, then the member `member`
@@ -862,9 +886,11 @@ mod tests {
             limits,
             |item| {
                 items.push(match item {
-                    ArchiveItem::Desc { entry, text } => (entry.as_str().to_owned(), "desc", text),
+                    ArchiveItem::Desc { entry, text } => {
+                        (entry.as_str().to_owned(), "desc", text.unwrap())
+                    }
                     ArchiveItem::Files { entry, text } => {
-                        (entry.as_str().to_owned(), "files", text)
+                        (entry.as_str().to_owned(), "files", text.unwrap())
                     }
                 });
                 Ok(())
@@ -1016,7 +1042,7 @@ mod tests {
             &Limits::default(),
             |item| {
                 if let ArchiveItem::Desc { text, .. } = item {
-                    texts.push(text);
+                    texts.push(text.unwrap());
                 }
                 Ok(())
             },
@@ -1050,7 +1076,7 @@ mod tests {
             &Limits::default(),
             |item| {
                 if let ArchiveItem::Desc { text, .. } = item {
-                    texts.push(text);
+                    texts.push(text.unwrap());
                 }
                 Ok(())
             },
@@ -1110,7 +1136,7 @@ mod tests {
 
         let mut found = Vec::new();
         walk_matching(&path, &Limits::default(), &wanted, |entry, text| {
-            found.push((entry.as_str().to_owned(), text));
+            found.push((entry.as_str().to_owned(), text.unwrap()));
             Ok(())
         })
         .unwrap();
@@ -1183,7 +1209,7 @@ mod tests {
 
         let mut found = Vec::new();
         walk_matching(&path, &limits, &wanted, |entry, text| {
-            found.push((entry.as_str().to_owned(), text));
+            found.push((entry.as_str().to_owned(), text.unwrap()));
             Ok(())
         })
         .unwrap();

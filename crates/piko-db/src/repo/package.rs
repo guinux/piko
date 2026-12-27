@@ -11,7 +11,7 @@ use alpm_types::{
 };
 
 use super::{
-    archive::{self, ArchiveItem},
+    archive::{self, ArchiveItem, MemberText},
     database::{ArchiveCheck, run_check},
     desc::{RepoDesc, RepoDescView},
     eager::EagerFields,
@@ -24,6 +24,7 @@ use crate::{
     error::{Error, SharedError},
     lazy::Lazy,
     limits::Limits,
+    meta::files::FilesError,
 };
 
 /// Where a package's file list comes from, and the shared, lazily-built store for it.
@@ -118,7 +119,8 @@ impl FilesSource {
 
     /// Adds the `files` member `text` of `entry` to `arena`.
     ///
-    /// A member that does not parse is recorded with its cause, not fatal to the whole load. One
+    /// A member that does not parse, or is not UTF-8, is recorded with its cause, not fatal to the
+    /// whole load. One
     /// malformed `files` entry must not make every other package's file list unreachable. It
     /// surfaces as [`Error::RepoFilesUnparsable`] for that one package.
     fn add_list(
@@ -126,10 +128,11 @@ impl FilesSource {
         arena: &mut FilesArena,
         archive_path: &Path,
         entry: &EntryName,
-        text: &str,
+        text: &MemberText,
     ) -> crate::error::Result<()> {
         let (name, version) = (entry.name().clone(), entry.version().clone());
-        match crate::meta::files::parse_repo(text) {
+        let parsed = text.as_deref().map_err(|source| FilesError::NotUtf8(*source));
+        match parsed.and_then(crate::meta::files::parse_repo) {
             Ok(parsed) => arena.insert(
                 archive_path,
                 name,

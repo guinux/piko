@@ -95,6 +95,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `Universe::satisfiers` now also lists a package that satisfies the dependency through its own
     name in its `%PROVIDES%`;
   - `piko_db::with_causes` renders an error with every cause in its chain;
+  - `piko_db::Limits` has `repo_descs_bytes`, the most `desc` text that one repository database can
+    hold, and `piko_db::Limit` has `RepoDescs`. Code that names each field of `Limits` must add it;
+  - `piko_db::DescFieldError` and `piko_db::meta::files::FilesError` have `NotUtf8`, and
+    `piko_db::EntryNameError` has `TooLong`;
+  - `piko_db::local::EagerView::recorded_install_reason` is `None` when the install reason of a
+    package cannot be read, which `install_reason` gives as explicit;
+  - `piko_db::fs_util::directory_of` is the directory that holds a path, the current one for a bare
+    file name;
   - `piko_db::solve::CandidateLabel` is how a package prints, with its origin.
     `piko_db::solve::describe_candidate` returns it in place of a `String`, and the packages in
     `Fact`, `Shape`, `Remedy` and `TargetResolutionFailure::NotFound` are of this type. `Display`
@@ -107,6 +115,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - piko refuses an install, an update or a downgrade that breaks a dependency of an installed
   package, as pacman does, and names the dependency. It no longer proposes to remove the packages
   that need it. A package in a conflict with a target can still be removed.
+- `piko_db::Limits::desc_bytes` bounds a `desc` in a repository database too, where
+  `repo_entry_bytes` did. `repo_max_packages` counts each `desc` and each `files` of the database,
+  whether it can be read or not, and its default is 131,072 where it was 1,048,576.
+- A refusal no longer proposes to drop the only package that was asked for.
+- `piko_db_write::LocalDbWriter::new` refuses a database that holds something but has no
+  `ALPM_DB_VERSION`, as `piko_db::local::LocalDatabase::open` does. It wrote a new one.
+- The file lists of a repository take 4 bytes less for each path, which is 39 MiB for `extra`.
 
 ### Fixed
 
@@ -120,6 +135,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A warning or an error about a file that piko could not read, write or remove says why, as in
   "Read-only file system". The scriptlets, the hooks, the files that a removal leaves, `piko merge`
   and the reason of a failure in `piko history` gave only the path.
+- A package that names one group twice is listed once in that group.
+- `piko_db_write::AtomicFile` and `piko_db_write::ResumableFile` accept a bare file name as the
+  destination. They wrote the file, then returned an error.
+- Two installed packages in conflict no longer block every install, update and removal, and
+  `piko remove -c` of another package no longer removes one of the two.
+- A repository database dated further in the future than the system can represent no longer stops
+  its updates.
+- A plan that needs an installed package to leave is found in cases where piko said that the request
+  was impossible. When a dependency of a named package is missing, piko proposes to drop that package
+  from the transaction.
+- One package whose metadata is not UTF-8 no longer makes the whole repository unreadable. Only that
+  package, or its file list, is missing.
+- The memory that a repository database can take is bounded whatever it holds. One of a few kilobytes
+  could take more than 1 GB.
+- An installed package whose recorded size or install reason is invalid no longer stops every
+  transaction. `piko check` names the field, and `piko mark` writes a valid reason.
+- A database or a package made of several gzip files put end to end is read whole, as pacman does.
+  piko read the first one only.
+- `piko search` finds a package whose metadata cannot be read by a part of its name.
 - `piko-gui` says that the piko service stopped when it crashes or is killed during a transaction,
   and reads the system again. It waited for ever.
 

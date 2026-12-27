@@ -85,6 +85,7 @@ db-limit-schema-version = fichier de version du schéma
 db-limit-repo-compressed = archive de dépôt compressée
 db-limit-repo-inflated = archive de dépôt décompressée
 db-limit-repo-entry = membre d'archive de dépôt
+db-limit-repo-descs = total des desc d'une archive de dépôt
 db-limit-repo-extension = en-tête d'extension d'archive de dépôt
 db-limit-pacman-conf = fichier pacman.conf
 db-limit-hook = fichier de hook

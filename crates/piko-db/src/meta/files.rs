@@ -146,6 +146,10 @@ impl ExactSizeIterator for FilePaths<'_> {}
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FilesError {
+    /// The member of a repository archive is not UTF-8.
+    #[error("not valid UTF-8: {0}")]
+    NotUtf8(std::str::Utf8Error),
+
     /// A section other than `%FILES%` and `%BACKUP%`.
     #[error("line {line}: unknown section %{keyword}%")]
     UnknownSection {
@@ -764,6 +768,7 @@ mod tests {
                 &crate::limits::Limits::default(),
                 |item| {
                     let ArchiveItem::Files { entry, text } = item else { return Ok(()) };
+                    let text = text.unwrap();
                     let ours = parse_repo(&text)
                         .unwrap_or_else(|error| panic!("{}: {error}", entry.as_str()));
                     match RepoFilesV1::from_str(&text) {

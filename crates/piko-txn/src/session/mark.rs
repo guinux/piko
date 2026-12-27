@@ -116,7 +116,7 @@ fn entries_to_change<'a>(
             entry: package.entry().as_str().to_owned(),
             reason: piko_db::with_causes(&error),
         })?;
-        if recorded.install_reason() == reason {
+        if recorded.recorded_install_reason() == Some(reason) {
             unchanged.push(name.clone());
         } else {
             entries.push(package.entry());
@@ -241,6 +241,20 @@ mod tests {
         assert_eq!((reason_of(&db, "aaa"), reason_of(&db, "bbb")), (Explicit, Explicit));
         assert!(marks(&db).is_empty());
         assert!(!db.path().join(piko_db_write::LOCK_FILE).exists(), "the lock was not released");
+    }
+
+    /// An unusable reason reads as explicit, but the entry does not record it, so a mark as
+    /// explicit writes it.
+    #[test]
+    fn a_mark_as_explicit_repairs_an_unusable_reason() {
+        let db = database();
+        let desc = db.path().join("local/ccc-1.0.0-1/desc");
+        let text = std::fs::read_to_string(&desc).unwrap();
+        std::fs::write(&desc, text.replace("%REASON%\n1\n", "%REASON%\n7\n")).unwrap();
+        assert_eq!(reason_of(&db, "ccc"), Explicit);
+
+        assert_eq!(run(&db, &["ccc"], Explicit).unwrap().changed, ["ccc"]);
+        assert!(!std::fs::read_to_string(&desc).unwrap().contains("%REASON%"));
     }
 
     #[test]

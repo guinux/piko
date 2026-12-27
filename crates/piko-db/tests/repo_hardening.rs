@@ -14,9 +14,9 @@
 use std::{path::Path, time::Duration};
 
 use piko_db::{
-    Error, Limit, Limits,
+    DescFieldError, EntryNameError, Error, Limit, Limits,
     fixture::{MINIMAL_REPO_DESC_V2, MINIMAL_REPO_FILES, RepoFixture},
-    repo::{RepoDatabase, RepoName, RepoOpenOptions, freshness},
+    repo::{RepoDatabase, RepoDiagnostic, RepoName, RepoOpenOptions, freshness},
 };
 
 /// Runs `body` on another thread, failing if it does not finish within `timeout`.
@@ -158,11 +158,161 @@ fn an_oversized_member_is_refused() {
         &[(&format!("{}/desc", entry("foo", "1.0.0-1")), huge_desc.as_bytes())],
     );
 
+    let options = RepoOpenOptions::new().limits(Limits { desc_bytes: 16, ..Limits::default() });
+    let err = RepoDatabase::open_with(&path, options).unwrap_err();
+    assert!(matches!(&err, Error::LimitExceeded { limit: Limit::Desc, .. }), "got {err:?}");
+
+    let path = fixture.write_gzip_archive(
+        "core.files",
+        &[(&format!("{}/files", entry("foo", "1.0.0-1")), MINIMAL_REPO_FILES.as_bytes())],
+    );
     let options =
         RepoOpenOptions::new().limits(Limits { repo_entry_bytes: 16, ..Limits::default() });
     let err = RepoDatabase::open_with(&path, options).unwrap_err();
-
     assert!(matches!(&err, Error::LimitExceeded { limit: Limit::RepoEntry, .. }), "got {err:?}");
+}
+
+/// A `desc` has the bound of an installed one, with the default limits: a repository member of
+/// 2 MiB, which unknown sections fill, builds many times its size.
+#[test]
+fn a_desc_member_has_the_bound_of_an_installed_one() {
+    let fixture = RepoFixture::new();
+    let unknown = "%X%\n\n".repeat(400_000);
+    let path = fixture.write_gzip_archive(
+        "core.db",
+        &[(
+            &format!("{}/desc", entry("foo", "1.0.0-1")),
+            format!("{}{unknown}", desc_for("foo", "1.0.0-1")).as_bytes(),
+        )],
+    );
+    let err = RepoDatabase::open(&path).unwrap_err();
+    assert!(matches!(&err, Error::LimitExceeded { limit: Limit::Desc, .. }), "got {err:?}");
+}
+
+/// An open database keeps the text of every `desc`, so their total has a bound of its own.
+#[test]
+fn the_total_of_the_desc_members_is_bounded() {
+    let fixture = RepoFixture::new();
+    let members = descs_with(4, "");
+    let total: usize = members.iter().map(|(_, body)| body.len()).sum();
+    let path = fixture.write_gzip_archive("core.db", &borrow(&members));
+    let open = |max: usize| {
+        let limits = Limits { repo_descs_bytes: max as u64, ..Limits::default() };
+        RepoDatabase::open_with(&path, RepoOpenOptions::new().limits(limits))
+    };
+
+    assert_eq!(open(total).unwrap().len(), 4, "exactly at the bound must open");
+    let err = open(total - 1).unwrap_err();
+    assert!(matches!(&err, Error::LimitExceeded { limit: Limit::RepoDescs, .. }), "got {err:?}");
+}
+
+/// A member costs memory whether it parses or not: a rejected `desc` leaves its name in the
+/// duplicate check, and an empty `files` an entry in the index. So every one is counted, by the
+/// open and by the read of a `.files` on demand.
+#[test]
+fn a_member_that_yields_no_package_is_counted_too() {
+    let fixture = RepoFixture::new();
+    let options =
+        || RepoOpenOptions::new().limits(Limits { repo_max_packages: 4, ..Limits::default() });
+    let too_many = |member: &str, body: &str| -> Vec<(String, Vec<u8>)> {
+        (0..5)
+            .map(|index| {
+                let base = entry(&format!("pkg{index}"), "1-1");
+                (format!("{base}/{member}"), body.as_bytes().to_vec())
+            })
+            .collect()
+    };
+
+    for (member, body) in [("desc", "not a desc"), ("files", "")] {
+        let path = fixture.write_gzip_archive("each.db", &borrow(&too_many(member, body)));
+        let err = RepoDatabase::open_with(&path, options()).unwrap_err();
+        assert!(matches!(&err, Error::TooManyEntries { max: 4, .. }), "{member}: {err:?}");
+    }
+
+    let db = descs_with(1, "");
+    fixture.write_gzip_archive("core.db", &borrow(&db));
+    fixture.write_gzip_archive("core.files", &borrow(&too_many("files", "")));
+    let repo = RepoName::parse("core").unwrap();
+    let db = RepoDatabase::open_repo_with(fixture.path(), &repo, options()).unwrap();
+    let err = db.iter().next().unwrap().file_list().unwrap_err();
+    assert!(matches!(&*err, Error::TooManyEntries { max: 4, .. }), "{err:?}");
+}
+
+/// No directory can have a name of more than 255 bytes. Such a member is reported, and the report
+/// does not keep a name of any length: an archive can hold thousands.
+#[test]
+fn a_member_with_a_name_no_directory_can_have_is_reported_in_short() {
+    let fixture = RepoFixture::new();
+    let long = "a".repeat(60_000);
+    let path = fixture.write_gzip_archive(
+        "core.db",
+        &[
+            (&format!("{long}-1-1/desc"), desc_for(&long, "1-1").as_bytes()),
+            (&format!("{long}/other"), b""),
+            (&format!("{}/desc", entry("foo", "1-1")), desc_for("foo", "1-1").as_bytes()),
+        ],
+    );
+    let db = RepoDatabase::open(&path).unwrap();
+
+    assert_eq!(db.len(), 1);
+    match db.diagnostics() {
+        [
+            RepoDiagnostic::InvalidEntryName { path, source: EntryNameError::TooLong },
+            RepoDiagnostic::UnexpectedShape { path: other },
+        ] => assert!(path.len() < 300 && other.len() < 300, "{} {}", path.len(), other.len()),
+        other => panic!("got {other:?}"),
+    }
+}
+
+/// A member that is not UTF-8 is one bad package. The others open, and keep their file lists.
+#[test]
+fn a_member_that_is_not_utf8_costs_only_its_package() {
+    let fixture = RepoFixture::new();
+    let not_utf8 = |text: &str| [text.as_bytes(), b"\xff\xfe\n"].concat();
+    let desc = |name: &str| (format!("{}/desc", entry(name, "1-1")), desc_for(name, "1-1"));
+    let files = |name: &str| format!("{}/files", entry(name, "1-1"));
+    let (bad_desc, _) = desc("bad-desc");
+    let bad_desc = (bad_desc, not_utf8("%NAME%\n"));
+    let descs = ["bad-files", "good"].map(|name| {
+        let (path, text) = desc(name);
+        (path, text.into_bytes())
+    });
+    let lists = [
+        (files("bad-files"), not_utf8("%FILES%\n")),
+        (files("good"), MINIMAL_REPO_FILES.as_bytes().to_vec()),
+    ];
+    let small = [&[bad_desc], &descs[..]].concat();
+    let whole = [&small[..], &lists[..]].concat();
+    fixture.write_gzip_archive("repo.db", &borrow(&small));
+    fixture.write_gzip_archive("repo.files", &borrow(&whole));
+    fixture.write_gzip_archive("alone.files", &borrow(&whole));
+
+    for repo in ["repo", "alone"] {
+        let repo = RepoName::parse(repo).unwrap();
+        let db =
+            RepoDatabase::open_repo_with(fixture.path(), &repo, RepoOpenOptions::new()).unwrap();
+        assert_eq!(db.len(), 2, "{repo}");
+        assert!(
+            matches!(db.diagnostics().first(), Some(RepoDiagnostic::InvalidDesc { entry, source: DescFieldError::NotUtf8(_) })
+                if entry == "bad-desc-1-1"),
+            "{:?}",
+            db.diagnostics()
+        );
+
+        let (bad, good) = (db.get_str("bad-files").unwrap(), db.get_str("good").unwrap());
+        let check = |error: &Error| {
+            assert!(
+                matches!(error, Error::RepoFilesUnparsable { name, source }
+                    if name.as_ref() == "bad-files" && source.to_string().contains("UTF-8")),
+                "got {error:?}"
+            );
+        };
+        let mut targeted = db.file_lists([bad, good]);
+        assert!(targeted.pop().unwrap().1.is_ok());
+        check(&targeted.pop().unwrap().1.unwrap_err());
+        check(&bad.file_list().unwrap_err());
+        assert!(good.file_list().is_ok());
+    }
 }
 
 /// A GNU long name is read whole before the member it names, so the member bound does not

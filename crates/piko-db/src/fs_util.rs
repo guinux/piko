@@ -312,11 +312,18 @@ fn ensure_trusted(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
     if let Some(distrust) = self::distrust(metadata) {
         return Err(Error::Untrusted { path: path.to_path_buf(), distrust });
     }
-    let parent = match path.parent() {
+    ensure_trusted_directory(directory_of(path))
+}
+
+/// The directory that holds `path`: the current directory for a bare name.
+///
+/// [`Path::parent`] gives an empty path for a bare name, which no call can open.
+#[must_use]
+pub fn directory_of(path: &Path) -> &Path {
+    match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
-    };
-    ensure_trusted_directory(parent)
+    }
 }
 
 /// Reads configuration at `path` in full as UTF-8, as [`read_capped_utf8`] does, and refuses a
@@ -455,12 +462,9 @@ fn open_in(dir: &Path, name: &str) -> std::io::Result<File> {
     Ok(File::from(file))
 }
 
-/// Splits an entry directory into its parent and its own name. A bare name has the current
-/// directory as its parent.
+/// Splits an entry directory into its parent and its own name.
 fn split_dir(dir: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
-    let entry = dir.file_name()?;
-    let parent = dir.parent().filter(|parent| !parent.as_os_str().is_empty());
-    Some((parent.unwrap_or(Path::new(".")), entry))
+    Some((directory_of(dir), dir.file_name()?))
 }
 
 /// The flags the parent of an entry directory is opened with. It follows symbolic links,
@@ -699,6 +703,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = open_following_symlinks(dir.path()).unwrap_err();
         assert!(matches!(err, Error::Io { .. } | Error::NotARegularFile { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn the_directory_of_a_bare_name_is_the_current_one() {
+        for (path, directory) in
+            [("core.db", "."), ("./core.db", "."), ("sync/core.db", "sync"), ("/core.db", "/")]
+        {
+            assert_eq!(directory_of(Path::new(path)), Path::new(directory), "{path}");
+        }
     }
 
     #[test]

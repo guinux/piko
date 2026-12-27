@@ -346,7 +346,8 @@ impl Shape {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Remedy {
-    /// Dropping this target leaves a solution.
+    /// Dropping this target leaves a solution. Never proposed for the only target: without it the
+    /// transaction has nothing to do.
     DropTarget {
         /// The target to drop.
         package: CandidateLabel,
@@ -652,13 +653,18 @@ fn probe(
     let mut remedies = Vec::new();
     let mut budget = limits.explain_max_probes;
     let mut dropped = 0usize;
+    let is_target = |kind| matches!(kind, ClauseKind::Target { .. });
+    let several_targets =
+        problem.iter().filter(|(_, clause)| is_target(clause.kind())).nth(1).is_some();
 
     for id in unsat.core() {
         let Some(kind) = problem.get(*id).map(|clause| clause.kind()) else { continue };
-        if !matches!(
-            kind,
-            ClauseKind::Target { .. } | ClauseKind::Installed { .. } | ClauseKind::Chosen { .. }
-        ) {
+        let changeable = match kind {
+            ClauseKind::Target { .. } => several_targets,
+            ClauseKind::Installed { .. } | ClauseKind::Chosen { .. } => true,
+            _ => false,
+        };
+        if !changeable {
             continue;
         }
         if budget == 0 {
@@ -1356,6 +1362,43 @@ mod tests {
         assert_eq!(Shape::of(&facts), Shape::Unclassified);
         assert!(Shape::of(&facts).to_string().contains("no solution"));
         assert_eq!(Shape::of(&[]), Shape::Unclassified);
+    }
+
+    /// A missing dependency of a target contradicts the target before any search. The refusal
+    /// still offers to leave the target out.
+    #[test]
+    fn a_target_with_a_missing_dependency_yields_its_own_removal_as_a_remedy() {
+        let scenario = Scenario::new()
+            .repo(
+                "core",
+                [
+                    PackageSpec::new("foo", "1.0.0-1").depends(["ghost"]),
+                    PackageSpec::new("bar", "1.0.0-1"),
+                ],
+            )
+            .build();
+
+        let limits = Limits::default();
+        let universe = Universe::build(
+            scenario.local(),
+            scenario.repos().iter().map(|db| (DbUsage::ALL, db)),
+            UniverseOptions::new(),
+        )
+        .unwrap();
+        let first = resolve_target(&universe, &"foo".parse().unwrap()).unwrap();
+        let second = resolve_target(&universe, &"bar".parse().unwrap()).unwrap();
+        let request = Request::new().target(first).target(second);
+        let encoded = encode(&universe, &request, &limits, &Default::default()).unwrap();
+
+        let diagnosis = encoded.diagnose(&universe, &limits);
+        assert!(
+            matches!(
+                diagnosis.remedies(),
+                [Remedy::DropTarget { package }] if package.to_string() == "foo 1.0.0-1 (core)"
+            ),
+            "{:?}",
+            diagnosis.remedies()
+        );
     }
 
     /// Two targets that conflict have two ways out, and each must be verified rather than

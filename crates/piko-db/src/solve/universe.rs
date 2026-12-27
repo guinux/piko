@@ -604,7 +604,11 @@ impl<'a> Universe<'a> {
             // removing one takes its installed members. libalpm reads two group caches for
             // the same reason — a sync database's for `-S`, the local database's for `-R`.
             for group in solvable.groups() {
-                self.groups.entry(group.as_ref()).or_default().push(id);
+                let members = self.groups.entry(group.as_ref()).or_default();
+                // A package can name one group twice.
+                if members.last() != Some(&id) {
+                    members.push(id);
+                }
             }
 
             // A `%REPLACES%` entry only ever points at what is already there, so an installed
@@ -1587,6 +1591,7 @@ mod tests {
         assert_eq!(bar.installed_size(), 8192);
         assert_eq!(bar.download_size(), Some(1024));
     }
+
     /// Installing a group takes the repositories' candidates, removing one takes the installed
     /// packages. A member that is both stays a candidate on the install side.
     #[test]
@@ -1620,6 +1625,17 @@ mod tests {
 
         assert!(universe.group_members("not-a-group").is_empty());
         assert!(universe.installed_group_members("not-a-group").is_empty());
+    }
+
+    /// A `%GROUPS%` that names one group twice still holds one membership.
+    #[test]
+    fn a_group_named_twice_has_its_installed_member_once() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("member", "1.0.0-1").groups(["tools", "base", "tools"]))
+            .build();
+        let universe = universe(&scenario);
+
+        assert_eq!(universe.installed_group_members("tools").len(), 1);
     }
 
     /// A group that offered two candidates of one name would expand into a request no solver can

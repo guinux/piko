@@ -809,6 +809,15 @@ pub fn encode(
                 if other == *id {
                     continue;
                 }
+                // `_alpm_outerconflicts` compares the targets with the database, never two
+                // installed packages with each other. Such a pair is pre-existing state. A
+                // clause for it would refuse every transaction, and make a cascade take one of
+                // the two away.
+                let is_installed = |each: &Solvable<'_>| each.is_installed();
+                if solvable.is_installed() && universe.get(other).as_ref().is_some_and(is_installed)
+                {
+                    continue;
+                }
                 problem.add(
                     [Lit::negative(*id), Lit::negative(other)],
                     ClauseKind::Conflicts { declarer: *id, other },

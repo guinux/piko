@@ -564,6 +564,31 @@ fn an_unsigned_baseline_from_the_future_does_not_refuse_an_honest_database() {
     );
 }
 
+/// A date that no system time can hold is a date in the future too, so it does not keep a planted
+/// database installed for ever.
+#[test]
+fn a_baseline_dated_past_what_the_system_holds_does_not_refuse_an_honest_database() {
+    for date in [i64::MAX.unsigned_abs() + 1, u64::MAX] {
+        let sync = SyncDir::new();
+        install(sync.path(), &database("planted", date), T1);
+        let honest = database("honest", T3);
+        let (mirror, _) = serve(vec![ok(&honest, T3)]);
+
+        let refreshed = refresh(sync.path(), &[mirror], policy_at(T3 + 60), false).unwrap();
+
+        assert_eq!(refreshed.outcome, Outcome::Updated, "{date}");
+        assert_eq!(installed(sync.path()), honest, "{date}");
+        assert!(
+            matches!(
+                refreshed.notes.as_slice(),
+                [FreshnessNote::FutureBaselineIgnored { installed, .. }] if installed.at == date
+            ),
+            "{:?}",
+            refreshed.notes
+        );
+    }
+}
+
 /// An unsigned download that is not a readable archive cannot be dated, so it is this mirror's
 /// failure and the next one serves.
 #[test]

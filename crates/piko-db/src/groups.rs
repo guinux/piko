@@ -21,14 +21,20 @@ pub struct GroupIndex<'a, P> {
 }
 
 impl<'a, P> GroupIndex<'a, P> {
-    /// Builds the index from `(group, member)` pairs, then sorts each group by `name`.
+    /// Builds the index from `(group, member)` pairs, those of one package together, then sorts
+    /// each group by `name`.
     fn build(
         pairs: impl IntoIterator<Item = (&'a str, &'a P)>,
         name: impl Fn(&P) -> String,
     ) -> Self {
         let mut groups: BTreeMap<String, Vec<&'a P>> = BTreeMap::new();
         for (group, member) in pairs {
-            groups.entry(group.to_owned()).or_default().push(member);
+            let members = groups.entry(group.to_owned()).or_default();
+            // A package can name one group twice. Its pairs come together, so the member added
+            // last is the only one to compare with.
+            if !members.last().is_some_and(|last| std::ptr::eq(*last, member)) {
+                members.push(member);
+            }
         }
         for members in groups.values_mut() {
             // A stable sort, so packages of one name keep the order they were read in.
@@ -164,6 +170,18 @@ mod tests {
             index.members(&wanted).map(|(_, package)| package.name().to_string()).collect();
         assert_eq!(listed, ["editor"]);
         assert_eq!(index.missing(&wanted), ["games"]);
+    }
+
+    /// A `%GROUPS%` that names one group twice still holds one membership.
+    #[test]
+    fn a_group_named_twice_lists_its_member_once() {
+        let twice = || PackageSpec::new("editor", "1.0.0-1").groups(["tools", "base", "tools"]);
+        let scenario = Scenario::new().installed(twice()).repo("core", [twice()]).build();
+
+        let (local, _) = local_group_index(scenario.local());
+        let repo = repo_group_index(scenario.repos());
+        assert_eq!(local.members(&names(&["tools"])).count(), 1);
+        assert_eq!(repo.members(&names(&["tools"])).count(), 1);
     }
 
     /// An `%ARCH%` the typed parse refuses does not take the package out of its groups.

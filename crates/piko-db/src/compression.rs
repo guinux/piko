@@ -33,7 +33,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek as _};
+use std::io::{BufRead, BufReader, Read, Seek as _};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicU64, Ordering},
@@ -256,20 +256,72 @@ enum AheadState {
 
 /// The decoder for each [`Format`].
 ///
-/// Each reads one stream: one gzip member, as `GzDecoder` does, every frame of a zstd file, as
-/// `zstd`'s reader does, and every stream of an xz file, as `xz -d` does.
+/// Each reads the whole file: every member of a gzip file, every frame of a zstd file, and every
+/// stream of an xz file. A `tar` that ends early between two entries is not an error, so a decoder
+/// that stopped after the first one would hide the packages of the others.
 enum Inner {
-    Gzip(flate2::bufread::GzDecoder<BufReader<File>>),
+    Gzip(GzipMembers<BufReader<File>>),
     Zstd(zstd::stream::read::Decoder<'static, BufReader<File>>),
     /// Boxed: the reader holds a 4 KiB buffer, and would make every other variant as large.
     Xz(Box<lzma_rust2::XzReader<BufReader<File>>>),
     Uncompressed(BufReader<File>),
 }
 
+/// The two bytes that start a gzip member.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Decodes each member of a gzip file, one after the other.
+///
+/// What follows a member and does not start another one is ignored, as libarchive ignores it
+/// (`archive_read_support_filter_gzip.c`) and as `gzip -d` does with a warning.
+/// `flate2::bufread::MultiGzDecoder` refuses it, and with it a file padded with zeros.
+pub(crate) struct GzipMembers<R> {
+    /// `None` after the last member.
+    member: Option<flate2::bufread::GzDecoder<Rejoined<R>>>,
+}
+
+/// A reader with the bytes that were read ahead of it put back.
+type Rejoined<R> = std::io::Chain<std::io::Cursor<Vec<u8>>, R>;
+
+impl<R: BufRead> GzipMembers<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self { member: Some(Self::open(Vec::new(), reader)) }
+    }
+
+    fn open(ahead: Vec<u8>, reader: R) -> flate2::bufread::GzDecoder<Rejoined<R>> {
+        flate2::bufread::GzDecoder::new(std::io::Cursor::new(ahead).chain(reader))
+    }
+}
+
+impl<R: BufRead> Read for GzipMembers<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(member) = &mut self.member {
+            let count = member.read(buf)?;
+            if count > 0 {
+                return Ok(count);
+            }
+            let Some(mut rest) = self.member.take().map(|member| member.into_inner()) else {
+                break;
+            };
+            let mut ahead = Vec::new();
+            rest.by_ref().take(GZIP_MAGIC.len() as u64).read_to_end(&mut ahead)?;
+            if ahead == GZIP_MAGIC {
+                // The bytes put back before this member are all read, so only the file remains.
+                let (_, reader) = rest.into_inner();
+                self.member = Some(Self::open(ahead, reader));
+            }
+        }
+        Ok(0)
+    }
+}
+
 impl Inner {
     fn new(file: File, format: Format) -> std::io::Result<Self> {
         Ok(match format {
-            Format::Gzip => Self::Gzip(flate2::bufread::GzDecoder::new(BufReader::new(file))),
+            Format::Gzip => Self::Gzip(GzipMembers::new(BufReader::new(file))),
             Format::Zstd => {
                 let mut decoder = zstd::stream::read::Decoder::new(file)?;
                 decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
@@ -666,6 +718,40 @@ mod tests {
         assert!(!ahead.is_empty());
         assert!(ahead == expected, "{} bytes, not {}", ahead.len(), expected.len());
         assert!(decoder(&dir, cut).read(&mut []).is_ok());
+    }
+
+    /// `gzip` accepts files put end to end, and so does libarchive. What follows the last member
+    /// without starting another one is not part of the stream.
+    #[test]
+    fn every_gzip_member_is_read_and_what_follows_the_last_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (payload(10_000), payload(20_000));
+        let members = [gzip(&first), gzip(&second)].concat();
+        let expected = [first, second].concat();
+        for trailer in [&b""[..], &[0; 1024], &[0x1f], b"garbage"] {
+            let (out, error) = drain(&mut decoder(&dir, &[&members, trailer].concat()));
+            assert!(error.is_none(), "{trailer:?}: {error:?}");
+            assert!(out == expected, "{trailer:?}: {} bytes", out.len());
+        }
+
+        // Members of every length, so that a magic number falls on each edge of a buffer.
+        let small: Vec<Vec<u8>> = (0..2_000).map(|len| payload(len % 97)).collect();
+        let members: Vec<u8> = small.iter().flat_map(|bytes| gzip(bytes)).collect();
+        let (out, error) = drain(&mut decoder(&dir, &members));
+        assert!(error.is_none(), "{error:?}");
+        assert!(out == small.concat());
+    }
+
+    #[test]
+    fn a_cut_second_gzip_member_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (gzip(&payload(10_000)), gzip(&payload(10_000)));
+        for kept in [2, 9, second.len() / 2, second.len() - 1] {
+            let cut = [&first, second.get(..kept).unwrap()].concat();
+            let (out, error) = drain(&mut decoder(&dir, &cut));
+            assert!(error.is_some(), "{kept} bytes of the second member were accepted");
+            assert!(out.starts_with(&payload(10_000)));
+        }
     }
 
     /// A reader that stops early does not wait for the rest of the stream.

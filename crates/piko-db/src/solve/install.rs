@@ -804,6 +804,93 @@ mod tests {
         assert_eq!((broken[0].package.as_str(), &broken[0].incoming), ("user", &None));
     }
 
+    /// What `plan` does, in plan order: `+name` for a package that arrives or changes, and
+    /// `-name` for one that leaves.
+    fn changes(universe: &Universe<'_>, plan: &Plan) -> Vec<String> {
+        let name = |id| universe.get(id).unwrap().name().to_string();
+        plan.steps()
+            .iter()
+            .map(|step| match step {
+                Step::Remove { package, .. } => format!("-{}", name(*package)),
+                other => format!("+{}", name(other.incoming().unwrap())),
+            })
+            .collect()
+    }
+
+    /// Two installed packages can conflict: `pacman -Udd` lets them in, and so does a `%CONFLICTS%`
+    /// that a later version adds. No transaction that touches neither has to settle it. One that
+    /// changes the package that declares the conflict does.
+    #[test]
+    fn a_conflict_between_two_installed_packages_blocks_no_transaction() {
+        for conflict in ["jack2", "jack"] {
+            let scenario = Scenario::new()
+                .installed(PackageSpec::new("pipewire-jack", "1.0.0-1").conflicts([conflict]))
+                .installed(PackageSpec::new("jack2", "1.0.0-1").provides(["jack"]))
+                .installed(PackageSpec::new("lib", "1.0.0-1"))
+                .repo(
+                    "core",
+                    [
+                        PackageSpec::new("tool", "1.0.0-1"),
+                        PackageSpec::new("lib", "2.0.0-1"),
+                        PackageSpec::new("pipewire-jack", "1.0.0-1").conflicts([conflict]),
+                    ],
+                )
+                .build();
+            let universe = universe(&scenario);
+
+            let planned =
+                plan(&universe, &["tool"], InstallOptions::default(), &mut Defaults).unwrap();
+            assert_eq!(changes(&universe, &planned.plan), ["+tool"], "{conflict}");
+
+            let upgrade = InstallOptions { sysupgrade: Some(false), ..InstallOptions::default() };
+            let planned = plan(&universe, &[], upgrade, &mut Defaults).unwrap();
+            assert_eq!(changes(&universe, &planned.plan), ["+lib"], "{conflict}");
+
+            let planned =
+                plan(&universe, &["pipewire-jack"], InstallOptions::default(), &mut Defaults)
+                    .unwrap();
+            assert_eq!(
+                changes(&universe, &planned.plan),
+                ["-jack2", "+pipewire-jack"],
+                "{conflict}"
+            );
+        }
+    }
+
+    /// The refusal that `t` meets first is proved by learned clauses only, since both ways to
+    /// provide `xy` end in a conflict of their own. The installed `i2` can still go, so the plan
+    /// must find that out from the clauses those were learned from.
+    #[test]
+    fn a_removal_is_found_when_the_refusal_rests_on_learned_clauses() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("i1", "1-1"))
+            .installed(PackageSpec::new("i2", "1-1"))
+            .repo(
+                "core",
+                [
+                    PackageSpec::new("i1", "2-1"),
+                    PackageSpec::new("i2", "2-1"),
+                    PackageSpec::new("t", "1-1").depends(["p"]),
+                    PackageSpec::new("p1", "1-1")
+                        .provides(["p"])
+                        .conflicts(["i1<2"])
+                        .depends(["xy"]),
+                    PackageSpec::new("p2", "1-1").provides(["p"]).conflicts(["i2"]),
+                    PackageSpec::new("x", "1-1").provides(["xy"]).depends(["m", "n"]),
+                    PackageSpec::new("y", "1-1").provides(["xy"]).depends(["m2", "n2"]),
+                    PackageSpec::new("m", "1-1").conflicts(["n"]),
+                    PackageSpec::new("n", "1-1"),
+                    PackageSpec::new("m2", "1-1").conflicts(["n2"]),
+                    PackageSpec::new("n2", "1-1"),
+                ],
+            )
+            .build();
+        let universe = universe(&scenario);
+
+        let planned = plan(&universe, &["t"], InstallOptions::default(), &mut Defaults).unwrap();
+        assert_eq!(changes(&universe, &planned.plan), ["-i2", "+p2", "+t"]);
+    }
+
     /// `other` could replace `manager` for `server`, and conflicts with it. Nobody asked for
     /// `other`, so the dependency that breaks is the answer.
     #[test]

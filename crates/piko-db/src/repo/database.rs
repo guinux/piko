@@ -20,10 +20,11 @@ use super::{
 use crate::{
     desc_compat::{UnknownSection, UnknownSectionPolicy},
     diagnostics::Sink,
-    eager::{RelationBudget, ScanError},
+    eager::{DescFieldError, RelationBudget, ScanError},
     entry_name::EntryNameError,
     error::{Error, IoAction, Result, SharedError},
-    limits::Limits,
+    limits::{Limit, Limits},
+    meta::files::FilesError,
 };
 
 /// One package's file-list lookup result, as returned by [`RepoDatabase::file_lists`].
@@ -305,7 +306,7 @@ impl RepoDatabase {
     ///   or none.
     /// - [`Error::LimitExceeded`] if the archive, or any one member, exceeds the configured
     ///   [`Limits`].
-    /// - [`Error::TooManyEntries`] if the archive holds more packages than
+    /// - [`Error::TooManyEntries`] if the archive names more packages than
     ///   [`Limits::repo_max_packages`] allows. Detected during the walk, so the rest of an
     ///   oversized archive is never decompressed or parsed.
     /// - [`Error::TooManyRelations`] if the archive's `desc` members together hold more
@@ -408,6 +409,8 @@ impl RepoDatabase {
         let diagnostics = RefCell::new(Sink::new(&options.limits));
         // One budget for the whole archive, because the bound is on the sum over its packages.
         let mut relations = RelationBudget::new(options.limits.repo_max_relations);
+        // How many bytes of `desc` text the packages keep, bounded for the same reason.
+        let mut kept_text = 0_u64;
 
         let newest_member_time = archive::walk(
             path,
@@ -419,6 +422,7 @@ impl RepoDatabase {
                     &mut entries,
                     &mut arena,
                     &mut relations,
+                    &mut kept_text,
                     &diagnostics,
                     &mut saw_files_member,
                     path,
@@ -664,22 +668,23 @@ fn handle_item(
     entries: &mut Vec<StagedDesc>,
     arena: &mut FilesArena,
     relations: &mut RelationBudget,
+    kept_text: &mut u64,
     diagnostics: &RefCell<Sink<RepoDiagnostic>>,
     saw_files_member: &mut bool,
     archive_path: &Path,
 ) -> Result<()> {
     match item {
         ArchiveItem::Desc { entry, text } => {
-            // Enforced here rather than after the walk. The bound exists to stop the
-            // allocation, so it must fire before every `desc` in an oversized archive gets
-            // parsed. `on_item`'s `Result` exists for exactly this: it aborts the walk,
-            // leaving the rest of the archive undecompressed.
-            if entries.len() >= options.limits.repo_max_packages {
-                return Err(Error::TooManyEntries {
-                    path: archive_path.to_path_buf(),
-                    max: options.limits.repo_max_packages,
-                });
-            }
+            let text = match text {
+                Ok(text) => text,
+                Err(source) => {
+                    diagnostics.borrow_mut().push(|| RepoDiagnostic::InvalidDesc {
+                        entry: entry.as_str().to_owned(),
+                        source: DescFieldError::NotUtf8(source),
+                    });
+                    return Ok(());
+                }
+            };
 
             // Only the fields every package needs are converted here. The rest stay as text
             // and are parsed on first access to `RepoPackage::desc`. See `RepoPackage` for the
@@ -696,6 +701,18 @@ fn handle_item(
                         });
                     }
                     drop(diagnostics);
+                    // `on_item`'s `Result` exists for a bound like this one: it aborts the walk,
+                    // and the rest of the archive is not decompressed.
+                    let max = options.limits.get(Limit::RepoDescs);
+                    let length = u64::try_from(text.len()).unwrap_or(u64::MAX);
+                    *kept_text = kept_text.saturating_add(length);
+                    if *kept_text > max {
+                        return Err(Error::LimitExceeded {
+                            path: archive_path.to_path_buf(),
+                            limit: Limit::RepoDescs,
+                            max,
+                        });
+                    }
                     entries.push(StagedDesc { entry, eager, raw: text.into_boxed_str() });
                 }
                 Err(ScanError::Field(source)) => {
@@ -713,7 +730,8 @@ fn handle_item(
         }
         ArchiveItem::Files { entry, text } => {
             *saw_files_member = true;
-            match crate::meta::files::parse_repo(&text) {
+            let parsed = text.as_deref().map_err(|source| FilesError::NotUtf8(*source));
+            match parsed.and_then(crate::meta::files::parse_repo) {
                 Ok(parsed) => {
                     // A second entry of one name is dropped here and reported once, by
                     // `drop_duplicates`, which keeps the same entry.

@@ -86,6 +86,7 @@ db-limit-schema-version = schema version file
 db-limit-repo-compressed = compressed repository archive
 db-limit-repo-inflated = inflated repository archive
 db-limit-repo-entry = repository archive member
+db-limit-repo-descs = repository archive desc total
 db-limit-repo-extension = repository archive extension header
 db-limit-pacman-conf = pacman.conf file
 db-limit-hook = hook file

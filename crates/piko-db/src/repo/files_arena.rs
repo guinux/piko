@@ -1,6 +1,6 @@
 //! A compact store for every package's file list in a repository database.
 //!
-//! A full `.files` archive holds millions of paths. `extra` takes 538 MiB as one `String` indexed
+//! A full `.files` archive holds millions of paths. `extra` takes 556 MiB as one `String` indexed
 //! by `u32` offsets, where a `Vec<PathBuf>` per package would take about 800 MiB.
 //!
 //! # Why the index is keyed by name, not shared with the package list positionally
@@ -38,9 +38,7 @@ enum Listing {
 pub(crate) struct FilesArena {
     /// Every path's bytes, back to back, with no separators.
     data: String,
-    /// `starts[i]..ends[i]` is the byte range of the `i`-th path in `data`.
-    starts: Vec<u32>,
-    /// See `starts`.
+    /// Where the `i`-th path ends in `data`. It starts where the one before it ends.
     ends: Vec<u32>,
     /// Package name to its version and its list.
     index: HashMap<Name, (FullVersion, Listing)>,
@@ -83,9 +81,9 @@ impl FilesArena {
             return Ok(());
         }
 
-        // The byte bound does not count the 8 bytes of offsets each path adds, so a list of
-        // one-byte paths would cost nine times what `max_bytes` allows. This bound counts them.
-        if self.starts.len().saturating_add(paths.len()) > max_paths {
+        // The byte bound does not count the 4 bytes of offset each path adds, so a list of
+        // one-byte paths would cost five times what `max_bytes` allows. This bound counts them.
+        if self.ends.len().saturating_add(paths.len()) > max_paths {
             return Err(Error::TooManyPaths { path: archive_path.to_path_buf(), max: max_paths });
         }
 
@@ -121,26 +119,21 @@ impl FilesArena {
     /// Discards every path from index `count` onwards, along with its bytes.
     fn truncate_to(&mut self, count: u32) {
         let count = usize::try_from(count).unwrap_or(usize::MAX);
-        // The byte offset to cut `data` at is where the first discarded path started. When
-        // nothing is discarded, `data` is already the right length.
-        let cut = self
-            .starts
-            .get(count)
-            .copied()
-            .map(|start| usize::try_from(start).unwrap_or(usize::MAX));
-        self.starts.truncate(count);
         self.ends.truncate(count);
-        if let Some(cut) = cut
-            && self.data.is_char_boundary(cut)
-        {
+        let cut = self.start_of(count);
+        if self.data.is_char_boundary(cut) {
             self.data.truncate(cut);
         }
     }
 
-    /// Appends one path's bytes and records its offsets.
-    fn push_path(&mut self, archive_path: &Path, text: &str, max_bytes: u64) -> Result<()> {
-        let start = self.byte_len_as_u32(archive_path, max_bytes)?;
+    /// The byte offset in `data` at which the path of this index starts.
+    fn start_of(&self, index: usize) -> usize {
+        let before = index.checked_sub(1).and_then(|before| self.ends.get(before));
+        before.map_or(0, |end| usize::try_from(*end).unwrap_or(usize::MAX))
+    }
 
+    /// Appends one path's bytes and records where it ends.
+    fn push_path(&mut self, archive_path: &Path, text: &str, max_bytes: u64) -> Result<()> {
         let new_len = self
             .data
             .len()
@@ -152,17 +145,12 @@ impl FilesArena {
         let end = u32::try_from(new_len).map_err(|_| limit_exceeded(archive_path, max_bytes))?;
 
         self.data.push_str(text);
-        self.starts.push(start);
         self.ends.push(end);
         Ok(())
     }
 
-    fn byte_len_as_u32(&self, archive_path: &Path, max_bytes: u64) -> Result<u32> {
-        u32::try_from(self.data.len()).map_err(|_| limit_exceeded(archive_path, max_bytes))
-    }
-
     fn path_count_as_u32(&self, archive_path: &Path, max_bytes: u64) -> Result<u32> {
-        u32::try_from(self.starts.len()).map_err(|_| limit_exceeded(archive_path, max_bytes))
+        u32::try_from(self.ends.len()).map_err(|_| limit_exceeded(archive_path, max_bytes))
     }
 
     /// Looks up the file list for a specific `name` at a specific `version`.
@@ -197,7 +185,7 @@ impl FilesArena {
         let end = usize::try_from(range.end).unwrap_or(usize::MAX);
         PathIter {
             data: &self.data,
-            starts: self.starts.get(start..end).unwrap_or(&[]).iter(),
+            start: self.start_of(start),
             ends: self.ends.get(start..end).unwrap_or(&[]).iter(),
         }
     }
@@ -216,7 +204,8 @@ fn limit_exceeded(archive_path: &Path, max_bytes: u64) -> Error {
 #[derive(Debug)]
 pub struct PathIter<'a> {
     data: &'a str,
-    starts: std::slice::Iter<'a, u32>,
+    /// Where the next path starts in `data`.
+    start: usize,
     ends: std::slice::Iter<'a, u32>,
 }
 
@@ -224,21 +213,19 @@ impl<'a> Iterator for PathIter<'a> {
     type Item = &'a Path;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let start = *self.starts.next()?;
-        let end = *self.ends.next()?;
-        let start = usize::try_from(start).ok()?;
-        let end = usize::try_from(end).ok()?;
+        let end = usize::try_from(*self.ends.next()?).ok()?;
+        let start = std::mem::replace(&mut self.start, end);
         self.data.get(start..end).map(Path::new)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.starts.size_hint()
+        self.ends.size_hint()
     }
 }
 
 impl ExactSizeIterator for PathIter<'_> {
     fn len(&self) -> usize {
-        self.starts.len()
+        self.ends.len()
     }
 }
 
@@ -412,7 +399,6 @@ mod tests {
         assert!(matches!(&err, Error::LimitExceeded { .. }), "got {err:?}");
 
         assert_eq!(arena.data, "aaaa", "the rejected package's bytes must be gone");
-        assert_eq!(arena.starts.len(), 1);
         assert_eq!(arena.ends.len(), 1);
 
         // The arena must still be usable, and a later insert must land at the right offset.
@@ -472,7 +458,7 @@ mod tests {
         assert_eq!(iter.count(), 3);
     }
 
-    /// The offsets each path adds are not counted by the byte bound, so the path count has a
+    /// The offset each path adds is not counted by the byte bound, so the path count has a
     /// bound of its own. It fires before any path is appended, and leaves the arena usable.
     #[test]
     fn a_package_past_the_path_bound_is_refused_whole() {

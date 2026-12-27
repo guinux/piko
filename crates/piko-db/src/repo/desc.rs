@@ -540,7 +540,7 @@ Foobar McFooface <foobar@mcfooface.org>
                 &crate::limits::Limits::default(),
                 |item| {
                     let ArchiveItem::Desc { entry, text } = item else { return Ok(()) };
-                    let name = entry.as_str();
+                    let (name, text) = (entry.as_str(), text.unwrap());
                     let (ours, unknown) = RepoDesc::parse(&text).unwrap();
                     assert!(unknown.is_empty(), "{name}: {unknown:?}");
                     let Ok(theirs) = RepoDescFile::from_str(&text) else {

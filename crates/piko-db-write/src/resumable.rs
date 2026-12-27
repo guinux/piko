@@ -7,6 +7,8 @@ use std::{
     time::SystemTime,
 };
 
+use piko_db::fs_util;
+
 use crate::{
     error::{Error, IoAction, Result},
     local::{create_exclusive, ensure_unreplaced, set_file_mode, sync_directory},
@@ -176,7 +178,7 @@ impl ResumableFile {
         std::fs::rename(&self.part, &self.destination)
             .map_err(|source| Error::io(&self.destination, IoAction::Rename, source))?;
         self.finished = true;
-        sync_directory(self.destination.parent().unwrap_or(Path::new(".")))
+        sync_directory(fs_util::directory_of(&self.destination))
     }
 
     /// Removes the partial file, whatever it holds.

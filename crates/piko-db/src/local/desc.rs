@@ -5,8 +5,8 @@
 //! rest, when something asks for [`super::LocalPackage::desc`].
 //!
 //! Three sections decide something, and refuse the file when they are missing or invalid:
-//! `%NAME%`, `%VERSION%` and `%ARCH%`. Every other section is shown only. Each gets its own
-//! [`Result`], and an invalid value is reported through
+//! `%NAME%`, `%VERSION%` and `%ARCH%`. Every other section gets its own [`Result`], `%SIZE%` and
+//! `%REASON%` included, and an invalid value is reported through
 //! [`super::LocalPackage::check_consistency`], never by the loss of the file.
 
 use alpm_types::{
@@ -303,7 +303,7 @@ impl<'a> DescView<'a> {
     /// `Inconsistency::InvalidField`. makepkg's `Unknown Packager` is not one.
     #[must_use]
     pub fn invalid_fields(&self) -> Vec<String> {
-        self.desc.invalid_fields()
+        self.eager.invalid_fields().chain(self.desc.invalid_fields()).collect()
     }
 
     /// The value lines of every section named `keyword`, exactly as the `desc` holds them.

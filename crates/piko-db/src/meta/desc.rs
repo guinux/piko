@@ -98,7 +98,7 @@ impl<'a> Index<'a> {
 }
 
 /// The one value line of the section named `keyword` among `sections`. See [`Index::scalar`].
-fn scalar_of<'a>(
+pub(crate) fn scalar_of<'a>(
     sections: impl Iterator<Item = Section<'a>>,
     keyword: &'static str,
 ) -> Result<Option<&'a str>, DescFieldError> {

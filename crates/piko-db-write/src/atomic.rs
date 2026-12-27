@@ -2,6 +2,8 @@
 
 use std::{io::Write, path::Path, time::SystemTime};
 
+use piko_db::fs_util;
+
 use crate::{
     error::{Error, IoAction, Result},
     local::Temporary,
@@ -83,8 +85,7 @@ impl AtomicFile {
             self.temporary.set_modified(time)?;
         }
         self.temporary.sync()?;
-        let directory =
-            self.temporary.destination().parent().unwrap_or(Path::new(".")).to_path_buf();
+        let directory = fs_util::directory_of(self.temporary.destination()).to_path_buf();
         self.temporary.publish()?;
         crate::local::sync_directory(&directory)
     }

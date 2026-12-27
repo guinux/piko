@@ -244,7 +244,7 @@ mod tests {
         let db = DbFixture::new();
         let app = PackageSpec::new("app", "1-1").depends(["lib"]);
         db.package(&app.entry()).desc(&app.local_desc()).files("%FILES%\n").build();
-        let lib = format!("{}%REASON%\n7\n\n", PackageSpec::new("lib", "1-1").local_desc());
+        let lib = format!("{}%DEPENDS%\n=1\n\n", PackageSpec::new("lib", "1-1").local_desc());
         db.package("lib-1-1").desc(&lib).files("not a file list\n").build();
         let local = LocalDatabase::open(db.path()).unwrap();
 

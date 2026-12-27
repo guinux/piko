@@ -264,6 +264,15 @@ mod tests {
 
     /// The names a plain `-R` of `targets` takes away from `scenario`, sorted.
     fn removed(scenario: &BuiltScenario, targets: &[&str]) -> Result<Vec<String>, RemovalFailure> {
+        removed_with(scenario, targets, RemovalOptions::default())
+    }
+
+    /// The names a removal of `targets` takes away from `scenario`, sorted.
+    fn removed_with(
+        scenario: &BuiltScenario,
+        targets: &[&str],
+        options: RemovalOptions,
+    ) -> Result<Vec<String>, RemovalFailure> {
         let universe = Universe::build(
             scenario.local(),
             scenario.repos().iter().map(|db| (DbUsage::ALL, db)),
@@ -271,15 +280,9 @@ mod tests {
         )
         .unwrap();
         let owned: Vec<String> = targets.iter().map(|target| (*target).to_owned()).collect();
-        let plan = plan_removal(
-            scenario.local(),
-            &universe,
-            &owned,
-            RemovalOptions::default(),
-            &Limits::default(),
-        )
-        .unwrap()
-        .outcome?;
+        let plan = plan_removal(scenario.local(), &universe, &owned, options, &Limits::default())
+            .unwrap()
+            .outcome?;
 
         let mut names = removal_names(&universe, &plan);
         names.sort();
@@ -307,6 +310,21 @@ mod tests {
         .unwrap();
 
         removal_names(&universe, &plan)
+    }
+
+    /// Two installed packages that conflict are not what the removal is about: it takes the named
+    /// package only, and a cascade takes neither of the two.
+    #[test]
+    fn a_removal_leaves_two_installed_packages_that_conflict_alone() {
+        let scenario = Scenario::new()
+            .installed(PackageSpec::new("aa", "1.0.0-1").conflicts(["bb"]))
+            .installed(PackageSpec::new("bb", "1.0.0-1"))
+            .installed(PackageSpec::new("old", "1.0.0-1"))
+            .build();
+        for cascade in [false, true] {
+            let options = RemovalOptions { cascade, ..RemovalOptions::default() };
+            assert_eq!(removed_with(&scenario, &["old"], options).unwrap(), ["old"], "{cascade}");
+        }
     }
 
     /// A dependent is taken away before the packages it depends on. Its `pre_remove` scriptlet

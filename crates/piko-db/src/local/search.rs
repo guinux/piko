@@ -209,6 +209,25 @@ pgp
         assert_eq!(hits.first().map(|(_, relevance)| relevance.kind), Some(MatchKind::Glob));
     }
 
+    /// The same holds for a plain term, at each rank that the name alone decides.
+    #[test]
+    fn a_corrupt_desc_package_is_still_found_by_a_part_of_its_name() {
+        let fixture = DbFixture::new();
+        fixture.package("foobar-1.0.0-1").desc("%DEPENDS%\n=1\n").build();
+        let db = LocalDatabase::open(fixture.path()).unwrap();
+        assert!(db.get_str("foobar").unwrap().eager().is_err());
+
+        for (term, kind) in [
+            ("foobar", MatchKind::ExactName),
+            ("foo", MatchKind::NameStartsWith),
+            ("oba", MatchKind::NameContains),
+        ] {
+            let kinds: Vec<_> =
+                db.search([term]).iter().map(|(_, relevance)| relevance.kind).collect();
+            assert_eq!(kinds, [kind], "{term}");
+        }
+    }
+
     #[test]
     fn a_group_substring_is_not_a_match() {
         let text = desc_text("bar", "unrelated", "%GROUPS%\nfoobar\n\n");

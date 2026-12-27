@@ -113,8 +113,8 @@ pub struct LocalDbWriter<'lock> {
 }
 
 impl<'lock> LocalDbWriter<'lock> {
-    /// Opens a writer for `<dbpath>/local`, creating the directory and its
-    /// `ALPM_DB_VERSION` marker if they are absent.
+    /// Opens a writer for `<dbpath>/local`. Creates the directory if it is absent, and the
+    /// `ALPM_DB_VERSION` marker if the directory is empty.
     ///
     /// `lock` must be the lock for this same `dbpath`. Holding a lock on one database while
     /// writing another is a bug. The check here turns it into an error instead of a corrupted
@@ -124,18 +124,16 @@ impl<'lock> LocalDbWriter<'lock> {
     /// is held, so no other writer is using it. Only one writer at a time may exist for a
     /// dbpath, as only one lock can.
     ///
-    /// Creating `ALPM_DB_VERSION` is the writer's job precisely because
-    /// [`piko_db::local::check_schema_version`] refuses to. Fabricating a version marker for a
-    /// database whose layout is unknown papers over corruption. Writing one for a database this
-    /// code just created states a fact instead. libalpm does the same, in `checkdbdir`
-    /// (`be_local.c:370`) plus `_alpm_db_version` handling.
+    /// A marker in an empty directory states a fact. One in a directory that already holds
+    /// something would give a version to a layout nobody checked, so that directory is refused, as
+    /// the reader and libalpm's `local_db_validate` (`be_local.c:491`) refuse it.
     ///
     /// # Errors
     ///
     /// - [`Error::WrongLock`] if `lock` does not belong to `dbpath`.
     /// - [`Error::Io`] if the directory or the version file cannot be created.
-    /// - [`Error::Read`] wrapping [`piko_db::Error::SchemaVersion`] if a version file exists
-    ///   and is not [`ALPM_DB_VERSION`].
+    /// - [`Error::Read`] wrapping [`piko_db::Error::SchemaVersion`] if the version file is not
+    ///   [`ALPM_DB_VERSION`], or if the directory holds something and no version file.
     pub fn new(dbpath: &Path, lock: &'lock DbLock, limits: Limits) -> Result<Self> {
         let expected = lock.path().parent();
         if expected != Some(dbpath) {
@@ -148,11 +146,11 @@ impl<'lock> LocalDbWriter<'lock> {
         let root = dbpath.join(LOCAL_DIR);
         create_dir(&root)?;
 
-        let version = root.join(ALPM_DB_VERSION_FILE);
-        if fs_util::exists_no_follow(&version) {
-            piko_db::local::check_schema_version(&root, &limits)?;
-        } else {
+        if piko_db::local::root_is_unpopulated(&root)? {
+            let version = root.join(ALPM_DB_VERSION_FILE);
             atomic_write(&version, format!("{ALPM_DB_VERSION}\n").as_bytes())?;
+        } else {
+            piko_db::local::check_schema_version(&root, &limits)?;
         }
 
         let staging = dbpath.join(STAGING_DIR);
@@ -722,7 +720,7 @@ fn atomic_write_at(path: &Path, contents: &[u8], modified: Option<SystemTime>) -
     }
     temporary.sync()?;
     temporary.publish()?;
-    sync_directory(path.parent().unwrap_or(Path::new(".")))
+    sync_directory(fs_util::directory_of(path))
 }
 
 /// A file written beside its destination, which a rename publishes.
@@ -1193,6 +1191,27 @@ mod tests {
         let err = LocalDbWriter::new(harness.dbpath(), &lock, Limits::default()).unwrap_err();
         assert!(matches!(&err, Error::Read(piko_db::Error::SchemaVersion(_))), "got {err:?}");
         assert_eq!(std::fs::read_to_string(root.join(ALPM_DB_VERSION_FILE)).unwrap(), "8\n");
+    }
+
+    /// A database that lost its marker has an unknown layout. A new marker would hide that.
+    #[test]
+    fn a_populated_database_without_its_marker_is_refused_and_gets_none() {
+        let harness = Harness::new();
+        let root = harness.dbpath().join(LOCAL_DIR);
+        std::fs::create_dir_all(root.join("foo-1.0.0-1")).unwrap();
+
+        let lock = harness.lock();
+        let err = LocalDbWriter::new(harness.dbpath(), &lock, Limits::default()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Read(piko_db::Error::SchemaVersion(
+                    piko_db::local::SchemaVersionError::Missing { .. }
+                ))
+            ),
+            "got {err:?}"
+        );
+        assert!(!root.join(ALPM_DB_VERSION_FILE).exists());
     }
 
     #[test]

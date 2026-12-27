@@ -71,9 +71,13 @@ impl Publication {
     }
 
     /// The publication date as a [`SystemTime`].
+    ///
+    /// A tar header can state a time that a [`SystemTime`] cannot hold. It reads as the last
+    /// second one can hold, so it stays in the future, and [`disqualified_baseline`] rejects it.
     #[must_use]
     pub fn time(self) -> SystemTime {
-        UNIX_EPOCH.checked_add(Duration::from_secs(self.at)).unwrap_or(UNIX_EPOCH)
+        let at = self.at.min(i64::MAX.unsigned_abs());
+        UNIX_EPOCH.checked_add(Duration::from_secs(at)).unwrap_or(UNIX_EPOCH)
     }
 }
 
@@ -261,6 +265,21 @@ mod tests {
         assert_eq!(disqualified_baseline(publication(unsigned(limit)), at(now)), None);
         assert_eq!(disqualified_baseline(publication(unsigned(now - 1)), at(now)), None);
         assert_eq!(disqualified_baseline(publication(signed(limit + 1)), at(now)), None);
+    }
+
+    /// A tar header holds a 64-bit time, and a [`SystemTime`] a signed one. Such a date read as
+    /// the past would keep its database for ever: no honest one could be newer.
+    #[test]
+    fn a_date_past_what_the_system_holds_is_in_the_future() {
+        let now = at(1_000_000);
+        for date in [i64::MAX.unsigned_abs() + 1, u64::MAX] {
+            let publication = unsigned(date).unwrap();
+            assert!(disqualified_baseline(publication, now).is_some(), "{date}");
+            assert!(
+                matches!(staleness(publication, now, None), Staleness::FromTheFuture { .. }),
+                "{date}"
+            );
+        }
     }
 
     #[test]

@@ -308,21 +308,33 @@ pub(crate) fn best_match(
                 // Nothing else could outrank this, so there is no reason to inspect `desc`.
                 return Some(MatchKind::ExactName);
             }
-            let searchable = searchable?;
+            // The name needs no `searchable`, so a package whose `desc` cannot be read is still
+            // found by a part of its name.
+            let in_desc = searchable.and_then(|searchable| {
+                [
+                    searchable
+                        .provides
+                        .iter()
+                        .any(|provide| provide == query)
+                        .then_some(MatchKind::ExactProvides),
+                    searchable
+                        .description
+                        .contains(query)
+                        .then_some(MatchKind::DescriptionContains),
+                    searchable
+                        .groups
+                        .iter()
+                        .any(|group| group == query)
+                        .then_some(MatchKind::ExactGroup),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+            });
             [
-                searchable
-                    .provides
-                    .iter()
-                    .any(|provide| provide == query)
-                    .then_some(MatchKind::ExactProvides),
+                in_desc,
                 name.starts_with(query).then_some(MatchKind::NameStartsWith),
                 name.contains(query).then_some(MatchKind::NameContains),
-                searchable.description.contains(query).then_some(MatchKind::DescriptionContains),
-                searchable
-                    .groups
-                    .iter()
-                    .any(|group| group == query)
-                    .then_some(MatchKind::ExactGroup),
             ]
             .into_iter()
             .flatten()

@@ -30,6 +30,8 @@
 //! Bounded by [`crate::Limits::solve_max_conflicts`]. Exhausting it produces
 //! [`crate::Error::SolveBudgetExhausted`], never a hang.
 
+use std::collections::BTreeSet;
+
 use crate::solve::SolvableId;
 use crate::solve::clause::{ClauseId, Lit, Problem};
 use crate::{Error, Limits, Result};
@@ -40,6 +42,8 @@ pub(crate) struct Solution {
     selected: Vec<SolvableId>,
     #[cfg(test)]
     conflicts: usize,
+    #[cfg(test)]
+    examined: usize,
 }
 
 impl Solution {
@@ -95,12 +99,92 @@ enum Value {
     False,
 }
 
+/// A clause learned from a conflict, and what proves it.
+///
+/// The proof is what lets [`Solver::core_from`] name the problem clauses behind a learned one. A
+/// core without them can hold no pin at all, and the planner then reports a request as impossible
+/// when a removal solves it.
+#[derive(Debug)]
+struct Learned {
+    literals: Vec<Lit>,
+    /// The clauses that conflict analysis resolved into this one.
+    antecedents: Box<[ClauseId]>,
+    /// The candidates whose literals analysis left out, because level 0 already decides them.
+    /// Nothing undoes level 0, so the reasons of these candidates stay valid.
+    settled: Box<[SolvableId]>,
+}
+
+/// The clauses that can still need a decision, so [`Solver::decide`] does not scan the problem.
+///
+/// Only a *choice* is here: a clause with two or more positive literals. Propagation alone settles
+/// any other. A choice needs a decision only once each of its negative literals is false, so it
+/// waits until one of them becomes false. A choice that a decision then satisfies is set aside,
+/// and comes back when the search undoes that decision.
+///
+/// Each clause is then examined once for each assignment that can change its answer. A scan from
+/// the first clause for each decision is quadratic: 7.2 s -> 21 ms for a chain of 64 000 choices.
+#[derive(Debug, Default)]
+struct Agenda {
+    /// For each candidate, the choices that hold its negative literal.
+    choices: Vec<Vec<ClauseId>>,
+    /// The choices to examine, in clause order.
+    pending: BTreeSet<ClauseId>,
+    /// The choices found satisfied, each with the decision level at which it was examined.
+    satisfied: Vec<(u32, ClauseId)>,
+    /// Next position in the trail whose choices are not in `pending` yet.
+    queued: usize,
+}
+
+impl Agenda {
+    fn new(problem: &Problem) -> Self {
+        let mut choices = vec![Vec::new(); problem.solvables()];
+        let mut pending = BTreeSet::new();
+        for (id, clause) in problem.iter() {
+            let literals = clause.literals();
+            if literals.iter().filter(|literal| literal.expects()).count() < 2 {
+                continue;
+            }
+            let mut waits = false;
+            for literal in literals.iter().filter(|literal| literal.is_negative()) {
+                if let Some(list) = choices.get_mut(literal.solvable().index()) {
+                    list.push(id);
+                    waits = true;
+                }
+            }
+            if !waits {
+                pending.insert(id);
+            }
+        }
+        Self { choices, pending, satisfied: Vec::new(), queued: 0 }
+    }
+
+    /// Adds the choices that the assignments of `trail` made since the last call wake.
+    fn queue(&mut self, trail: &[Lit]) {
+        for literal in trail.get(self.queued..).unwrap_or(&[]) {
+            if literal.expects()
+                && let Some(choices) = self.choices.get(literal.solvable().index())
+            {
+                self.pending.extend(choices);
+            }
+        }
+        self.queued = trail.len();
+    }
+
+    /// Takes back the choices examined above `level`, once the trail is cut to `trail_len`.
+    fn backtrack_to(&mut self, level: u32, trail_len: usize) {
+        while let Some((_, id)) = self.satisfied.pop_if(|(examined_at, _)| *examined_at > level) {
+            self.pending.insert(id);
+        }
+        self.queued = self.queued.min(trail_len);
+    }
+}
+
 /// A conflict-driven clause-learning solver.
 #[derive(Debug)]
 pub(crate) struct Solver<'p> {
     problem: &'p Problem,
     /// Clauses learned during search, appended after the problem's own.
-    learned: Vec<Vec<Lit>>,
+    learned: Vec<Learned>,
     values: Vec<Value>,
     /// Decision level at which each candidate was assigned.
     levels: Vec<u32>,
@@ -119,7 +203,11 @@ pub(crate) struct Solver<'p> {
     watched: Vec<[usize; 2]>,
     /// Next unpropagated position in `trail`.
     propagated: usize,
+    /// Empty until [`Self::solve`], because [`Self::refuted`] makes no choice.
+    agenda: Agenda,
     conflicts: usize,
+    #[cfg(test)]
+    examined: usize,
     limits: Limits,
 }
 
@@ -139,7 +227,10 @@ impl<'p> Solver<'p> {
             watches: vec![Vec::new(); solvables.saturating_mul(2)],
             watched: vec![[0, 1]; problem.len()],
             propagated: 0,
+            agenda: Agenda::default(),
             conflicts: 0,
+            #[cfg(test)]
+            examined: 0,
             limits,
         }
     }
@@ -152,9 +243,10 @@ impl<'p> Solver<'p> {
     /// [`crate::Limits::solve_max_conflicts`]. [`Error::SolveInconsistent`] if the selection
     /// breaks a clause, which is a defect in the solver.
     pub fn solve(mut self) -> Result<Outcome> {
-        if let Some(core) = self.attach_all() {
-            return Ok(Outcome::Unsatisfiable(Unsatisfiable { core: vec![core] }));
+        if let Some(conflict) = self.attach_all() {
+            return Ok(Outcome::Unsatisfiable(Unsatisfiable { core: self.core_from(conflict) }));
         }
+        self.agenda = Agenda::new(self.problem);
 
         loop {
             if let Some(conflict) = self.propagate() {
@@ -221,11 +313,10 @@ impl<'p> Solver<'p> {
     }
 
     /// Registers every problem clause in the watch lists. Seeds units, and detects up front a
-    /// clause that is empty — and therefore already false.
+    /// clause that is already false: an empty one, or a unit that an earlier unit contradicts.
     ///
-    /// Returns the id of an empty clause, if one exists. Such a clause is a dependency the
-    /// encoder found no satisfier for. It makes the problem unsatisfiable before the search
-    /// begins.
+    /// Returns the id of that clause, if there is one. It makes the problem unsatisfiable before
+    /// the search begins.
     fn attach_all(&mut self) -> Option<ClauseId> {
         for (id, clause) in self.problem.iter() {
             match clause.literals() {
@@ -267,7 +358,12 @@ impl<'p> Solver<'p> {
         if id.index() < count {
             return self.problem.literals_of(id);
         }
-        self.learned.get(id.index().saturating_sub(count)).map_or(&[], Vec::as_slice)
+        self.learned_clause(id).map_or(&[], |clause| clause.literals.as_slice())
+    }
+
+    /// The learned clause `id` names, or `None` for a clause of the problem.
+    fn learned_clause(&self, id: ClauseId) -> Option<&Learned> {
+        self.learned.get(id.index().checked_sub(self.problem.len())?)
     }
 
     /// The current value of a literal: `True` if it is satisfied under the assignment.
@@ -409,45 +505,55 @@ impl<'p> Solver<'p> {
         }
     }
 
-    /// Chooses the next candidate to select.
+    /// Chooses the next candidate to select: the first unassigned literal of the first clause that
+    /// is not satisfied yet.
     ///
-    /// Scans for the first clause not yet satisfied and selects its first unassigned
-    /// literal. [`Problem`] holds requirements in `resolvedep` preference order, and the scan
-    /// runs in clause order, so this reproduces libalpm's greedy choice exactly.
+    /// [`Problem`] holds requirements in `resolvedep` preference order, and [`Agenda`] gives the
+    /// clauses in clause order, so this reproduces libalpm's greedy choice exactly.
     ///
-    /// Returns `None` when every clause is satisfied. That is the answer.
+    /// Called once propagation is complete. Returns `None` when every clause is satisfied. That is
+    /// the answer.
     fn decide(&mut self) -> Option<Lit> {
-        for (id, _) in self.problem.iter() {
-            let mut candidate = None;
-            let mut satisfied = false;
-
-            for literal in self.literals_of(id) {
-                match self.value_of(*literal) {
-                    Value::True => {
-                        satisfied = true;
-                        break;
-                    }
-                    Value::Unassigned => {
-                        if literal.is_negative() {
-                            // An unassigned candidate defaults to "not selected". A negative
-                            // literal over one is already true under the interpretation
-                            // `finish` applies. The clause needs nothing.
-                            satisfied = true;
-                            break;
-                        }
-                        if candidate.is_none() {
-                            candidate = Some(*literal);
-                        }
-                    }
-                    Value::False => {}
-                }
+        self.agenda.queue(&self.trail);
+        let mut decision = None;
+        while let Some(id) = self.agenda.pending.first().copied() {
+            #[cfg(test)]
+            {
+                self.examined = self.examined.saturating_add(1);
             }
+            decision = self.open_literal(id);
+            if decision.is_some() {
+                break;
+            }
+            self.agenda.pending.remove(&id);
+            self.agenda.satisfied.push((self.decision_level(), id));
+        }
+        #[cfg(test)]
+        assert_eq!(decision, self.first_open_literal(), "the agenda misses a clause");
+        decision
+    }
 
-            if !satisfied && let Some(literal) = candidate {
-                return Some(literal);
+    /// The literal to select for the clause `id`, or `None` if the clause is satisfied.
+    ///
+    /// An unassigned candidate defaults to "not selected". So a negative literal over one is
+    /// already true under the interpretation [`Self::finish`] applies.
+    fn open_literal(&self, id: ClauseId) -> Option<Lit> {
+        let mut candidate = None;
+        for literal in self.literals_of(id) {
+            match self.value_of(*literal) {
+                Value::True => return None,
+                Value::Unassigned if literal.is_negative() => return None,
+                Value::Unassigned => candidate = candidate.or(Some(*literal)),
+                Value::False => {}
             }
         }
-        None
+        candidate
+    }
+
+    /// What [`Self::decide`] must return, from a scan of every clause.
+    #[cfg(test)]
+    fn first_open_literal(&self) -> Option<Lit> {
+        self.problem.iter().find_map(|(id, _)| self.open_literal(id))
     }
 
     /// Derives a learned clause from `conflict` by 1UIP resolution, then backjumps.
@@ -458,6 +564,8 @@ impl<'p> Solver<'p> {
         let level = self.decision_level();
         let mut seen = vec![false; self.values.len()];
         let mut learned: Vec<Lit> = Vec::new();
+        let mut antecedents: Vec<ClauseId> = Vec::new();
+        let mut settled: Vec<SolvableId> = Vec::new();
         let mut at_level = 0_usize;
         let mut index = self.trail.len();
         let mut reason = Some(conflict);
@@ -465,6 +573,7 @@ impl<'p> Solver<'p> {
 
         loop {
             if let Some(id) = reason {
+                antecedents.push(id);
                 for literal in self.literals_of(id).to_vec() {
                     if pivot.is_some_and(|p| p.solvable() == literal.solvable()) {
                         continue;
@@ -481,6 +590,8 @@ impl<'p> Solver<'p> {
                         at_level = at_level.saturating_add(1);
                     } else if literal_level > 0 {
                         learned.push(literal);
+                    } else {
+                        settled.push(literal.solvable());
                     }
                 }
             }
@@ -532,23 +643,27 @@ impl<'p> Solver<'p> {
         self.backtrack_to(backjump);
 
         let Some(asserting) = learned.first().copied() else { return false };
-        let id = self.add_learned(learned);
+        let id = self.add_learned(Learned {
+            literals: learned,
+            antecedents: antecedents.into_boxed_slice(),
+            settled: settled.into_boxed_slice(),
+        });
         self.assign(asserting, Some(id));
         true
     }
 
     /// Stores a learned clause and starts watching it.
-    fn add_learned(&mut self, literals: Vec<Lit>) -> ClauseId {
+    fn add_learned(&mut self, clause: Learned) -> ClauseId {
         let id = ClauseId::from_raw(
             u32::try_from(self.problem.len().saturating_add(self.learned.len()))
                 .unwrap_or(u32::MAX),
         );
-        if literals.len() >= 2 {
-            self.watch(id, &literals, [0, 1]);
+        if clause.literals.len() >= 2 {
+            self.watch(id, &clause.literals, [0, 1]);
         } else {
             self.watched.push([0, 1]);
         }
-        self.learned.push(literals);
+        self.learned.push(clause);
         id
     }
 
@@ -569,43 +684,45 @@ impl<'p> Solver<'p> {
             }
         }
         self.propagated = self.trail.len();
+        self.agenda.backtrack_to(level, self.trail.len());
     }
 
-    /// The clauses implicated in a conflict, walked back through the reason graph.
+    /// The problem clauses that together prove `conflict`, a clause false at level 0.
     ///
-    /// Only problem clauses are reported. A learned clause is a derived fact, not something
-    /// a user could act on. Each is replaced by the reasons that produced it.
+    /// The walk follows the refutation back. Each candidate leads to the clause that forced it,
+    /// and that clause to its other candidates. A learned clause is a derived fact, not something
+    /// a user could act on, so the clauses it was resolved from take its place.
     fn core_from(&self, conflict: ClauseId) -> Vec<ClauseId> {
         let mut core = Vec::new();
-        let mut queue = vec![conflict];
-        // Sized over learned clauses too, since the walk follows reasons through them. The
-        // guard must gate *expansion*, not merely the push onto `core`. The reason graph is
-        // routinely cyclic, since a clause forces a literal whose reason is that same clause.
-        // So re-expanding a clause already visited does not terminate.
-        let mut seen = vec![false; self.problem.len().saturating_add(self.learned.len())];
+        // The guards gate the expansion. A clause forces a literal whose reason is that same
+        // clause, so without them the walk does not end.
+        let mut seen_clauses = vec![false; self.problem.len().saturating_add(self.learned.len())];
+        let mut seen_candidates = vec![false; self.values.len()];
 
-        while let Some(id) = queue.pop() {
-            let slot = id.index();
-            if seen.get(slot).copied().unwrap_or(true) {
-                continue;
-            }
-            if let Some(flag) = seen.get_mut(slot) {
-                *flag = true;
-            }
-
-            if slot < self.problem.len() {
-                core.push(id);
-            }
-
-            // A clause is false because each of its literals was forced. Follow those
-            // forcings so the explanation reaches the packages responsible.
-            for literal in self.literals_of(id) {
-                let assigned = literal.solvable().index();
-                if let Some(reason) = self.reasons.get(assigned).copied().flatten()
-                    && reason != id
-                {
-                    queue.push(reason);
+        let candidates_of = |id| self.literals_of(id).iter().map(|literal| literal.solvable());
+        let mut clauses = vec![conflict];
+        let mut candidates: Vec<SolvableId> = candidates_of(conflict).collect();
+        loop {
+            if let Some(id) = clauses.pop() {
+                if !first_visit(&mut seen_clauses, id.index()) {
+                    continue;
                 }
+                match self.learned_clause(id) {
+                    None => core.push(id),
+                    Some(learned) => {
+                        clauses.extend(&learned.antecedents);
+                        candidates.extend(&learned.settled);
+                    }
+                }
+            } else if let Some(candidate) = candidates.pop() {
+                if first_visit(&mut seen_candidates, candidate.index())
+                    && let Some(reason) = self.reasons.get(candidate.index()).copied().flatten()
+                {
+                    clauses.push(reason);
+                    candidates.extend(candidates_of(reason));
+                }
+            } else {
+                break;
             }
         }
 
@@ -646,8 +763,15 @@ impl<'p> Solver<'p> {
             selected,
             #[cfg(test)]
             conflicts: self.conflicts,
+            #[cfg(test)]
+            examined: self.examined,
         })
     }
+}
+
+/// Marks `slot` in `seen`, and returns whether it was not marked yet.
+fn first_visit(seen: &mut [bool], slot: usize) -> bool {
+    seen.get_mut(slot).is_some_and(|flag| !std::mem::replace(flag, true))
 }
 
 /// What a visit to a watched clause did with the watch.
@@ -763,6 +887,24 @@ mod tests {
         requires(&mut problem, 1, [neg(1), pos(2)]);
         requires(&mut problem, 2, [neg(2), pos(3)]);
         assert_eq!(selected(&problem), [0, 1, 2, 3]);
+    }
+
+    /// A chain of `n` packages where each one needs the next, or a spare that nothing selects. The
+    /// clauses run from the end of the chain to its start, so the one a decision wakes always comes
+    /// before those already examined.
+    #[test]
+    fn a_decision_examines_only_the_clauses_it_wakes() {
+        let links = 500_u32;
+        let mut problem = Problem::new(1001);
+        for link in (0..links).rev() {
+            requires(&mut problem, link, [neg(link), pos(link + 1), pos(link + 1 + links)]);
+        }
+        problem.add([pos(0)], ClauseKind::Target { target: id(0) });
+
+        let Outcome::Satisfied(solution) = solve(&problem) else { panic!("expected a solution") };
+        let chosen: Vec<u32> = solution.selected().iter().map(|id| id.get()).collect();
+        assert_eq!(chosen, (0..=links).collect::<Vec<_>>());
+        assert!(solution.examined <= 1000, "{} clauses examined", solution.examined);
     }
 
     /// The heart of the fidelity claim. With several providers and no conflict, the solver
@@ -990,8 +1132,8 @@ mod tests {
     }
 
     /// The solver against an exhaustive search, over random clause sets small enough to
-    /// enumerate. A selection it returns must satisfy every clause, and it may report no
-    /// solution only when no selection exists.
+    /// enumerate. A selection it returns must satisfy every clause. It may report no solution
+    /// only when no selection exists, and the clauses of its core alone must already allow none.
     #[test]
     fn the_answer_agrees_with_an_exhaustive_search() {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -1017,15 +1159,15 @@ mod tests {
                 requires(&mut problem, 0, literals);
             }
 
-            let exists = (0..1_u32 << solvables).any(|mask| {
-                let chosen: Vec<u32> =
-                    (0..solvables).filter(|bit| mask & (1 << bit) != 0).collect();
-                problem.iter().all(|(_, clause)| {
-                    clause.literals().iter().any(|literal| {
-                        chosen.contains(&literal.solvable().get()) == literal.expects()
+            let exists = |among: &dyn Fn(ClauseId) -> bool| {
+                (0..1_u32 << solvables).any(|mask| {
+                    problem.iter().filter(|(id, _)| among(*id)).all(|(_, clause)| {
+                        clause.literals().iter().any(|literal| {
+                            (mask & (1 << literal.solvable().get()) != 0) == literal.expects()
+                        })
                     })
                 })
-            });
+            };
 
             match solve(&problem) {
                 Outcome::Satisfied(solution) => {
@@ -1033,8 +1175,13 @@ mod tests {
                     assert_holds(&problem, &chosen);
                     satisfied += 1;
                 }
-                Outcome::Unsatisfiable(_) => {
-                    assert!(!exists, "a solution exists for {problem:?}");
+                Outcome::Unsatisfiable(unsat) => {
+                    assert!(!exists(&|_| true), "a solution exists for {problem:?}");
+                    let core = unsat.core();
+                    assert!(
+                        !exists(&|id| core.contains(&id)),
+                        "the core {core:?} allows a solution for {problem:?}"
+                    );
                     refused += 1;
                 }
             }

@@ -751,7 +751,7 @@ fn write_new(path: &Path, contents: &[u8]) -> Result<std::fs::File> {
     use rustix::fs::OFlags;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let directory = path.parent().unwrap_or(Path::new("."));
+    let directory = piko_db::fs_util::directory_of(path);
     let mut temp = path.as_os_str().to_os_string();
     temp.push(".new");
     let temp = PathBuf::from(temp);
