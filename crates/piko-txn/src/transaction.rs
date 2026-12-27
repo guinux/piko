@@ -2468,9 +2468,21 @@ fn run_hooks(
             name: &hook.name,
             description: hook.description.as_deref(),
         });
-        let run = hook::run(runner, &local, hook, &targets, &mut |line| {
+        let run = match hook::run(runner, &local, hook, &targets, &mut |line| {
             progress(Event::HookOutputLine { index, total, line });
-        })?;
+        }) {
+            Ok(run) => run,
+            // Every step is applied, and the next hooks do not depend on this one: one of them can
+            // be what makes the system start.
+            Err(error) if when == When::PostTransaction => {
+                report.hook_problems.push(hook::Problem::NotRun {
+                    hook: hook.name.clone(),
+                    reason: piko_db::with_causes(&error),
+                });
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let fatal = run.fatal.then(|| Error::HookAborted {
             hook: run.name.clone(),
             reason: run.failure_reason(),

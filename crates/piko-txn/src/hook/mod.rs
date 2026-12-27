@@ -156,6 +156,15 @@ pub enum Problem {
         /// Why they could not be run.
         reason: String,
     },
+    /// One `PostTransaction` hook could not be run, for a reason on piko's side. The hooks after it
+    /// ran.
+    #[error("could not run the hook {}: {reason}", piko_db::printable(hook))]
+    NotRun {
+        /// The hook's file name.
+        hook: String,
+        /// Why it could not be run.
+        reason: String,
+    },
     /// A `.hook` file parsed, and is used, but holds something libalpm warns about. See
     /// [`Hook::warnings`].
     #[error("hook {}: {reason}", path.display())]

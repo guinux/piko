@@ -31,6 +31,7 @@
 //! carries it on to the user. A script that could not be started is [`Status::NotStarted`], with
 //! the reason.
 
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags};
@@ -133,17 +134,17 @@ pub fn declares(script: &[u8], function: &str) -> bool {
 /// libalpm makes `$root/tmp/alpm_XXXXXX` with `mkdtemp`, then chops the root off the front to
 /// name it inside the chroot (`trans.c:398`). piko does the same, through [`RootDir`] so the
 /// path cannot leave the root. It cleans up on drop, so a failed run leaves nothing behind.
+///
+/// `tmp` can be a symbolic link, to `/var/tmp` or `/run/tmp` for example. The shell follows it from
+/// inside the chroot, so piko resolves it in the root too, and both reach the same directory.
 #[derive(Debug)]
 struct Staging {
     /// The directory's name inside `<root>/tmp`.
     name: String,
-    /// `<root>/tmp` and the directory's own name within it, for the final `rmdir`.
-    tmp: crate::rootfs::Resolved,
-    /// The created directory and the script's name within it, for the final `unlink`.
-    ///
-    /// A second [`crate::rootfs::Resolved`], because the two removals happen in *different*
-    /// directories: the script is one level below the `tmp` that holds the directory.
-    script: Option<crate::rootfs::Resolved>,
+    /// `<root>/tmp`, once its links are followed.
+    tmp: OwnedFd,
+    /// The created directory, once it is open.
+    dir: Option<OwnedFd>,
 }
 
 impl Staging {
@@ -167,7 +168,8 @@ impl Staging {
         if created {
             // `mkdirat`'s mode is masked by the umask. `01777` would land as `01755` under the
             // usual `0022`, and a real `/tmp` would come out unwritable by anyone else. libalpm
-            // has the same gap. piko closes it: a root piko created is a root someone will boot.
+            // clears the umask around the call (`util.c:118`), which a process with several threads
+            // must not do.
             //
             // The mode is set through a descriptor opened `O_NOFOLLOW`, never by name. A name
             // swapped for a symbolic link in between would give `01777` to its target.
@@ -181,16 +183,19 @@ impl Staging {
             }
         }
 
+        let tmp = root
+            .open_directory(Path::new("tmp"))
+            .map_err(|source| Error::io(root.path().join("tmp"), IoAction::Open, source))?;
+
         // `mkdirat` is atomic and refuses an existing name. `mkdtemp` relies on the same
         // property, so a predictable name cannot be turned into a planted symlink, only into a
         // collision. A collision is retried.
         let mut last: rustix::io::Errno = rustix::io::Errno::EXIST;
         for attempt in 0..16_u32 {
             let name = candidate_name(attempt);
-            let dir = root.resolve_parent(&PathBuf::from("tmp").join(&name))?;
-            match rustix::fs::mkdirat(dir.dir(), dir.name(), Mode::from_raw_mode(0o700)) {
+            match rustix::fs::mkdirat(&tmp, name.as_str(), Mode::from_raw_mode(0o700)) {
                 Ok(()) => {
-                    let mut staging = Self { name, tmp: dir, script: None };
+                    let mut staging = Self { name, tmp, dir: None };
                     staging.write_script(root, &mut script)?;
                     return Ok(staging);
                 }
@@ -203,31 +208,31 @@ impl Staging {
 
     /// Writes the scriptlet inside the freshly created directory.
     ///
-    /// The file is in [`Self::script`] as soon as it exists, so a write that fails, on a full
+    /// The directory is in [`Self::dir`] before the file exists, so a write that fails, on a full
     /// disk for example, leaves neither the file nor the directory.
     fn write_script(&mut self, root: &RootDir, script: &mut dyn std::io::Read) -> Result<()> {
-        let inside = root.resolve_parent(&self.relative().join(SCRIPTLET_FILE))?;
+        let failed =
+            |action, source| Error::io(root.path().join("tmp").join(&self.name), action, source);
+        // `O_NOFOLLOW`: the name is the directory that was just created, or nothing.
+        let dir = rustix::fs::openat(
+            &self.tmp,
+            self.name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|source| failed(IoAction::Open, source.into()))?;
+        let dir = self.dir.insert(dir);
         let file = rustix::fs::openat(
-            inside.dir(),
-            inside.name(),
+            &*dir,
+            SCRIPTLET_FILE,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )
-        .map_err(|source| {
-            Error::io(root.path().join(self.relative()), IoAction::Create, source.into())
-        })?;
+        .map_err(|source| failed(IoAction::Create, source.into()))?;
 
-        self.script = Some(inside);
-
-        std::io::copy(script, &mut std::fs::File::from(file)).map_err(|source| {
-            Error::io(root.path().join(self.relative()), IoAction::Write, source)
-        })?;
+        std::io::copy(script, &mut std::fs::File::from(file))
+            .map_err(|source| failed(IoAction::Write, source))?;
         Ok(())
-    }
-
-    /// The directory's path relative to the root.
-    fn relative(&self) -> PathBuf {
-        PathBuf::from("tmp").join(&self.name)
     }
 
     /// The script's absolute path *as seen from inside the chroot*.
@@ -240,11 +245,10 @@ impl Drop for Staging {
     /// Removes the script and its directory. Failure is not reported. By the time this runs,
     /// the scriptlet's own result is what matters, and libalpm only warns here too.
     fn drop(&mut self) {
-        if let Some(script) = self.script.as_ref() {
-            let _ = rustix::fs::unlinkat(script.dir(), script.name(), rustix::fs::AtFlags::empty());
+        if let Some(dir) = self.dir.as_ref() {
+            let _ = rustix::fs::unlinkat(dir, SCRIPTLET_FILE, rustix::fs::AtFlags::empty());
         }
-        let _ =
-            rustix::fs::unlinkat(self.tmp.dir(), self.tmp.name(), rustix::fs::AtFlags::REMOVEDIR);
+        let _ = rustix::fs::unlinkat(&self.tmp, self.name.as_str(), rustix::fs::AtFlags::REMOVEDIR);
     }
 }
 
@@ -528,7 +532,7 @@ mod tests {
 
         let leftover = {
             let staging = Staging::create(&dir, &b"post_install() { :; }\n"[..]).unwrap();
-            let path = root.path().join(staging.relative());
+            let path = root.path().join("tmp").join(&staging.name);
             assert_eq!(
                 std::fs::read(path.join(SCRIPTLET_FILE)).unwrap(),
                 b"post_install() { :; }\n"
@@ -539,6 +543,30 @@ mod tests {
 
         assert!(!leftover.exists(), "the temporary survived the drop");
         assert!(root.path().join("tmp").is_dir(), "tmp itself should stay");
+    }
+
+    /// `/tmp` can be a link, and an absolute one names a directory of the root, as the shell sees it
+    /// from inside the chroot. A link that leads nowhere is refused.
+    #[test]
+    fn a_tmp_that_is_a_link_is_followed_inside_the_root() {
+        for target in ["/var/tmp", "var/tmp", "../var/tmp"] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("var/tmp")).unwrap();
+            std::os::unix::fs::symlink(target, root.path().join("tmp")).unwrap();
+            let dir = RootDir::open(root.path()).unwrap();
+
+            let staging = Staging::create(&dir, &b"post_install() { :; }\n"[..]).unwrap();
+            let staged = root.path().join("var/tmp").join(&staging.name).join(SCRIPTLET_FILE);
+            assert_eq!(std::fs::read(&staged).unwrap(), b"post_install() { :; }\n", "{target}");
+            assert_eq!(staging.path_inside_root(), format!("/tmp/{}/.INSTALL", staging.name));
+            drop(staging);
+            assert_eq!(std::fs::read_dir(root.path().join("var/tmp")).unwrap().count(), 0);
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/absent", root.path().join("tmp")).unwrap();
+        let dir = RootDir::open(root.path()).unwrap();
+        assert!(Staging::create(&dir, &b""[..]).is_err());
     }
 
     /// `tmp` is created world-writable and sticky even under the usual `0022` umask, which is

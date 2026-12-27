@@ -65,11 +65,11 @@
 //! The service waits a bounded time for `Start`, each `Answer` and `Commit`, and cancels a
 //! transaction whose caller does not answer.
 //!
-//! Three more methods of the manager need no transaction object. `ListPending` lists the
+//! Four more methods of the manager need no transaction object. `ListPending` lists the
 //! `.pacnew` and `.pacsave` files, `ReadPending` sends the bytes of one pair and of its three-way
-//! base, and `ResolvePending` removes, moves or rewrites one. The caller computes the
-//! difference and the merge itself. `ListPending` asks polkit for [`action::LIST_PENDING`], the
-//! other two for [`action::MERGE`].
+//! base, `MergePending` writes the merge of one, and `ResolvePending` removes, moves or rewrites
+//! one. The caller computes the difference and the merge itself. `ListPending` asks polkit for
+//! [`action::LIST_PENDING`], the other three for [`action::MERGE`].
 //!
 //! `RestartServices` restarts services that `ServicesStale` named. The service looks at the running
 //! programs again, and restarts only those of the names that still run an old version, so a caller
@@ -137,7 +137,7 @@ pub const ERROR_PREFIX: &str = "org.manjaro.Piko1.Error";
 /// refuses anyway must not make a user type a password first.
 pub const MAX_TARGETS: usize = 4096;
 
-/// The most bytes the path of a pending file can hold, in `ReadPending` and `ResolvePending`:
+/// The most bytes the path of a pending file can hold, in `ReadPending`, `MergePending` and `ResolvePending`:
 /// Linux's `PATH_MAX`.
 pub const MAX_PATH_LEN: usize = 4096;
 
@@ -387,7 +387,8 @@ pub mod resolution {
     /// Move the pending file over the installed one.
     pub const OVERWRITE: &str = "overwrite";
     /// Write the merged contents the call carries into the installed file, then delete the
-    /// pending file.
+    /// pending file. The service does not know which files the caller merged, so it writes over a
+    /// change made since. `MergePending` refuses instead.
     pub const MERGE: &str = "merge";
 }
 
@@ -679,6 +680,20 @@ pub trait Manager {
     /// three-way merge, each within [`MAX_PENDING_BYTES`]. `pacfile` is a path `ListPending`
     /// gave. Asks polkit for the merge action.
     fn read_pending(&self, pacfile: &str) -> zbus::Result<PendingContents>;
+
+    /// Writes `merged` into the installed file `pacfile` belongs to, then deletes `pacfile`.
+    /// `target` and `pending` are the bytes of the two files that `ReadPending` gave, and that
+    /// `merged` was made from. When one of the two files holds other bytes now, nothing is written,
+    /// and the caller reads them again. Each is within [`MAX_PENDING_BYTES`]. Answers with why it
+    /// failed, or an empty message. Refused while a transaction runs. Asks polkit for the merge
+    /// action.
+    fn merge_pending(
+        &self,
+        pacfile: &str,
+        target: &[u8],
+        pending: &[u8],
+        merged: &[u8],
+    ) -> zbus::Result<WireMessage>;
 
     /// Resolves `pacfile` as `resolution` says ([`resolution`]). `merged` is the contents a
     /// merge writes, within [`MAX_PENDING_BYTES`], and is empty for the other resolutions.

@@ -322,8 +322,7 @@ mod tests {
 
     /// A `files` body declaring `backups` as both shipped files and `%BACKUP%` entries.
     ///
-    /// `%FILES%` lists each parent directory too. `alpm-db` refuses a list that names a file
-    /// under a directory the list does not hold.
+    /// `%FILES%` lists each parent directory too, as a real one does.
     fn files_body(backups: &[&str]) -> String {
         let mut listed: BTreeSet<String> = BTreeSet::new();
         for path in backups {

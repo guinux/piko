@@ -549,7 +549,6 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             cmd::merge::merge(
                 &root,
                 &open_local_db(cli, &config)?,
-                &cache_dirs(&config, cli),
                 cmd::merge::Options {
                     output: *output,
                     diffprog: diffprog.clone(),
@@ -557,6 +556,9 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     threeway: *threeway,
                     selection,
                     signing: context::signing_if_readable(cli, &config),
+                    cache_dirs: cache_dirs(&config, cli),
+                    log_file: resolve_log_file(cli, &config),
+                    history: piko_txn::history::store::path(&resolve_dbpath(cli, &config)),
                 },
                 &mut out,
             )

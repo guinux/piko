@@ -139,6 +139,9 @@ pub fn components(relative: &Path) -> Result<Vec<&OsStr>> {
     Ok(parts)
 }
 
+/// The mode of a directory that [`RootDir::create_dir_all`] creates.
+const CREATED_MODE: Mode = Mode::from_raw_mode(0o755);
+
 /// A directory that resolution is confined to.
 ///
 /// Holds an open descriptor for the root, so the root itself cannot be swapped underneath a
@@ -198,7 +201,7 @@ impl RootDir {
     /// Creates every directory in `relative`, then resolves it.
     ///
     /// Used for the destination of a file whose parent directories the archive did not list.
-    /// Directories created this way get mode `0755`. An archive that cares about the mode
+    /// Directories created this way get mode `0755`, whatever the umask. An archive that cares about the mode
     /// lists the directory itself, and then this function never runs for it.
     ///
     /// # Errors
@@ -231,10 +234,12 @@ impl RootDir {
         let mut walked = PathBuf::new();
         for part in leading {
             walked.push(part);
+            let mut created = false;
             if create {
                 // `EEXIST` is the ordinary case here, not an error. Anything else is.
-                match rustix::fs::mkdirat(&current, *part, Mode::from_raw_mode(0o755)) {
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                match rustix::fs::mkdirat(&current, *part, CREATED_MODE) {
+                    Ok(()) => created = true,
+                    Err(rustix::io::Errno::EXIST) => {}
                     Err(source) => {
                         return Err(Error::io(
                             self.display.join(&walked),
@@ -245,6 +250,17 @@ impl RootDir {
                 }
             }
             current = self.descend(&current, part, &walked, relative)?;
+            if created {
+                // The umask of the process masks the mode of `mkdirat`. libalpm extracts under
+                // `umask(0022)` (`util.c:351`).
+                rustix::fs::fchmod(&current, CREATED_MODE).map_err(|source| {
+                    Error::io(
+                        self.display.join(&walked),
+                        crate::error::IoAction::CreateDir,
+                        source.into(),
+                    )
+                })?;
+            }
         }
 
         Ok(Resolved { dir: current, name: (*last).to_os_string() })
@@ -328,6 +344,22 @@ impl RootDir {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         Ok(file)
+    }
+
+    /// Opens the directory that `relative` names for a process confined to the root by `chroot`: each
+    /// symbolic link is followed, and resolved inside the root, an absolute one included.
+    ///
+    /// # Errors
+    ///
+    /// What the system answered.
+    pub(crate) fn open_directory(&self, relative: &Path) -> std::io::Result<OwnedFd> {
+        Ok(rustix::fs::openat2(
+            &self.fd,
+            relative,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        )?)
     }
 
     /// Opens `part` inside `current`, refusing to follow a symlink.
@@ -496,6 +528,43 @@ mod tests {
             Err(Error::UnsafeArchivePath { reason, .. }) => reason,
             other => panic!("{path:?} was not refused: {other:?}"),
         }
+    }
+
+    /// A directory that no archive lists has the documented mode, whatever the umask, which is the
+    /// one of the user who started piko. The umask belongs to the whole process, so the test starts
+    /// itself again under another one.
+    #[test]
+    fn a_created_directory_has_its_mode_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CHILD: &str = "PIKO_TEST_UMASK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("sh")
+                .args(["-c", "umask 077; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rootfs::tests::a_created_directory_has_its_mode_under_any_umask",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("kept")).unwrap();
+        let root = RootDir::open(dir.path()).unwrap();
+        root.create_dir_all(Path::new("kept/a/b/file")).unwrap();
+
+        let mode = |path: &str| {
+            std::fs::metadata(dir.path().join(path)).unwrap().permissions().mode() & 0o7777
+        };
+        assert_eq!(mode("kept/a"), 0o755);
+        assert_eq!(mode("kept/a/b"), 0o755);
+        assert_eq!(mode("kept"), 0o700, "a directory that was there keeps its mode");
     }
 
     #[test]

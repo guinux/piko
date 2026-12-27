@@ -2,14 +2,16 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use piko_dbus::{
     Error, KeyList, MAX_FILE_SIZE, MAX_FILES, MAX_PATH_LEN, MAX_READS, MAX_TARGET_LEN, MAX_TARGETS,
-    PendingContents, PendingEntry, WireMessage, action, option,
+    PendingContents, PendingEntry, WireMessage, action, option, resolution,
 };
 use piko_net::Cancel;
 use piko_txn::ReasonPolicy;
+use piko_txn::merge::Pair;
 use piko_txn::session::RemovalRequest;
 use zbus::{OwnedObjectPath, OwnedVariant, interface, message::Header};
 
@@ -67,6 +69,27 @@ impl Manager {
             self.authority.check(header, action, None).await?;
         }
         Ok(flags)
+    }
+
+    /// Asks polkit for the merge action, then runs `resolve` on the configuration file the service
+    /// reads, while no transaction runs. The arguments are checked before.
+    async fn resolve(
+        &self,
+        header: &Header<'_>,
+        resolve: impl FnOnce(&Path) -> Result<WireMessage, Error> + Send + 'static,
+    ) -> Result<WireMessage, Error> {
+        self.service.check_free()?;
+        self.authority.check(header, action::MERGE, None).await?;
+        // Asked again after polkit, which can take as long as the user takes: a transaction
+        // that started meanwhile writes the files the resolution would write.
+        let held = self.service.hold("a pending file is being resolved")?;
+        let pacman_conf = self.service.config.pacman_conf.clone();
+        background::off_the_bus("piko-pending", move || {
+            let resolved = resolve(&pacman_conf);
+            drop(held);
+            resolved
+        })
+        .await?
     }
 
     /// Serves a transaction object for `request`, owned by the caller of `header`, and starts
@@ -282,6 +305,26 @@ impl Manager {
         .await?
     }
 
+    /// Writes a merge of the pair that `ReadPending` gave, and answers why it failed, or an empty
+    /// message. A pair that changed since is refused.
+    async fn merge_pending(
+        &self,
+        pacfile: String,
+        target: Vec<u8>,
+        pending: Vec<u8>,
+        merged: Vec<u8>,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<WireMessage, Error> {
+        let _call = self.service.enter()?;
+        check_path(&pacfile)?;
+        pending::check_merge(&target, &pending, &merged)?;
+        let read = Pair { target: Some(target), pacfile: Some(pending) };
+        self.resolve(&header, move |pacman_conf| {
+            pending::resolve(&pacfile, resolution::MERGE, &merged, Some(&read), pacman_conf)
+        })
+        .await
+    }
+
     /// Resolves a pending file `ListPending` gave, and answers why it failed, or an empty
     /// message.
     async fn resolve_pending(
@@ -294,18 +337,10 @@ impl Manager {
         let _call = self.service.enter()?;
         check_path(&pacfile)?;
         pending::check_resolution(&resolution, &merged)?;
-        self.service.check_free()?;
-        self.authority.check(&header, action::MERGE, None).await?;
-        // Asked again after polkit, which can take as long as the user takes: a transaction
-        // that started meanwhile writes the files the resolution would write.
-        let held = self.service.hold("a pending file is being resolved")?;
-        let pacman_conf = self.service.config.pacman_conf.clone();
-        background::off_the_bus("piko-pending", move || {
-            let resolved = pending::resolve(&pacfile, &resolution, &merged, &pacman_conf);
-            drop(held);
-            resolved
+        self.resolve(&header, move |pacman_conf| {
+            pending::resolve(&pacfile, &resolution, &merged, None, pacman_conf)
         })
-        .await?
+        .await
     }
 
     /// Restarts those of `services` that still run old versions, and answers why it failed, or an
@@ -724,6 +759,9 @@ mod tests {
             let error = proxy.resolve_pending("/etc/a.pacnew", "remove", &[]).await.unwrap_err();
             assert_eq!(Error::from(error), refused);
 
+            let error = proxy.merge_pending("/etc/a.pacnew", b"a", b"b", b"c").await.unwrap_err();
+            assert_eq!(Error::from(error), refused);
+
             let error = proxy.read_pending("").await.unwrap_err();
             assert!(matches!(Error::from(error), Error::InvalidArguments(_)));
             let error = proxy.resolve_pending("/etc/a.pacnew", "keep", &[]).await.unwrap_err();
@@ -736,6 +774,10 @@ mod tests {
         });
         let large = vec![0_u8; usize::try_from(piko_dbus::MAX_PENDING_BYTES).unwrap() + 1];
         assert!(pending::check_resolution(piko_dbus::resolution::MERGE, &large).is_err());
+        assert!(pending::check_merge(&large, b"", b"").is_err());
+        assert!(pending::check_merge(b"", &large, b"").is_err());
+        assert!(pending::check_merge(b"", b"", &large).is_err());
+        assert!(pending::check_merge(b"", b"", b"").is_ok());
     }
 
     /// The names are checked before polkit is asked, and the restart asks for its own action.

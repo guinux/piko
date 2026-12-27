@@ -589,6 +589,14 @@ pub enum Error {
         record: Box<Error>,
     },
 
+    /// A file of a pending pair changed after it was read for a merge, so the merge would undo that
+    /// change. Nothing was written. The caller reads the pair again.
+    #[error("{} changed during the merge, so nothing was written", shown(path))]
+    PairChanged {
+        /// The file that changed, relative to the root.
+        path: PathBuf,
+    },
+
     /// A merged file could not be written over the configuration file, and the file's own
     /// contents could not be put back.
     ///

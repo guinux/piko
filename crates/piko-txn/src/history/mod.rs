@@ -389,6 +389,12 @@ pub struct Entry {
     pub destroyed: Option<Vec<PathBuf>>,
     /// `.pacnew` files left behind.
     pub pacnew: Vec<PathBuf>,
+    /// The files of [`Entry::pacnew`] that took the place of an earlier `.pacnew`, which nobody had
+    /// merged. `None` when the build that wrote the entry did not record them.
+    ///
+    /// They date the installed file: it does not descend from the version this transaction
+    /// replaced, but from an older one.
+    pub pacnew_replaced: Option<Vec<PathBuf>>,
     /// `.pacsave` files left behind.
     pub pacsave: Vec<PathBuf>,
     /// The hooks that ran, in order, both phases together.
@@ -459,9 +465,13 @@ pub struct Record {
     pub destroyed: Option<Vec<PathBuf>>,
     /// The hooks it ran, in order.
     pub hooks: Vec<String>,
-    /// `.pacnew` files it left. Only the store records these.
+    /// `.pacnew` files it left. The store holds a path relative to the root, and the log an
+    /// absolute one.
     pub pacnew: Vec<PathBuf>,
-    /// `.pacsave` files it left. Only the store records these.
+    /// The files of [`Record::pacnew`] that took the place of an earlier one. Only the store
+    /// records these. See [`Entry::pacnew_replaced`].
+    pub pacnew_replaced: Option<Vec<PathBuf>>,
+    /// `.pacsave` files it left, spelled as [`Record::pacnew`].
     pub pacsave: Vec<PathBuf>,
     /// How it ended.
     pub outcome: Outcome,
@@ -604,8 +614,9 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
             marked: Vec::new(),
             destroyed: None,
             hooks: session.hooks,
-            pacnew: Vec::new(),
-            pacsave: Vec::new(),
+            pacnew: session.pacnew,
+            pacnew_replaced: None,
+            pacsave: session.pacsave,
             outcome: session.outcome,
             detailed: false,
         };
@@ -629,6 +640,7 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
         destroyed: detail.destroyed,
         hooks: detail.hooks,
         pacnew: detail.pacnew,
+        pacnew_replaced: detail.pacnew_replaced,
         pacsave: detail.pacsave,
         // The store's outcome carries a reason where the log carries only a word.
         outcome: detail.outcome,
@@ -651,6 +663,7 @@ impl From<Entry> for Record {
             destroyed: entry.destroyed,
             hooks: entry.hooks,
             pacnew: entry.pacnew,
+            pacnew_replaced: entry.pacnew_replaced,
             pacsave: entry.pacsave,
             outcome: entry.outcome,
             detailed: true,
@@ -739,6 +752,7 @@ impl Recorder {
                 marked: Vec::new(),
                 destroyed: None,
                 pacnew: Vec::new(),
+                pacnew_replaced: Some(Vec::new()),
                 pacsave: Vec::new(),
                 hooks: Vec::new(),
                 outcome: Outcome::Interrupted,
@@ -828,6 +842,10 @@ impl Recorder {
                     ));
                     self.entry.pacnew.push(path.clone());
                 }
+                self.entry
+                    .pacnew_replaced
+                    .get_or_insert_default()
+                    .extend(extraction.replaced_pacnews().map(Path::to_path_buf));
                 (Action::installed(entry, replaced), former, pacsaves, left)
             }
             // The step names what was removed, not the outcome.

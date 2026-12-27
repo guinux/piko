@@ -34,7 +34,11 @@ use std::{
 };
 
 use piko_db::local::LocalDatabase;
-use piko_txn::{merge, merge::BaseLimits, merge::ScanLimits, merge::Verdict, rootfs::RootDir};
+use piko_txn::{
+    history, merge,
+    merge::{BaseContents, BaseLimits, ScanLimits, Verdict},
+    rootfs::RootDir,
+};
 
 const LOCAL_DB: &str = "/var/lib/pacman/local";
 const ROOT: &str = "/";
@@ -126,45 +130,51 @@ fn every_pending_file_has_a_base_candidate_or_a_reason() {
         merge::BaseCheck::Unchecked
     });
 
+    // The transactions of pacman and of piko on this machine. A block of the store holds the same
+    // paths as the log, so the log is read alone below as an oracle.
+    let log_path = Path::new("/var/log/pacman.log");
+    let store = history::store::path(Path::new("/var/lib/pacman"));
+    let records = history::read(Some(log_path), Some(&store), &history::Query::default()).unwrap();
+    let log = std::fs::read(log_path).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+
     for entry in scan.pending() {
-        let found = merge::find_base(
-            &cache_dirs,
-            &entry.package,
-            &entry.installed_version,
-            &limits,
-            &check,
-        )
-        .unwrap();
+        let found =
+            merge::base_contents(&cache_dirs, Path::new(ROOT), entry, &records, &limits, &check)
+                .unwrap();
         for refused in &found.refused {
             println!("{}: passed over: {}", refused.path.display(), refused.reason);
         }
-        match found.base {
-            Some(candidate) => {
+        let dated = match &found.contents {
+            BaseContents::Found { base, .. }
+            | BaseContents::NotShipped { base }
+            | BaseContents::Unreadable { base, .. } => {
                 with_base += 1;
-                // The ancestor must sit strictly below the installed version. The installed
-                // build is one side of the merge, never its base.
-                assert!(
-                    candidate.file_name.version() < &entry.installed_version,
-                    "{} is not older than the installed {}",
-                    candidate.file_name,
-                    entry.installed_version
-                );
-                println!(
-                    "{}: base {} (installed {})",
-                    entry.pacfile.display(),
-                    candidate.file_name,
-                    entry.installed_version
-                );
+                Some(base.file_name.version().to_string())
             }
-            None => {
+            BaseContents::NoBase { version } => {
                 without_base += 1;
-                println!(
-                    "{}: no cached build of {} below {}",
-                    entry.pacfile.display(),
-                    entry.package,
-                    entry.installed_version
-                );
+                Some(version.to_string())
             }
+            _ => {
+                without_base += 1;
+                None
+            }
+        };
+        println!(
+            "{}: {} was {dated:?} (installed {})",
+            entry.pacfile.display(),
+            entry.package,
+            entry.installed_version
+        );
+
+        // The upgrade that follows the only warning about the file names the version it replaced.
+        let warning = format!("installed as {}", Path::new(ROOT).join(&entry.pacfile).display());
+        let mut after = log.split(&warning).skip(1);
+        if let (Some(dated), Some(rest), None) = (dated, after.next(), after.next()) {
+            let upgraded = format!("[ALPM] upgraded {} (", entry.package);
+            let Some((_, step)) = rest.split_once(&upgraded) else { continue };
+            assert!(step.starts_with(&format!("{dated} -> ")), "{dated}: {}", entry.package);
         }
     }
 
@@ -183,7 +193,7 @@ fn a_base_extracted_from_the_cache_is_what_bsdtar_extracts() {
     let mut compared = 0_usize;
 
     for entry in scan.pending() {
-        // Extraction is what this compares, so no signature is asked for.
+        // Extraction is what this compares, so any build will do, and no signature is asked for.
         let Some(candidate) = merge::find_base(
             &cache_dirs,
             &entry.package,
@@ -291,12 +301,10 @@ fn a_signed_cached_build_is_accepted_as_a_base() {
         return;
     };
 
-    // An installed version above every build, so the newest cached one is the candidate.
-    let above: alpm_types::FullVersion = "999999:0-1".parse().unwrap();
     let search = merge::find_base(
         std::slice::from_ref(&cache),
         file_name.name(),
-        &above,
+        file_name.version(),
         &BaseLimits::default(),
         &check,
     )

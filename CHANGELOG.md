@@ -108,7 +108,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `Fact`, `Shape`, `Remedy` and `TargetResolutionFailure::NotFound` are of this type. `Display`
     writes the English text, and its message is translated;
   - `piko_sig::Error` has `NoResult`, for a signature that GnuPG stopped before judging, and
-    `piko_sig_write::SkipReason` has `Revoked`.
+    `piko_sig_write::SkipReason` has `Revoked`;
+  - the D-Bus service has the method `MergePending`, which takes a merge with the bytes of the two
+    files it was made from, and refuses it when one of them changed since. `ResolvePending` still
+    takes a merge, and does not check this;
+  - `piko_txn::merge::Action::UseMerged` has `read`, the pair that was merged, and
+    `piko_txn::Error::PairChanged` is the refusal. `piko_txn::merge::Pair` can be built;
+  - `piko_txn::merge::find_base` takes the version to find, and `piko_txn::merge::base_contents`
+    takes the root and the history. `BaseContents::NoBase` has the version, and `UnknownVersion` is
+    new;
+  - `piko_txn::history::Record` has `pacnew_replaced`, the `.pacnew` files that took the place of an
+    earlier one. Code that builds a `Record` must add it. `pacnew` and `pacsave` now also name the
+    files that a transaction of pacman left;
+  - `piko_txn::hook::Problem` has `NotRun`, and `piko_txn::space::Problem` has `NotListed`.
 
 ### Changed
 
@@ -120,6 +132,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko_db::Limits::desc_bytes` bounds a `desc` in a repository database too, where
   `repo_entry_bytes` did. `repo_max_packages` counts each `desc` and each `files` of the database,
   whether it can be read or not, and its default is 131,072 where it was 1,048,576.
+- `piko history` and the history of `piko-gui` show the `.pacnew` and `.pacsave` files that a transaction
+  of pacman left too.
 - A refusal no longer proposes to drop the only package that was asked for.
 - `piko_db_write::LocalDbWriter::new` refuses a database that holds something but has no
   `ALPM_DB_VERSION`, as `piko_db::local::LocalDatabase::open` does. It wrote a new one.
@@ -177,6 +191,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   out.
 - `piko key add` fails for a file that holds no key, or a truncated one. It said that no key was
   imported, and exited with success.
+- `piko merge` and `piko-gui` merge a `.pacnew` or a `.pacsave` against the version of the package that
+  the user edited, which the history gives. They took the newest version in the cache below the
+  installed one. When a `.pacnew` had waited for a second update, the merge dropped the changes that
+  the package made in the first one, and showed no conflict. When the history does not say which
+  version it is, each difference is a question.
+- `piko merge` and `piko-gui` no longer write a merge over a file that changed while the user was
+  merging. They say so, and the merge can start again from the file as it is.
+- A transaction whose record was cut in `piko-history`, on a full disk or by a power cut, no longer
+  hides the next one from `piko history` and `piko undo`.
+- `piko history`, `piko undo` and `piko-gui` report a `pacman.log` that the disk fails to read. They
+  waited for ever.
+- What a scriptlet or a hook prints is no longer read as an event of the log. A package that printed
+  "transaction started" could show a false transaction in `piko history`, and make `piko undo`
+  refuse.
+- Scriptlets run in a system where `/tmp` is a symbolic link. piko started none of them.
+- After a transaction, a hook that piko cannot run no longer stops the hooks that follow.
+- A directory that no package lists, and that piko creates for a file, has the mode `0755` when piko
+  runs under a umask such as `077`.
+- A line of more than 8 KiB that a scriptlet or a hook prints no longer slows piko down.
+- The warnings of the disk space check are limited to 100, with the count of the others.
 - piko can open a keyring that it created or changed under a umask of `002`.
 - A file that does not match its signature is refused as such when the key is disabled too. The
   reason was the disabled key.

@@ -22,6 +22,10 @@
 //! the same, the target gets its own contents back. The copy is removed at the end of both. It
 //! stays after a crash, and when the target could not be put back. The next merge of that file
 //! is then refused, and names it.
+//!
+//! A user can take minutes to choose the lines of a merge, and another program can write either file
+//! meanwhile. So a merge carries the pair it was made from, and [`apply`] refuses it when one of the
+//! two files holds other bytes.
 
 use std::path::{Path, PathBuf};
 
@@ -47,6 +51,8 @@ pub enum Action<'a> {
     UseMerged {
         /// The merged bytes, as the merge program produced them.
         contents: &'a [u8],
+        /// The pair they were made from, as [`read_pair`] gave it before the merge.
+        read: &'a Pair,
     },
 }
 
@@ -84,7 +90,9 @@ pub enum Outcome {
 /// [`Error::ProtectedFile`] for [`Action::Overwrite`] and [`Action::UseMerged`] when
 /// [`Pending::is_protected`], [`Error::UnsafeArchivePath`] or [`Error::PathEscapesRoot`] if a path
 /// does not resolve inside the root, and [`Error::Io`] if a rename, a removal or a write fails:
-/// the target then holds what it held. [`Error::MergeCutShort`] if a merge damaged it.
+/// the target then holds what it held. [`Error::PairChanged`] for an [`Action::UseMerged`] made from
+/// other bytes than the two files hold now: nothing is written. [`Error::MergeCutShort`] if a merge
+/// damaged the target.
 pub fn apply(root: &RootDir, pending: &Pending, action: Action<'_>) -> Result<Outcome> {
     // Refused here and not only left out of a menu, so no frontend can forget the rule.
     if matches!(action, Action::Overwrite | Action::UseMerged { .. }) && pending.is_protected() {
@@ -109,11 +117,17 @@ pub fn apply(root: &RootDir, pending: &Pending, action: Action<'_>) -> Result<Ou
                 pacfile: pending.pacfile.clone(),
             })
         }
-        Action::UseMerged { contents } => {
+        Action::UseMerged { contents, read } => {
             use std::io::Write as _;
             let resolved = root.resolve_parent(&pending.target)?;
-            self::write_merged(&resolved, &pending.target, |file| file.write_all(contents))?;
             let pacname = self::pacname(pending)?;
+            let pacfile = hash::contents_at(resolved.dir(), &pacname, hash::MAX_BACKUP_BYTES)?;
+            if pacfile != read.pacfile {
+                return Err(Error::PairChanged { path: pending.pacfile.clone() });
+            }
+            self::write_merged(&resolved, &pending.target, read.target.as_deref(), |file| {
+                file.write_all(contents)
+            })?;
             rustix::fs::unlinkat(resolved.dir(), &pacname, AtFlags::empty())
                 .map_err(|source| Error::io(&pending.pacfile, IoAction::Remove, source.into()))?;
             Ok(Outcome::Merged { target: pending.target.clone(), pacfile: pending.pacfile.clone() })
@@ -136,9 +150,10 @@ pub fn is_identical(root: &RootDir, pending: &Pending, max: u64) -> Result<bool>
     Ok(hash::same_contents_at(resolved.dir(), resolved.name(), &pacname, max)? == Some(true))
 }
 
-/// The two files of a pending pair, as read now.
+/// The two files of a pending pair, as [`read_pair`] read them.
+///
+/// A frontend that merges in another process builds it again for [`Action::UseMerged`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
 pub struct Pair {
     /// The installed file's bytes. `None` when it is not there.
     pub target: Option<Vec<u8>>,
@@ -196,6 +211,8 @@ const MERGED_SUFFIX: &str = ".piko-merged";
 
 /// Writes a merged file over the file `resolved` names, keeping its inode, with `write`.
 ///
+/// Refuses when the file does not hold `expected`, read through the descriptor that is written.
+///
 /// `write` is called for the copy, then for the target: see the module documentation.
 ///
 /// `O_NOFOLLOW` is the protection: a target that has become a symlink fails here rather than
@@ -203,6 +220,7 @@ const MERGED_SUFFIX: &str = ".piko-merged";
 fn write_merged(
     resolved: &Resolved,
     path: &Path,
+    expected: Option<&[u8]>,
     mut write: impl FnMut(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
     use std::io::{Read as _, Seek as _, Write as _};
@@ -234,6 +252,9 @@ fn write_merged(
     if old.len() as u64 > max {
         // It could not be put back.
         return Err(hash::too_large(resolved.name(), max));
+    }
+    if Some(old.as_slice()) != expected {
+        return Err(Error::PairChanged { path: path.to_path_buf() });
     }
 
     let mut name = resolved.name().to_os_string();
@@ -323,6 +344,10 @@ mod tests {
         }
     }
 
+    fn pair(target: &[u8], pacfile: &[u8]) -> Pair {
+        Pair { target: Some(target.to_vec()), pacfile: Some(pacfile.to_vec()) }
+    }
+
     #[test]
     fn is_identical_reads_the_pair_now() {
         let (dir, root) = root(b"same", b"same");
@@ -409,7 +434,9 @@ mod tests {
                 ..pending()
             };
 
-            for action in [Action::Overwrite, Action::UseMerged { contents: b"merged" }] {
+            let read = Pair { target: None, pacfile: None };
+            let merge = Action::UseMerged { contents: b"merged", read: &read };
+            for action in [Action::Overwrite, merge] {
                 let err = apply(&root, &protected, action).unwrap_err();
                 assert!(matches!(err, Error::ProtectedFile { .. }), "{name}: {err:?}");
             }
@@ -446,7 +473,9 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         let before = std::fs::metadata(&target).unwrap();
 
-        let outcome = apply(&root, &pending(), Action::UseMerged { contents: b"merged" }).unwrap();
+        let read = pair(b"mine", b"theirs");
+        let merge = Action::UseMerged { contents: b"merged", read: &read };
+        let outcome = apply(&root, &pending(), merge).unwrap();
 
         assert!(matches!(outcome, Outcome::Merged { .. }), "got {outcome:?}");
         assert_eq!(std::fs::read(&target).unwrap(), b"merged");
@@ -454,6 +483,27 @@ mod tests {
         let after = std::fs::metadata(&target).unwrap();
         assert_eq!(after.ino(), before.ino(), "the inode must survive");
         assert_eq!(after.permissions().mode() & 0o777, 0o600);
+    }
+
+    /// Another program can write either file while the user chooses the lines of the merge. The merge
+    /// would undo that change, or delete a `.pacnew` that nobody has seen.
+    #[test]
+    fn a_merge_of_a_pair_that_changed_since_writes_nothing() {
+        for changed in ["etc/foo.conf", "etc/foo.conf.pacnew"] {
+            let (dir, root) = root(b"mine", b"theirs");
+            let read = read_pair(&root, &pending(), 1024).unwrap();
+            std::fs::write(dir.path().join(changed), b"written meanwhile").unwrap();
+
+            let merge = Action::UseMerged { contents: b"merged", read: &read };
+            let failed = apply(&root, &pending(), merge);
+
+            assert!(
+                matches!(&failed, Err(Error::PairChanged { path }) if path == Path::new(changed)),
+                "{failed:?}"
+            );
+            assert_eq!(std::fs::read(dir.path().join(changed)).unwrap(), b"written meanwhile");
+            assert_eq!(std::fs::read_dir(dir.path().join("etc")).unwrap().count(), 2);
+        }
     }
 
     /// The target is written only once the merged file is whole beside it, and gets its own
@@ -470,7 +520,7 @@ mod tests {
         // The first write is the copy's, and the second one the target's.
         for fails_at in [1, 2] {
             let mut writes = 0;
-            let failed = write_merged(&resolved, target, |file| {
+            let failed = write_merged(&resolved, target, Some(b"mine"), |file| {
                 writes += 1;
                 file.write_all(b"mer")?;
                 if writes == fails_at {
@@ -493,7 +543,9 @@ mod tests {
         let copy = dir.path().join("etc/foo.conf.piko-merged");
         std::fs::write(&copy, b"merged").unwrap();
 
-        let failed = apply(&root, &pending(), Action::UseMerged { contents: b"other" });
+        let read = pair(b"mi", b"theirs");
+        let failed =
+            apply(&root, &pending(), Action::UseMerged { contents: b"other", read: &read });
         assert!(
             matches!(&failed, Err(Error::Io { path, .. }) if path.ends_with("foo.conf.piko-merged")),
             "{failed:?}"
@@ -514,7 +566,9 @@ mod tests {
         std::fs::write(dir.path().join("etc/foo.conf.pacnew"), b"theirs").unwrap();
         let root = RootDir::open(dir.path()).unwrap();
 
-        assert!(apply(&root, &pending(), Action::UseMerged { contents: b"merged" }).is_err());
+        let read = pair(b"secret", b"theirs");
+        let merge = Action::UseMerged { contents: b"merged", read: &read };
+        assert!(matches!(apply(&root, &pending(), merge), Err(Error::Io { .. })));
         assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
     }
 

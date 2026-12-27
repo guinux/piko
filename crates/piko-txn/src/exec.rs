@@ -383,6 +383,9 @@ fn drain(reader: &mut std::io::PipeReader, on_line: &mut dyn FnMut(&str)) -> (Ve
     // How much of `kept` has already been split into a line and handed to `on_line`. This is
     // always a `\n` boundary, or `kept.len()` once the trailing partial line is flushed below.
     let mut reported = 0_usize;
+    // How much of `kept` holds no line end that is still to report. A search from `reported` would
+    // read a line of many chunks again for each one.
+    let mut searched = 0_usize;
 
     loop {
         let read = match reader.read(&mut buffer) {
@@ -399,12 +402,14 @@ fn drain(reader: &mut std::io::PipeReader, on_line: &mut dyn FnMut(&str)) -> (Ve
         kept.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
 
         while let Some(offset) =
-            kept.get(reported..).and_then(|unreported| unreported.iter().position(|&b| b == b'\n'))
+            kept.get(searched..).and_then(|unsearched| unsearched.iter().position(|&b| b == b'\n'))
         {
-            let end = reported.saturating_add(offset);
+            let end = searched.saturating_add(offset);
             on_line(&String::from_utf8_lossy(kept.get(reported..end).unwrap_or_default()));
             reported = end.saturating_add(1);
+            searched = reported;
         }
+        searched = kept.len();
     }
     if reported < kept.len() {
         on_line(&String::from_utf8_lossy(kept.get(reported..).unwrap_or_default()));
@@ -675,6 +680,23 @@ mod tests {
         // The truncated tail lands in one final callback line, matching `lines`'s last entry.
         // Streamed and buffered output read from the same capped bytes, so they never disagree.
         assert_eq!(streamed, lines, "streamed lines diverged from the buffered ones");
+    }
+
+    /// A line that comes in several reads is one line, and the next one starts after it.
+    #[test]
+    fn a_line_cut_across_reads_is_reported_once_and_whole() {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let long = "x".repeat(20_000);
+        let text = format!("first\n{long}\n\nlast");
+        let feeder = std::thread::spawn(move || writer.write_all(text.as_bytes()));
+
+        let mut streamed: Vec<String> = Vec::new();
+        let (lines, truncated) = drain(&mut reader, &mut |line| streamed.push(line.to_owned()));
+        feeder.join().unwrap().unwrap();
+
+        assert_eq!(lines, ["first", &long, "", "last"]);
+        assert_eq!(streamed, lines);
+        assert!(!truncated);
     }
 
     /// A command that ends cleanly with no output yields no lines, not one empty line.

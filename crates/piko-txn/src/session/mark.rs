@@ -152,6 +152,7 @@ fn record(
         marked: marking.changed.iter().map(|name| Marked { name: name.clone(), reason }).collect(),
         destroyed: Some(Vec::new()),
         pacnew: Vec::new(),
+        pacnew_replaced: Some(Vec::new()),
         pacsave: Vec::new(),
         hooks: Vec::new(),
         outcome: match &marking.stopped {

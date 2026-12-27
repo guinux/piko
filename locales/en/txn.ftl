@@ -57,6 +57,7 @@ txn-error-hooks-unusable = the transaction was not started, because the PreTrans
 txn-error-cancelled = the transaction was cancelled after { $completed } of { $total } steps
 # $error is the message of what stopped the transaction, and $record of what failed next.
 txn-error-not-recorded = { $error }; the packages before it could not all be recorded as installed: { $record }
+txn-error-pair-changed = { $path } changed during the merge, so nothing was written
 txn-error-merge-cut-short = { $path } is damaged: { $reason }; the merged file is whole in { $copy }
 txn-error-journal-not-removed = { $error }; nothing changed, but the journal is still there: { $journal }
 # An error inside one of the three messages above, and $cause the text of its causes.
@@ -215,6 +216,10 @@ txn-hook-failed = hook { $hook } { $reason }
 txn-space-mount-point-unknown = could not determine the mount point for { $path }
 txn-space-mount-unreadable = could not read filesystem information for { $path }: { $reason }
 txn-space-file-unreadable = could not read file information for { $path }
+txn-space-not-listed = { $count ->
+        [one] 1 more problem is not listed
+       *[other] { $count } more problems are not listed
+    }
 
 # What a .PKGINFO holds that the install reads past. $package is the name of the package.
 # $key is a key of the file, quoted. $reason is English text.

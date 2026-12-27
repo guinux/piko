@@ -1,27 +1,22 @@
 //! The common ancestor a three-way merge needs.
 //!
-//! A `.pacnew` exists because an upgrade landed. The version that landed is the installed one,
-//! and it is one side of the merge. The user's file descends from the version installed before
-//! it. So the common ancestor is the newest cached build strictly below the installed version.
+//! It is the user's file as the package shipped it before the user changed it: a member of the build
+//! that the file descends from, read out of the cache. `super::ancestor` says which version that is.
 //!
-//! # Why not the second-newest file in the cache
+//! # Why not the build before the installed one
 //!
-//! `pacdiff` takes `pacsort --files --reverse | sed -ne '2p'`, a proxy for "the version before"
-//! chosen because a shell script has no cheap way to ask which version is installed. The proxy
-//! is wrong whenever the cache holds a build *newer* than the installed one, which `-Sw`, an
-//! interrupted upgrade and a downgrade all produce. The merge program is then handed the
-//! installed version as the ancestor. `diff3 -m mine theirs theirs` returns `mine`: a merge
-//! that changed nothing and looks like it worked. The proxy is wrong again when the installed
-//! build has been cleaned from the cache, where the ancestor lands two versions back.
-//!
-//! Versions are ordered by [`FullVersion`]'s `Ord`, which is `alpm_pkg_vercmp`. A string
-//! comparison sorts `1.10-1` below `1.9-1`.
+//! `pacdiff` takes `pacsort --files --reverse | sed -ne '2p'`, the second newest file of the cache.
+//! That build, and the newest one below the installed version, are newer than the true ancestor when
+//! a `.pacnew` waited for more than one upgrade. `diff3` then reads each change that the package made
+//! before that build as a change of the user, and undoes it with no conflict. When the build ships
+//! the same file as the `.pacnew`, the merge returns the user's file as it is, and looks like it
+//! worked.
 //!
 //! # No fallback
 //!
-//! `None` means no older build is cached, which is ordinary: a cache gets cleaned. A caller
-//! falls back to a two-way view. Using the installed version as the ancestor would be a merge
-//! that cannot be justified.
+//! With no known version, or no cached build of it, there is no base: a caller falls back to a
+//! two-way view, where each difference is a question. Another build would be a merge that cannot be
+//! justified.
 
 use std::{
     io::Read as _,
@@ -32,6 +27,8 @@ use alpm_types::{FullVersion, Name, PackageFileName};
 use piko_db::config::SigLevel;
 use piko_sig::{Keyring, Policy, Verdict};
 
+use super::ancestor::ancestor;
+use crate::history::Record;
 use crate::source::cached_packages;
 use crate::{
     error::{Error, IoAction, Result},
@@ -68,7 +65,7 @@ pub struct RefusedBase {
 pub struct BaseSearch {
     /// The ancestor to merge against. `None` means a two-way view.
     pub base: Option<BaseCandidate>,
-    /// Newer builds passed over on the way to it, newest first.
+    /// The builds whose signature was refused on the way to it.
     pub refused: Vec<RefusedBase>,
 }
 
@@ -76,8 +73,14 @@ pub struct BaseSearch {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BaseContents {
-    /// No accepted cached build is older than the installed version: a two-way view.
-    NoBase,
+    /// The history does not say which version the user's file descends from: a two-way view.
+    UnknownVersion,
+    /// The cache holds no accepted build of the version the user's file descends from: a two-way
+    /// view.
+    NoBase {
+        /// The version.
+        version: FullVersion,
+    },
     /// The chosen build does not ship the file.
     NotShipped {
         /// The build.
@@ -103,33 +106,40 @@ pub enum BaseContents {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct BaseLookup {
-    /// Newer builds passed over on the way to the base, newest first, as [`BaseSearch`] lists
-    /// them. Reported on every outcome.
+    /// The builds passed over on the way to the base, as [`BaseSearch`] lists them. Reported on every
+    /// outcome.
     pub refused: Vec<RefusedBase>,
     /// The ancestor, or why there is none.
     pub contents: BaseContents,
 }
 
-/// The ancestor of `pending`, read out of the cache: [`find_base`], then `extract_member`.
+/// The ancestor of `pending`, read out of the cache: the version that the user's file descends from,
+/// then [`find_base`], then `extract_member`.
 ///
-/// The build is the newest one strictly below the installed version whose signature `check`
-/// accepts, and the member is `pending.target`. A failure to read the chosen build is
-/// [`BaseContents::Unreadable`] rather than an error, so the builds passed over on the way are
-/// still reported.
+/// `records` is the whole history, as [`crate::history::read`] returns it for a default
+/// [`crate::history::Query`]: a filtered one can hide the transaction that dates the file. `root` is
+/// where the package is installed.
+///
+/// The member is `pending.target`. A failure to read the build is [`BaseContents::Unreadable`], so
+/// the builds passed over on the way are still reported.
 ///
 /// # Errors
 ///
 /// As [`find_base`].
 pub fn base_contents(
     directories: &[PathBuf],
+    root: &Path,
     pending: &crate::merge::Pending,
+    records: &[Record],
     limits: &BaseLimits,
     check: &BaseCheck,
 ) -> Result<BaseLookup> {
-    let search =
-        find_base(directories, &pending.package, &pending.installed_version, limits, check)?;
+    let Some(version) = ancestor(pending, root, records) else {
+        return Ok(BaseLookup { refused: Vec::new(), contents: BaseContents::UnknownVersion });
+    };
+    let search = find_base(directories, &pending.package, &version, limits, check)?;
     let contents = match search.base {
-        None => BaseContents::NoBase,
+        None => BaseContents::NoBase { version },
         Some(base) => match extract_member(&base.path, &pending.target, limits) {
             Ok(Some(contents)) => BaseContents::Found { base, contents },
             Ok(None) => BaseContents::NotShipped { base },
@@ -200,8 +210,8 @@ pub struct BaseLimits {
     pub max_member_bytes: u64,
     /// Largest number of builds whose signature is checked in one search.
     ///
-    /// A check hashes the whole package, and a cache that was never cleaned can hold dozens of
-    /// older builds, each refused for the same reason.
+    /// A check hashes the whole package. A cache holds one build of a version, or one for each
+    /// architecture and directory.
     pub max_signature_checks: usize,
     /// What the archive walk itself is bounded by.
     pub package: PackageLimits,
@@ -219,15 +229,14 @@ impl Default for BaseLimits {
     }
 }
 
-/// Picks the cached build of `package` a three-way merge should use as its ancestor.
+/// Finds the cached build of `package` at `version` that a three-way merge can use as its ancestor.
 ///
-/// That is the newest build strictly older than `installed` whose signature `check` accepts.
-/// A newer build that fails the check is passed over, and named in [`BaseSearch::refused`].
-/// No base means a two-way view.
+/// A build that `check` refuses is passed over, and named in [`BaseSearch::refused`]. No base means a
+/// two-way view.
 ///
-/// `directories` are searched in `CacheDir` order. Two directories holding the same version
-/// resolve to the first one, as [`crate::source::CacheDirSource`] resolves a package file.
-/// Nothing is created: this reads the directories it is given, and passes over one it cannot.
+/// `directories` are searched in `CacheDir` order, and the first one that holds the build wins, as
+/// [`crate::source::CacheDirSource`] resolves a package file. Nothing is created: this reads the
+/// directories it is given, and passes over one it cannot.
 ///
 /// A directory or a file another user could change is passed over too
 /// ([`crate::source::Distrust`]), and so is a directory with an ancestor another user could
@@ -241,30 +250,21 @@ impl Default for BaseLimits {
 pub fn find_base(
     directories: &[PathBuf],
     package: &Name,
-    installed: &FullVersion,
+    version: &FullVersion,
     limits: &BaseLimits,
     check: &BaseCheck,
 ) -> Result<BaseSearch> {
-    let mut candidates: Vec<BaseCandidate> =
-        cached_packages(directories, limits.max_cache_entries, |file_name| {
-            file_name.name() == package && file_name.version() < installed
-        })
-        .into_iter()
-        .map(|(path, file_name)| BaseCandidate { path, file_name })
-        .collect();
-
-    // Newest first. The sort is stable, so of two directories holding one version, the first
-    // is tried first.
-    candidates.sort_by(|left, right| right.file_name.version().cmp(left.file_name.version()));
-
+    let candidates = cached_packages(directories, limits.max_cache_entries, |file_name| {
+        file_name.name() == package && file_name.version() == version
+    });
     let mut search = BaseSearch::default();
-    for candidate in candidates.into_iter().take(limits.max_signature_checks) {
-        match check.refusal(&candidate.path) {
+    for (path, file_name) in candidates.into_iter().take(limits.max_signature_checks) {
+        match check.refusal(&path) {
             None => {
-                search.base = Some(candidate);
+                search.base = Some(BaseCandidate { path, file_name });
                 break;
             }
-            Some(reason) => search.refused.push(RefusedBase { path: candidate.path, reason }),
+            Some(reason) => search.refused.push(RefusedBase { path, reason }),
         }
     }
     Ok(search)
@@ -337,7 +337,7 @@ pub fn extract_member(
 ///
 /// Comparing two spellings component by component matches `etc/foo.conf` against
 /// `./etc/foo.conf`, which a string comparison does not.
-fn normalise(path: &Path) -> Vec<&std::ffi::OsStr> {
+pub(super) fn normalise(path: &Path) -> Vec<&std::ffi::OsStr> {
     path.components()
         .filter_map(|component| match component {
             Component::Normal(part) => Some(part),
@@ -388,11 +388,11 @@ mod tests {
         dir
     }
 
-    fn base(dirs: &[PathBuf], package: &str, installed: &str) -> Option<String> {
+    fn base(dirs: &[PathBuf], package: &str, wanted: &str) -> Option<String> {
         find_base(
             dirs,
             &name(package),
-            &version(installed),
+            &version(wanted),
             &BaseLimits::default(),
             &BaseCheck::Unchecked,
         )
@@ -401,8 +401,9 @@ mod tests {
         .map(|candidate| candidate.file_name.to_string())
     }
 
+    /// The newest build and the one before it are both in the cache, and neither is the ancestor.
     #[test]
-    fn picks_the_newest_build_below_the_installed_version() {
+    fn picks_the_build_of_the_version_it_is_given_and_no_other() {
         let dir = cache(&[
             "foo-1.0.0-1-x86_64.pkg.tar.zst",
             "foo-2.0.0-1-x86_64.pkg.tar.zst",
@@ -410,32 +411,50 @@ mod tests {
         ]);
         let dirs = vec![dir.path().to_path_buf()];
         assert_eq!(
-            base(&dirs, "foo", "3.0.0-1").as_deref(),
-            Some("foo-2.0.0-1-x86_64.pkg.tar.zst")
-        );
-    }
-
-    /// The case `pacdiff` gets wrong. Its "second newest file in the cache" is the installed
-    /// build itself here, which makes `diff3 -m mine theirs theirs` return `mine`.
-    #[test]
-    fn never_picks_a_build_newer_than_the_installed_one() {
-        let dir = cache(&[
-            "foo-1.0.0-1-x86_64.pkg.tar.zst",
-            "foo-2.0.0-1-x86_64.pkg.tar.zst",
-            "foo-3.0.0-1-x86_64.pkg.tar.zst",
-        ]);
-        let dirs = vec![dir.path().to_path_buf()];
-        assert_eq!(
-            base(&dirs, "foo", "2.0.0-1").as_deref(),
+            base(&dirs, "foo", "1.0.0-1").as_deref(),
             Some("foo-1.0.0-1-x86_64.pkg.tar.zst")
         );
+        assert_eq!(base(&dirs, "foo", "1.0.0-2"), None);
+        assert_eq!(base(&dirs, "foo", "1:1.0.0-1"), None);
     }
 
-    /// The installed build itself is never the ancestor: it is one side of the merge.
+    /// A `.pacnew` that waited for a second upgrade merges against the version the user started from.
+    /// The build before the installed one ships the lines of the `.pacnew` already: against it, the
+    /// change that the package made to `a` reads as a change of the user, and is lost.
     #[test]
-    fn never_picks_the_installed_version() {
-        let dir = cache(&["foo-2.0.0-1-x86_64.pkg.tar.zst"]);
-        assert_eq!(base(&[dir.path().to_path_buf()], "foo", "2.0.0-1"), None);
+    fn the_base_of_a_pacnew_that_waited_is_the_version_the_user_edited() {
+        use crate::merge::{as_text, merge_lines};
+
+        let shipped = |a: &str, z: &str| format!("a = {a}\nb\nc\nd\nz = {z}\n");
+        let builds = [
+            ("1.0-1", shipped("old", "1")),
+            ("2.0-1", shipped("new", "1")),
+            ("3.0-1", shipped("new", "2")),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (version, contents) in &builds {
+            let path = dir.path().join(format!("foo-{version}-any.pkg.tar.gz"));
+            std::fs::write(path, gzip_tar(&[("etc/foo.conf", contents.as_bytes())])).unwrap();
+        }
+        let records =
+            upgrades("etc/foo.conf", &[("1.0-1", "2.0-1", false), ("2.0-1", "3.0-1", true)]);
+        let pending = pending_for("etc/foo.conf", "3.0-1");
+        let found = base_contents(
+            &[dir.path().to_path_buf()],
+            Path::new("/"),
+            &pending,
+            &records,
+            &BaseLimits::default(),
+            &BaseCheck::Unchecked,
+        );
+        let BaseContents::Found { base, contents } = found.unwrap().contents else {
+            unreachable!()
+        };
+        assert_eq!(base.file_name.version().to_string(), "1.0-1");
+        let mine = "a = old\nb\nc\n# mine\nd\nz = 1\n";
+        let merged = merge_lines(as_text(&contents), mine, &shipped("new", "2"));
+        let expected = "a = new\nb\nc\n# mine\nd\nz = 2\n";
+        assert_eq!(merged.resolve(&[]).as_deref(), Some(expected));
     }
 
     /// The bytes of an ancestor reach the merged file. So a build another user could have planted
@@ -448,46 +467,29 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
 
-        let shared = cache(&["foo-2.0.0-1-x86_64.pkg.tar.zst"]);
-        let trusted = cache(&["foo-1.0.0-1-x86_64.pkg.tar.zst", "foo-2.5.0-1-x86_64.pkg.tar.zst"]);
+        let shared = cache(&["foo-1.0.0-1-x86_64.pkg.tar.zst"]);
+        let writable = cache(&["foo-1.0.0-1-x86_64.pkg.tar.zst"]);
+        let trusted = cache(&["foo-1.0.0-1-x86_64.pkg.tar.zst"]);
         chmod(shared.path(), 0o1777);
-        chmod(&trusted.path().join("foo-2.5.0-1-x86_64.pkg.tar.zst"), 0o646);
+        chmod(&writable.path().join("foo-1.0.0-1-x86_64.pkg.tar.zst"), 0o646);
 
-        let dirs = vec![shared.path().to_path_buf(), trusted.path().to_path_buf()];
-        assert_eq!(
-            base(&dirs, "foo", "3.0.0-1").as_deref(),
-            Some("foo-1.0.0-1-x86_64.pkg.tar.zst")
-        );
+        let mut dirs = vec![shared.path().to_path_buf(), writable.path().to_path_buf()];
+        assert_eq!(base(&dirs, "foo", "1.0.0-1"), None);
+        dirs.push(trusted.path().to_path_buf());
+        assert!(base(&dirs, "foo", "1.0.0-1").is_some());
         chmod(shared.path(), 0o700);
-    }
-
-    #[test]
-    fn nothing_older_is_none() {
-        let dir = cache(&["foo-9.0.0-1-x86_64.pkg.tar.zst"]);
-        assert_eq!(base(&[dir.path().to_path_buf()], "foo", "1.0.0-1"), None);
-    }
-
-    /// Versions are ordered by `alpm_pkg_vercmp`. A string comparison sorts `1.10-1` below
-    /// `1.9-1`.
-    #[test]
-    fn orders_versions_the_way_pacman_does() {
-        let dir = cache(&["foo-1.9-1-x86_64.pkg.tar.zst", "foo-1.10-1-x86_64.pkg.tar.zst"]);
-        assert_eq!(
-            base(&[dir.path().to_path_buf()], "foo", "2.0-1").as_deref(),
-            Some("foo-1.10-1-x86_64.pkg.tar.zst")
-        );
     }
 
     #[test]
     fn ignores_signatures_and_unparsable_names() {
         let dir = cache(&[
             "foo-1.0.0-1-x86_64.pkg.tar.zst",
-            "foo-9.0.0-1-x86_64.pkg.tar.zst.sig",
+            "foo-1.0.0-1-x86_64.pkg.tar.zst.sig",
             "foo-partial.part",
             "not a package at all",
         ]);
         assert_eq!(
-            base(&[dir.path().to_path_buf()], "foo", "2.0.0-1").as_deref(),
+            base(&[dir.path().to_path_buf()], "foo", "1.0.0-1").as_deref(),
             Some("foo-1.0.0-1-x86_64.pkg.tar.zst")
         );
     }
@@ -495,11 +497,11 @@ mod tests {
     #[test]
     fn ignores_another_package_of_the_same_version() {
         let dir = cache(&["bar-1.0.0-1-x86_64.pkg.tar.zst"]);
-        assert_eq!(base(&[dir.path().to_path_buf()], "foo", "2.0.0-1"), None);
+        assert_eq!(base(&[dir.path().to_path_buf()], "foo", "1.0.0-1"), None);
     }
 
-    /// A later directory wins only by being strictly newer, so the first keeps a version both
-    /// hold. That is the order `CacheDirSource` resolves a package file in.
+    /// The first directory keeps a version both hold. That is the order `CacheDirSource` resolves a
+    /// package file in.
     #[test]
     fn the_first_directory_keeps_a_version_both_hold() {
         let first = cache(&["foo-1.0.0-1-x86_64.pkg.tar.zst"]);
@@ -509,7 +511,7 @@ mod tests {
         let picked = find_base(
             &dirs,
             &name("foo"),
-            &version("2.0.0-1"),
+            &version("1.0.0-1"),
             &BaseLimits::default(),
             &BaseCheck::Unchecked,
         )
@@ -524,7 +526,7 @@ mod tests {
         let dir = cache(&["foo-1.0.0-1-x86_64.pkg.tar.zst"]);
         let dirs = vec![PathBuf::from("/nonexistent"), dir.path().to_path_buf()];
         assert_eq!(
-            base(&dirs, "foo", "2.0.0-1").as_deref(),
+            base(&dirs, "foo", "1.0.0-1").as_deref(),
             Some("foo-1.0.0-1-x86_64.pkg.tar.zst")
         );
     }
@@ -538,7 +540,7 @@ mod tests {
         let found = find_base(
             &[dir.path().to_path_buf()],
             &name("foo"),
-            &version("2.0-1"),
+            &version("1.0.0-1"),
             &limits,
             &BaseCheck::Unchecked,
         )
@@ -578,39 +580,27 @@ mod tests {
         assert!(status.success());
     }
 
-    /// A build with no signature, or with one that does not verify, is never a base. The
-    /// newest build that verifies is, and the ones passed over are named, newest first.
+    /// A build with no signature, or with one that does not verify, is never a base. The first one
+    /// that verifies is, and the ones passed over are named.
     #[test]
     fn a_base_needs_a_signature_the_keyring_accepts() {
+        const BUILD: &str = "foo-1.0.0-1-x86_64.pkg.tar.zst";
         let home = signing_keyring();
-        let dir = cache(&[
-            "foo-1.0.0-1-x86_64.pkg.tar.zst",
-            "foo-1.5.0-1-x86_64.pkg.tar.zst",
-            "foo-1.8.0-1-x86_64.pkg.tar.zst",
-        ]);
-        sign(home.path(), &dir.path().join("foo-1.0.0-1-x86_64.pkg.tar.zst"));
+        let [replaced, unsigned, signed] = [(); 3].map(|()| cache(&[BUILD]));
+        sign(home.path(), &signed.path().join(BUILD));
         // A signature over other bytes: the file was replaced after it was signed.
-        let replaced = dir.path().join("foo-1.8.0-1-x86_64.pkg.tar.zst");
-        sign(home.path(), &replaced);
-        std::fs::write(&replaced, b"other bytes").unwrap();
+        sign(home.path(), &replaced.path().join(BUILD));
+        std::fs::write(replaced.path().join(BUILD), b"other bytes").unwrap();
 
         let check = BaseCheck::new(SigLevel::PACKAGE, home.path()).unwrap();
-        let search = find_base(
-            &[dir.path().to_path_buf()],
-            &name("foo"),
-            &version("2.0.0-1"),
-            &BaseLimits::default(),
-            &check,
-        )
-        .unwrap();
+        let dirs = [&replaced, &unsigned, &signed].map(|dir| dir.path().to_path_buf());
+        let search =
+            find_base(&dirs, &name("foo"), &version("1.0.0-1"), &BaseLimits::default(), &check)
+                .unwrap();
 
-        assert_eq!(
-            search.base.map(|candidate| candidate.file_name.to_string()).as_deref(),
-            Some("foo-1.0.0-1-x86_64.pkg.tar.zst")
-        );
-        let refused: Vec<_> =
-            search.refused.iter().map(|refused| refused.path.file_name().unwrap()).collect();
-        assert_eq!(refused, ["foo-1.8.0-1-x86_64.pkg.tar.zst", "foo-1.5.0-1-x86_64.pkg.tar.zst"]);
+        assert_eq!(search.base.unwrap().path, signed.path().join(BUILD));
+        let refused: Vec<_> = search.refused.iter().map(|refused| refused.path.clone()).collect();
+        assert_eq!(refused, [replaced.path().join(BUILD), unsigned.path().join(BUILD)]);
     }
 
     /// `PackageOptional` does not let an unsigned build through: a base is optional itself.
@@ -623,7 +613,7 @@ mod tests {
         let search = find_base(
             &[dir.path().to_path_buf()],
             &name("foo"),
-            &version("2.0.0-1"),
+            &version("1.0.0-1"),
             &BaseLimits::default(),
             &check,
         )
@@ -642,23 +632,14 @@ mod tests {
     /// The signature checks are bounded: each one hashes a whole package.
     #[test]
     fn the_signature_checks_are_bounded() {
+        const BUILD: &str = "foo-1.0.0-1-x86_64.pkg.tar.zst";
         let home = signing_keyring();
-        let dir = cache(&[
-            "foo-1.0.0-1-x86_64.pkg.tar.zst",
-            "foo-1.1.0-1-x86_64.pkg.tar.zst",
-            "foo-1.2.0-1-x86_64.pkg.tar.zst",
-        ]);
-        sign(home.path(), &dir.path().join("foo-1.0.0-1-x86_64.pkg.tar.zst"));
+        let caches = [(); 3].map(|()| cache(&[BUILD]));
+        sign(home.path(), &caches[2].path().join(BUILD));
         let check = BaseCheck::new(SigLevel::PACKAGE, home.path()).unwrap();
+        let dirs = caches.each_ref().map(|dir| dir.path().to_path_buf());
         let limits = BaseLimits { max_signature_checks: 2, ..BaseLimits::default() };
-        let search = find_base(
-            &[dir.path().to_path_buf()],
-            &name("foo"),
-            &version("2.0.0-1"),
-            &limits,
-            &check,
-        )
-        .unwrap();
+        let search = find_base(&dirs, &name("foo"), &version("1.0.0-1"), &limits, &check).unwrap();
         assert!(search.base.is_none(), "{search:?}");
         assert_eq!(search.refused.len(), 2);
     }
@@ -721,6 +702,22 @@ mod tests {
         assert_eq!(found.as_deref(), Some(b"contents".as_slice()));
     }
 
+    /// The history of upgrades of `foo` that each left `<target>.pacnew`: the version before, the
+    /// version after, and whether the file took the place of an earlier one.
+    fn upgrades(target: &str, steps: &[(&str, &str, bool)]) -> Vec<Record> {
+        use crate::history::{LocalZone, render_timestamp, store};
+        let block = |(at, (from, to, replaced)): (i64, &(&str, &str, bool))| {
+            let stamp = render_timestamp(at, LocalZone::UTC);
+            let over = if *replaced { format!(" {target}.pacnew") } else { String::new() };
+            format!(
+                "txn 1 {at}-1 {stamp}\nroot /\ndbpath /db\nupgraded foo {from} {to}\n\
+                 pacnew {target}.pacnew\npacnew-replaced{over}\nend completed {stamp}\n"
+            )
+        };
+        let text: String = (1..).zip(steps).map(block).collect();
+        store::parse(&text).into_iter().map(Record::from).collect()
+    }
+
     fn pending_for(target: &str, installed: &str) -> crate::merge::Pending {
         crate::merge::Pending {
             pacfile: PathBuf::from(format!("{target}.pacnew")),
@@ -732,8 +729,8 @@ mod tests {
         }
     }
 
-    /// The three outcomes a merge tells apart: no older build, a build without the file, and
-    /// the file itself.
+    /// The outcomes a merge tells apart: the file itself, a build without the file, no cached build,
+    /// and a history that dates nothing.
     #[test]
     fn base_contents_reads_the_member_out_of_the_chosen_build() {
         let dir = tempfile::tempdir().unwrap();
@@ -742,11 +739,12 @@ mod tests {
             gzip_tar(&[("etc/foo.conf", b"ancestor")]),
         )
         .unwrap();
-        let dirs = vec![dir.path().to_path_buf()];
-        let lookup = |target: &str, installed: &str| {
+        let lookup = |target: &str, from: &str, records: Option<&[Record]>| {
             base_contents(
-                &dirs,
-                &pending_for(target, installed),
+                &[dir.path().to_path_buf()],
+                Path::new("/"),
+                &pending_for(target, "2.0.0-1"),
+                records.unwrap_or(&upgrades(target, &[(from, "2.0.0-1", false)])),
                 &BaseLimits::default(),
                 &BaseCheck::Unchecked,
             )
@@ -755,22 +753,29 @@ mod tests {
         };
 
         assert!(matches!(
-            lookup("etc/foo.conf", "2.0.0-1"),
+            lookup("etc/foo.conf", "1.0.0-1", None),
             BaseContents::Found { contents, .. } if contents == b"ancestor"
         ));
-        assert!(matches!(lookup("etc/bar.conf", "2.0.0-1"), BaseContents::NotShipped { .. }));
-        assert!(matches!(lookup("etc/foo.conf", "1.0.0-1"), BaseContents::NoBase));
+        assert!(matches!(lookup("etc/bar.conf", "1.0.0-1", None), BaseContents::NotShipped { .. }));
+        assert!(matches!(
+            lookup("etc/foo.conf", "1.5.0-1", None),
+            BaseContents::NoBase { version } if version.to_string() == "1.5.0-1"
+        ));
+        assert!(matches!(
+            lookup("etc/foo.conf", "1.0.0-1", Some(&[])),
+            BaseContents::UnknownVersion
+        ));
     }
 
     /// A build that cannot be read is an outcome, not an error.
     #[test]
     fn an_unreadable_base_is_reported_as_such() {
         let dir = cache(&["foo-1.0.0-1-x86_64.pkg.tar.gz"]);
-        let dirs = vec![dir.path().to_path_buf()];
-
         let lookup = base_contents(
-            &dirs,
+            &[dir.path().to_path_buf()],
+            Path::new("/"),
             &pending_for("etc/foo.conf", "2.0.0-1"),
+            &upgrades("etc/foo.conf", &[("1.0.0-1", "2.0.0-1", false)]),
             &BaseLimits::default(),
             &BaseCheck::Unchecked,
         )

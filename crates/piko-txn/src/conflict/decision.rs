@@ -139,7 +139,7 @@ pub struct FilesystemContext<'a> {
     pub resolves_to_directory: bool,
     /// Whether the installed version of this same package lists the path as a file.
     ///
-    /// `None` when no version of the package is installed.
+    /// `false` too when no version of the package is installed.
     pub old_version_owns_file: bool,
     /// Whether a package this transaction removes owns the path.
     pub owned_by_removal: bool,

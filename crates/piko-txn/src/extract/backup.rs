@@ -36,6 +36,8 @@ pub enum BackupOutcome {
     KeptBoth {
         /// The `.pacnew` left on disk, for reporting.
         pacnew: PathBuf,
+        /// Whether it took the place of an earlier `.pacnew`, which nobody had merged.
+        replaced: bool,
     },
 }
 
@@ -133,6 +135,7 @@ pub fn resolve(
         }
         BackupAction::KeepBoth => BackupOutcome::KeptBoth {
             pacnew: PathBuf::from(format!("{}{PACNEW_SUFFIX}", path.display())),
+            replaced: !pacnew_is_new,
         },
     };
 

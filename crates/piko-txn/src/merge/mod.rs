@@ -33,6 +33,7 @@ use std::path::{Component, Path, PathBuf};
 use alpm_types::{FullVersion, Name};
 
 pub(crate) mod action;
+mod ancestor;
 pub(crate) mod base;
 pub(crate) mod lines;
 pub(crate) mod program;
@@ -149,7 +150,8 @@ pub struct Pending {
     pub package: Name,
     /// That package's installed version.
     ///
-    /// This is the upper bound a three-way base sits below. See [`find_base`].
+    /// The records of the transactions must lead to it before they date the user's file. See
+    /// [`base_contents`].
     pub installed_version: FullVersion,
     /// How the pair compares.
     pub verdict: Verdict,

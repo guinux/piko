@@ -27,13 +27,16 @@
 //! A `destroyed <path>` line names a file that the transaction destroyed and no package holds. With
 //! no path, it says that there is none.
 //!
+//! A `pacnew-replaced <path>` line names a `.pacnew` that took the place of an earlier one. With no
+//! path, it says that there is none.
+//!
 //! A `marked <name> <reason>` line names a package whose install reason changed outside a transaction.
 //! Its block has no line of a step, so a build that does not know the keyword reads an entry that
 //! changed no package.
 //!
 //! There is no file header. A block carries its own format version, so a block written by a
-//! future build is skipped without making the rest of the file unreadable, and a block cut
-//! short by a full disk is skipped without taking a neighbour with it.
+//! future build is skipped without making the rest of the file unreadable. A write that a full disk
+//! cuts short can stop inside a line, so [`append`] ends that line before it adds the next block.
 //!
 //! # Growth
 //!
@@ -82,8 +85,23 @@ pub fn path(dbpath: &Path) -> PathBuf {
 /// [`std::io::Error`] if the file cannot be opened, written, or flushed.
 pub fn append(path: &Path, entry: &Entry, zone: LocalZone) -> std::io::Result<()> {
     let mut file = super::open_for_append(path, FILE_MODE)?;
-    file.write_all(self::render(entry, zone).as_bytes())?;
+    let mut block = self::render(entry, zone);
+    if self::ends_inside_a_line(path)? {
+        // The `txn` line would continue the cut line, and this block would join the cut one.
+        block.insert(0, '\n');
+    }
+    file.write_all(block.as_bytes())?;
     file.sync_data()
+}
+
+/// Whether the last byte of the file at `path` is not a line feed.
+fn ends_inside_a_line(path: &Path) -> std::io::Result<bool> {
+    let mut file = super::open_for_reading(path)?;
+    let Some(last) = file.metadata()?.len().checked_sub(1) else { return Ok(false) };
+    file.seek(std::io::SeekFrom::Start(last))?;
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte)?;
+    Ok(byte != *b"\n")
 }
 
 /// Renders one block.
@@ -129,6 +147,15 @@ pub fn render(entry: &Entry, zone: LocalZone) -> String {
     }
     for pacnew in &entry.pacnew {
         block.push_str(&format!("pacnew {}\n", self::one_line(&pacnew.to_string_lossy())));
+    }
+    match entry.pacnew_replaced.as_deref() {
+        Some([]) => block.push_str("pacnew-replaced\n"),
+        replaced => {
+            for path in replaced.unwrap_or_default() {
+                let path = self::one_line(&path.to_string_lossy());
+                block.push_str(&format!("pacnew-replaced {path}\n"));
+            }
+        }
     }
     for pacsave in &entry.pacsave {
         block.push_str(&format!("pacsave {}\n", self::one_line(&pacsave.to_string_lossy())));
@@ -250,6 +277,7 @@ pub fn parse(text: &str) -> Vec<Entry> {
                         marked: Vec::new(),
                         destroyed: None,
                         pacnew: Vec::new(),
+                        pacnew_replaced: None,
                         pacsave: Vec::new(),
                         hooks: Vec::new(),
                         outcome: Outcome::Interrupted,
@@ -307,6 +335,12 @@ fn apply(entry: &mut Entry, line: &str) {
             }
         }
         "pacnew" => entry.pacnew.push(PathBuf::from(value)),
+        "pacnew-replaced" => {
+            let replaced = entry.pacnew_replaced.get_or_insert_default();
+            if !value.is_empty() {
+                replaced.push(PathBuf::from(value));
+            }
+        }
         "pacsave" => entry.pacsave.push(PathBuf::from(value)),
         "hook" => entry.hooks.push(value.to_owned()),
         "end" => self::apply_end(entry, value),
@@ -383,6 +417,7 @@ mod tests {
             }],
             destroyed: Some(vec![PathBuf::from("etc/foo.conf")]),
             pacnew: vec![PathBuf::from("/etc/foo.conf.pacnew")],
+            pacnew_replaced: Some(vec![PathBuf::from("/etc/foo.conf.pacnew")]),
             pacsave: vec![PathBuf::from("/etc/baz.conf.pacsave")],
             hooks: vec!["30-foo.hook".to_owned()],
             outcome: Outcome::Completed,
@@ -528,6 +563,28 @@ mod tests {
         assert_eq!(entries.get(1).map(|e| e.outcome.clone()), Some(Outcome::Completed));
     }
 
+    /// A full disk cuts a write anywhere, and so inside a line too. The next block starts on a line of
+    /// its own, and keeps its actions and its id.
+    #[test]
+    fn a_block_cut_inside_a_line_does_not_take_the_next_one() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(HISTORY_FILE);
+        let cut = Entry { id: "cut".to_owned(), ..sample() };
+        let block = render(&cut, LocalZone::UTC);
+        let inside = block.find("installed foo").unwrap() + "installed f".len();
+        std::fs::write(&path, block.get(..inside).unwrap()).unwrap();
+
+        append(&path, &sample(), LocalZone::UTC).unwrap();
+        append(&path, &sample(), LocalZone::UTC).unwrap();
+
+        let entries = read_last(&path, 10, DEFAULT_TAIL_BYTES).unwrap();
+        assert_eq!(ids(&entries), ["cut", "1757000000-42", "1757000000-42"]);
+        assert_eq!(entries.first().unwrap().outcome, Outcome::Interrupted);
+        assert!(entries.first().unwrap().actions.is_empty());
+        assert_eq!(entries.get(1), Some(&sample()));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("\n\n"));
+    }
+
     /// A block from a future build is skipped whole. Its lines must not be attributed to the
     /// block before it, which would report actions that transaction never took.
     #[test]
@@ -559,6 +616,16 @@ mod tests {
             let entry = Entry { destroyed, ..sample() };
             let read = parse(&render(&entry, LocalZone::default()));
             assert_eq!(read.first().unwrap().destroyed, entry.destroyed);
+        }
+    }
+
+    /// The same difference, for a `.pacnew` that took the place of another.
+    #[test]
+    fn no_replaced_pacnew_differs_from_an_unknown_answer() {
+        for pacnew_replaced in [None, Some(Vec::new())] {
+            let entry = Entry { pacnew_replaced, ..sample() };
+            let read = parse(&render(&entry, LocalZone::default()));
+            assert_eq!(read.first().unwrap().pacnew_replaced, entry.pacnew_replaced);
         }
     }
 }

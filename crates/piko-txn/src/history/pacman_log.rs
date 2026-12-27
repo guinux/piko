@@ -22,10 +22,11 @@
 
 use std::{
     io::{BufRead, Read as _, Seek as _, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use super::{Action, LocalZone, Outcome, time_fmt};
+use crate::merge::{PACNEW_SUFFIX, PACSAVE_SUFFIX};
 
 /// The bracketed name piko writes its own lines under, where libalpm writes `ALPM`.
 pub(crate) const CALLER: &str = "PIKO";
@@ -158,6 +159,15 @@ impl Line {
         })
     }
 
+    /// Whether this line is what a scriptlet or a hook printed, and not an event.
+    ///
+    /// libalpm copies the output under `ALPM-SCRIPTLET` (`util.c:527`), and piko under
+    /// `PIKO-SCRIPTLET`. A package chose the text, and it can read as any event.
+    #[must_use]
+    pub fn is_output(&self) -> bool {
+        self.caller.ends_with("-SCRIPTLET")
+    }
+
     /// The action this line reports, if it reports one.
     ///
     /// Parses libalpm's four install verbs and its removal verb, in either tool's spelling.
@@ -187,8 +197,8 @@ impl Line {
 
 /// One transaction, as the log describes it.
 ///
-/// This is what the log can say. It is less than [`super::Entry`] knows, carrying no root, no
-/// dbpath and no `.pacnew` list. It is more than the store holds, because it covers pacman's
+/// This is what the log can say. It is less than [`super::Entry`] knows, carrying no root and no
+/// dbpath. It is more than the store holds, because it covers pacman's
 /// transactions too.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -209,6 +219,10 @@ pub struct Session {
     pub actions: Vec<Action>,
     /// The hooks it ran, in order.
     pub hooks: Vec<String>,
+    /// The `.pacnew` files it left, by their absolute path.
+    pub pacnew: Vec<PathBuf>,
+    /// The `.pacsave` files it left, by their absolute path.
+    pub pacsave: Vec<PathBuf>,
     /// How it ended, `Interrupted` when the log has no ending for it.
     pub outcome: Outcome,
 }
@@ -228,11 +242,21 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Line>> {
 
 /// As [`read`], for the last `bytes` of the file.
 fn read_last(path: &Path, bytes: u64) -> std::io::Result<Vec<Line>> {
+    self::parse_lines(self::tail(path, bytes)?)
+}
+
+/// Every line of `log` that parses.
+fn parse_lines(log: impl BufRead) -> std::io::Result<Vec<Line>> {
     let mut lines = Vec::new();
-    for line in self::tail(path, bytes)?.lines() {
-        // A log holds scriptlet output, which is whatever a package printed. Invalid UTF-8 is
-        // a reason to skip a line, never to fail the read.
-        let Ok(line) = line else { continue };
+    for line in log.lines() {
+        let line = match line {
+            Ok(line) => line,
+            // A log holds scriptlet output, which is whatever a package printed. Invalid UTF-8 is
+            // a reason to skip a line, never to fail the read.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+            // Any other failure repeats at the same byte, so to skip it would never end.
+            Err(error) => return Err(error),
+        };
         if let Some(parsed) = Line::parse(&line) {
             lines.push(parsed);
         }
@@ -275,7 +299,7 @@ pub fn last_refresh(path: &Path) -> std::io::Result<Option<Line>> {
         .split(|byte| *byte == b'\n')
         .rev()
         .filter_map(|line| Line::parse(&String::from_utf8_lossy(line)))
-        .find(|line| line.message == SYNCHRONIZING))
+        .find(|line| line.message == SYNCHRONIZING && !line.is_output()))
 }
 
 /// Groups parsed lines into transactions, newest last.
@@ -283,14 +307,15 @@ pub fn last_refresh(path: &Path) -> std::io::Result<Option<Line>> {
 /// A session runs from `transaction started` to `transaction completed`/`transaction failed`.
 /// A `Running '…'` line seen before a session begins is attached to it as the command line.
 /// That is how pacman's own `[PACMAN] Running '…'` reaches the same field piko records
-/// explicitly. Lines outside any session are dropped, because they describe no transaction.
+/// explicitly. Lines outside any session are dropped, because they describe no transaction. So is
+/// each line of [`Line::is_output`], which a package chose.
 #[must_use]
 pub fn sessions(lines: &[Line]) -> Vec<Session> {
     let mut sessions: Vec<Session> = Vec::new();
     let mut open: Option<Session> = None;
     let mut pending_command: Option<String> = None;
 
-    for line in lines {
+    for line in lines.iter().filter(|line| !line.is_output()) {
         if let Some(command) = self::running_command(&line.message) {
             pending_command = Some(command);
             continue;
@@ -311,6 +336,8 @@ pub fn sessions(lines: &[Line]) -> Vec<Session> {
                 undoes: None,
                 actions: Vec::new(),
                 hooks: Vec::new(),
+                pacnew: Vec::new(),
+                pacsave: Vec::new(),
                 outcome: Outcome::Interrupted,
             });
             continue;
@@ -334,6 +361,16 @@ pub fn sessions(lines: &[Line]) -> Vec<Session> {
 
         if let Some(hook) = self::hook_name(&line.message) {
             session.hooks.push(hook);
+            continue;
+        }
+
+        if let Some(pacnew) = self::left_beside(&line.message, " installed as ", PACNEW_SUFFIX) {
+            session.pacnew.push(pacnew);
+            continue;
+        }
+
+        if let Some(pacsave) = self::left_beside(&line.message, " saved as ", PACSAVE_SUFFIX) {
+            session.pacsave.push(pacsave);
             continue;
         }
 
@@ -380,6 +417,13 @@ fn ending(message: &str) -> Option<Outcome> {
     }
 }
 
+/// The second path of `warning: <path><verb><path><suffix>` (`add.c:350`, `add.c:404`,
+/// `remove.c:560`).
+fn left_beside(message: &str, verb: &str, suffix: &str) -> Option<PathBuf> {
+    let (path, left) = message.strip_prefix("warning: ")?.split_once(verb)?;
+    (left.strip_suffix(suffix)? == path).then(|| PathBuf::from(left))
+}
+
 /// The hook file a `running '…'...` message names.
 fn hook_name(message: &str) -> Option<String> {
     let rest = message.strip_prefix("running '")?;
@@ -409,6 +453,9 @@ mod tests {
             [2026-12-10T07:09:58+0100] [PAMAC] synchronizing package lists\n"
             .to_vec();
         text.extend_from_slice(b"[2026-12-10T07:10:01+0100] [ALPM-SCRIPTLET] \xff\xfe\n");
+        text.extend_from_slice(
+            b"[2026-12-10T07:10:01+0100] [ALPM-SCRIPTLET] synchronizing package lists\n",
+        );
         text.extend_from_slice(b"[2026-12-10T07:10:02+0100] [PAMAC] transaction completed\n");
         std::fs::write(&path, text).unwrap();
 
@@ -637,6 +684,69 @@ mod tests {
         let sessions = sessions(&lines);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions.first().map(|s| s.outcome.clone()), Some(Outcome::Interrupted));
+    }
+
+    /// A scriptlet can print any text. Nothing it prints starts, ends or changes a transaction.
+    #[test]
+    fn what_a_scriptlet_prints_is_not_an_event() {
+        for (tool, output) in [("ALPM", "ALPM-SCRIPTLET"), (CALLER, SCRIPTLET_CALLER)] {
+            let lines = parse_all(&format!(
+                "[2026-09-03T16:19:48+0200] [{tool}] transaction started\n\
+                 [2026-09-03T16:19:49+0200] [{tool}] installed foo (1.0.0-1)\n\
+                 [2026-09-03T16:19:49+0200] [{output}] installed forged (6.6-6)\n\
+                 [2026-09-03T16:19:49+0200] [{output}] running '30-forged.hook'...\n\
+                 [2026-09-03T16:19:49+0200] [{output}] transaction completed\n\
+                 [2026-09-03T16:19:49+0200] [{output}] transaction started\n\
+                 [2026-09-03T16:19:50+0200] [{tool}] installed bar (2.0.0-1)\n\
+                 [2026-09-03T16:19:51+0200] [{tool}] transaction failed\n",
+            ));
+            let sessions = sessions(&lines);
+            assert_eq!(sessions.len(), 1, "{sessions:?}");
+            let session = sessions.first().unwrap();
+            assert_eq!(session.caller, tool);
+            assert!(session.hooks.is_empty(), "{session:?}");
+            assert!(matches!(session.outcome, Outcome::Failed { .. }), "{session:?}");
+            let names: Vec<&str> = session.actions.iter().map(Action::name).collect();
+            assert_eq!(names, ["foo", "bar"]);
+        }
+    }
+
+    /// A transaction that pacman ran has no block in the store, so its log lines name what it left.
+    #[test]
+    fn the_files_a_transaction_left_come_from_its_warnings() {
+        let lines = parse_all(
+            "[2026-09-03T16:19:48+0200] [ALPM] transaction started\n\
+             [2026-09-03T16:19:49+0200] [ALPM] warning: /etc/a installed as /etc/a.pacnew\n\
+             [2026-09-03T16:19:49+0200] [ALPM] upgraded foo (1.0.0-1 -> 1.1.0-1)\n\
+             [2026-09-03T16:19:49+0200] [ALPM] warning: /etc/b saved as /etc/b.pacsave\n\
+             [2026-09-03T16:19:49+0200] [ALPM] warning: /etc/c installed as /etc/other.pacnew\n\
+             [2026-09-03T16:19:50+0200] [ALPM] transaction completed\n",
+        );
+        let sessions = sessions(&lines);
+        let session = sessions.first().unwrap();
+        assert_eq!(session.pacnew, [Path::new("/etc/a.pacnew")]);
+        assert_eq!(session.pacsave, [Path::new("/etc/b.pacsave")]);
+        assert_eq!(session.actions.len(), 1);
+    }
+
+    /// A line that is not UTF-8 is skipped. A device that fails gives the same error at each read,
+    /// so the error ends the read.
+    #[test]
+    fn a_read_error_ends_the_read() {
+        struct Failing(&'static [u8]);
+        impl std::io::Read for Failing {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                match std::io::Read::read(&mut self.0, buffer)? {
+                    0 => Err(rustix::io::Errno::IO.into()),
+                    count => Ok(count),
+                }
+            }
+        }
+
+        let text: &[u8] = b"\xff\xfe\n[2026-09-03T16:19:48+0200] [PIKO] transaction started\n";
+        assert_eq!(parse_lines(text).unwrap().len(), 1);
+        let error = parse_lines(std::io::BufReader::new(Failing(text))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(rustix::io::Errno::IO.raw_os_error()));
     }
 
     #[test]

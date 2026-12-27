@@ -871,10 +871,7 @@ pub struct LoadedPackage {
     pub target: Target,
     /// The parsed `.PKGINFO`.
     pub info: crate::pkginfo::PkgInfo,
-    /// Its text, verbatim.
-    ///
-    /// [`crate::record::desc`] needs both the bytes and the interpretation, for the fields
-    /// that must survive byte-for-byte.
+    /// Its text, verbatim, for a caller that compares it with another reader's answer.
     pub raw: String,
     /// What each payload member will occupy, for the disk-space estimate.
     ///
@@ -896,7 +893,7 @@ pub struct LoadedPackage {
 /// # Errors
 ///
 /// [`crate::Error::UnusableSource`] if the archive has no readable `.PKGINFO`, or one that
-/// `alpm-pkginfo` refuses; otherwise [`crate::Error`] if the archive cannot be read.
+/// [`crate::pkginfo::parse`] refuses; otherwise [`crate::Error`] if the archive cannot be read.
 #[doc(hidden)]
 pub fn load_package(
     package: &Path,
@@ -972,12 +969,12 @@ pub fn load_package(
 /// [`crate::Transaction::verify`]. That second read is deliberate. Verification must read the
 /// bytes it is about to install. It must not trust a view taken earlier, from a file that may
 /// since have changed. This one stops at `.PKGINFO`, so the duplicated cost is a few kilobytes
-/// than a second full decompression.
+/// rather than a second full decompression.
 ///
 /// # Errors
 ///
 /// [`crate::Error::UnusableSource`] if the archive has no readable `.PKGINFO`, or one that
-/// `alpm-pkginfo` refuses; otherwise [`crate::Error`] if the archive cannot be read.
+/// [`crate::pkginfo::parse`] refuses; otherwise [`crate::Error`] if the archive cannot be read.
 pub fn load_pkginfo(
     package: &Path,
     limits: &crate::extract::PackageLimits,
@@ -1798,7 +1795,7 @@ mod tests {
         assert_eq!(result.conflicts.len(), 1, "{:?}", result.conflicts);
     }
 
-    /// A `.PKGINFO` `alpm-pkginfo` accepts, with a `%BACKUP%` path.
+    /// A `.PKGINFO` [`crate::pkginfo::parse`] accepts, with a `%BACKUP%` path.
     const PKGINFO: &str = "\
 pkgname = foo
 pkgbase = foo

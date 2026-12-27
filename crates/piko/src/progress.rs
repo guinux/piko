@@ -779,7 +779,7 @@ fn print_step_result(
             // happens, silently.
             for (_, step_outcome) in &extraction.outcomes {
                 if let piko_txn::install::Outcome::Backup(
-                    piko_txn::extract::BackupOutcome::KeptBoth { pacnew },
+                    piko_txn::extract::BackupOutcome::KeptBoth { pacnew, .. },
                 ) = step_outcome
                 {
                     let text =

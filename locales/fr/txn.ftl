@@ -46,6 +46,7 @@ txn-error-not-installed = non installé{" "}: { $names }
 txn-error-hook-aborted = la transaction a été arrêtée par le hook { $hook }, qui définit AbortOnFail{" "}: il { $reason }{ $output }
 txn-error-hooks-unusable = la transaction n'a pas commencé, car les hooks PreTransaction n'ont pas tous pu être lus{" "}:{ $problems }
 txn-error-not-recorded = { $error }{" "}; les paquets précédents n'ont pas tous pu être enregistrés comme installés{" "}: { $record }
+txn-error-pair-changed = { $path } a changé pendant la fusion, donc rien n'a été écrit
 txn-error-merge-cut-short = { $path } est abîmé{" "}: { $reason }{" "}; le fichier fusionné est entier dans { $copy }
 txn-error-journal-not-removed = { $error }{" "}; rien n'a été modifié, mais le journal est toujours là{" "}: { $journal }
 txn-error-caused = { $error }{" "}: { $cause }
@@ -181,6 +182,10 @@ txn-hook-failed = hook { $hook }{"\u00A0"}: { $reason }
 txn-space-mount-point-unknown = impossible de déterminer le point de montage de { $path }
 txn-space-mount-unreadable = impossible de lire les informations du système de fichiers de { $path }{"\u00A0"}: { $reason }
 txn-space-file-unreadable = impossible de lire les informations du fichier { $path }
+txn-space-not-listed = { $count ->
+        [one] { $count } autre problème n'est pas affiché
+       *[other] { $count } autres problèmes ne sont pas affichés
+    }
 
 # What a .PKGINFO holds that the install reads past. $package is the name of the package.
 # $key is a key of the file, quoted. $reason is English text.

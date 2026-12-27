@@ -185,6 +185,26 @@ fn a_file_that_cannot_be_stated_is_reported_and_the_estimate_continues() {
     assert_eq!(problems, vec![Problem::FileUnreadable { path: PathBuf::from("usr/lib/vanished") }]);
 }
 
+/// A database that lists files nobody has gives one problem for each file. The list is bounded, and
+/// the rest is counted.
+#[test]
+fn the_problems_of_an_estimate_are_bounded_and_the_rest_is_counted() {
+    let root = tempfile::tempdir().unwrap();
+    let canonical = std::fs::canonicalize(root.path()).unwrap();
+    let rootfs = RootDir::open(root.path()).unwrap();
+    let estimate = |missing: usize| {
+        let missing: Vec<PathBuf> =
+            (0..missing).map(|index| PathBuf::from(format!("usr/lib/{index}"))).collect();
+        let table = MountTable::load().unwrap();
+        check_install(table, &canonical, &rootfs, &[&missing], &[], &extracts_everything).unwrap()
+    };
+
+    assert_eq!(estimate(100).len(), 100);
+    let problems = estimate(103);
+    assert_eq!(problems.len(), 101);
+    assert_eq!(problems.last(), Some(&Problem::NotListed { count: 3 }));
+}
+
 #[test]
 fn a_removal_path_reached_through_a_symlinked_component_is_reported_not_followed() {
     let outside = tempfile::tempdir().unwrap();

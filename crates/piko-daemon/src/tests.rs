@@ -793,15 +793,38 @@ fn a_pending_file_is_listed_read_and_merged() {
         assert!(failure.is_empty(), "{failure:?}");
         assert_eq!((target_found, target.as_slice()), (true, &b"mine\n"[..]));
         assert_eq!(pacnew, b"theirs\n");
-        assert!(!base_found, "the cache holds no older build");
+        assert!(!base_found, "the history does not say where the file comes from");
 
-        let failure =
-            manager.resolve_pending(&pacfile, resolution::MERGE, b"merged\n").await.unwrap();
+        let failure = manager.merge_pending(&pacfile, &target, &pacnew, b"merged\n").await.unwrap();
         assert!(failure.is_empty(), "{failure:?}");
         assert!(manager.list_pending().await.unwrap().0.is_empty());
     });
     assert_eq!(std::fs::read(root.join("etc/foo.conf")).unwrap(), b"merged\n");
     assert!(!root.join("etc/foo.conf.pacnew").exists());
+}
+
+/// A file that changed after the caller read it is not written over. `ResolvePending` does not say
+/// what the caller read, so it merges over the pair as it is.
+#[test]
+fn a_merge_of_a_pair_that_changed_since_is_refused() {
+    let system = System::new().with_pacnew(b"mine\n", b"theirs\n");
+    let root = system.root();
+    let pacfile = root.join("etc/foo.conf.pacnew").display().to_string();
+
+    with_manager(&system, async |manager| {
+        let (_, _, target, pacnew, _, _) = manager.read_pending(&pacfile).await.unwrap();
+        std::fs::write(root.join("etc/foo.conf"), b"mine, edited meanwhile\n").unwrap();
+
+        let failure = manager.merge_pending(&pacfile, &target, &pacnew, b"merged\n").await.unwrap();
+        assert_eq!(piko_dbus::decode_message(&failure).unwrap().id(), "txn-error-pair-changed");
+        assert_eq!(std::fs::read(root.join("etc/foo.conf")).unwrap(), b"mine, edited meanwhile\n");
+        assert!(root.join("etc/foo.conf.pacnew").exists());
+
+        let failure =
+            manager.resolve_pending(&pacfile, resolution::MERGE, b"merged\n").await.unwrap();
+        assert!(failure.is_empty(), "{failure:?}");
+    });
+    assert_eq!(std::fs::read(root.join("etc/foo.conf")).unwrap(), b"merged\n");
 }
 
 /// A path the scan does not report, and a resolution that does not apply to the pair, are

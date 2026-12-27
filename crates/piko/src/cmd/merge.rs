@@ -18,6 +18,7 @@
 //! command.
 
 use std::{
+    cell::OnceCell,
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
@@ -26,9 +27,10 @@ use std::{
 
 use piko_db::local::LocalDatabase;
 use piko_txn::{
+    history::{self, Record},
     merge::{
         self, Action, BaseContents, BaseLimits, DEFAULT_DIFFPROG, DEFAULT_MERGEPROG, Invocation,
-        Merged, Outcome, Pending, ScanLimits, Side, Verdict,
+        Merged, Outcome, Pair, Pending, ScanLimits, Side, Verdict,
     },
     rootfs::RootDir,
 };
@@ -62,27 +64,50 @@ pub struct Options {
     /// keyring it is checked against. `None` when the configuration cannot be read: every
     /// merge is then two-way.
     pub signing: Option<piko_txn::session::Signing>,
+    /// The cache directories a base is looked for in.
+    pub cache_dirs: Vec<PathBuf>,
+    /// The log and the history store, which say which version a configuration file comes from.
+    pub log_file: PathBuf,
+    pub history: PathBuf,
 }
 
-/// The programs a run may start, already split into words.
-#[derive(Clone, Debug)]
+/// The programs a run may start, already split into words, and where their base comes from.
+#[derive(Debug)]
 struct Programs {
     diffprog: Vec<OsString>,
     mergeprog: Vec<OsString>,
     threeway: bool,
-    /// How a cached build's signature is checked before it serves as a base. `None` when the
-    /// keyring could not be opened: every merge is then two-way.
-    bases: Option<merge::BaseCheck>,
+    /// `None` when the keyring could not be opened: every merge is then two-way.
+    bases: Option<Bases>,
+}
+
+/// Where the ancestor of a three-way merge is looked for.
+#[derive(Debug)]
+struct Bases {
+    /// How a cached build's signature is checked before it serves as a base.
+    check: merge::BaseCheck,
+    cache_dirs: Vec<PathBuf>,
+    log_file: PathBuf,
+    store: PathBuf,
+    /// The history, read for the first base. `None` when it cannot be read.
+    records: OnceCell<Option<Vec<Record>>>,
+}
+
+impl Bases {
+    /// The whole history. The first call says why when it cannot be read.
+    fn records(&self) -> Option<&[Record]> {
+        self.records
+            .get_or_init(|| {
+                history::read(Some(&self.log_file), Some(&self.store), &history::Query::default())
+                    .map_err(|problem| crate::output::warn(&problem))
+                    .ok()
+            })
+            .as_deref()
+    }
 }
 
 /// `piko merge`: resolve the pending files one at a time.
-pub fn merge(
-    root: &Path,
-    db: &LocalDatabase,
-    cache_dirs: &[PathBuf],
-    options: Options,
-    out: &mut impl Write,
-) -> ExitCode {
+pub fn merge(root: &Path, db: &LocalDatabase, options: Options, out: &mut impl Write) -> ExitCode {
     let root_dir = match RootDir::open(root) {
         Ok(root_dir) => root_dir,
         Err(error) => {
@@ -127,7 +152,7 @@ pub fn merge(
         }
     };
 
-    let code = self::resolve_all(&root_dir, root, cache_dirs, &pending, &programs, out);
+    let code = self::resolve_all(&root_dir, root, &pending, &programs, out);
     if unmatched.is_empty() { code } else { ExitCode::FAILURE }
 }
 
@@ -174,7 +199,6 @@ pub fn report_pending(root: &Path, report: &piko_txn::Report, out: &mut impl Wri
 fn resolve_all(
     root_dir: &RootDir,
     root: &Path,
-    cache_dirs: &[PathBuf],
     pending: &[&Pending],
     programs: &Programs,
     out: &mut impl Write,
@@ -203,7 +227,7 @@ fn resolve_all(
             }
             Verdict::Identical => self::drop_identical(root_dir, root, entry, out),
             Verdict::TargetMissing => self::offer_removal(root_dir, root, entry, out),
-            Verdict::Differs => self::ask(root_dir, root, cache_dirs, entry, programs, out),
+            Verdict::Differs => self::ask(root_dir, root, entry, programs, out),
         };
         match decided {
             Decided::Done => {}
@@ -294,7 +318,6 @@ fn offer_removal(
 fn ask(
     root_dir: &RootDir,
     root: &Path,
-    cache_dirs: &[PathBuf],
     entry: &Pending,
     programs: &Programs,
     out: &mut impl Write,
@@ -328,7 +351,7 @@ fn ask(
             // (V)iew. The pair is compared again afterwards. The user may have edited the two
             // into agreement inside the difference program, which leaves nothing to ask about.
             Some('v') => {
-                if !self::view(root, cache_dirs, entry, programs, out) {
+                if !self::view(root, entry, programs, out) {
                     return Decided::Failed;
                 }
                 if self::now_identical(root_dir, entry) {
@@ -336,13 +359,13 @@ fn ask(
                 }
             }
             // (M)erge.
-            Some('m') => match self::merge_one(root_dir, root, cache_dirs, entry, programs, out) {
+            Some('m') => match self::merge_one(root_dir, root, entry, programs, out) {
                 Some(decided) => return decided,
                 None => continue,
             },
             // (C)hoose a side for each conflict.
             Some('c') => {
-                let base = self::find_base(cache_dirs, entry, programs.bases.as_ref(), out);
+                let base = self::find_base(root, entry, programs.bases.as_ref(), out);
                 match self::merge_by_lines(root_dir, root, entry, base.as_deref(), programs, out) {
                     Some(decided) => return decided,
                     None => continue,
@@ -360,19 +383,13 @@ fn ask(
 ///
 /// Returns whether the program started. Its exit status is ignored, as `pacdiff` ignores it: a
 /// difference program reports whether the files differ, which is already known.
-fn view(
-    root: &Path,
-    cache_dirs: &[PathBuf],
-    entry: &Pending,
-    programs: &Programs,
-    out: &mut impl Write,
-) -> bool {
+fn view(root: &Path, entry: &Pending, programs: &Programs, out: &mut impl Write) -> bool {
     let target = root.join(&entry.target);
     let pacfile = root.join(&entry.pacfile);
 
     let scratch = programs
         .threeway
-        .then(|| self::find_base(cache_dirs, entry, programs.bases.as_ref(), out))
+        .then(|| self::find_base(root, entry, programs.bases.as_ref(), out))
         .flatten()
         .and_then(|contents| self::write_base(&contents));
     let invocation = match scratch.as_ref() {
@@ -394,14 +411,16 @@ fn view(
 fn merge_one(
     root_dir: &RootDir,
     root: &Path,
-    cache_dirs: &[PathBuf],
     entry: &Pending,
     programs: &Programs,
     out: &mut impl Write,
 ) -> Option<Decided> {
-    let Some(contents) = self::find_base(cache_dirs, entry, programs.bases.as_ref(), out) else {
+    let Some(contents) = self::find_base(root, entry, programs.bases.as_ref(), out) else {
         return self::merge_by_lines(root_dir, root, entry, None, programs, out);
     };
+    // Read before the program starts: the program reads the two files by name, and `apply` refuses
+    // the merge when one of them changed since.
+    let pair = self::read_pair(root_dir, entry)?;
     let (scratch, base) = self::write_base(&contents)?;
     let target = root.join(&entry.target);
     let pacfile = root.join(&entry.pacfile);
@@ -430,7 +449,14 @@ fn merge_one(
     } else {
         let _ = writeln!(out, "{}", crate::i18n::tr!("merge-conflicts"));
     }
-    self::review_and_keep(root_dir, root, entry, programs, &merged, out)
+    self::review_and_keep(root_dir, root, entry, programs, (&merged, &pair), out)
+}
+
+/// The bytes of a pair now, or `None` with the reason reported.
+fn read_pair(root_dir: &RootDir, entry: &Pending) -> Option<Pair> {
+    merge::read_pair(root_dir, entry, piko_txn::hash::MAX_BACKUP_BYTES)
+        .map_err(|error| report(&error))
+        .ok()
 }
 
 /// Merges a pair line by line, asks for a side for each conflict, shows the result, and keeps it
@@ -452,13 +478,7 @@ fn merge_by_lines(
 ) -> Option<Decided> {
     // Read again rather than trusted from the scan: the user may have changed either file in a
     // difference program since.
-    let pair = match merge::read_pair(root_dir, entry, piko_txn::hash::MAX_BACKUP_BYTES) {
-        Ok(pair) => pair,
-        Err(error) => {
-            report(&error);
-            return None;
-        }
-    };
+    let pair = self::read_pair(root_dir, entry)?;
     let (Some(ours), Some(theirs)) = (pair.target.as_deref(), pair.pacfile.as_deref()) else {
         let line = crate::i18n::tr!(
             "merge-pair-gone",
@@ -512,7 +532,7 @@ fn merge_by_lines(
         );
         return Some(Decided::Failed);
     }
-    self::review_and_keep(root_dir, root, entry, programs, &path, out)
+    self::review_and_keep(root_dir, root, entry, programs, (&path, &pair), out)
 }
 
 /// Prints what a line-by-line merge took on its own, and how many conflicts are left.
@@ -603,7 +623,7 @@ fn printable_line(line: &str) -> String {
 }
 
 /// Shows the difference between the installed file and the merged one at `merged`, and keeps
-/// the merged one if the user agrees.
+/// the merged one if the user agrees. `read` is the pair that was merged.
 ///
 /// The merged file is read back by name after the review, because the review may edit it.
 ///
@@ -613,7 +633,7 @@ fn review_and_keep(
     root: &Path,
     entry: &Pending,
     programs: &Programs,
-    merged: &Path,
+    (merged, read): (&Path, &Pair),
     out: &mut impl Write,
 ) -> Option<Decided> {
     let target = root.join(&entry.target);
@@ -634,25 +654,41 @@ fn review_and_keep(
             return Some(Decided::Failed);
         }
     };
-    Some(self::carry_out(root_dir, root, entry, Action::UseMerged { contents: &contents }, out))
+    let action = Action::UseMerged { contents: &contents, read };
+    match merge::apply(root_dir, entry, action) {
+        // The prompt comes back, and the next merge reads the files as they are now.
+        Err(error @ piko_txn::Error::PairChanged { .. }) => {
+            report(&error);
+            None
+        }
+        applied => Some(self::settle(root, applied, out)),
+    }
 }
 
-/// Reads the three-way ancestor out of the newest older build in the cache, and says why when
-/// there is none.
+/// Reads the three-way ancestor out of the cached build that the installed file comes from, and says
+/// why when there is none.
 ///
-/// `None` when no older build is cached, or when the file cannot be read out of it. Both are
-/// ordinary: a cache gets cleaned, and a package can stop shipping a file.
+/// `None` when the history does not say which build that is, when it is not cached, or when the file
+/// cannot be read out of it. Each is ordinary: a cache gets cleaned, and a package can stop shipping
+/// a file.
 fn find_base(
-    cache_dirs: &[PathBuf],
+    root: &Path,
     entry: &Pending,
-    bases: Option<&merge::BaseCheck>,
+    bases: Option<&Bases>,
     out: &mut impl Write,
 ) -> Option<Vec<u8>> {
-    let Some(check) = bases else {
+    let Some(bases) = bases else {
         let _ = writeln!(out, "{}", crate::i18n::tr!("merge-no-policy"));
         return None;
     };
-    let lookup = match merge::base_contents(cache_dirs, entry, &BaseLimits::default(), check) {
+    let lookup = match merge::base_contents(
+        &bases.cache_dirs,
+        root,
+        entry,
+        bases.records()?,
+        &BaseLimits::default(),
+        &bases.check,
+    ) {
         Ok(lookup) => lookup,
         Err(error) => {
             report(&error);
@@ -669,11 +705,20 @@ fn find_base(
     }
     match lookup.contents {
         BaseContents::Found { contents, .. } => Some(contents),
-        BaseContents::NoBase => {
+        BaseContents::UnknownVersion => {
+            let line = crate::i18n::tr!(
+                "merge-base-version-unknown",
+                package = entry.package.to_string(),
+                target = piko_db::printable_path(&root.join(&entry.target))
+            );
+            let _ = writeln!(out, "{line}");
+            None
+        }
+        BaseContents::NoBase { version } => {
             let line = crate::i18n::tr!(
                 "merge-no-base",
                 package = entry.package.to_string(),
-                version = entry.installed_version.to_string()
+                version = version.to_string()
             );
             let _ = writeln!(out, "{line}");
             None
@@ -825,7 +870,12 @@ fn carry_out(
     action: Action<'_>,
     out: &mut impl Write,
 ) -> Decided {
-    match merge::apply(root_dir, entry, action) {
+    self::settle(root, merge::apply(root_dir, entry, action), out)
+}
+
+/// Reports what [`merge::apply`] did.
+fn settle(root: &Path, applied: piko_txn::Result<Outcome>, out: &mut impl Write) -> Decided {
+    match applied {
         Ok(outcome) => {
             let _ = writeln!(out, "{}", self::describe(root, &outcome));
             Decided::Done
@@ -887,7 +937,13 @@ fn programs(options: &Options) -> Result<Programs, String> {
     // nothing else.
     let bases = options.signing.as_ref().and_then(|signing| {
         match merge::BaseCheck::new(signing.sig_level, &signing.gpg_dir) {
-            Ok(check) => Some(check),
+            Ok(check) => Some(Bases {
+                check,
+                cache_dirs: options.cache_dirs.clone(),
+                log_file: options.log_file.clone(),
+                store: options.history.clone(),
+                records: OnceCell::new(),
+            }),
             Err(error) => {
                 crate::output::warn(crate::i18n::tr!(
                     "merge-no-keyring",

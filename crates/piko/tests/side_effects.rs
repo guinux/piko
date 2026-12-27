@@ -523,6 +523,16 @@ impl Sandbox {
     /// nothing and succeeds. A test here checks what piko does with a pair, not what an
     /// external program shows.
     fn run_merge(&self, extra: &[&str], answer: Option<&str>) -> Output {
+        self.run_merge_reviewed_by("true", extra, answer)
+    }
+
+    /// As [`Sandbox::run_merge`], with `diffprog` as the program that shows a difference.
+    fn run_merge_reviewed_by(
+        &self,
+        diffprog: &str,
+        extra: &[&str],
+        answer: Option<&str>,
+    ) -> Output {
         let mut command = piko_command();
         command
             .arg("merge")
@@ -533,7 +543,7 @@ impl Sandbox {
             .arg("--dbpath")
             .arg(self.path("db"))
             .arg("--diffprog")
-            .arg("true")
+            .arg(diffprog)
             .arg("--mergeprog")
             .arg("true")
             .args(extra)
@@ -3190,6 +3200,68 @@ fn merge_choose_takes_the_change_of_each_side_against_the_cached_base() {
     assert!(text(&output).contains("Conflicts: 0."), "{}", text(&output));
     assert!(!sandbox.path("root/etc/foo.conf.pacnew").exists());
     assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"A\nb\nC\n");
+}
+
+/// A `.pacnew` that waited for a second upgrade still merges against the version the user edited.
+/// The build before the installed one already holds the first change of the package, so against it
+/// that change would read as one the user undid.
+#[test]
+fn merge_after_two_upgrades_keeps_the_change_of_each() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "a = 1\nb\nc\nd\n");
+    std::fs::write(sandbox.path("root/etc/foo.conf"), b"a = 1\nb\nc\nmine\n").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "a = 2\nb\nc\nd\n");
+    sandbox.install_with_backup("3.0.0-1", "a = 2\nb\nc\nd\n");
+
+    let output = sandbox.run_merge(&[], Some("c\ny\n"));
+
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("Conflicts: 0."), "{}", text(&output));
+    assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"a = 2\nb\nc\nmine\n");
+}
+
+/// The installed file can change while the user reviews the merge. The merge is not written over that
+/// change, and the menu comes back: the next merge starts from the file as it is.
+#[test]
+fn merge_of_a_file_that_changed_during_the_review_is_not_kept() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "a\nb\nc\n");
+    let target = sandbox.path("root/etc/foo.conf");
+    std::fs::write(&target, b"A\nb\nc\n").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "a\nb\nC\n");
+    // The first review adds a line to the installed file.
+    let diffprog = format!("sh -c 'grep -q new {0} || echo new >> {0}'", target.display());
+
+    let output = sandbox.run_merge_reviewed_by(&diffprog, &[], Some("c\ny\nq\n"));
+    let seen = text(&output);
+    assert!(
+        seen.contains("etc/foo.conf changed during the merge, so nothing was written"),
+        "{seen}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"A\nb\nc\nnew\n");
+    assert!(sandbox.path("root/etc/foo.conf.pacnew").exists());
+
+    let output = sandbox.run_merge_reviewed_by(&diffprog, &[], Some("c\nk\ny\n"));
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(std::fs::read(&target).unwrap(), b"A\nb\nc\nnew\n");
+    assert!(!sandbox.path("root/etc/foo.conf.pacnew").exists());
+}
+
+/// Without the record of the transaction, nothing says which version the user edited, and no build
+/// is taken in its place.
+#[test]
+fn merge_without_a_history_takes_no_build_as_the_base() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "a\nb\nc\n");
+    std::fs::write(sandbox.path("root/etc/foo.conf"), b"A\nb\nc\n").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "a\nb\nC\n");
+    std::fs::remove_file(sandbox.path("db/piko-history")).unwrap();
+    std::fs::remove_file(sandbox.path("pacman.log")).unwrap();
+
+    let seen = text(&sandbox.run_merge(&[], Some("c\nq\nq\n")));
+
+    assert!(seen.contains("The history does not say which version of conf"), "{seen}");
+    assert!(seen.contains("each difference is a conflict. Conflicts: 2."), "{seen}");
 }
 
 /// A line both sides changed is a conflict, shown with the three versions of its lines, and

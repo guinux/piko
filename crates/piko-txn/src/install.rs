@@ -125,9 +125,8 @@ pub struct Extraction {
     pub outcomes: Vec<(PathBuf, Outcome)>,
     /// Paths that are now owned by the package, in archive order, each **once**.
     ///
-    /// The uniqueness is not decoration. `%FILES%` is written from this list, and `alpm-db`
-    /// refuses a `files` record that repeats a path. A duplicated archive member would
-    /// otherwise produce an entry piko cannot read back.
+    /// `%FILES%` is written from this list, and it is a set: a path that a duplicated archive member
+    /// put there twice is a defect that `piko check` reports.
     pub owned: Vec<PathBuf>,
     /// `%BACKUP%` hashes to record, keyed by path.
     pub backup_hashes: BTreeMap<PathBuf, Md5Checksum>,
@@ -174,7 +173,17 @@ impl Extraction {
     /// neither leaves anything for a user to merge.
     pub fn pacnews(&self) -> impl Iterator<Item = &Path> {
         self.outcomes.iter().filter_map(|(_, outcome)| match outcome {
-            Outcome::Backup(BackupOutcome::KeptBoth { pacnew }) => Some(pacnew.as_path()),
+            Outcome::Backup(BackupOutcome::KeptBoth { pacnew, .. }) => Some(pacnew.as_path()),
+            _ => None,
+        })
+    }
+
+    /// Those of [`Extraction::pacnews`] that took the place of an earlier `.pacnew`.
+    pub fn replaced_pacnews(&self) -> impl Iterator<Item = &Path> {
+        self.outcomes.iter().filter_map(|(_, outcome)| match outcome {
+            Outcome::Backup(BackupOutcome::KeptBoth { pacnew, replaced: true }) => {
+                Some(pacnew.as_path())
+            }
             _ => None,
         })
     }
@@ -333,10 +342,9 @@ pub(crate) fn install_unflushed(
                 // the system, and therefore not the package's. `claim_parents` makes one
                 // exception, for a directory that another owned path needs.
                 //
-                // This matters beyond neatness. `alpm-db` refuses a file list whose entries
-                // have no listed parent. Omitting a shared directory produces an entry that
-                // will not re-open. Every package installed after the first into a given
-                // tree hits this. `remove` then cannot read what it owns.
+                // Without it, `%FILES%` lists a path whose parent it does not hold, for every
+                // package installed after the first into a given tree. No package then owns the
+                // directory once the first one is removed, and nothing deletes it.
                 if reason == SkipReason::DirectoryExists {
                     claim(&mut result, &mut claimed, &member.path);
                     let packaged = member.mode & PERMISSIONS;
@@ -375,7 +383,7 @@ pub(crate) fn install_unflushed(
                         }
                         result.outcomes.push((
                             member.path.clone(),
-                            Outcome::Backup(BackupOutcome::KeptBoth { pacnew }),
+                            Outcome::Backup(BackupOutcome::KeptBoth { pacnew, replaced: !is_new }),
                         ));
                     }
                 }
@@ -783,8 +791,8 @@ mod tests {
 
     /// A member listed twice is owned once, because `%FILES%` is a set.
     ///
-    /// `tar` allows a repeated member, and libalpm records the repeat. `alpm-db` refuses a
-    /// `files` record that has one. So writing it would leave an entry piko cannot read back.
+    /// `tar` allows a repeated member, and libalpm records the repeat. The reader of `%FILES%` names
+    /// it as a defect.
     /// `outcomes` still reports both members: two were processed, and that is what happened.
     #[test]
     fn a_member_listed_twice_is_owned_once() {
@@ -835,9 +843,9 @@ mod tests {
     /// The second package into a shared tree must still claim the directories it ships.
     ///
     /// Its directories are already there, so extraction skips them. The package still owns
-    /// them, and pacman records them. `alpm-db` refuses to re-read a file list whose entries
-    /// have no listed parent. Dropping them gives every package after the first a database
-    /// entry that will not open, which `remove` then cannot act on.
+    /// them, and pacman records them. Without them, the first package to be removed takes the last
+    /// claim on the directory away, and the reader of `%FILES%` names each missing parent as a
+    /// defect.
     #[test]
     fn a_directory_that_already_exists_is_still_owned() {
         let (_keep, pkg) = package(|b| {

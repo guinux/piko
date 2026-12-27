@@ -646,6 +646,7 @@ mod tests {
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),
+            pacnew_replaced: None,
             pacsave: Vec::new(),
             outcome: Outcome::Completed,
             detailed: true,

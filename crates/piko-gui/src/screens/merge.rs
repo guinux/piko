@@ -2,14 +2,18 @@
 //! of one with the installed file, and its resolution.
 //!
 //! The service lists the files, sends the bytes of a pair, and resolves it (`ListPending`,
-//! `ReadPending`, `ResolvePending`). The list asks polkit for an action an active session gets
-//! with no password; a read and a resolution ask for the merge action, which needs one. So the
-//! screen lists the files once it is shown, and reads a file only once the user selects it. The comparison and the merge are
-//! `piko_txn::merge::merge_lines`, run here: the service never starts a program for a caller.
+//! `ReadPending`, `MergePending`, `ResolvePending`). The list asks polkit for an action an active
+//! session gets with no password; a read and a resolution ask for the merge action, which needs one.
+//! So the screen lists the files once it is shown, and reads a file only once the user selects it.
+//! The comparison and the merge are `piko_txn::merge::merge_lines`, run here: the service never
+//! starts a program for a caller. A merge goes with the bytes it was made from, so the service refuses
+//! it when a file changed since.
 
 use piko_db::{printable, printable_lines};
 use piko_dbus::{PendingContents, PendingEntry, WireMessage, decode_message, resolution, verdict};
-use piko_txn::merge::{Block, Context, MAX_DIFFERENCES, Merged, Side, Tally, as_text, merge_lines};
+use piko_txn::merge::{
+    Block, Context, MAX_DIFFERENCES, Merged, Pair, Side, Tally, as_text, merge_lines,
+};
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
@@ -134,6 +138,8 @@ pub(crate) enum Comparison {
         target_found: bool,
         /// The comparison, when both files are text.
         merged: Option<Merged>,
+        /// The bytes that were compared.
+        pair: Pair,
     },
 }
 
@@ -147,7 +153,8 @@ fn compare(contents: PendingContents) -> Comparison {
         (Some(ours), Some(theirs)) if target_found => Some(merge_lines(base, ours, theirs)),
         _ => None,
     };
-    Comparison::Read { target_found, merged }
+    let pair = Pair { target: target_found.then_some(target), pacfile: Some(pacfile) };
+    Comparison::Read { target_found, merged, pair }
 }
 
 fn render(message: &WireMessage) -> String {
@@ -411,9 +418,9 @@ impl Component for Merge {
                 sender.oneshot_command(async move {
                     let mut failures = Vec::new();
                     for pacfile in identical {
-                        if let Some(failure) = resolved(
-                            service::resolve_pending(pacfile, resolution::REMOVE, Vec::new()).await,
-                        ) {
+                        if let Some(failure) =
+                            resolved(service::resolve_pending(pacfile, resolution::REMOVE).await)
+                        {
                             failures.push(failure);
                         }
                     }
@@ -701,21 +708,24 @@ impl Merge {
             return;
         }
         let Some(entry) = self.selected.and_then(|index| self.entries.get(index)) else { return };
-        let merged = if chosen == resolution::MERGE {
-            let Some(Comparison::Read { merged: Some(merged), .. }) = &self.comparison else {
+        let merge = if chosen == resolution::MERGE {
+            let Some(Comparison::Read { merged: Some(merged), pair, .. }) = &self.comparison else {
                 return;
             };
             let Some(sides) = sides(&self.choices) else { return };
             let Some(contents) = merged.resolve(&sides) else { return };
-            contents.into_bytes()
+            Some((pair.clone(), contents.into_bytes()))
         } else {
-            Vec::new()
+            None
         };
         let pacfile = entry.pacfile.clone();
         self.start_resolving(widgets);
         sender.oneshot_command(async move {
-            let failure = resolved(service::resolve_pending(pacfile, chosen, merged).await);
-            MergeCommand::Resolved(failure.into_iter().collect())
+            let answer = match merge {
+                Some((pair, merged)) => service::merge_pending(pacfile, pair, merged).await,
+                None => service::resolve_pending(pacfile, chosen).await,
+            };
+            MergeCommand::Resolved(resolved(answer).into_iter().collect())
         });
     }
 
@@ -1429,11 +1439,13 @@ mod tests {
         let read = |base: Option<&str>| Comparison::Read {
             target_found: true,
             merged: Some(merge_lines(base, "a\nB\n", "a\nC\n")),
+            pair: Pair { target: None, pacfile: None },
         };
         let differs = entry("pacnew", verdict::DIFFERS);
         assert_eq!(recommended(&differs, &read(Some("a\nb\n"))), Some(resolution::MERGE));
         assert_eq!(recommended(&differs, &read(None)), None);
-        let binary = Comparison::Read { target_found: true, merged: None };
+        let pair = Pair { target: None, pacfile: None };
+        let binary = Comparison::Read { target_found: true, merged: None, pair };
         assert_eq!(recommended(&differs, &binary), None);
         assert!(!offered(&differs, &binary).merge);
         let protected = entry("pacnew", verdict::PROTECTED);

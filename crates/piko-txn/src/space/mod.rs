@@ -147,7 +147,16 @@ pub enum Problem {
         /// The path, relative to the root.
         path: PathBuf,
     },
+    /// The last one of a list that reached its bound of 100 problems: the ones after it are only
+    /// counted.
+    NotListed {
+        /// How many.
+        count: usize,
+    },
 }
+
+/// The most problems listed. A package with every file gone gives one for each file.
+const MAX_PROBLEMS: usize = 100;
 
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -163,6 +172,8 @@ impl std::fmt::Display for Problem {
             Self::FileUnreadable { path } => {
                 write!(f, "could not read file information for {}", path.display())
             }
+            Self::NotListed { count: 1 } => f.write_str("1 more problem is not listed"),
+            Self::NotListed { count } => write!(f, "{count} more problems are not listed"),
         }
     }
 }
@@ -230,24 +241,44 @@ impl Entry {
 struct Ledger {
     table: MountTable,
     entries: Vec<Entry>,
+    /// At most [`MAX_PROBLEMS`].
     problems: Vec<Problem>,
+    /// The problems past that bound.
+    not_listed: usize,
 }
 
 impl Ledger {
     fn new(table: MountTable) -> Self {
         let entries = vec![Entry::new(); table.count()];
-        Self { table, entries, problems: Vec::new() }
+        Self { table, entries, problems: Vec::new(), not_listed: 0 }
+    }
+
+    fn report(&mut self, problem: Problem) {
+        if self.problems.len() < MAX_PROBLEMS {
+            self.problems.push(problem);
+        } else {
+            self.not_listed = self.not_listed.saturating_add(1);
+        }
+    }
+
+    /// The problems, with the count of those that are not listed.
+    fn into_problems(self) -> Vec<Problem> {
+        let mut problems = self.problems;
+        if self.not_listed > 0 {
+            problems.push(Problem::NotListed { count: self.not_listed });
+        }
+        problems
     }
 
     /// The mount point `path` belongs to, with its free space loaded.
     ///
-    /// `None` when the path maps to nothing, or when the filesystem could not be read. Both
-    /// are recorded as problems the first time they happen and skipped silently after.
+    /// `None` when the path maps to nothing, or when the filesystem could not be read. The first is
+    /// a problem for each path, and the second is one the first time it happens.
     fn locate(&mut self, path: &Path) -> Option<usize> {
         let index = match self.table.match_point(path) {
             Some(index) => index,
             None => {
-                self.problems.push(Problem::MountPointUnknown { path: path.to_path_buf() });
+                self.report(Problem::MountPointUnknown { path: path.to_path_buf() });
                 return None;
             }
         };
@@ -264,7 +295,7 @@ impl Ledger {
                     }
                     Err(reason) => {
                         entry.fsinfo = Fsinfo::Failed;
-                        self.problems.push(Problem::MountUnreadable { mount_point: dir, reason });
+                        self.report(Problem::MountUnreadable { mount_point: dir, reason });
                         None
                     }
                 }
@@ -425,7 +456,7 @@ pub fn check_install(
 
     let (too_full, read_only) = ledger.verdict();
     if too_full.is_empty() && read_only.is_empty() {
-        Ok(ledger.problems)
+        Ok(ledger.into_problems())
     } else {
         Err(Error::DiskSpace { too_full, read_only })
     }
@@ -452,7 +483,7 @@ fn credit_removal(
         }
         let Some(size) = on_disk_size(rootfs, file) else {
             if !skips_extraction(file) {
-                ledger.problems.push(Problem::FileUnreadable { path: file.clone() });
+                ledger.report(Problem::FileUnreadable { path: file.clone() });
             }
             continue;
         };

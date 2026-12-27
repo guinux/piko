@@ -2267,6 +2267,63 @@ fn a_journal_that_cannot_be_removed_does_not_hide_the_refusal() {
     assert_eq!(crate::journal::read(db.path()).unwrap().unwrap().stopped, Some(0));
 }
 
+/// A `PostTransaction` hook that piko cannot run does not stop the hooks after it. Here piko cannot
+/// wait for any command, because the parent process ignored `SIGCHLD`: the signal's disposition
+/// passes through `exec`, so the test starts itself again under `env --ignore-signal`.
+#[test]
+fn a_hook_piko_cannot_run_does_not_stop_the_next_ones() {
+    const CHILD: &str = "PIKO_TEST_SIGCHLD_IGNORED";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new("env")
+            .args(["--ignore-signal=CHLD", &format!("{CHILD}=1")])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "transaction::tests::a_hook_piko_cannot_run_does_not_stop_the_next_ones",
+            ])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+
+    let name = "foo-1.0.0-1-x86_64.pkg.tar";
+    let cache = cache_with_package(name, &[("usr/bin/foo", b"binary")]);
+    let db = dbpath();
+    let root = tempfile::tempdir().unwrap();
+    let hooks = tempfile::tempdir().unwrap();
+    for hook in ["10-first.hook", "20-second.hook"] {
+        let text = "[Trigger]\nOperation = Install\nType = Path\nTarget = usr/bin/foo\n\n\
+                    [Action]\nWhen = PostTransaction\nExec = /bin/true\n";
+        std::fs::write(hooks.path().join(hook), text).unwrap();
+    }
+    let source = CacheDirSource::new([cache.path().to_path_buf()]).unwrap();
+    let step =
+        Step::Install { package: name.parse().unwrap(), reason: PackageInstallReason::Explicit };
+
+    let lock = DbLock::acquire(db.path()).unwrap();
+    let report = Transaction::new(root.path(), db.path(), vec![step], Verification::Disabled)
+        .ownership(Ownership::Inherit)
+        .hook_dirs(vec![hooks.path().to_path_buf()])
+        .verify(&lock, &source)
+        .unwrap()
+        .stage()
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    let not_run: Vec<&str> = report
+        .hook_problems
+        .iter()
+        .filter_map(|problem| match problem {
+            hook::Problem::NotRun { hook, .. } => Some(hook.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(not_run, ["10-first.hook", "20-second.hook"], "{:?}", report.hook_problems);
+}
+
 /// Each problem of a transaction has its message, in English here. A hook that succeeded has
 /// none, and neither has the hook that stopped the transaction, which the error names, nor a
 /// failed scriptlet, which a frontend shows with its output.
@@ -3026,14 +3083,9 @@ fn a_second_pacsave_rotates_the_first_one_out_of_the_way() {
 
 /// A package whose archive lists a member twice still produces a usable entry.
 ///
-/// The whole chain is covered, because the damage is spread across it. `install` can claim
-/// the path twice, `record::files` then writes both lines, and `alpm-db` refuses the `files`
-/// record. The install still reports **success**. The entry can never be read again, so the
-/// package can be neither removed nor upgraded. Both of those refuse an unreadable entry
-/// rather than silently doing nothing.
-///
-/// libalpm writes the duplicate and reads it back without complaint. This is piko staying
-/// inside what its own reader accepts, not a rule pacman also enforces.
+/// The whole chain is covered: `install` claims the path once, `record::files` writes one line, and
+/// the entry can be read back and removed. libalpm writes the duplicate, and reads it back without
+/// complaint.
 #[test]
 fn a_package_that_lists_a_member_twice_stays_manageable() {
     let cache = tempfile::tempdir().unwrap();

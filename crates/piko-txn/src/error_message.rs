@@ -179,6 +179,9 @@ impl Localize for Error {
             Self::NotRecorded { error, record } => Message::new("txn-error-not-recorded")
                 .arg("error", caused(error))
                 .arg("record", caused(record)),
+            Self::PairChanged { path } => {
+                Message::new("txn-error-pair-changed").arg("path", shown(path))
+            }
             Self::MergeCutShort { path, copy, error } => Message::new("txn-error-merge-cut-short")
                 .arg("path", shown(path))
                 .arg("copy", shown(copy))
@@ -393,6 +396,7 @@ impl Localize for SpaceProblem {
             Self::FileUnreadable { path } => {
                 Message::new("txn-space-file-unreadable").arg("path", shown(path))
             }
+            Self::NotListed { count } => Message::new("txn-space-not-listed").arg("count", *count),
         }
     }
 }
@@ -927,6 +931,7 @@ mod tests {
                 error: Box::new(Error::NotARemoval),
                 record: Box::new(Error::EmptyOwnerTarget),
             },
+            Error::PairChanged { path: path() },
             Error::MergeCutShort {
                 path: path(),
                 copy: path(),
@@ -1081,6 +1086,7 @@ mod tests {
                 | Error::HooksUnusable { .. }
                 | Error::Cancelled { .. }
                 | Error::NotRecorded { .. }
+                | Error::PairChanged { .. }
                 | Error::MergeCutShort { .. }
                 | Error::JournalNotRemoved { .. }
                 | Error::SignatureRejected { .. }
@@ -1156,6 +1162,8 @@ mod tests {
             SpaceProblem::MountPointUnknown { path: path() },
             SpaceProblem::MountUnreadable { mount_point: path(), reason: reason.clone() },
             SpaceProblem::FileUnreadable { path: path() },
+            SpaceProblem::NotListed { count: 1 },
+            SpaceProblem::NotListed { count: 2 },
         ];
         let pkginfo = [
             PkgInfoProblem::InvalidField(PkgInfoError::Malformed { line: 4 }),

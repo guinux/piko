@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use piko_dbus::{KeyList, ManagerProxy, PendingContents, PendingEntry, WireMessage, action};
+use piko_txn::merge::Pair;
 use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 
 use crate::transaction::client::{Failure, failure, unavailable};
@@ -60,14 +61,25 @@ pub(crate) async fn read_pending(pacfile: String) -> Result<PendingContents, Fai
     manager().await?.read_pending(&pacfile).await.map_err(failure)
 }
 
-/// Resolves `pacfile` as `resolution` says, with `merged` for a merge. The answer is why it
-/// failed, or an empty message.
+/// Resolves `pacfile` as `resolution` says: a removal or an overwrite. The answer is why it failed, or
+/// an empty message.
 pub(crate) async fn resolve_pending(
     pacfile: String,
     resolution: &'static str,
+) -> Result<WireMessage, Failure> {
+    manager().await?.resolve_pending(&pacfile, resolution, &[]).await.map_err(failure)
+}
+
+/// Writes `merged`, made from the bytes of the pair `read`, over the installed file `pacfile` belongs
+/// to. The answer is why it failed, or an empty message.
+pub(crate) async fn merge_pending(
+    pacfile: String,
+    read: Pair,
     merged: Vec<u8>,
 ) -> Result<WireMessage, Failure> {
-    manager().await?.resolve_pending(&pacfile, resolution, &merged).await.map_err(failure)
+    let target = read.target.unwrap_or_default();
+    let pending = read.pacfile.unwrap_or_default();
+    manager().await?.merge_pending(&pacfile, &target, &pending, &merged).await.map_err(failure)
 }
 
 /// Restarts those of `services` that still run old versions. The answer is why it failed, or an
