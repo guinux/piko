@@ -135,6 +135,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A warning or an error about a file that piko could not read, write or remove says why, as in
   "Read-only file system". The scriptlets, the hooks, the files that a removal leaves, `piko merge`
   and the reason of a failure in `piko history` gave only the path.
+- A local user can no longer cut `piko-daemon` off from the system bus with one message whose header has
+  an unknown field (RUSTSEC-2026-0724).
 - A package that names one group twice is listed once in that group.
 - `piko_db_write::AtomicFile` and `piko_db_write::ResumableFile` accept a bare file name as the
   destination. They wrote the file, then returned an error.
