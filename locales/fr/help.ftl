@@ -454,13 +454,11 @@ help-undo-long-about =
 
     Réinstalle depuis le cache des paquets chaque version que la transaction a remplacée ou supprimée, et supprime chaque paquet qu'elle a installé. `piko plan --undo` est l'aperçu de cette commande.
 
-    Relancez-la pour annuler la transaction précédente, et ainsi de suite. Aucune transaction n'est sautée{" "}: la plupart des paquets nomment leurs dépendances sans version, donc annuler seule une transaction plus ancienne pourrait casser les paquets installés ensuite. Pour la même raison, une transaction exécutée par pacman arrête l'annulation.
+    Relancez-la pour annuler la transaction précédente, et ainsi de suite. Aucune transaction n'est sautée{" "}: la plupart des paquets nomment leurs dépendances sans version, donc annuler seule une transaction plus ancienne pourrait casser les paquets installés ensuite. Pour la même raison, une transaction exécutée par pacman arrête l'annulation. Une transaction qui n'a fait que réinstaller des paquets n'a aucune version à ramener, et la raison d'installation qu'elle a choisie reste.
 
     Rien n'est téléchargé. Jusqu'où l'annulation peut remonter dépend donc du cache des paquets{" "}: quand une version n'y est pas, l'annulation est refusée et rien ne change. Un paquet doit avoir une signature valide, sauf si `SigLevel` vaut `Never`.
 
-    Un fichier que `--overwrite` a remplacé, ou que `--nosave` a supprimé, revient aussi{" "}: chaque transaction copie d'abord ces fichiers. piko garde les copies des 10 dernières transactions qui en ont fait, jusqu'à 256 Mio. `--clear-stash` les supprime.
-
-    Ce qu'un scriptlet a fait et les données qu'une version plus récente a converties ne reviennent pas.
+    Un fichier que `--overwrite` a remplacé, ou que `--nosave` a supprimé, ne revient pas. Ce qu'un scriptlet a fait et les données qu'une version plus récente a converties non plus.
 help-undo-arg-root =
     Où la transaction a été exécutée. Utilisez `/` pour le système en cours
 help-undo-arg-overwrite =
@@ -471,8 +469,6 @@ help-undo-arg-hookdir =
     Lit les hooks dans ces répertoires au lieu de ceux configurés
 help-undo-arg-noconfirm =
     Répond «{" "}oui{" "}» à la demande de confirmation au lieu de la poser
-help-undo-arg-clear_stash =
-    Supprime les fichiers gardés pour une annulation, et n'annule rien
 help-refresh-about =
     Télécharge les bases des dépôts
 help-refresh-long-about =

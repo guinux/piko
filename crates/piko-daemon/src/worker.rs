@@ -505,17 +505,16 @@ impl Worker {
             Ok(records) => records,
             Err(problem) => return self.fail(&problem),
         };
-        let found =
-            match session::find_undo(&records, &local, &system.root, &system.dbpath, settings) {
-                Ok(found) => found,
-                Err(failure) => {
-                    self.fail(&failure);
-                    for remedy in failure.remedies() {
-                        self.emitter.notice(level::REMEDY, &remedy);
-                    }
-                    return outcome::REFUSED;
+        let found = match session::find_undo(&records, &local, &system.root, settings) {
+            Ok(found) => found,
+            Err(failure) => {
+                self.fail(&failure);
+                for remedy in failure.remedies() {
+                    self.emitter.notice(level::REMEDY, &remedy);
                 }
-            };
+                return outcome::REFUSED;
+            }
+        };
         let candidates = found.candidates();
         let prepared = match session::prepare_undo(&local, &found, &candidates, &settings.hold_pkg)
         {
@@ -748,8 +747,7 @@ impl Worker {
         for warning in report.warnings() {
             self.emitter.notice(level::WARNING, &warning);
         }
-        let notes = [report.stash_note(&system.root), report.modules_note(), report.stale_note()];
-        for note in notes.into_iter().flatten() {
+        for note in [report.modules_note(), report.stale_note()].into_iter().flatten() {
             self.emitter.notice(level::NOTE, &note);
         }
         let left = left_behind(&system.root, &report.pacnews, &report.pacsaves);
@@ -1024,14 +1022,10 @@ impl Observer for Signals<'_> {
         }
     }
 
-    /// Sends what the disk-space estimate could not measure, the files destroyed with no copy, the
-    /// packages left without a library, and the `.PKGINFO` problems of the packages not named
-    /// before the plan.
+    /// Sends what the disk-space estimate could not measure, the packages left without a library,
+    /// and the `.PKGINFO` problems of the packages not named before the plan.
     fn verified(&mut self, transaction: &Transaction<Verified<'_>>) {
         for problem in transaction.space_problems() {
-            self.emitter.notice(level::WARNING, &problem.message());
-        }
-        for problem in transaction.stash_problems() {
             self.emitter.notice(level::WARNING, &problem.message());
         }
         for problem in transaction.link_problems() {

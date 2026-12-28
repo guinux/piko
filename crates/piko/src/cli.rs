@@ -797,17 +797,15 @@ pub enum Command {
     /// Run it again to undo the transaction before, and so on. A transaction is never skipped:
     /// most packages name their dependencies without a version, so undoing an older transaction
     /// alone could break the packages installed after it. For the same reason, a transaction that
-    /// pacman ran stops the undo.
+    /// pacman ran stops the undo. A transaction that only reinstalled packages has no version to
+    /// bring back, and the install reason it chose stays.
     ///
     /// Nothing is downloaded. So how far back an undo goes depends on the package cache: when a
     /// version is not there, the undo is refused, and nothing changes. A package must have a valid
     /// signature, unless `SigLevel` is `Never`.
     ///
-    /// A file that `--overwrite` replaced, or that `--nosave` deleted, comes back too: each
-    /// transaction first copies these files. piko keeps the copies of the last 10 transactions
-    /// that made some, up to 256 MiB. `--clear-stash` deletes them.
-    ///
-    /// What a scriptlet did, and the data a newer version converted, do not come back.
+    /// A file that `--overwrite` replaced, or that `--nosave` deleted, does not come back. Neither
+    /// does what a scriptlet did, nor the data a newer version converted.
     Undo {
         /// Where the transaction was run. Use `/` for the running system.
         #[arg(long, value_parser = resolved_path)]
@@ -824,9 +822,6 @@ pub enum Command {
         /// Assume "yes" to the confirmation prompt instead of asking.
         #[arg(long)]
         noconfirm: bool,
-        /// Delete the files kept for an undo, and undo nothing.
-        #[arg(long, conflicts_with_all = ["overwrite", "noscriptlet", "hookdir"])]
-        clear_stash: bool,
     },
 
     /// Download repository databases.

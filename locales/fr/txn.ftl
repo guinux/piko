@@ -68,6 +68,7 @@ txn-error-no-writable-cache-dir = aucun répertoire de cache configuré n'est ac
 txn-error-plan-stale = { $name } a changé depuis le plan{" "}: le plan prévoit { $planned }, et { $installed } est installé{" "}; refaites le plan
 txn-error-plan-stale-nothing-installed = { $name } a changé depuis le plan{" "}: le plan prévoit { $planned }, et rien n'est installé{" "}; refaites le plan
 txn-stale-not-installed = qu'il ne soit pas installé
+txn-error-reason-stale = la raison d'installation de { $name } a changé depuis le plan{"\u00A0"}; refaites le plan
 txn-error-unusable-source = { $path } n'est pas une source de paquets utilisable{" "}: { $reason }
 txn-error-protected-file = { $path } contient des données de ce système qu'aucun paquet ne possède, donc piko ne le remplace jamais
 txn-error-plan-inconsistent = le plan nomme un paquet que l'univers ne connaît pas (id { $id }) — c'est un bogue
@@ -211,27 +212,6 @@ txn-record-sync = impossible d'écrire l'enregistrement des bases rafraîchies d
 # The log or the history could not be read. $reason is English text.
 txn-record-unreadable = impossible de lire l'historique des transactions dans { $path }{"\u00A0"}: { $reason }
 
-# The stash keeps a copy of each file a transaction destroys that no package holds. $reason is one
-# of the four messages that follow, or what the system answered.
-txn-stash-not-kept = aucune copie de { $path } n'est gardée{"\u00A0"}: { $reason }
-txn-stash-too-large = les copies prendraient plus de { $max } Mio
-txn-stash-no-space = il n'y a pas assez d'espace libre
-txn-stash-special-file = ce n'est ni un fichier ordinaire ni un lien symbolique
-txn-stash-not-written = aucune copie n'est gardée des fichiers que cette transaction écrase ou supprime{"\u00A0"}: { $reason }
-# After a transaction that copied files. $paths lists the first ones, and $more counts the others.
-txn-stashed =
-    { $count ->
-        [one] piko a gardé une copie d'un fichier que la transaction a écrasé ou supprimé, pour que `piko undo` puisse le restaurer
-       *[other] piko a gardé une copie de { $count } fichiers que la transaction a écrasés ou supprimés, pour que `piko undo` puisse les restaurer
-    }{"\u00A0"}: { $paths }{ $more ->
-        [0] {""}
-       *[other] {" "}et { $more } de plus
-    }
-# An undo could not bring a file back. $archive is a tar archive.
-txn-stash-occupied = { $path } n'a pas été restauré, car un autre fichier est à sa place{"\u00A0"}; sa copie est dans { $archive }
-txn-stash-not-restored = { $path } n'a pas été restauré{"\u00A0"}: { $reason }{"\u00A0"}; sa copie est dans { $archive }
-txn-stash-unreadable = impossible de lire les fichiers gardés dans { $archive }{"\u00A0"}: { $reason }
-
 # The packages that a transaction leaves without a library they need. $libraries lists the names of
 # the first libraries, such as libfoo.so.4, and $more counts the others.
 txn-links-removed =
@@ -263,6 +243,8 @@ txn-undo-nothing = il n'y a aucune transaction à annuler
 txn-undo-other-tool = la dernière transaction n'a pas été exécutée par piko ({ $tool }), et piko n'annule que les siennes
 txn-undo-not-recorded = la dernière transaction n'est pas décrite dans l'historique de cette base
 txn-undo-changed = { $name } a changé après la transaction, et l'historique ne dit pas comment
+txn-undo-set-mismatch = les paquets installés ne correspondent pas à l'historique de la transaction
+txn-undo-undated = la date d'installation de { $name } est illisible, donc il a pu changer après la transaction
 txn-undo-not-cached = le cache des paquets ne contient pas { $packages }
 txn-undo-several-architectures = le cache des paquets contient { $package } pour plusieurs architectures{"\u00A0"}: { $architectures }
 txn-undo-remedy-not-cached = une annulation ne télécharge rien{"\u00A0"}; placez ces paquets dans un répertoire de cache pour annuler la transaction
@@ -271,17 +253,12 @@ txn-undo-remedy-not-cached = une annulation ne télécharge rien{"\u00A0"}; plac
 txn-undo-subject = ceci annule la transaction du { $when }
 # The history has no install reason for these packages. $packages is a list separated by commas.
 txn-undo-assumed-explicit = l'historique ne dit pas pourquoi { $packages } était installé{"\u00A0"}; il revient comme installé explicitement
-txn-undo-restored =
-    ces fichiers reviennent des copies que piko a gardées{"\u00A0"}: { $paths }{ $more ->
-        [0] {""}
-       *[other] {" "}et { $more } de plus
-    }
 txn-undo-lost =
-    la transaction a détruit ces fichiers, et piko n'en a aucune copie{"\u00A0"}; ils ne reviennent pas{"\u00A0"}: { $paths }{ $more ->
+    la transaction a détruit ces fichiers, et aucun paquet ne les contient{"\u00A0"}; ils ne reviennent pas{"\u00A0"}: { $paths }{ $more ->
         [0] {""}
        *[other] {" "}et { $more } de plus
     }
-txn-undo-lost-unnamed = la transaction pouvait écraser ou supprimer des fichiers sans copie{"\u00A0"}; ils ne reviennent pas
+txn-undo-lost-unnamed = la transaction pouvait écraser ou supprimer des fichiers, et l'historique ne les nomme pas{"\u00A0"}; ils ne reviennent pas
 txn-undo-left =
     la transaction a laissé ces fichiers, et l'annulation n'y touche pas{"\u00A0"}: { $paths }{ $more ->
         [0] {""}

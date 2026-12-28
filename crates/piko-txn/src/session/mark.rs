@@ -147,6 +147,7 @@ fn record(
         dbpath: dbpath.to_path_buf(),
         command: recording.command.clone(),
         undoes: None,
+        set_before: None,
         actions: Vec::new(),
         former: Vec::new(),
         marked: marking.changed.iter().map(|name| Marked { name: name.clone(), reason }).collect(),

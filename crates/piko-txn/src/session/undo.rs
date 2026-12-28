@@ -14,16 +14,20 @@
 //! For the same reason it refuses when it cannot know that set: a transaction of another tool, a
 //! transaction the store does not describe, or a package that changed outside the history.
 //!
+//! A transaction that only reinstalled packages has no version to bring back, so an undo passes over
+//! it. It can have changed an install reason, which stays: see `Selected::reason_changed`.
+//!
 //! # What does not come back
 //!
-//! The data a new version migrated and what a scriptlet did. A file that `--overwrite` replaced or
-//! `--nosave` deleted comes back when [`crate::stash`] holds it.
+//! The data a new version migrated, what a scriptlet did, and a file that `--overwrite` replaced or
+//! `--nosave` deleted. No package holds such a file, and the user asked for its loss: the undo names
+//! it, and piko keeps no copy.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use alpm_types::{Architecture, PackageFileName, PackageInstallReason};
-use piko_db::local::LocalDatabase;
+use piko_db::local::{LocalDatabase, LocalPackage};
 use piko_db::repo::RepoDatabase;
 use piko_db::solve::{self, FilePackage, InstallFailure, Plan, Request, Universe, UniverseOptions};
 use piko_db::{EntryName, Limits, config::DbUsage};
@@ -34,9 +38,9 @@ use piko_i18n::Message;
 
 use crate::extract::PackageLimits;
 use crate::file_target::{self, FileTarget};
-use crate::history::{Action, CALLER, LocalZone, Record, render_timestamp, undone};
+use crate::history::{Action, CALLER, LocalZone, Record, render_timestamp, set_checksum, undone};
+use crate::plan::Undoing;
 use crate::source::{KeptCache, MAX_CACHE_ENTRIES, cached_packages};
-use crate::stash::with_paths;
 use crate::{Error, PackageOrigins, PackageSource, ReasonPolicy, TransactionPlan};
 
 /// The transaction to undo, and what brings back the packages it replaced or removed.
@@ -57,20 +61,21 @@ pub struct Undo {
     /// comes back as explicitly installed: a package wrongly marked as a dependency could be
     /// removed later as an orphan.
     pub assumed_explicit: Vec<String>,
-    /// The files the transaction destroyed that come back from the stash, relative to the root.
-    pub restored: Vec<PathBuf>,
-    /// The files the transaction destroyed that the stash does not hold, relative to the root. An
-    /// undo cannot bring them back.
+    /// The files the transaction destroyed, relative to the root. An undo cannot bring them back.
+    /// See [`crate::Report::destroyed`].
     pub lost: Vec<PathBuf>,
     /// Whether the transaction can have destroyed files that the history does not name. Its
-    /// command line allowed it, and the build of piko that ran it kept no copy.
+    /// command line allowed it, and the build of piko that ran it did not record them.
     pub lost_unnamed: bool,
     /// The `.pacnew` and `.pacsave` files the transaction left and that are still there, inside
     /// the root. An undo changes none of them.
     pub left: Vec<PathBuf>,
     /// The install reason of each file in [`Undo::files`] that the history holds, by name. A
-    /// package marked since is left out.
+    /// package whose reason changed since is left out.
     reasons: HashMap<String, PackageInstallReason>,
+    /// The install reason that each installed package of the undo had when [`Undo::reasons`] was
+    /// decided, by name.
+    found_reasons: HashMap<String, Option<PackageInstallReason>>,
 }
 
 impl Undo {
@@ -100,9 +105,6 @@ impl Undo {
             let message = Message::new("txn-undo-assumed-explicit").arg("packages", packages);
             notes.push(UndoNote::warning(message));
         }
-        if !self.restored.is_empty() {
-            notes.push(UndoNote::note(files("txn-undo-restored", &self.restored)));
-        }
         if !self.lost.is_empty() {
             notes.push(UndoNote::warning(files("txn-undo-lost", &self.lost)));
         }
@@ -118,6 +120,20 @@ impl Undo {
         }
         notes
     }
+}
+
+/// `message` with the first of `files` in `paths`, joined onto `root`, and how many follow in
+/// `more`.
+///
+/// One `--overwrite` pattern can release thousands of files.
+fn with_paths(message: Message, files: &[PathBuf], root: &Path) -> Message {
+    const NAMED: usize = 10;
+    let named: Vec<String> = files
+        .iter()
+        .take(NAMED)
+        .map(|path| piko_db::printable_path(&root.join(path)).to_string())
+        .collect();
+    message.arg("paths", named.join(", ")).arg("more", files.len().saturating_sub(NAMED))
 }
 
 /// One sentence of [`Undo::notes`].
@@ -179,6 +195,19 @@ pub enum UndoFailure {
         /// The package.
         name: String,
     },
+    /// The history does not lead from the installed packages to the ones from before the
+    /// transaction, and no package shows what changed.
+    #[error("the installed packages do not match the history of the transaction")]
+    SetMismatch,
+    /// The history of an older build of piko leaves only the dates to compare, and the package has
+    /// none that can be read.
+    #[error(
+        "the install date of {name} cannot be read, so it may have changed after the transaction"
+    )]
+    Undated {
+        /// The package.
+        name: String,
+    },
     /// The cache holds no usable copy of these packages, `<name>-<version>` each.
     #[error("the package cache does not hold {}", packages.join(", "))]
     NotCached {
@@ -211,6 +240,8 @@ struct Change<'a> {
 #[derive(Debug)]
 struct Newest<'a> {
     record: &'a Record,
+    /// Every record before the transaction.
+    before: &'a [Record],
     /// Every record from the transaction on, itself included.
     since: &'a [Record],
     /// Whether an undo of it stopped part way.
@@ -223,6 +254,8 @@ struct Newest<'a> {
 struct Selected<'a> {
     record: &'a Record,
     id: &'a str,
+    /// Every record before the transaction.
+    before: &'a [Record],
     /// Every record from the transaction on, itself included.
     since: &'a [Record],
     /// Whether an undo of it stopped part way.
@@ -231,9 +264,36 @@ struct Selected<'a> {
 }
 
 impl Selected<'_> {
-    /// Whether the install reason of `name` was changed outside a transaction since.
-    fn marked(&self, name: &str) -> bool {
-        self.since.iter().flat_map(|record| &record.marked).any(|marked| marked.name == name)
+    /// Whether the install reason of `package` changed since the transaction, which left it
+    /// installed: with `piko mark`, or with a later install that named it.
+    ///
+    /// The first later transaction that touched the package recorded the reason it found, which is
+    /// the one this transaction left. When it did not record it, as pacman does not, the answer is
+    /// yes: a package keeps the reason it has rather than one the history cannot confirm.
+    fn reason_changed(&self, package: &LocalPackage) -> bool {
+        let name = package.name().as_ref();
+        if self.since.iter().flat_map(|record| &record.marked).any(|marked| marked.name == name) {
+            return true;
+        }
+        let touches = |record: &&Record| record.actions.iter().any(|action| action.name() == name);
+        let Some(next) = self.since.iter().skip(1).find(touches) else {
+            return false;
+        };
+        let left = next.former.iter().find(|former| former.entry.name_str() == name);
+        left.is_none_or(|left| crate::plan::recorded_reason(package) != Some(left.reason))
+    }
+
+    /// Whether a transaction before this one installed `name` at `date`.
+    ///
+    /// Its date is later than this one's when the clock went back in between.
+    fn installed_before(&self, name: &str, date: i64) -> bool {
+        self.before.iter().any(|record| {
+            let (Some(started), Some(finished)) = (record.started, record.finished) else {
+                return false;
+            };
+            (started..=finished).contains(&date)
+                && record.actions.iter().any(|action| action.name() == name)
+        })
     }
 }
 
@@ -287,21 +347,22 @@ fn newest(records: &[Record], is_installed: impl Fn(&str) -> bool) -> Option<New
         if changes.is_empty() {
             continue;
         }
-        return Some(Newest { record, since, resumed, changes });
+        let before = records.get(..index).unwrap_or_default();
+        return Some(Newest { record, before, since, resumed, changes });
     }
     None
 }
 
 /// Refuses a transaction that piko did not run, or that the store does not describe.
 fn accept(newest: Newest<'_>) -> Result<Selected<'_>, UndoFailure> {
-    let Newest { record, since, resumed, changes } = newest;
+    let Newest { record, before, since, resumed, changes } = newest;
     if record.tool != CALLER {
         return Err(UndoFailure::OtherTool { tool: record.tool.clone() });
     }
     let Some(id) = record.id.as_deref().filter(|_| record.detailed) else {
         return Err(UndoFailure::NotRecorded);
     };
-    Ok(Selected { record, id, since, resumed, changes })
+    Ok(Selected { record, id, before, since, resumed, changes })
 }
 
 /// The transaction of `records` to undo.
@@ -315,30 +376,56 @@ fn select(
 /// Refuses an installed set that is not the one `selected` left.
 ///
 /// Each package it changed must have the version it left. After an undo that stopped part way, it
-/// can also have the version to bring back: a killed undo completes a step before it records it. Each other package that no later record
-/// names must have been installed before it ended: a later date is a transaction that no record
-/// describes, of a tool that writes to another log.
+/// can also have the version to bring back: a killed undo completes a step before it records it.
+/// The undo must then lead back to the very set from before the transaction, so a package that
+/// another tool installed, removed or changed stops it.
 fn check_unchanged(selected: &Selected<'_>, local: &LocalDatabase) -> Result<(), UndoFailure> {
-    let changed = |name: &str| Err(UndoFailure::Changed { name: name.to_owned() });
     for change in &selected.changes {
         let installed = local.get_str(change.name).map(|package| package.version().to_string());
         let restored = selected.resumed && installed.as_deref() == change.before;
         if installed.as_deref() != change.after && !restored {
-            return changed(change.name);
+            return Err(UndoFailure::Changed { name: change.name.to_owned() });
         }
     }
 
-    let Some(finished) = selected.record.finished else { return Ok(()) };
+    let Some(set_before) = &selected.record.set_before else {
+        return self::check_dates(selected, local);
+    };
+    let changes: HashSet<&str> = selected.changes.iter().map(|change| change.name).collect();
+    let restored: Vec<String> = (selected.changes.iter())
+        .filter_map(|change| change.before.map(|before| format!("{}-{before}", change.name)))
+        .collect();
+    let kept = (local.iter().map(LocalPackage::entry))
+        .filter(|entry| !changes.contains(entry.name_str()))
+        .map(EntryName::as_str);
+    if set_checksum(kept.chain(restored.iter().map(String::as_str))) == *set_before {
+        return Ok(());
+    }
+    // A date can name the package, but one that is wrong proves nothing here.
+    match self::check_dates(selected, local) {
+        Err(failure @ UndoFailure::Changed { .. }) => Err(failure),
+        _ => Err(UndoFailure::SetMismatch),
+    }
+}
+
+/// Refuses a package that was installed after `selected` ended and that no later record names.
+///
+/// A later date that no older record explains is a transaction of a tool that writes to another
+/// log. This sees neither a removal nor what ran while the clock was behind, so it decides alone
+/// only for a record that has no [`Record::set_before`].
+fn check_dates(selected: &Selected<'_>, local: &LocalDatabase) -> Result<(), UndoFailure> {
+    let Some(finished) = selected.record.finished else { return Err(UndoFailure::NotRecorded) };
     let named: HashSet<&str> =
         selected.since.iter().flat_map(|record| &record.actions).map(Action::name).collect();
     for package in local.iter() {
         let name = package.name().to_string();
-        if !named.contains(name.as_str())
-            && let Ok(desc) = package.desc()
-            && let Ok(installed) = desc.install_date()
-            && installed > finished
-        {
-            return changed(&name);
+        if named.contains(name.as_str()) {
+            continue;
+        }
+        let date = package.desc().ok().and_then(|desc| desc.install_date().ok());
+        let Some(installed) = date else { return Err(UndoFailure::Undated { name }) };
+        if installed > finished && !selected.installed_before(&name, installed) {
+            return Err(UndoFailure::Changed { name });
         }
     }
     Ok(())
@@ -413,7 +500,7 @@ pub fn next_undo<'a>(records: &'a [Record], local: &LocalDatabase) -> Option<Nex
 ///
 /// `records` is the whole history, as [`crate::history::read`] returns it for a default
 /// [`crate::history::Query`]: a filtered one hides the transaction that must be undone first.
-/// `root` is where the transaction installed, and `dbpath` holds the stash.
+/// `root` is where the transaction installed.
 ///
 /// Each cached package is held to `SigLevel`, and a missing signature is never accepted, even when
 /// `SigLevel` accepts one: the cache holds whatever was downloaded into it. A signature is checked
@@ -427,7 +514,6 @@ pub fn find_undo(
     records: &[Record],
     local: &LocalDatabase,
     root: &Path,
-    dbpath: &Path,
     settings: &Settings,
 ) -> Result<Undo, UndoFailure> {
     let selected = self::select(records, |name| local.get_str(name).is_some())?;
@@ -437,8 +523,12 @@ pub fn find_undo(
     let mut removals = Vec::new();
     let mut wanted = Vec::new();
     let mut reasons = HashMap::new();
+    let mut found_reasons = HashMap::new();
     let mut assumed_explicit = Vec::new();
     for change in &selected.changes {
+        if let Some(package) = local.get_str(change.name) {
+            found_reasons.insert(change.name.to_owned(), crate::plan::recorded_reason(package));
+        }
         let Some(before) = change.before else {
             removals.push(change.name.to_owned());
             continue;
@@ -446,10 +536,10 @@ pub fn find_undo(
         let entry = EntryName::parse(&format!("{}-{before}", change.name))
             .map_err(|_| UndoFailure::NotRecorded)?;
         let former = record.former.iter().find(|former| former.entry == entry);
+        let installed = change.after.and_then(|_| local.get_str(change.name));
         match former {
-            // The user marked it after the transaction, so the installed version has the reason
-            // to keep.
-            Some(_) if change.after.is_some() && selected.marked(change.name) => {}
+            // The installed version has the reason to keep.
+            Some(_) if installed.is_some_and(|package| selected.reason_changed(package)) => {}
             Some(former) => {
                 reasons.insert(change.name.to_owned(), former.reason);
             }
@@ -474,23 +564,13 @@ pub fn find_undo(
     }
     file_target::check_architecture(&files, &settings.architecture)?;
 
-    let restored = crate::stash::files(dbpath, selected.id);
-    let lost = record
-        .destroyed
-        .iter()
-        .flatten()
-        .filter(|path| !restored.contains(path))
-        .cloned()
-        .collect();
-
     Ok(Undo {
         transaction: record.clone(),
         id: selected.id.to_owned(),
         files,
         removals,
         assumed_explicit,
-        restored,
-        lost,
+        lost: record.destroyed.clone().unwrap_or_default(),
         lost_unnamed: record.destroyed.is_none()
             && record.command.as_deref().is_some_and(self::loses_files),
         left: record
@@ -501,6 +581,7 @@ pub fn find_undo(
             .cloned()
             .collect(),
         reasons,
+        found_reasons,
     })
 }
 
@@ -514,6 +595,7 @@ pub struct PreparedUndo<'a> {
     pub plan: Plan,
     /// The packages removed that a `HoldPkg` pattern covers. See [`super::Removable::held`].
     pub held: Vec<String>,
+    local: &'a LocalDatabase,
     undo: &'a Undo,
 }
 
@@ -565,15 +647,18 @@ pub fn prepare_undo<'a>(
     };
     // Every target is a named one here, so a package whose reason is unknown is explicit.
     let plan = Plan::assemble(&universe, &planned, &targets, &limits, &solve::NoCache);
-    Ok(PreparedUndo { universe, plan, held: held(&undo.removals, hold_pkg), undo })
+    Ok(PreparedUndo { universe, plan, held: held(&undo.removals, hold_pkg), local, undo })
 }
 
 impl PreparedUndo<'_> {
-    /// The transaction that makes the undo, for [`super::execute`]. It is recorded as the undo, and
-    /// brings back [`Undo::restored`].
+    /// The transaction that makes the undo, for [`super::execute`]. It is recorded as the undo.
     ///
     /// Each package takes the install reason it had. When the history does not hold it, or the
-    /// user marked the package since, a package that is still installed keeps the reason it has.
+    /// reason changed since, a package that is still installed keeps the reason it has.
+    ///
+    /// The transaction refuses with [`Error::PlanStale`] when any package was installed, removed or
+    /// changed since the local database was opened, and with [`Error::ReasonStale`] when the install
+    /// reason of a package it changes is not the one that [`find_undo`] read.
     ///
     /// # Errors
     ///
@@ -593,7 +678,13 @@ impl PreparedUndo<'_> {
             ReasonPolicy::AsResolved,
             origins,
         )?;
-        Ok(plan.undoing(&self.undo.id, &self.undo.reasons))
+        let installed = self.local.iter().map(LocalPackage::entry);
+        let undoes = Undoing {
+            id: self.undo.id.clone(),
+            installed: installed.map(|entry| (entry.name().clone(), entry.clone())).collect(),
+            reasons: self.undo.found_reasons.clone(),
+        };
+        Ok(plan.undoing(undoes, &self.undo.reasons))
     }
 
     /// The source the packages are read from: the cache directories.
@@ -640,6 +731,7 @@ mod tests {
             finished: Some(0),
             command: None,
             undoes: None,
+            set_before: None,
             actions,
             former: Vec::new(),
             marked: Vec::new(),

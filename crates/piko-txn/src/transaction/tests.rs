@@ -377,7 +377,14 @@ fn a_transaction_that_breaks_a_repository_package_is_refused() {
     assert!(root.path().join("usr/lib/libfoo.so.1").exists());
     crate::journal::refuse_if_present(db.path()).unwrap();
 
-    let undo = Transaction { undoes: Some("1".to_owned()), ..transaction() };
+    let local = LocalDatabase::open(db.path().join("local")).unwrap();
+    let installed = local.iter().map(|package| (package.name().clone(), package.entry().clone()));
+    let undoes = crate::plan::Undoing {
+        id: "1".to_owned(),
+        installed: installed.collect(),
+        reasons: HashMap::new(),
+    };
+    let undo = Transaction { undoes: Some(undoes), ..transaction() };
     assert_eq!(undo.verify(&lock, &source).unwrap().link_problems(), problems);
     let allowed = transaction().allow_broken_links(true).verify(&lock, &source).unwrap();
     assert_eq!(allowed.link_problems(), problems);
@@ -3759,22 +3766,6 @@ fn a_journal_written_after_verify_refuses_stage() {
     assert!(matches!(error, Error::UnfinishedTransaction { .. }), "got {error:?}");
     assert_eq!(std::fs::read(db.path().join(crate::journal::JOURNAL_FILE)).unwrap(), journal);
     assert!(!root.path().join("usr/bin/foo").exists(), "files were written anyway");
-}
-
-/// One `--overwrite` pattern can release thousands of files.
-#[test]
-fn the_stash_note_names_the_first_files_and_counts_the_others() {
-    let catalog =
-        piko_i18n::Catalog::new(piko_i18n::Language::English, piko_i18n::Placeables::Plain);
-    let note = |count: usize| {
-        let stashed = (0..count).map(|index| PathBuf::from(format!("etc/f{index}"))).collect();
-        let report = Report { stashed, ..Report::default() };
-        report.stash_note(Path::new("/")).map(|message| catalog.format(&message))
-    };
-
-    assert_eq!(note(0), None);
-    assert!(note(2).unwrap().ends_with("can restore them: /etc/f0, /etc/f1"), "{:?}", note(2));
-    assert!(note(12).unwrap().ends_with("/etc/f9, and 2 more"), "{:?}", note(12));
 }
 
 /// The release that runs in the tests of the kept modules.

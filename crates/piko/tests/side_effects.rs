@@ -3878,6 +3878,51 @@ impl Sandbox {
             .unwrap()
     }
 
+    /// Runs `piko undo`, and answers its prompt with yes once `meanwhile` returned.
+    fn undo_while(&self, meanwhile: impl FnOnce()) -> Output {
+        use std::io::{Read as _, Write as _};
+
+        let mut child = piko_command()
+            .args(["undo", "--config"])
+            .arg(self.path("pacman.conf"))
+            .arg("--root")
+            .arg(self.path("root"))
+            .arg("--dbpath")
+            .arg(self.path("db"))
+            .arg("--hookdir")
+            .arg(self.path("hooks"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut asked = Vec::new();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut byte = [0_u8; 1];
+        while !asked.ends_with(b"[Y/n] ") && stdout.read(&mut byte).unwrap() == 1 {
+            asked.extend(byte);
+        }
+        assert!(asked.ends_with(b"[Y/n] "), "{}", String::from_utf8_lossy(&asked));
+
+        meanwhile();
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// Installs `name` 1.0.0-1 as a tool that writes to no log of piko. `foo` 1.0.0-1 must be
+    /// installed. `date` is the `%INSTALLDATE%`.
+    fn install_outside(&self, name: &str, date: &str) {
+        let desc = std::fs::read_to_string(self.path("db/local/foo-1.0.0-1/desc")).unwrap();
+        let (head, rest) = desc.split_once("%INSTALLDATE%\n").unwrap();
+        let (_, tail) = rest.split_once('\n').unwrap();
+        let entry = self.path(&format!("db/local/{name}-1.0.0-1"));
+        std::fs::create_dir(&entry).unwrap();
+        let desc = format!("{head}%INSTALLDATE%\n{date}\n{tail}").replace("foo", name);
+        std::fs::write(entry.join("desc"), desc).unwrap();
+        std::fs::write(entry.join("files"), "%FILES%\n").unwrap();
+    }
+
     /// Runs `piko undo`, which must succeed.
     fn undone(&self) -> String {
         let output = self.run_undo(&[]);
@@ -3977,6 +4022,110 @@ fn an_undo_keeps_the_reason_of_a_package_marked_since() {
     assert!(!desc.contains("%REASON%"), "{desc}");
 }
 
+/// `piko install foo` made the dependency explicit and brought no version, so the undo passes over
+/// it. The reason it chose must stay, as after `piko mark`.
+#[test]
+fn an_undo_keeps_the_reason_that_a_reinstall_chose() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package(&cache, "1.0.0-1", None);
+    write_package(&cache, "2.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &["--asdeps"]).status.success());
+    assert!(sandbox.install("2.0.0-1", &["--asdeps"]).status.success());
+    assert!(sandbox.install("2.0.0-1", &[]).status.success());
+    assert!(sandbox.history().contains("reinstalled foo 2.0.0-1\n"), "{}", sandbox.history());
+
+    sandbox.undone();
+
+    let desc = std::fs::read_to_string(sandbox.path("db/local/foo-1.0.0-1/desc")).unwrap();
+    assert!(!desc.contains("%REASON%"), "{desc}");
+}
+
+/// The first transaction ran while the clock was in 2099. By date, it is the newest one.
+#[test]
+fn an_undo_takes_the_last_transaction_when_the_clock_went_back() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package_with(&cache, "old", "1.0.0-1", None, &[("usr/share/old", "x")]);
+    write_package_with(&cache, "new", "1.0.0-1", None, &[("usr/share/new", "x")]);
+    let empty = sandbox.state();
+    sandbox.write_repo(&[("old", "1.0.0-1", &[])]);
+    assert!(sandbox.run_install(&["old"], &[]).status.success());
+    let date = |text: &str, at: &str| {
+        let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-');
+        // `YYYY-MM-DDTHH:MM:SS+ZZZZ`, in brackets in the log and alone in the store.
+        let words = text.split(' ').map(|word| {
+            let bare = word.trim_start_matches('[');
+            let is_date = bare.get(..10).is_some_and(digits) && bare.get(10..11) == Some("T");
+            if is_date { word.replace(&bare[..4], at) } else { word.to_owned() }
+        });
+        words.collect::<Vec<_>>().join(" ")
+    };
+    for file in ["pacman.log", "db/piko-history"] {
+        let text = std::fs::read_to_string(sandbox.path(file)).unwrap();
+        let later: String = text.lines().map(|line| date(line, "2099") + "\n").collect();
+        assert_ne!(later, text);
+        std::fs::write(sandbox.path(file), later).unwrap();
+    }
+    let log = sandbox.log();
+    let started = log.lines().find(|line| line.contains("transaction started")).unwrap();
+    let started = piko_txn::history::parse_timestamp(&started[1..25]).unwrap();
+    let desc = sandbox.path("db/local/old-1.0.0-1/desc");
+    let text = std::fs::read_to_string(&desc).unwrap();
+    let (head, rest) = text.split_once("%INSTALLDATE%\n").unwrap();
+    let (_, tail) = rest.split_once('\n').unwrap();
+    std::fs::write(&desc, format!("{head}%INSTALLDATE%\n{started}\n{tail}")).unwrap();
+    let with_old = sandbox.state();
+    sandbox.write_repo(&[("new", "1.0.0-1", &[])]);
+    assert!(sandbox.run_install(&["new"], &[]).status.success());
+
+    sandbox.undone();
+    assert_eq!(sandbox.state(), with_old);
+    sandbox.undone();
+    assert_eq!(sandbox.state(), empty);
+}
+
+/// Another package manager can run while the user reads the plan. The undo takes the lock after
+/// that, and no step of it names the new package.
+#[test]
+fn a_package_installed_while_the_undo_asks_stops_it() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &[]).status.success());
+
+    let output = sandbox.undo_while(|| sandbox.install_outside("baz", "0"));
+
+    assert!(!output.status.success());
+    assert!(text(&output).contains("baz changed since the plan"), "{}", text(&output));
+    assert!(sandbox.path("db/local/foo-1.0.0-1/desc").is_file());
+    assert!(!sandbox.path("db/db.lck").exists());
+}
+
+/// The plan holds the reason from before the transaction. Written over the mark, it would let `foo`
+/// be removed as an orphan.
+#[test]
+fn a_package_marked_while_the_undo_asks_stops_it() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    write_package(&sandbox.path("cache"), "2.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &["--asdeps"]).status.success());
+    assert!(sandbox.install("2.0.0-1", &["--asdeps"]).status.success());
+
+    let output = sandbox.undo_while(|| {
+        let marked = sandbox.run_mark(&["--asexplicit", "foo"]);
+        assert!(marked.status.success(), "{}", text(&marked));
+    });
+
+    assert!(!output.status.success());
+    let seen = text(&output);
+    assert!(seen.contains("the install reason of foo changed since the plan"), "{seen}");
+    assert!(!sandbox.path("db/piko-journal").exists());
+
+    sandbox.undone();
+    let desc = std::fs::read_to_string(sandbox.path("db/local/foo-1.0.0-1/desc")).unwrap();
+    assert!(!desc.contains("%REASON%"), "{desc}");
+}
+
 /// `mark` takes exactly one reason, and says which names stopped it.
 #[test]
 fn a_mark_names_what_it_did_or_why_it_refused() {
@@ -4038,7 +4187,7 @@ fn a_removal_with_no_recorded_reason_comes_back_as_explicit() {
     let seen = sandbox.undone();
 
     assert!(seen.contains("does not say why foo was installed"), "{seen}");
-    assert!(seen.contains("without a copy"), "{seen}");
+    assert!(seen.contains("the history does not name them"), "{seen}");
     let desc = std::fs::read_to_string(sandbox.path("db/local/foo-1.0.0-1/desc")).unwrap();
     assert!(!desc.contains("%REASON%\n1"), "{desc}");
 }
@@ -4088,21 +4237,60 @@ fn a_package_installed_outside_the_history_stops_the_undo() {
     let sandbox = Sandbox::new();
     write_package(&sandbox.path("cache"), "1.0.0-1", None);
     assert!(sandbox.install("1.0.0-1", &[]).status.success());
-    let desc = std::fs::read_to_string(sandbox.path("db/local/foo-1.0.0-1/desc")).unwrap();
-    let (head, rest) = desc.split_once("%INSTALLDATE%\n").unwrap();
-    let (_, tail) = rest.split_once('\n').unwrap();
-    let entry = sandbox.path("db/local/baz-1.0.0-1");
-    std::fs::create_dir(&entry).unwrap();
-    std::fs::write(
-        entry.join("desc"),
-        format!("{head}%INSTALLDATE%\n4070908800\n{tail}").replace("foo", "baz"),
-    )
-    .unwrap();
-    std::fs::write(entry.join("files"), "%FILES%\n").unwrap();
+    sandbox.install_outside("baz", "4070908800");
 
     let seen = sandbox.undo_refused();
 
     assert!(seen.contains("baz changed after the transaction"), "{seen}");
+}
+
+/// The clock of the other tool was behind, or its date cannot be read, or it removed a package,
+/// which leaves no date.
+#[test]
+fn a_change_that_no_date_shows_stops_the_undo() {
+    const MISMATCH: &str = "the installed packages do not match the history of the transaction";
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package_with(&cache, "bar", "1.0.0-1", None, &[("usr/share/bar", "x")]);
+    write_package(&cache, "1.0.0-1", None);
+    sandbox.write_repo(&[("bar", "1.0.0-1", &[])]);
+    assert!(sandbox.run_install(&["bar"], &[]).status.success());
+    assert!(sandbox.install("1.0.0-1", &[]).status.success());
+
+    for date in ["978307200", "no date"] {
+        sandbox.install_outside("baz", date);
+        let seen = sandbox.undo_refused();
+        assert!(seen.contains(MISMATCH), "{date}: {seen}");
+        std::fs::remove_dir_all(sandbox.path("db/local/baz-1.0.0-1")).unwrap();
+    }
+
+    let bar = sandbox.path("db/local/bar-1.0.0-1");
+    std::fs::rename(&bar, sandbox.path("bar")).unwrap();
+    let seen = sandbox.undo_refused();
+    assert!(seen.contains(MISMATCH), "{seen}");
+
+    std::fs::rename(sandbox.path("bar"), &bar).unwrap();
+    sandbox.undone();
+}
+
+/// The history of an older build does not identify the installed packages, so only a date can show
+/// a change.
+#[test]
+fn an_unreadable_date_stops_the_undo_of_an_older_record() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &[]).status.success());
+    let history = sandbox.history();
+    let older: Vec<&str> = history.lines().filter(|line| !line.starts_with("set-before")).collect();
+    assert_ne!(older.len(), history.lines().count());
+    std::fs::write(sandbox.path("db/piko-history"), older.join("\n") + "\n").unwrap();
+    sandbox.install_outside("baz", "no date");
+
+    let seen = sandbox.undo_refused();
+    assert!(seen.contains("the install date of baz cannot be read"), "{seen}");
+
+    std::fs::remove_dir_all(sandbox.path("db/local/baz-1.0.0-1")).unwrap();
+    sandbox.undone();
 }
 
 /// An install deletes a cached package whose signature is refused, to download it again. The undo
@@ -4162,127 +4350,59 @@ fn the_preview_of_an_undo_names_its_steps_and_changes_nothing() {
 }
 
 impl Sandbox {
-    /// Ships `usr/share/app/data` in `app`, with a user's file already at that path. Installs it
-    /// over that file, and returns the state before and what piko printed.
-    fn overwritten(&self) -> (std::collections::BTreeMap<String, String>, String) {
-        write_package_with(
-            &self.path("cache"),
-            "app",
-            "1.0.0-1",
-            None,
-            &[("usr/share/app/data", "packaged")],
-        );
+    /// Ships `usr/share/app/data` in `app`, and lists it in the repository.
+    fn write_app(&self) {
+        let files = [("usr/share/app/data", "packaged")];
+        write_package_with(&self.path("cache"), "app", "1.0.0-1", None, &files);
         self.write_repo(&[("app", "1.0.0-1", &[])]);
-        std::fs::create_dir_all(self.path("root/usr/share/app")).unwrap();
-        std::fs::write(self.path("root/usr/share/app/data"), "mine").unwrap();
-        let before = self.state();
-        let output = self.run_install(&["app"], &["--overwrite", "*"]);
-        assert!(output.status.success(), "{}", text(&output));
-        (before, text(&output))
-    }
-
-    /// Runs `piko undo --clear-stash`.
-    fn clear_stash(&self) -> String {
-        let output = self.run_undo_bare(&["--clear-stash"]);
-        assert!(output.status.success(), "{}", text(&output));
-        text(&output)
-    }
-
-    /// `piko undo --noconfirm` with `extra`, and no `--hookdir`.
-    fn run_undo_bare(&self, extra: &[&str]) -> Output {
-        piko_command()
-            .args(["undo", "--noconfirm", "--config"])
-            .arg(self.path("pacman.conf"))
-            .arg("--root")
-            .arg(self.path("root"))
-            .arg("--dbpath")
-            .arg(self.path("db"))
-            .args(extra)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
     }
 }
 
-/// The file belonged to no package, so no package brings it back.
+/// No package holds the file that `--overwrite` replaced, nor the edited file that `--nosave`
+/// deleted. The undo names each one before it asks.
 #[test]
-fn an_undo_brings_back_a_file_that_overwrite_replaced() {
-    let sandbox = Sandbox::new();
-    let (before, _) = sandbox.overwritten();
-    let data = sandbox.path("root/usr/share/app/data");
-    assert_eq!(std::fs::read_to_string(&data).unwrap(), "packaged");
-    assert!(sandbox.history().contains("destroyed usr/share/app/data\n"), "{}", sandbox.history());
-
-    let seen = sandbox.undone();
-
-    assert_eq!(sandbox.state(), before);
-    assert!(seen.contains(&format!("come back from the copies piko kept: {}", data.display())));
-    assert!(!seen.contains("Warning"), "{seen}");
-}
-
-/// `--nosave` deletes an edited configuration file with no `.pacsave`.
-#[test]
-fn an_undo_brings_back_a_configuration_file_that_nosave_deleted() {
+fn an_undo_names_the_files_that_do_not_come_back() {
     let sandbox = Sandbox::new();
     assert!(sandbox.install_with_backup("1.0.0-1", "shipped").status.success());
     let conf = sandbox.path("root/etc/foo.conf");
     std::fs::write(&conf, "edited").unwrap();
-    let before = sandbox.state();
     let removed = sandbox.run_remove(&["conf"], &["--noconfirm", "--nosave"], None);
     assert!(removed.status.success(), "{}", text(&removed));
-    let note = format!("so that `piko undo` can restore it: {}\n", conf.display());
-    assert!(text(&removed).contains(&note), "{}", text(&removed));
-
-    sandbox.undone();
-
-    assert_eq!(sandbox.state(), before);
-}
-
-/// The user wrote a new file after the removal. It is newer than the copy, so it stays.
-#[test]
-fn an_undo_never_replaces_a_file_written_since() {
-    let sandbox = Sandbox::new();
-    assert!(sandbox.install_with_backup("1.0.0-1", "shipped").status.success());
-    let conf = sandbox.path("root/etc/foo.conf");
-    std::fs::write(&conf, "edited").unwrap();
-    assert!(sandbox.run_remove(&["conf"], &["--noconfirm", "--nosave"], None).status.success());
-    // The removal took the directory with it.
-    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
-    std::fs::write(&conf, "newer").unwrap();
+    assert!(sandbox.history().contains("destroyed etc/foo.conf\n"), "{}", sandbox.history());
 
     let seen = sandbox.undone();
-
-    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "newer");
-    assert!(seen.contains("etc/foo.conf was not restored"), "{seen}");
-    assert_eq!(std::fs::read_dir(sandbox.path("db/piko-stash")).unwrap().count(), 1);
-}
-
-/// Without the copies, the undo still works, and says before the prompt what does not come back.
-#[test]
-fn an_undo_without_the_stash_names_the_lost_file() {
-    let sandbox = Sandbox::new();
-    sandbox.overwritten();
-    assert!(sandbox.clear_stash().contains("Deleted the files kept for 1 transaction"));
-    assert!(sandbox.clear_stash().contains("No file was kept"));
-
-    let seen = sandbox.undone();
+    assert!(seen.contains(&format!("do not come back: {}\n", conf.display())), "{seen}");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "shipped");
 
     let data = sandbox.path("root/usr/share/app/data");
-    assert!(seen.contains(&format!("do not come back: {}", data.display())), "{seen}");
+    sandbox.write_app();
+    std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+    std::fs::write(&data, "mine").unwrap();
+    let installed = sandbox.run_install(&["app"], &["--overwrite", "*"]);
+    assert!(installed.status.success(), "{}", text(&installed));
+
+    let seen = sandbox.undone();
+    assert!(seen.contains(&format!("do not come back: {}\n", data.display())), "{seen}");
     assert!(!data.exists());
 }
 
-/// The copy is a convenience: the user asked for the transaction.
+/// An undo can overwrite a file too, and an empty `destroyed` line would say that it did not.
 #[test]
-fn a_stash_that_cannot_be_written_never_stops_the_transaction() {
+fn the_history_names_a_file_that_an_undo_overwrites() {
     let sandbox = Sandbox::new();
-    std::fs::write(sandbox.path("db/piko-stash"), "in the way").unwrap();
+    let data = sandbox.path("root/usr/share/app/data");
+    sandbox.write_app();
+    assert!(sandbox.run_install(&["app"], &[]).status.success());
+    assert!(sandbox.run_remove(&["app"], &["--noconfirm"], None).status.success());
+    std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+    std::fs::write(&data, "newer").unwrap();
+    assert!(!sandbox.history().contains("destroyed usr/share/app/data"), "{}", sandbox.history());
 
-    let (_, seen) = sandbox.overwritten();
+    let output = sandbox.run_undo(&["--overwrite", "*"]);
 
-    assert!(seen.contains("no copy is kept of the files"), "{seen}");
-    let seen = sandbox.undone();
-    assert!(seen.contains("do not come back: "), "{seen}");
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "packaged");
+    assert!(sandbox.history().contains("destroyed usr/share/app/data\n"), "{}", sandbox.history());
 }
 
 /// A killed undo writes nothing to the store, and can have completed a step that no record names.

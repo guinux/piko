@@ -454,13 +454,11 @@ help-undo-long-about =
 
     Installs again each version the transaction replaced or removed, from the package cache, and removes each package it installed. `piko plan --undo` is this command's preview.
 
-    Run it again to undo the transaction before, and so on. A transaction is never skipped: most packages name their dependencies without a version, so undoing an older transaction alone could break the packages installed after it. For the same reason, a transaction that pacman ran stops the undo.
+    Run it again to undo the transaction before, and so on. A transaction is never skipped: most packages name their dependencies without a version, so undoing an older transaction alone could break the packages installed after it. For the same reason, a transaction that pacman ran stops the undo. A transaction that only reinstalled packages has no version to bring back, and the install reason it chose stays.
 
     Nothing is downloaded. So how far back an undo goes depends on the package cache: when a version is not there, the undo is refused, and nothing changes. A package must have a valid signature, unless `SigLevel` is `Never`.
 
-    A file that `--overwrite` replaced, or that `--nosave` deleted, comes back too: each transaction first copies these files. piko keeps the copies of the last 10 transactions that made some, up to 256 MiB. `--clear-stash` deletes them.
-
-    What a scriptlet did, and the data a newer version converted, do not come back.
+    A file that `--overwrite` replaced, or that `--nosave` deleted, does not come back. Neither does what a scriptlet did, nor the data a newer version converted.
 help-undo-arg-root =
     Where the transaction was run. Use `/` for the running system
 help-undo-arg-overwrite =
@@ -471,8 +469,6 @@ help-undo-arg-hookdir =
     Read hooks from these directories instead of the configured ones
 help-undo-arg-noconfirm =
     Assume "yes" to the confirmation prompt instead of asking
-help-undo-arg-clear_stash =
-    Delete the files kept for an undo, and undo nothing
 help-refresh-about =
     Download repository databases
 help-refresh-long-about =

@@ -11,16 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko undo` undoes the last transaction: it installs again, from the package cache, each version
   the transaction replaced or removed, and removes each package it installed. Run it again to undo
   the one before. `piko plan --undo` shows what it would do. It downloads nothing, and refuses when
-  a version is not in the cache or when pacman ran the last transaction.
-- `piko undo` also brings back a file that `--overwrite` replaced or `--nosave` deleted. Each
-  transaction copies these files to `<dbpath>/piko-stash` first, which only root can read. piko
-  keeps the copies of the last 10 transactions that made some, up to 256 MiB.
-  `piko undo --clear-stash` deletes them. A copy that cannot be made is a warning, and the
-  transaction goes on.
-- `piko history` marks each transaction that was undone.
+  a version is not in the cache, when pacman ran the last transaction, or when another tool changed
+  the installed packages since. A file that `--overwrite`
+  replaced or `--nosave` deleted does not come back, and piko names it before it asks.
+- `piko history` marks each transaction that was undone, and names each file that `--overwrite`
+  replaced or `--nosave` deleted.
 - `piko mark --asdeps` and `piko mark --asexplicit` change why installed packages are installed, like
   `pacman -D`. When one of the names is not installed, nothing is changed. `piko history` shows the
-  change, and `piko undo` keeps it when it undoes an older transaction.
+  change, and `piko undo` keeps it when it undoes an older transaction. It also keeps the reason
+  that a later install of the same version chose.
 - `piko check --database` checks the installed packages against each other, like `pacman -Dk`. It names
   each dependency that no installed package satisfies, each pair of packages in conflict, and each
   file that several packages own.
@@ -29,8 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   shows the plan, and what does not come back, before it asks for a password.
 - `piko-gui` lists the packages to downgrade apart from the packages to update.
 - The history of piko (`piko-history`) records the architecture and the install reason of each
-  package that a transaction replaced or removed. A transaction made before this version has
-  neither.
+  package that a transaction replaced or removed, and a checksum of the packages installed before
+  it. A transaction made before this version has none of them.
 - An update of the running kernel leaves its modules on disk until the system restarts, so a device
   plugged in before that still works. `piko-clean-modules.service` deletes them at the first start
   with another kernel. A package of piko installs this unit and its link in
@@ -91,8 +90,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `piko_txn::session::clean_kept_modules` deletes the modules, and
     `piko_txn::conflict::FilesystemContext` has `kept_module`;
   - `piko_txn::history::Former` is a package as it was before a transaction, and
-    `piko_txn::history::Record` has `former`, `marked`, `undoes` and `destroyed`. Code that builds
-    a `Record` must set them;
+    `piko_txn::history::Record` has `former`, `marked`, `undoes`, `set_before` and `destroyed`. Code
+    that builds a `Record` must set them;
   - `piko_db::solve::check_installed` checks the installed packages against each other;
   - `piko_txn::session::mark` changes install reasons, and `piko_txn::history::Marked` is one such
     change. Its `Record` has no action, so a list of transactions leaves it out;
@@ -104,8 +103,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `piko_txn::session::next_undo` names the transaction that an undo takes;
   - the D-Bus service has the method `Undo`, which takes the option `overwrite` and asks polkit for
     `org.manjaro.Piko1.undo`;
-  - `piko_txn::Report` has `destroyed`, `stashed` and `stash_problems`, `piko_txn::Transaction` has
-    `stash_problems`, and `piko_txn::session::clear_stash` empties the stash;
+  - `piko_txn::Report` has `destroyed`, the files that `--overwrite` replaced or `--nosave` deleted;
   - `piko_db::solve::Universe::resolvable` lists the packages that a dependency can bring in.
     `Universe::satisfiers` now also lists a package that satisfies the dependency through its own
     name in its `%PROVIDES%`;
@@ -254,6 +252,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   merging. They say so, and the merge can start again from the file as it is.
 - A transaction whose record was cut in `piko-history`, on a full disk or by a power cut, no longer
   hides the next one from `piko history` and `piko undo`.
+- `piko history` and the history of `piko-gui` keep the order in which the transactions ran when the
+  clock was set back. They sorted them by date.
 - `piko history`, `piko undo` and `piko-gui` report a `pacman.log` that the disk fails to read. They
   waited for ever.
 - What a scriptlet or a hook prints is no longer read as an event of the log. A package that printed

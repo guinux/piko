@@ -983,7 +983,7 @@ pub(super) fn run(
 
     let (code, report) = match executed.outcome {
         Ok(report) => {
-            report_side_effects(&report, root);
+            report_side_effects(&report);
             (ExitCode::SUCCESS, Some(report))
         }
         Err(stopped) if stopped.left == Left::Refused => {
@@ -993,7 +993,7 @@ pub(super) fn run(
         Err(stopped) => {
             // The steps that ran are not run again, so what they left is said now. The error
             // comes last, where the user looks for it.
-            report_side_effects(&stopped.report, root);
+            report_side_effects(&stopped.report);
             report_error(&stopped.error);
             if let Some(note) = stop_note(&stopped.error, stopped.left, &report_command) {
                 eprintln!("{note}");
@@ -1120,14 +1120,6 @@ impl<W: std::io::Write> piko_txn::session::Observer for Display<'_, W> {
         };
         let out = driver.finish();
         report_space_problems(self.steplist, transaction.space_problems());
-        let lost = transaction.stash_problems();
-        if !lost.is_empty() {
-            self.steplist.suspend(|| {
-                for problem in lost {
-                    crate::output::warn(crate::i18n::localized(problem));
-                }
-            });
-        }
         let broken = transaction.link_problems();
         if !broken.is_empty() {
             self.steplist.suspend(|| {
@@ -1251,7 +1243,7 @@ fn overwrite_options(
 /// Failures are printed but do not change the exit code, because they do not change the outcome.
 /// libalpm discards a scriptlet's status entirely. And a hook only stops a transaction through
 /// `AbortOnFail`, which arrives as an error rather than through here.
-fn report_side_effects(report: &piko_txn::Report, root: &Path) {
+fn report_side_effects(report: &piko_txn::Report) {
     for run in report.scriptlets.iter().filter(|run| !run.outcome.succeeded()) {
         crate::i18n::print_warning!(
             "txn-scriptlet-failed",
@@ -1263,8 +1255,7 @@ fn report_side_effects(report: &piko_txn::Report, root: &Path) {
     for warning in report.warnings() {
         crate::output::warn(crate::i18n::render(&warning));
     }
-    let notes = [report.stash_note(root), report.modules_note(), report.stale_note()];
-    for note in notes.into_iter().flatten() {
+    for note in [report.modules_note(), report.stale_note()].into_iter().flatten() {
         eprintln!("{}", crate::i18n::note(&crate::i18n::render(&note)));
     }
 }

@@ -226,7 +226,7 @@ impl std::fmt::Display for XattrProblem {
 }
 
 /// Whether piko restores an attribute of this name.
-pub(crate) fn accepted(name: &std::ffi::OsStr) -> bool {
+fn accepted(name: &std::ffi::OsStr) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     let name = name.as_bytes();
     name == b"security.capability" || name.starts_with(b"user.")

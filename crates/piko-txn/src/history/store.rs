@@ -24,6 +24,8 @@
 //! A `former` line names a package a step replaced or removed, with its architecture and its
 //! install reason. A transaction that undoes another has an `undoes <id>` line after `command`.
 //!
+//! A `set-before <checksum>` line identifies the packages that were installed before the transaction.
+//!
 //! A `destroyed <path>` line names a file that the transaction destroyed and no package holds. With
 //! no path, it says that there is none.
 //!
@@ -123,6 +125,9 @@ pub fn render(entry: &Entry, zone: LocalZone) -> String {
     }
     if let Some(id) = &entry.undoes {
         block.push_str(&format!("undoes {}\n", self::one_line(id)));
+    }
+    if let Some(checksum) = &entry.set_before {
+        block.push_str(&format!("set-before {checksum}\n"));
     }
     for action in &entry.actions {
         block.push_str(&action.store_line());
@@ -272,6 +277,7 @@ pub fn parse(text: &str) -> Vec<Entry> {
                         dbpath: PathBuf::new(),
                         command: None,
                         undoes: None,
+                        set_before: None,
                         actions: Vec::new(),
                         former: Vec::new(),
                         marked: Vec::new(),
@@ -326,6 +332,7 @@ fn apply(entry: &mut Entry, line: &str) {
         "dbpath" => entry.dbpath = PathBuf::from(value),
         "command" => entry.command = Some(value.to_owned()),
         "undoes" => entry.undoes = Some(value.to_owned()),
+        "set-before" => entry.set_before = value.parse().ok(),
         "former" => entry.former.extend(Former::parse_store_line(line)),
         "marked" => entry.marked.extend(Marked::parse_store_line(line)),
         "destroyed" => {
@@ -390,6 +397,7 @@ mod tests {
             dbpath: PathBuf::from("/var/lib/pacman"),
             command: Some("piko install foo".to_owned()),
             undoes: Some("1756999999-41".to_owned()),
+            set_before: Some(super::super::set_checksum(["bar-2.0-1", "baz-1.2-1"])),
             actions: vec![
                 Action::Installed { name: "foo".to_owned(), version: "1.0.0-1".to_owned() },
                 Action::Upgraded {

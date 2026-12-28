@@ -538,14 +538,6 @@ mark-stopped = { $package } et les paquets suivants n'ont pas été marqués
 undo-heading = Annulation de la transaction du { $when }{"\u00A0"}:
 undo-heading-command = Annulation de la transaction du { $when }, `{ $command }`{"\u00A0"}:
 undo-prompt = Annuler cette transaction{"\u00A0"}? [O/n]
-# $packages is a list separated by commas.
-undo-prompt-clear-stash = Supprimer tous les fichiers que piko garde pour une annulation{"\u00A0"}? [O/n]
-undo-stash-cleared =
-    { $count ->
-        [0] Aucun fichier n'était gardé pour une annulation
-        [one] Fichiers gardés pour 1 transaction supprimés ({ $size })
-       *[other] Fichiers gardés pour { $count } transactions supprimés ({ $size })
-    }
 
 ## piko report : une transaction inachevée.
 

@@ -165,7 +165,7 @@ fn find(
                 report_error(&problem);
                 ExitCode::FAILURE
             })?;
-    find_undo(&records, local, root, dbpath, settings).map_err(|failure| {
+    find_undo(&records, local, root, settings).map_err(|failure| {
         report_error(&failure);
         for remedy in failure.remedies() {
             eprintln!("{}", crate::i18n::note(&crate::i18n::render(&remedy)));
@@ -187,27 +187,6 @@ fn heading(found: &Undo, zone: LocalZone) -> String {
         }
         None => tr!("undo-heading", when = when),
     }
-}
-
-/// Deletes the files kept for an undo.
-pub fn clear_stash(dbpath: &Path, noconfirm: bool, out: &mut impl std::io::Write) -> ExitCode {
-    if !proceed(out, noconfirm, &format!("{} ", tr!("undo-prompt-clear-stash"))) {
-        return ExitCode::SUCCESS;
-    }
-    let cleared = match piko_txn::session::clear_stash(dbpath) {
-        Ok(cleared) => cleared,
-        Err(error) => {
-            report_error(&error);
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Some(error) = &cleared.lock_not_removed {
-        let path = dbpath.join(piko_db_write::LOCK_FILE);
-        crate::output::warn(super::lock_warning(&path, error));
-    }
-    let size = crate::output::human_size(cleared.bytes);
-    emit!(out, "{}", tr!("undo-stash-cleared", count = cleared.transactions, size = size));
-    ExitCode::SUCCESS
 }
 
 /// Says what the undo does not bring back, and what follows it. Printed before the prompt, on

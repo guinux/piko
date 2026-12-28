@@ -160,7 +160,6 @@ pub mod services;
 pub mod session;
 mod source;
 pub mod space;
-pub mod stash;
 mod target;
 mod transaction;
 

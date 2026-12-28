@@ -774,6 +774,14 @@ pub enum Error {
         installed: Option<String>,
     },
 
+    /// The install reason of a package changed between the plan of an undo and `verify`, which holds
+    /// `db.lck`.
+    #[error("the install reason of {name} changed since the plan; plan again")]
+    ReasonStale {
+        /// The package name.
+        name: String,
+    },
+
     /// A source was configured with a path that cannot be used.
     #[error("{} is not a usable package source: {}", shown(path), said(reason))]
     UnusableSource {

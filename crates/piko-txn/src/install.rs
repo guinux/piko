@@ -444,7 +444,7 @@ pub(crate) struct Filesystems {
 
 impl Filesystems {
     /// Records the filesystem `path`, relative to the root, was just written into.
-    pub(crate) fn note(&mut self, root: &RootDir, path: &Path) -> Result<()> {
+    fn note(&mut self, root: &RootDir, path: &Path) -> Result<()> {
         let parent = path.parent().unwrap_or(Path::new(""));
         if !self.asked.insert(parent.to_path_buf()) {
             return Ok(());

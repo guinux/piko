@@ -82,6 +82,7 @@ txn-error-no-writable-cache-dir = no configured cache directory can be written i
 txn-error-plan-stale = { $name } changed since the plan: the plan expects { $planned }, and { $installed } is installed; plan again
 txn-error-plan-stale-nothing-installed = { $name } changed since the plan: the plan expects { $planned }, and nothing is installed; plan again
 txn-stale-not-installed = it not to be installed
+txn-error-reason-stale = the install reason of { $name } changed since the plan; plan again
 txn-error-unusable-source = { $path } is not a usable package source: { $reason }
 txn-error-protected-file = { $path } holds data of this system that no package has, so piko never replaces it
 txn-error-plan-inconsistent = the plan names a package the universe does not know (id { $id }) — this is a bug
@@ -241,27 +242,6 @@ txn-record-sync = cannot write the record of the refreshed databases at { $path 
 # The log or the history could not be read. $reason is English text.
 txn-record-unreadable = cannot read the transaction history in { $path }: { $reason }
 
-# The stash keeps a copy of each file a transaction destroys that no package holds. $reason is one
-# of the four messages that follow, or what the system answered.
-txn-stash-not-kept = no copy of { $path } is kept: { $reason }
-txn-stash-too-large = the copies would take more than { $max } MiB
-txn-stash-no-space = there is not enough free space
-txn-stash-special-file = it is not a regular file or a symbolic link
-txn-stash-not-written = no copy is kept of the files this transaction overwrites or deletes: { $reason }
-# After a transaction that copied files. $paths lists the first ones, and $more counts the others.
-txn-stashed =
-    { $count ->
-        [one] piko kept a copy of a file that the transaction overwrote or deleted, so that `piko undo` can restore it
-       *[other] piko kept a copy of { $count } files that the transaction overwrote or deleted, so that `piko undo` can restore them
-    }: { $paths }{ $more ->
-        [0] {""}
-       *[other] , and { $more } more
-    }
-# An undo could not bring a file back. $archive is a tar archive.
-txn-stash-occupied = { $path } was not restored, because another file is there; its copy is in { $archive }
-txn-stash-not-restored = { $path } was not restored: { $reason }; its copy is in { $archive }
-txn-stash-unreadable = cannot read the kept files in { $archive }: { $reason }
-
 # The packages that a transaction leaves without a library they need. $libraries lists the names of
 # the first libraries, such as libfoo.so.4, and $more counts the others.
 txn-links-removed =
@@ -293,6 +273,8 @@ txn-undo-nothing = there is no transaction to undo
 txn-undo-other-tool = the last transaction was not run by piko ({ $tool }), and piko undoes only its own
 txn-undo-not-recorded = the last transaction has no record in the history of this database
 txn-undo-changed = { $name } changed after the transaction, and the history does not say how
+txn-undo-set-mismatch = the installed packages do not match the history of the transaction
+txn-undo-undated = the install date of { $name } cannot be read, so it may have changed after the transaction
 txn-undo-not-cached = the package cache does not hold { $packages }
 txn-undo-several-architectures = the package cache holds { $package } for several architectures: { $architectures }
 txn-undo-remedy-not-cached = an undo downloads nothing; put these packages in a cache directory to undo the transaction
@@ -301,17 +283,12 @@ txn-undo-remedy-not-cached = an undo downloads nothing; put these packages in a 
 txn-undo-subject = this undoes the transaction of { $when }
 # The history has no install reason for these packages. $packages is a list separated by commas.
 txn-undo-assumed-explicit = the history does not say why { $packages } was installed; it comes back as explicitly installed
-txn-undo-restored =
-    these files come back from the copies piko kept: { $paths }{ $more ->
-        [0] {""}
-       *[other] , and { $more } more
-    }
 txn-undo-lost =
-    the transaction destroyed these files, and piko has no copy of them; they do not come back: { $paths }{ $more ->
+    the transaction destroyed these files, and no package holds them; they do not come back: { $paths }{ $more ->
         [0] {""}
        *[other] , and { $more } more
     }
-txn-undo-lost-unnamed = the transaction could overwrite or delete files without a copy; they do not come back
+txn-undo-lost-unnamed = the transaction could overwrite or delete files, and the history does not name them; they do not come back
 txn-undo-left =
     the transaction left these files, and the undo does not change them: { $paths }{ $more ->
         [0] {""}

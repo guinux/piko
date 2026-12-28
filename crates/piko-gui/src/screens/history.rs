@@ -1049,6 +1049,7 @@ mod tests {
                 destroyed: None,
                 hooks: Vec::new(),
                 pacnew: Vec::new(),
+                set_before: None,
                 pacnew_replaced: None,
                 pacsave: Vec::new(),
                 outcome: Outcome::Completed,
@@ -1080,6 +1081,7 @@ mod tests {
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),
+            set_before: None,
             pacnew_replaced: None,
             pacsave: Vec::new(),
             outcome: Outcome::Completed,
@@ -1118,6 +1120,7 @@ mod tests {
             destroyed: None,
             hooks: Vec::new(),
             pacnew: Vec::new(),
+            set_before: None,
             pacnew_replaced: None,
             pacsave: Vec::new(),
             outcome: Outcome::Completed,
@@ -1154,6 +1157,7 @@ mod tests {
         let local = piko_db::local::LocalDatabase::open(fixture.path()).unwrap();
         let piko = |id: &str, name: &str| Record {
             id: Some(id.to_owned()),
+            finished: Some(0),
             actions: vec![removed(name)],
             ..record("PIKO", None)
         };

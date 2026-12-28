@@ -513,14 +513,6 @@ mark-stopped = { $package } and the packages after it were not marked
 undo-heading = Undoing the transaction of { $when }:
 undo-heading-command = Undoing the transaction of { $when }, `{ $command }`:
 undo-prompt = Undo this transaction? [Y/n]
-# $packages is a list separated by commas.
-undo-prompt-clear-stash = Delete every file piko keeps for an undo? [Y/n]
-undo-stash-cleared =
-    { $count ->
-        [0] No file was kept for an undo
-        [one] Deleted the files kept for 1 transaction ({ $size })
-       *[other] Deleted the files kept for { $count } transactions ({ $size })
-    }
 
 ## piko report: an unfinished transaction.
 

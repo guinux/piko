@@ -15,6 +15,7 @@ use alpm_types::{Architecture, PackageFileName, PackageInstallReason};
 use piko_db::EntryName;
 use piko_db::compression;
 use piko_db::config::RepositoryConfig;
+use piko_db::local::LocalPackage;
 use piko_db::repo::RepoName;
 use piko_db::solve::{Origin, Plan, SolvableId, Step as SolveStep, Universe};
 use piko_sig::Policy;
@@ -100,12 +101,28 @@ pub struct TransactionPlan {
     policies: HashMap<String, Policy>,
     named: HashMap<String, PathBuf>,
     verification: Verification,
-    undoes: Option<String>,
+    undoes: Option<Undoing>,
     /// The installed and named packages that no repository holds. `None` when the plan was solved
     /// over no repository.
     foreign: Option<BTreeSet<String>>,
     /// Whether it updates the whole system.
     updates_system: bool,
+}
+
+/// What an undo was planned on.
+#[derive(Clone, Debug)]
+pub(crate) struct Undoing {
+    /// The id of the transaction it undoes.
+    pub(crate) id: String,
+    /// Every package that was installed, by name.
+    pub(crate) installed: HashMap<alpm_types::Name, EntryName>,
+    /// The [`recorded_reason`] of each installed package that a step replaces or removes, by name.
+    pub(crate) reasons: HashMap<String, Option<PackageInstallReason>>,
+}
+
+/// The install reason in the entry of `package`, or `None` when it cannot be read.
+pub(crate) fn recorded_reason(package: &LocalPackage) -> Option<PackageInstallReason> {
+    package.eager().ok().and_then(|eager| eager.recorded_install_reason())
 }
 
 /// A [`TransactionPlan`] taken apart, for [`crate::Transaction::from_plan`].
@@ -115,7 +132,7 @@ pub(crate) struct Parts {
     pub(crate) published: HashMap<String, Published>,
     pub(crate) policies: HashMap<String, Policy>,
     pub(crate) verification: Verification,
-    pub(crate) undoes: Option<String>,
+    pub(crate) undoes: Option<Undoing>,
     pub(crate) foreign: Option<BTreeSet<String>>,
     pub(crate) updates_system: bool,
 }
@@ -222,18 +239,19 @@ impl TransactionPlan {
         Ok(Self::removal(entries, no_save))
     }
 
-    /// This plan as the undo of the transaction `id`: with the install reason of each package
+    /// This plan as the undo that `undoes` describes: with the install reason of each package
     /// `reasons` names, and with every package file read from the source, never from a private
-    /// copy of it. Its transaction is recorded as an undo, and brings back the files in the stash.
+    /// copy of it. Its transaction is recorded as an undo, and refuses installed packages other
+    /// than the ones in `undoes`.
     ///
     /// A private copy guards a file anyone could write. The cache directories pass the trust check
     /// of [`CacheDirSource`], and an undo can install hundreds of packages.
     pub(crate) fn undoing(
         mut self,
-        id: &str,
+        undoes: Undoing,
         reasons: &HashMap<String, PackageInstallReason>,
     ) -> Self {
-        self.undoes = Some(id.to_owned());
+        self.undoes = Some(undoes);
         self.named.clear();
         for step in &mut self.steps {
             if let Step::Install { package, reason } = step

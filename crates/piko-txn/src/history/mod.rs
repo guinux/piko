@@ -34,17 +34,20 @@
 //! buy nothing. The store's block is appended *after* every step succeeded, so failing there would
 //! report a completed transaction as a failed one.
 
+mod installed_set;
 mod last_refresh;
 pub mod pacman_log;
 pub mod store;
 pub mod sync;
 mod time_fmt;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use alpm_types::{Architecture, PackageInstallReason};
+use alpm_types::{Architecture, PackageInstallReason, Sha256Checksum};
 use piko_db::EntryName;
 
+pub(crate) use self::installed_set::checksum as set_checksum;
 pub use self::last_refresh::{LastRefresh, last_recorded_refresh, last_refresh};
 pub(crate) use self::pacman_log::CALLER;
 use self::pacman_log::{PacmanLog, SCRIPTLET_CALLER, UNDOING};
@@ -383,6 +386,9 @@ pub struct Entry {
     pub command: Option<String>,
     /// The [`Entry::id`] of the transaction this one undoes, when it undoes one.
     pub undoes: Option<String>,
+    /// The checksum of the packages that were installed before it, which only an undo reads. `None`
+    /// when the build that wrote the entry did not record it, and for a change of install reasons.
+    pub set_before: Option<Sha256Checksum>,
     /// What each step did, in the order the steps ran.
     pub actions: Vec<Action>,
     /// The packages the steps replaced or removed, in the order the steps ran.
@@ -463,6 +469,8 @@ pub struct Record {
     pub command: Option<String>,
     /// The id of the transaction this one undoes. Only the store records it.
     pub undoes: Option<String>,
+    /// The checksum of the packages that were installed before it. See [`Entry::set_before`].
+    pub set_before: Option<Sha256Checksum>,
     /// What it did, in order.
     pub actions: Vec<Action>,
     /// The packages it replaced or removed. Only the store records these, and a build of piko
@@ -506,7 +514,7 @@ impl Record {
 ///
 /// An undo that stopped part way leaves its transaction out: something of it is still there.
 #[must_use]
-pub fn undone(records: &[Record]) -> std::collections::HashSet<&str> {
+pub fn undone(records: &[Record]) -> HashSet<&str> {
     records
         .iter()
         .filter(|record| record.outcome == Outcome::Completed)
@@ -527,7 +535,7 @@ pub struct Query {
     pub until: Option<i64>,
 }
 
-/// Reads both records and merges them into one history, oldest first.
+/// Reads both records and merges them into one history, oldest first. See [`merge`] for the order.
 ///
 /// A missing file is an empty record rather than an error. A system that has run no
 /// transaction through a given tool has no file for it. That is not a failure to report.
@@ -565,32 +573,60 @@ pub fn read(
 }
 
 /// Joins log sessions and store entries by id, then filters and trims.
+///
+/// The records are in the order the transactions ran in, which is the order of the two files. The
+/// dates do not give it: after a clock is set back, a transaction has an earlier date than the one
+/// before it. Sorted by date, an undo would then take an older transaction for the newest one.
+///
+/// A date is only used for a transaction that one file alone holds, when nothing else places it
+/// among those that the other file alone holds. In doubt it goes first, so that an undo meets the
+/// transaction of another tool and refuses.
 #[must_use]
 pub fn merge(
     sessions: Vec<pacman_log::Session>,
     entries: Vec<Entry>,
     query: &Query,
 ) -> Vec<Record> {
-    let mut by_id: std::collections::HashMap<String, (usize, Entry)> = entries
-        .into_iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.id.clone(), (index, entry)))
-        .collect();
-
-    let mut records: Vec<Record> = Vec::new();
-    for session in sessions {
-        let detail = session.id.as_ref().and_then(|id| by_id.remove(id)).map(|(_, entry)| entry);
-        records.push(self::joined(session, detail));
+    let mut logged: HashMap<&str, usize> = HashMap::new();
+    for (index, session) in sessions.iter().enumerate() {
+        if let Some(id) = &session.id {
+            logged.entry(id).or_insert(index);
+        }
     }
+    let described: HashSet<usize> =
+        entries.iter().filter_map(|entry| logged.get(entry.id.as_str()).copied()).collect();
+
     // The store knows some transactions the log does not. Either the log was unwritable when
     // one ran, or it went to a different `LogFile`. Dropping such a transaction would hide
-    // exactly the ones whose recording went wrong.
-    // They keep the order of the store, because two of them can start in the same second.
-    let mut unlogged: Vec<(usize, Entry)> = by_id.into_values().collect();
-    unlogged.sort_unstable_by_key(|(index, _)| *index);
-    records.extend(unlogged.into_iter().map(|(_, entry)| Record::from(entry)));
+    // exactly the ones whose recording went wrong. Each is kept with the session it goes before.
+    let mut unlogged: Vec<(usize, Entry)> = Vec::new();
+    let mut details: HashMap<usize, Entry> = HashMap::new();
+    let mut next = 0_usize;
+    for entry in entries {
+        if let Some(&index) = logged.get(entry.id.as_str()) {
+            next = next.max(index.saturating_add(1));
+            details.insert(index, entry);
+            continue;
+        }
+        while !described.contains(&next)
+            && let Some(session) = sessions.get(next)
+            && session.started.is_none_or(|started| started <= entry.started)
+        {
+            next = next.saturating_add(1);
+        }
+        unlogged.push((next, entry));
+    }
 
-    records.sort_by_key(|record| record.started.unwrap_or(i64::MIN));
+    let mut records: Vec<Record> = Vec::new();
+    let mut unlogged = unlogged.into_iter().peekable();
+    for (index, session) in sessions.into_iter().enumerate() {
+        while let Some((_, entry)) = unlogged.next_if(|(before, _)| *before <= index) {
+            records.push(Record::from(entry));
+        }
+        records.push(self::joined(session, details.remove(&index)));
+    }
+    records.extend(unlogged.map(|(_, entry)| Record::from(entry)));
+
     records.retain(|record| {
         record.touches(&query.packages)
             && query.since.is_none_or(|since| record.started.is_none_or(|at| at >= since))
@@ -614,6 +650,7 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
             finished: session.finished,
             command: session.command,
             undoes: session.undoes,
+            set_before: None,
             actions: session.actions,
             former: Vec::new(),
             marked: Vec::new(),
@@ -636,6 +673,7 @@ fn joined(session: pacman_log::Session, detail: Option<Entry>) -> Record {
         // reassembled from a line of text. Prefer the recorded one.
         command: detail.command.or(session.command),
         undoes: detail.undoes,
+        set_before: detail.set_before,
         // Likewise the actions: the store holds them as values, where the log holds a rendering
         // of them. They describe the same steps, so taking one side wholesale keeps them
         // consistent rather than interleaving two orderings.
@@ -662,6 +700,7 @@ impl From<Entry> for Record {
             finished: entry.finished,
             command: entry.command,
             undoes: entry.undoes,
+            set_before: entry.set_before,
             actions: entry.actions,
             former: entry.former,
             marked: entry.marked,
@@ -726,7 +765,8 @@ pub(crate) struct Recorder {
 impl Recorder {
     /// Opens both sinks and stamps the transaction's start.
     ///
-    /// Never fails: a sink that cannot be opened is dropped, with a [`Problem`] recorded.
+    /// Never fails: a sink that cannot be opened is dropped, with a [`Problem`] recorded. The
+    /// caller holds `db.lck`, so the installed packages it reads are the ones the steps change.
     pub(crate) fn open(recording: &Recording, root: &Path, dbpath: &Path, started: i64) -> Self {
         let mut problems = Vec::new();
         let log = recording.log_file.as_ref().and_then(|path| {
@@ -738,6 +778,9 @@ impl Recorder {
                 }
             }
         });
+
+        let set_before =
+            recording.store.as_ref().and_then(|_| self::installed_set::read_checksum(dbpath));
 
         Self {
             log,
@@ -752,6 +795,7 @@ impl Recorder {
                 dbpath: dbpath.to_path_buf(),
                 command: recording.command.clone(),
                 undoes: None,
+                set_before,
                 actions: Vec::new(),
                 former: Vec::new(),
                 marked: Vec::new(),
@@ -770,11 +814,6 @@ impl Recorder {
     pub(crate) fn undoing(mut self, undoes: Option<String>) -> Self {
         self.entry.undoes = undoes;
         self
-    }
-
-    /// The transaction's id.
-    pub(crate) fn id(&self) -> &str {
-        &self.entry.id
     }
 
     /// `path` joined onto the installation root.
@@ -1052,6 +1091,55 @@ mod tests {
             );
         }
         assert!(read(Some(&missing), Some(&missing), &Query::default()).unwrap().is_empty());
+    }
+
+    /// The transactions `merge` returns for a log of `sessions` and a store of `entries`, each given
+    /// by its name and its start. The sessions of piko have an id, and `pacman` has none.
+    fn merged(sessions: &[(&str, i64)], entries: &[(&str, i64)]) -> Vec<String> {
+        let log: String = sessions
+            .iter()
+            .map(|(name, started)| {
+                let at = render_timestamp(*started, LocalZone::UTC);
+                let (caller, id) = match *name {
+                    "pacman" => ("ALPM", String::new()),
+                    name => (CALLER, format!(" (id {name})")),
+                };
+                format!("[{at}] [{caller}] transaction started{id}\n")
+            })
+            .collect();
+        let store: String = entries
+            .iter()
+            .map(|(name, started)| {
+                let at = render_timestamp(*started, LocalZone::UTC);
+                format!("txn 1 {name} {at}\nroot /\ndbpath /db\nend completed {at}\n")
+            })
+            .collect();
+        let lines: Vec<_> = log.lines().filter_map(pacman_log::Line::parse).collect();
+        merge(pacman_log::sessions(&lines), store::parse(&store), &Query::default())
+            .into_iter()
+            .map(|record| record.id.unwrap_or_else(|| "pacman".to_owned()))
+            .collect()
+    }
+
+    /// The date of `a` is from before the clock was set back.
+    #[test]
+    fn a_clock_set_back_does_not_change_the_order_of_the_history() {
+        let both = [("a", 9000), ("b", 100), ("c", 200)];
+        assert_eq!(merged(&both, &both), ["a", "b", "c"]);
+        assert_eq!(merged(&[], &both), ["a", "b", "c"]);
+        // The log does not hold `b`.
+        assert_eq!(merged(&[("a", 9000), ("c", 200)], &both), ["a", "b", "c"]);
+        let log = [("a", 9000), ("pacman", 50), ("c", 200)];
+        assert_eq!(merged(&log, &both), ["a", "pacman", "b", "c"]);
+    }
+
+    /// An undo that takes `a` for the newest would leave out what pacman installed.
+    #[test]
+    fn a_transaction_that_no_date_places_goes_before_the_one_of_another_tool() {
+        assert_eq!(merged(&[("pacman", 100)], &[("a", 200)]), ["pacman", "a"]);
+        assert_eq!(merged(&[("pacman", 300)], &[("a", 200)]), ["a", "pacman"]);
+        let log = [("pacman", 300), ("pacman", 100)];
+        assert_eq!(merged(&log, &[("a", 200)]), ["a", "pacman", "pacman"]);
     }
 
     #[test]

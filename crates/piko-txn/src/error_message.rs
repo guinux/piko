@@ -25,7 +25,6 @@ use crate::rootfs::UnsafePath;
 use crate::session::UndoFailure;
 use crate::source::{RejectedCacheDir, RejectionReason, SkipReason, Skipped};
 use crate::space::{PartitionSpace, Problem as SpaceProblem};
-use crate::stash::{self, NotKept};
 
 /// One mebibyte, the unit [`PartitionSpace`] is rendered in.
 const MIB: u64 = 1024 * 1024;
@@ -252,6 +251,9 @@ impl Localize for Error {
                         .arg("planned", planned),
                 }
             }
+            Self::ReasonStale { name } => {
+                Message::new("txn-error-reason-stale").arg("name", name.as_str())
+            }
             Self::UnusableSource { path, reason } => Message::new("txn-error-unusable-source")
                 .arg("path", shown(path))
                 .arg("reason", said(reason)),
@@ -401,29 +403,6 @@ impl Localize for SpaceProblem {
     }
 }
 
-impl Localize for stash::Problem {
-    fn message(&self) -> Message {
-        match self {
-            Self::NotKept { path, reason } => Message::new("txn-stash-not-kept")
-                .arg("path", shown(path))
-                .arg("reason", reason.message()),
-            Self::NotWritten { reason } => {
-                Message::new("txn-stash-not-written").arg("reason", said(reason))
-            }
-            Self::Occupied { path, archive } => Message::new("txn-stash-occupied")
-                .arg("path", shown(path))
-                .arg("archive", shown(archive)),
-            Self::NotRestored { path, reason, archive } => Message::new("txn-stash-not-restored")
-                .arg("path", shown(path))
-                .arg("reason", said(reason))
-                .arg("archive", shown(archive)),
-            Self::Unreadable { archive, reason } => Message::new("txn-stash-unreadable")
-                .arg("archive", shown(archive))
-                .arg("reason", said(reason)),
-        }
-    }
-}
-
 impl Localize for links::Problem {
     fn message(&self) -> Message {
         match self {
@@ -455,20 +434,6 @@ impl Localize for kept_modules::Problem {
             Self::NotDeleted { release, reason } => ("txn-modules-not-deleted", release, reason),
         };
         Message::new(id).arg("release", piko_db::printable(release)).arg("reason", said(reason))
-    }
-}
-
-impl Localize for NotKept {
-    fn message(&self) -> Message {
-        match self {
-            Self::TooLarge => Message::new("txn-stash-too-large")
-                .arg("max", (stash::MAX_BYTES / (1024 * 1024)).to_string()),
-            Self::NoSpace => Message::new("txn-stash-no-space"),
-            Self::SpecialFile => Message::new("txn-stash-special-file"),
-            Self::Unusable(reason) => {
-                Message::new("txn-error-quoted").arg("text", piko_db::printable_lines(reason))
-            }
-        }
     }
 }
 
@@ -540,6 +505,8 @@ impl Localize for UndoFailure {
             Self::OtherTool { tool } => Message::new("txn-undo-other-tool").arg("tool", said(tool)),
             Self::NotRecorded => Message::new("txn-undo-not-recorded"),
             Self::Changed { name } => Message::new("txn-undo-changed").arg("name", name),
+            Self::SetMismatch => Message::new("txn-undo-set-mismatch"),
+            Self::Undated { name } => Message::new("txn-undo-undated").arg("name", name),
             Self::NotCached { packages } => {
                 Message::new("txn-undo-not-cached").arg("packages", packages.join(", "))
             }
@@ -1026,6 +993,7 @@ mod tests {
                 planned: Some("foo-1-1".to_owned()),
                 installed: None,
             },
+            Error::ReasonStale { name: "foo".to_owned() },
             Error::UnusableSource { path: path(), reason: "bad".to_owned() },
             Error::ProtectedFile { path: path() },
             Error::NotARemoval,
@@ -1099,6 +1067,7 @@ mod tests {
                 | Error::MountTableUnreadable { .. }
                 | Error::NoWritableCacheDir { .. }
                 | Error::PlanStale { .. }
+                | Error::ReasonStale { .. }
                 | Error::UnusableSource { .. }
                 | Error::ProtectedFile { .. }
                 | Error::Download(_)
@@ -1184,26 +1153,13 @@ mod tests {
             RecordProblem::Log { path: path(), reason: reason.clone() },
             RecordProblem::Store { path: path(), reason: reason.clone() },
             RecordProblem::Sync { path: path(), reason: reason.clone() },
-            RecordProblem::Unreadable { path: path(), reason },
+            RecordProblem::Unreadable { path: path(), reason: reason.clone() },
         ];
         let mut all: Vec<(String, Message)> =
             space.iter().map(|each| (each.to_string(), each.message())).collect();
         all.extend(pkginfo.iter().map(|each| (each.to_string(), each.message())));
         all.extend(pkginfo.iter().map(|each| (format!("foo: {each}"), each.message_for("foo"))));
         all.extend(records.iter().map(|each| (each.to_string(), each.message())));
-        let not_kept = |reason| stash::Problem::NotKept { path: path(), reason };
-        let reason = || "No such file or directory".to_owned();
-        let kept = [
-            not_kept(NotKept::TooLarge),
-            not_kept(NotKept::NoSpace),
-            not_kept(NotKept::SpecialFile),
-            not_kept(NotKept::Unusable(reason())),
-            stash::Problem::NotWritten { reason: reason() },
-            stash::Problem::Occupied { path: path(), archive: path() },
-            stash::Problem::NotRestored { path: path(), reason: reason(), archive: path() },
-            stash::Problem::Unreadable { archive: path(), reason: reason() },
-        ];
-        all.extend(kept.iter().map(|each| (each.to_string(), each.message())));
         let removed = |count: usize, foreign| links::Problem::Removed {
             package: "foo".to_owned(),
             libraries: (0..count).map(|index| format!("libbar{index}.so.1")).collect(),
@@ -1229,8 +1185,8 @@ mod tests {
         all.extend(links.iter().map(|each| (each.to_string(), each.message())));
         let release = || "6.12.1-1-MANJARO".to_owned();
         let modules = [
-            kept_modules::Problem::NotKept { release: release(), reason: reason() },
-            kept_modules::Problem::NotDeleted { release: release(), reason: reason() },
+            kept_modules::Problem::NotKept { release: release(), reason: reason.clone() },
+            kept_modules::Problem::NotDeleted { release: release(), reason },
         ];
         all.extend(modules.iter().map(|each| (each.to_string(), each.message())));
         let undo = [
@@ -1238,6 +1194,8 @@ mod tests {
             UndoFailure::OtherTool { tool: "ALPM".to_owned() },
             UndoFailure::NotRecorded,
             UndoFailure::Changed { name: "foo".to_owned() },
+            UndoFailure::SetMismatch,
+            UndoFailure::Undated { name: "foo".to_owned() },
             UndoFailure::NotCached { packages: vec!["foo-1-1".to_owned(), "bar-2-1".to_owned()] },
             UndoFailure::SeveralArchitectures {
                 package: "foo-1-1".to_owned(),

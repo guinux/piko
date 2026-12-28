@@ -465,13 +465,9 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 &mut out,
             )
         }
-        Command::Undo { root, overwrite, noscriptlet, hookdir, noconfirm, clear_stash } => {
+        Command::Undo { root, overwrite, noscriptlet, hookdir, noconfirm } => {
             let root = root.clone().unwrap_or_else(|| resolve_root_dir(cli, &config));
             require_transaction_root("undo", cli, &config, &root)?;
-            if *clear_stash {
-                let dbpath = resolve_dbpath(cli, &config);
-                return Ok(cmd::undo::clear_stash(&dbpath, *noconfirm, &mut out));
-            }
             let parsed = require_pacman_config(cli, &config)?;
             let settings = transaction_settings(cli, parsed, &root, hookdir);
             let dbpath = resolve_dbpath(cli, &config);
