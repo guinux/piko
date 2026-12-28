@@ -579,6 +579,7 @@ pub struct PackageSpec {
     reason: alpm_types::PackageInstallReason,
     installed_size: u64,
     compressed_size: u64,
+    pgp_signature: Option<String>,
     extension: String,
     architecture: String,
 }
@@ -602,6 +603,7 @@ impl PackageSpec {
             reason: alpm_types::PackageInstallReason::Explicit,
             installed_size: 123,
             compressed_size: 45,
+            pgp_signature: None,
             extension: "zst".to_owned(),
             architecture: "x86_64".to_owned(),
         }
@@ -663,6 +665,14 @@ impl PackageSpec {
     #[must_use]
     pub const fn installed_size(mut self, bytes: u64) -> Self {
         self.installed_size = bytes;
+        self
+    }
+
+    /// Sets `%PGPSIG%`, in base64: the signature that is checked in place of a `.sig` file.
+    /// Repository-only.
+    #[must_use]
+    pub fn pgp_signature(mut self, signature: &str) -> Self {
+        self.pgp_signature = Some(signature.to_owned());
         self
     }
 
@@ -747,6 +757,9 @@ impl PackageSpec {
         desc.push_str("%DESC%\nAn example package\n\n");
         desc.push_str(&section("GROUPS", &self.groups));
         desc.push_str(&format!("%CSIZE%\n{}\n\n", self.compressed_size));
+        if let Some(signature) = &self.pgp_signature {
+            desc.push_str(&format!("%PGPSIG%\n{signature}\n\n"));
+        }
         desc.push_str(&format!("%ISIZE%\n{}\n\n", self.installed_size));
         desc.push_str(
             "%SHA256SUM%\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n\n",
