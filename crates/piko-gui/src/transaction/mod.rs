@@ -74,6 +74,10 @@ const LOCKED: &str = "dbw-error-database-locked";
 /// same for every such package, so the end page drops it when it shows the offer.
 const ALLOW_REMOVAL: &str = "solve-remedy-allow-removal";
 
+/// The identifier of the note that says what no undo brings back. The plan shows it at its top
+/// (`gui-plan-undo-scope`), so the notes leave it out.
+const UNDO_LIMITS: &str = "txn-undo-limits";
+
 /// The identifier of the refusal that names the packages that would lose a library. The plan of
 /// the retry shows it again.
 const BROKEN_LINKS: &str = "txn-error-broken-links";
@@ -748,7 +752,9 @@ impl TransactionDialog {
                 }
                 pages.log(&text);
                 run.review |= plan::calls_for_review(&level, message.as_ref());
-                run.notices.push((level, text));
+                if message.as_ref().map(Message::id) != Some(UNDO_LIMITS) {
+                    run.notices.push((level, text));
+                }
             }
             Event::PlanDetails(details) => run.details = Some(details),
             Event::FileConflicts(conflicts, total) => run.conflicts = (conflicts, total),

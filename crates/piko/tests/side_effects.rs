@@ -4456,6 +4456,29 @@ fn an_undo_names_the_files_that_do_not_come_back() {
     assert!(!data.exists());
 }
 
+/// A configuration file merged for the newer version stays as it is, and the previous version can
+/// fail to read it. A `.pacnew` that still waits tells that nothing was merged.
+#[test]
+fn an_undo_warns_of_a_configuration_file_merged_since() {
+    let sandbox = Sandbox::new();
+    let conf = sandbox.path("root/etc/foo.conf");
+    let warning = format!("can read them: {}\n", conf.display());
+    assert!(sandbox.install_with_backup("1.0.0-1", "one").status.success());
+    std::fs::write(&conf, "edited").unwrap();
+    assert!(sandbox.install_with_backup("2.0.0-1", "two").status.success());
+
+    let waiting = sandbox.undone();
+    assert!(!waiting.contains(&warning), "{waiting}");
+    assert!(waiting.contains("only the packages change"), "{waiting}");
+
+    std::fs::remove_file(sandbox.path("root/etc/foo.conf.pacnew")).unwrap();
+    assert!(sandbox.install_with_backup("2.0.0-1", "two").status.success());
+    std::fs::rename(sandbox.path("root/etc/foo.conf.pacnew"), &conf).unwrap();
+
+    let merged = sandbox.undone();
+    assert!(merged.contains(&warning), "{merged}");
+}
+
 /// An undo can overwrite a file too, and an empty `destroyed` line would say that it did not.
 #[test]
 fn the_history_names_a_file_that_an_undo_overwrites() {

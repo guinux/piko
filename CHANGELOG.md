@@ -13,7 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the one before. `piko plan --undo` shows what it would do. It downloads nothing, and refuses when
   a version is not in the cache, when pacman ran the last transaction, or when another tool changed
   the installed packages since. A file that `--overwrite`
-  replaced or `--nosave` deleted does not come back, and piko names it before it asks.
+  replaced or `--nosave` deleted does not come back, and piko names it before it asks. It also names
+  each configuration file whose `.pacnew` was merged or deleted since the transaction: the previous
+  version can fail to read it.
 - `piko history` marks each transaction that was undone, and names each file that `--overwrite`
   replaced or `--nosave` deleted.
 - `piko mark --asdeps` and `piko mark --asexplicit` change why installed packages are installed, like
@@ -25,7 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   file that several packages own.
 - `piko report` gives `piko undo` to finish an undo that was interrupted.
 - The history of `piko-gui` undoes the last transaction, and marks each one that was undone. It
-  shows the plan, and what does not come back, before it asks for a password.
+  shows the plan, and what does not come back, before it asks for a password. The button names what
+  happens to the packages, such as "Downgrade these 3 packages…", and the plan says that the settings
+  and the data do not go back to an earlier state.
 - `piko-gui` lists the packages to downgrade apart from the packages to update.
 - The history of piko (`piko-history`) records the architecture and the install reason of each
   package that a transaction replaced or removed, and a checksum of the packages installed before
@@ -101,7 +105,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `piko_txn::journal::Record` has it as `undoes`;
   - `piko_txn::session::find_undo` and `piko_txn::session::prepare_undo` plan an undo, and
     `piko_txn::history::undone` names the transactions that were undone.
-    `piko_txn::session::next_undo` names the transaction that an undo takes;
+    `piko_txn::session::next_undo` names the transaction that an undo takes, and lists what the undo
+    does to each package;
   - the D-Bus service has the method `Undo`, which takes the option `overwrite` and asks polkit for
     `org.manjaro.Piko1.undo`;
   - `piko_txn::Report` has `destroyed`, the files that `--overwrite` replaced or `--nosave` deleted;

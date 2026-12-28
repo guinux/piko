@@ -289,13 +289,17 @@ txn-undo-lost =
        *[other] , and { $more } more
     }
 txn-undo-lost-unnamed = the transaction could overwrite or delete files, and the history does not name them; they do not come back
+txn-undo-merged =
+    the .pacnew of these configuration files was merged or deleted since the transaction; check that the previous version can read them: { $paths }{ $more ->
+        [0] {""}
+       *[other] , and { $more } more
+    }
 txn-undo-left =
     the transaction left these files, and the undo does not change them: { $paths }{ $more ->
         [0] {""}
        *[other] , and { $more } more
     }
-txn-undo-limits = what scriptlets did, and data that a newer version converted, do not come back
-txn-undo-partial-upgrade = the next update of the system installs the newer versions again; before that, a package you install can need them
+txn-undo-limits = only the packages change; your settings, your data and what scriptlets did do not go back to an earlier state
 
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = no { $path } cache exists, creating...

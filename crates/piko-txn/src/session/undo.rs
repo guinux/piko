@@ -38,7 +38,9 @@ use piko_i18n::Message;
 
 use crate::extract::PackageLimits;
 use crate::file_target::{self, FileTarget};
-use crate::history::{Action, CALLER, LocalZone, Record, render_timestamp, set_checksum, undone};
+use crate::history::{
+    Action, CALLER, LocalZone, Record, render_timestamp, set_checksum, strip_pacnew, undone,
+};
 use crate::plan::Undoing;
 use crate::source::{KeptCache, MAX_CACHE_ENTRIES, cached_packages};
 use crate::{Error, PackageOrigins, PackageSource, ReasonPolicy, TransactionPlan};
@@ -70,6 +72,10 @@ pub struct Undo {
     /// The `.pacnew` and `.pacsave` files the transaction left and that are still there, inside
     /// the root. An undo changes none of them.
     pub left: Vec<PathBuf>,
+    /// The configuration files, relative to the root, whose `.pacnew` the transaction left and that
+    /// has gone since: the user merged it or deleted it. A merged file can hold what only the newer
+    /// version reads, and an undo does not change it.
+    pub merged: Vec<PathBuf>,
     /// The install reason of each file in [`Undo::files`] that the history holds, by name. A
     /// package whose reason changed since is left out.
     reasons: HashMap<String, PackageInstallReason>,
@@ -90,7 +96,7 @@ impl Undo {
         Some(UndoNote::note(Message::new("txn-undo-subject").arg("when", when)))
     }
 
-    /// What the undo does not bring back, and what follows it, to show before it is confirmed.
+    /// What the undo does not bring back, to show before it is confirmed.
     ///
     /// The paths are joined onto `root`.
     #[must_use]
@@ -108,13 +114,13 @@ impl Undo {
         if self.lost_unnamed {
             notes.push(UndoNote::warning(Message::new("txn-undo-lost-unnamed")));
         }
+        if !self.merged.is_empty() {
+            notes.push(UndoNote::warning(files("txn-undo-merged", &self.merged)));
+        }
         if !self.left.is_empty() {
             notes.push(UndoNote::note(files("txn-undo-left", &self.left)));
         }
         notes.push(UndoNote::note(Message::new("txn-undo-limits")));
-        if !self.files.is_empty() {
-            notes.push(UndoNote::note(Message::new("txn-undo-partial-upgrade")));
-        }
         notes
     }
 }
@@ -164,6 +170,12 @@ pub struct NextUndo<'a> {
     /// Why it cannot be undone. `None` does not promise that it can: only [`find_undo`] looks for
     /// the packages.
     pub refused: Option<UndoFailure>,
+    /// What the undo does to each package, as the history would record it. Empty when it is
+    /// refused.
+    pub steps: Vec<Action>,
+    /// Whether an undo of the transaction stopped part way. [`NextUndo::steps`] then holds only
+    /// what remains.
+    pub resumed: bool,
 }
 
 /// Why no transaction can be undone. Nothing was changed.
@@ -489,9 +501,33 @@ fn cached_files(
 pub fn next_undo<'a>(records: &'a [Record], local: &LocalDatabase) -> Option<NextUndo<'a>> {
     let newest = self::newest(records, |name| local.get_str(name).is_some())?;
     let transaction = newest.record;
-    let refused =
-        self::accept(newest).and_then(|selected| self::check_unchanged(&selected, local)).err();
-    Some(NextUndo { transaction, refused })
+    let resumed = newest.resumed;
+    let steps = self::accept(newest).and_then(|selected| {
+        self::check_unchanged(&selected, local)?;
+        selected.changes.iter().filter_map(self::step).collect::<Result<Vec<_>, _>>()
+    });
+    let (steps, refused) = match steps {
+        Ok(steps) => (steps, None),
+        Err(failure) => (Vec::new(), Some(failure)),
+    };
+    Some(NextUndo { transaction, refused, steps, resumed })
+}
+
+/// What undoing `change` does to its package. `None` when nothing is left to do.
+fn step(change: &Change<'_>) -> Option<Result<Action, UndoFailure>> {
+    let entry = |version: &str| {
+        EntryName::parse(&format!("{}-{version}", change.name))
+            .map_err(|_| UndoFailure::NotRecorded)
+    };
+    let step = match (change.before, change.after) {
+        (None, None) => return None,
+        (None, Some(after)) => entry(after).map(|after| Action::removed(&after)),
+        (Some(before), None) => entry(before).map(|before| Action::installed(&before, None)),
+        (Some(before), Some(after)) => {
+            entry(before).and_then(|before| Ok(Action::installed(&before, Some(&entry(after)?))))
+        }
+    };
+    Some(step)
 }
 
 /// Finds the transaction to undo in `records`, and the cached packages that undo it.
@@ -558,6 +594,7 @@ pub fn find_undo(
     }
     file_target::check_architecture(&files, &settings.architecture)?;
 
+    let exists = |path: &Path| root.join(path).symlink_metadata().is_ok();
     Ok(Undo {
         transaction: record.clone(),
         id: selected.id.to_owned(),
@@ -571,8 +608,15 @@ pub fn find_undo(
             .pacnew
             .iter()
             .chain(&record.pacsave)
-            .filter(|path| root.join(path).symlink_metadata().is_ok())
+            .filter(|path| exists(path))
             .cloned()
+            .collect(),
+        merged: record
+            .pacnew
+            .iter()
+            .filter(|path| !exists(path))
+            .map(|path| strip_pacnew(path))
+            .filter(|path| exists(path))
             .collect(),
         reasons,
     })
@@ -780,6 +824,21 @@ mod tests {
         assert_eq!(selected.id, "a");
         let change = Change { name: "bar", before: Some("1-1"), after: Some("2-1") };
         assert_eq!(selected.changes, [change]);
+    }
+
+    #[test]
+    fn each_step_of_an_undo_reverses_one_change() {
+        let change = |before, after| Change { name: "foo", before, after };
+        let step = |before, after| step(&change(before, after)).unwrap().unwrap();
+        assert_eq!(step(None, Some("1-1")), removed("foo", "1-1"));
+        assert_eq!(step(Some("1-1"), None), installed("foo", "1-1"));
+        assert_eq!(step(Some("2-1"), Some("1-1")), upgraded("foo", "1-1", "2-1"));
+        let downgraded = Action::Downgraded {
+            name: "foo".to_owned(),
+            from: "1:1-1".to_owned(),
+            to: "2-1".to_owned(),
+        };
+        assert_eq!(step(Some("2-1"), Some("1:1-1")), downgraded);
     }
 
     /// A killed undo removed `bar` and did not record it. An undo with no step to run would never

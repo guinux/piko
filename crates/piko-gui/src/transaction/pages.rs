@@ -376,14 +376,10 @@ impl Pages {
             ),
         ));
         if differs {
-            let list = boxed_list();
-            let row = adw::ActionRow::builder()
-                .use_markup(false)
-                .title(tr!("gui-plan-upgrade-review"))
-                .build();
-            row.add_prefix(&accessible::icon("dialog-information-symbolic"));
-            list.append(&row);
-            self.plan.append(&list);
+            self.plan.append(&information(&tr!("gui-plan-upgrade-review")));
+        }
+        if matches!(request, Request::Undo) {
+            self.plan.append(&information(&tr!("gui-plan-undo-scope")));
         }
 
         let tiles = adw::WrapBox::builder().child_spacing(12).line_spacing(12).build();
@@ -464,7 +460,7 @@ impl Pages {
         let (label, style) = match request {
             Request::Remove(_) => (tr!("gui-plan-remove-apply"), "destructive-action"),
             Request::Upgrade { .. } => (tr!("gui-plan-upgrade-apply"), "suggested-action"),
-            Request::Undo => (tr!("gui-plan-undo-apply"), "suggested-action"),
+            Request::Undo => (undo_label(summary), "suggested-action"),
             _ => (tr!("gui-plan-install-apply"), "suggested-action"),
         };
         self.apply.set_label(&label);
@@ -997,6 +993,15 @@ impl Pages {
     }
 }
 
+/// A list of one row, which says `text`.
+fn information(text: &str) -> gtk::ListBox {
+    let list = boxed_list();
+    let row = adw::ActionRow::builder().use_markup(false).title(text).build();
+    row.add_prefix(&accessible::icon("dialog-information-symbolic"));
+    list.append(&row);
+    list
+}
+
 /// The title of `request`: "Install gimp".
 pub(crate) fn title(request: &Request) -> String {
     let one = |names: &[String]| match names {
@@ -1022,8 +1027,32 @@ pub(crate) fn title(request: &Request) -> String {
     }
 }
 
-/// The title of the end of a committed `request`.
-fn committed_title(request: &Request) -> String {
+/// The label of the button that applies the undo `summary` plans: what it does to the packages.
+fn undo_label(summary: &Summary) -> String {
+    let installs = summary.install.len().saturating_add(summary.reinstall.len());
+    match (installs, summary.upgrade.len(), summary.downgrade.len(), summary.remove.len()) {
+        (0, 1.., 0, 0) => tr!("gui-plan-undo-upgrade"),
+        (0, 0, 1.., 0) => tr!("gui-plan-undo-downgrade"),
+        (0, 0, 0, 1..) => tr!("gui-plan-remove-apply"),
+        (1.., 0, 0, 0) => tr!("gui-plan-undo-reinstall"),
+        _ => tr!("gui-plan-undo-apply"),
+    }
+}
+
+/// The title of the end of a committed undo, which did `summary`.
+fn undone_title(summary: &Summary) -> String {
+    let versions = [&summary.install, &summary.upgrade, &summary.downgrade, &summary.reinstall]
+        .iter()
+        .fold(0_usize, |count, group| count.saturating_add(group.len()));
+    if versions == 0 && !summary.remove.is_empty() {
+        tr!("gui-end-undone-removed", count = summary.remove.len())
+    } else {
+        tr!("gui-end-undone", count = versions)
+    }
+}
+
+/// The title of the end of a committed `request`, which did `summary`.
+fn committed_title(request: &Request, summary: &Summary) -> String {
     match request {
         Request::Install(names) => match names.as_slice() {
             [name] => tr!("gui-end-installed-one", name = printable(name)),
@@ -1035,7 +1064,7 @@ fn committed_title(request: &Request) -> String {
             _ => tr!("gui-end-removed", count = names.len()),
         },
         Request::Upgrade { .. } => tr!("gui-end-upgraded"),
-        Request::Undo => tr!("gui-end-undone"),
+        Request::Undo => undone_title(summary),
         Request::Refresh { .. } => tr!("gui-end-refreshed"),
     }
 }
@@ -1347,7 +1376,7 @@ fn headline(outcome: &Outcome<'_>) -> (&'static str, &'static str, String, Strin
         piko_dbus::outcome::COMMITTED => (
             "object-select-symbolic",
             "success",
-            committed_title(outcome.request),
+            committed_title(outcome.request, outcome.summary),
             tr!(
                 "gui-end-summary",
                 install = outcome.summary.install.len(),
@@ -2048,6 +2077,36 @@ mod tests {
             "Nothing to install, 1 package to update, 1 package to downgrade, nothing to remove."
         );
         assert_eq!(plain(disk(Change::Grows(0))), "No change");
+    }
+
+    #[test]
+    fn an_undo_says_what_it_does_to_the_packages() {
+        let lines = |count: usize| {
+            let line = crate::transaction::plan::Line {
+                name: "a".to_owned(),
+                version: "1-1".to_owned(),
+                from: None,
+                size: None,
+                reason: None,
+            };
+            vec![line; count]
+        };
+        let downgrade = Summary { downgrade: lines(2), ..Summary::default() };
+        let remove = Summary { remove: lines(1), ..Summary::default() };
+        let install = Summary { install: lines(1), ..Summary::default() };
+        let both = Summary { downgrade: lines(1), remove: lines(1), ..Summary::default() };
+
+        let upgrade = Summary { upgrade: lines(1), ..Summary::default() };
+        assert_eq!(undo_label(&upgrade), "Upgrade");
+        assert_eq!(undo_label(&downgrade), "Downgrade");
+        assert_eq!(undo_label(&remove), "Remove");
+        assert_eq!(undo_label(&install), "Reinstall");
+        assert_eq!(undo_label(&both), "Undo these changes");
+
+        let title = |summary| committed_title(&Request::Undo, summary);
+        assert_eq!(title(&downgrade), "The previous versions of the packages are installed again");
+        assert_eq!(title(&both), "The previous version of the package is installed again");
+        assert_eq!(title(&remove), "The added package is removed");
     }
 
     /// A cancelled commit ran some of its steps, and a refresh that failed changed no package.

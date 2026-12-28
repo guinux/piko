@@ -259,13 +259,17 @@ txn-undo-lost =
        *[other] {" "}et { $more } de plus
     }
 txn-undo-lost-unnamed = la transaction pouvait écraser ou supprimer des fichiers, et l'historique ne les nomme pas{"\u00A0"}; ils ne reviennent pas
+txn-undo-merged =
+    le .pacnew de ces fichiers de configuration a été fusionné ou supprimé depuis la transaction{"\u00A0"}; vérifiez que la version précédente peut les lire{"\u00A0"}: { $paths }{ $more ->
+        [0] {""}
+       *[other] {" "}et { $more } de plus
+    }
 txn-undo-left =
     la transaction a laissé ces fichiers, et l'annulation n'y touche pas{"\u00A0"}: { $paths }{ $more ->
         [0] {""}
        *[other] {" "}et { $more } de plus
     }
-txn-undo-limits = ce que les scriptlets ont fait et les données converties par une version plus récente ne reviennent pas
-txn-undo-partial-upgrade = la prochaine mise à jour du système réinstalle les versions plus récentes{"\u00A0"}; d'ici là, un paquet que vous installez peut en avoir besoin
+txn-undo-limits = seuls les paquets changent{"\u00A0"}; vos réglages, vos données et ce que les scriptlets ont fait ne reviennent pas à un état antérieur
 
 # The cache directory a download goes into did not exist, and was created.
 txn-creating-cache = le cache { $path } n'existe pas, création...

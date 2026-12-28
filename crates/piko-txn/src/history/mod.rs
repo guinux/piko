@@ -1000,7 +1000,7 @@ fn transaction_id(started: i64) -> String {
 }
 
 /// The path a `.pacnew` was diverted from.
-fn strip_pacnew(path: &Path) -> PathBuf {
+pub(crate) fn strip_pacnew(path: &Path) -> PathBuf {
     self::strip_suffix(path, ".pacnew")
 }
 

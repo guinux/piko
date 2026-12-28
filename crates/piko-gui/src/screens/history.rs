@@ -218,7 +218,12 @@ enum Undo {
     #[default]
     None,
     /// The next undo takes it.
-    Next,
+    Next {
+        /// The label of the button.
+        button: String,
+        /// The sentence under the button.
+        note: Option<String>,
+    },
     /// The next undo would take it, and cannot, for this reason.
     Refused(String),
     /// The newer transactions must be undone first.
@@ -567,14 +572,20 @@ impl History {
 
         match &entry.undo {
             Undo::None => {}
-            Undo::Next => {
+            Undo::Next { button, note } => {
                 let button = gtk::Button::builder()
-                    .label(tr!("gui-history-undo"))
+                    .label(button)
                     .halign(gtk::Align::Start)
                     .css_classes(["pill"])
                     .build();
                 button.connect_clicked(|_| transaction::ask(Request::Undo));
-                details.append(&button);
+                let action =
+                    gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
+                action.append(&button);
+                if let Some(note) = note {
+                    action.append(&label(note, &["dim-label"]));
+                }
+                details.append(&action);
             }
             Undo::Refused(reason) => details.append(&label(
                 &tr!("gui-history-undo-refused", reason = reason.as_str()),
@@ -758,7 +769,7 @@ fn undo_states<'a>(
         if std::ptr::eq(record, next.transaction) {
             found = true;
             return match &next.refused {
-                None => Undo::Next,
+                None => offer(&next.steps, next.resumed),
                 Some(failure) => Undo::Refused(i18n::localized(failure)),
             };
         }
@@ -772,6 +783,35 @@ fn undo_states<'a>(
             && !record.id.as_deref().is_some_and(|id| undone.contains(id));
         if could { Undo::Later } else { Undo::None }
     })
+}
+
+/// The button that undoes a transaction, and the sentence under it. `steps` is what the undo does,
+/// and `resumed` whether an undo of the transaction stopped part way.
+///
+/// The button names the change to the packages, because a user can take a bare "undo" for a restore
+/// of the system. A resumed undo has fewer steps than the changes the details list, so its button
+/// gives no number and says that it resumes.
+fn offer(steps: &[Action], resumed: bool) -> Undo {
+    let counts = Counts::of(steps);
+    let button = match counts {
+        _ if resumed => tr!("gui-history-undo-resume"),
+        Counts { installed: 0, upgraded: count @ 1.., downgraded: 0, removed: 0 } => {
+            tr!("gui-history-undo-upgrade", count = count)
+        }
+        Counts { installed: 0, upgraded: 0, downgraded: count @ 1.., removed: 0 } => {
+            tr!("gui-history-undo-downgrade", count = count)
+        }
+        Counts { installed: 0, upgraded: 0, downgraded: 0, removed: count @ 1.. } => {
+            tr!("gui-history-undo-remove", count = count)
+        }
+        Counts { installed: count @ 1.., upgraded: 0, downgraded: 0, removed: 0 } => {
+            tr!("gui-history-undo-reinstall", count = count)
+        }
+        _ => tr!("gui-history-undo"),
+    };
+    // An undo that only removes packages brings no version back.
+    let brings_back = counts.installed > 0 || counts.updated() > 0;
+    Undo::Next { button, note: brings_back.then(|| tr!("gui-history-undo-note")) }
 }
 
 /// The last `count` transactions of `system`, newest first, or why they cannot be read.
@@ -1177,7 +1217,8 @@ mod tests {
             let next = session::next_undo(records, &local);
             undo_states(records, next.as_ref()).collect::<Vec<_>>()
         };
-        assert_eq!(states(&records), [Undo::None, Undo::None, Undo::Next, Undo::Later, Undo::None]);
+        let next = offer(&[installed("vim")], false);
+        assert_eq!(states(&records), [Undo::None, Undo::None, next, Undo::Later, Undo::None]);
         let badges: Vec<bool> =
             newest_entries(&records, SHOWN).iter().map(|entry| entry.state.is_some()).collect();
         assert_eq!(badges, [false, true, false, false, false]);
@@ -1187,6 +1228,38 @@ mod tests {
         let states = states(&records);
         assert!(matches!(states.first(), Some(Undo::Refused(_))), "{states:?}");
         assert!(states.iter().skip(1).all(|state| *state == Undo::None), "{states:?}");
+    }
+
+    /// A bare "undo" reads as a restore of the system, so the button says what happens to the
+    /// packages.
+    #[test]
+    fn the_button_of_an_undo_names_what_happens_to_the_packages() {
+        let plain = |text: String| text.replace(['\u{2068}', '\u{2069}'], "");
+        let offered = |steps: &[Action], resumed| match offer(steps, resumed) {
+            Undo::Next { button, note } => (plain(button), note.is_some()),
+            other => panic!("{other:?}"),
+        };
+        let downgraded = |name: &str| Action::Downgraded {
+            name: name.to_owned(),
+            from: "2-1".to_owned(),
+            to: "1-1".to_owned(),
+        };
+        let general = ("Undo these package changes…".to_owned(), true);
+
+        let two = [downgraded("a"), downgraded("b")];
+        assert_eq!(offered(&two, false), ("Downgrade these 2 packages…".to_owned(), true));
+        assert_eq!(offered(&two[..1], false), ("Downgrade this package…".to_owned(), true));
+        assert_eq!(offered(&[installed("a")], false).0, "Reinstall this package…");
+        assert_eq!(offered(&[downgraded("a"), removed("b")], false), general);
+        let again = ("Upgrade this package again…".to_owned(), true);
+        assert_eq!(offered(&[upgraded("a")], false), again, "it undoes a downgrade");
+        let resume = "Resume the interrupted operation…".to_owned();
+        assert_eq!(offered(&two, true), (resume.clone(), true));
+        assert_eq!(offered(&[removed("a")], true), (resume, false));
+
+        // No version comes back, so the button has no sentence that says so.
+        let removal = offered(&[removed("a"), removed("b")], false);
+        assert_eq!(removal, ("Remove these 2 packages…".to_owned(), false));
     }
 
     fn entry_like(entry: &Entry) -> Entry {
@@ -1220,7 +1293,7 @@ mod tests {
         assert!(!older || entries.len() == SHOWN);
         assert!(!entries.is_empty());
         assert!(entries.len() <= SHOWN);
-        let offered = |entry: &&Entry| matches!(entry.undo, Undo::Next | Undo::Refused(_));
+        let offered = |entry: &&Entry| matches!(entry.undo, Undo::Next { .. } | Undo::Refused(_));
         assert!(entries.iter().filter(offered).count() <= 1);
         let starts: Vec<i64> = entries.iter().filter_map(|entry| entry.started).collect();
         assert!(starts.windows(2).all(|pair| pair.first() >= pair.last()));

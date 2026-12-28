@@ -264,7 +264,7 @@ gui-history-title-removal = { $others ->
    *[other] Remove { $name } and { $others } other packages
 }
 gui-history-title-other = No package changed
-gui-history-title-undo = Undo of a transaction
+gui-history-title-undo = Package changes undone
 gui-history-installed = { $count } installed
 gui-history-upgraded = { $count } upgraded
 gui-history-downgraded = { $count } downgraded
@@ -283,7 +283,27 @@ gui-history-command = Command
 gui-history-hooks = Hooks
 gui-history-left = .pacnew and .pacsave files left
 gui-history-undone = Undone
-gui-history-undo = Undo this transaction…
+# The button that undoes a transaction. It names what happens to the packages: nobody must take it for
+# a restore of the system. The first text is for an undo that does several things.
+gui-history-undo = Undo these package changes…
+gui-history-undo-resume = Resume the interrupted operation…
+gui-history-undo-upgrade = { $count ->
+    [one] Upgrade this package again…
+   *[other] Upgrade these { $count } packages again…
+}
+gui-history-undo-downgrade = { $count ->
+    [one] Downgrade this package…
+   *[other] Downgrade these { $count } packages…
+}
+gui-history-undo-remove = { $count ->
+    [one] Remove this package…
+   *[other] Remove these { $count } packages…
+}
+gui-history-undo-reinstall = { $count ->
+    [one] Reinstall this package…
+   *[other] Reinstall these { $count } packages…
+}
+gui-history-undo-note = Installs the previous versions of the packages again.
 gui-history-undo-refused = This transaction cannot be undone: { $reason }.
 gui-history-undo-later = To undo this transaction, undo the newer ones first.
 gui-change-installed = installed
@@ -421,7 +441,7 @@ gui-request-remove = { $count ->
    *[other] Remove { $count } packages
 }
 gui-request-upgrade = Update the system
-gui-request-undo = Undo the last transaction
+gui-request-undo = Undo the last package changes
 
 # The plan to review.
 gui-plan-summary = { $install ->
@@ -456,6 +476,7 @@ gui-plan-disk-grows = +{ $size }
 gui-plan-disk-shrinks = −{ $size }
 gui-plan-disk-same = No change
 gui-plan-upgrade-review = This update differs from the list of updates. Check it before you apply it.
+gui-plan-undo-scope = Only the packages change. Your settings, your data and what scriptlets did do not go back to an earlier state.
 gui-plan-notes = Notes
 gui-plan-warnings = Warnings
 gui-plan-held-title = { $count ->
@@ -489,7 +510,10 @@ gui-plan-reason-unneeded = no longer needed
 gui-plan-reason-blocking = in the way of the request
 gui-plan-install-apply = Apply
 gui-plan-upgrade-apply = Update
-gui-plan-undo-apply = Undo
+gui-plan-undo-apply = Undo these changes
+gui-plan-undo-upgrade = Upgrade
+gui-plan-undo-downgrade = Downgrade
+gui-plan-undo-reinstall = Reinstall
 gui-plan-remove-apply = Remove
 gui-held-confirm-title = { $count ->
     [one] Remove a protected package?
@@ -576,7 +600,14 @@ gui-end-removed = { $count ->
    *[other] { $count } packages are removed
 }
 gui-end-upgraded = The system is up to date
-gui-end-undone = The transaction is undone
+gui-end-undone = { $count ->
+    [one] The previous version of the package is installed again
+   *[other] The previous versions of the packages are installed again
+}
+gui-end-undone-removed = { $count ->
+    [one] The added package is removed
+   *[other] The added packages are removed
+}
 gui-end-refreshed = The repositories are refreshed
 gui-end-refreshed-detail = { $count ->
     [one] { $count } repository was checked.

@@ -1307,7 +1307,7 @@ fn an_undo_reverses_the_last_transaction_with_its_own_action() {
     assert_eq!(seen.outcome, "not authorized");
     assert!(!system.installed());
     let ids: Vec<&str> = said.iter().map(|(_, id)| id.as_str()).collect();
-    assert_eq!(ids, ["txn-undo-subject", "txn-undo-limits", "txn-undo-partial-upgrade"]);
+    assert_eq!(ids, ["txn-undo-subject", "txn-undo-limits"]);
     assert_eq!(seen.steps, [(step::INSTALL.to_owned(), "foo".to_owned(), "1.0.0-1".to_owned())]);
 
     let (_, seen) = undo(&system, vec![action::PLAN, action::UNDO]);

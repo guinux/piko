@@ -278,7 +278,7 @@ gui-history-title-removal = { $others ->
    *[other] Supprimer { $name } et { $others } autres paquets
 }
 gui-history-title-other = Aucun paquet modifié
-gui-history-title-undo = Retour en arrière
+gui-history-title-undo = Changements de paquets défaits
 gui-history-installed = { $count ->
     [one] 1 installé
    *[other] { $count } installés
@@ -309,9 +309,30 @@ gui-history-command = Commande
 gui-history-hooks = Hooks
 gui-history-left = Fichiers .pacnew et .pacsave laissés
 gui-history-undone = Défaite
-gui-history-undo = Revenir en arrière…
-gui-history-undo-refused = Impossible de revenir avant cette transaction{"\u00A0"}: { $reason }.
-gui-history-undo-later = Pour revenir avant cette transaction, défaites d'abord les plus récentes.
+# Le bouton qui défait une transaction. Il nomme ce qui arrive aux paquets : personne ne doit le
+# prendre pour une restauration du système. Le premier texte sert quand plusieurs
+# choses changent.
+gui-history-undo = Défaire ces changements de paquets…
+gui-history-undo-resume = Reprendre l'opération interrompue…
+gui-history-undo-upgrade = { $count ->
+    [one] Remettre à niveau ce paquet…
+   *[other] Remettre à niveau ces { $count } paquets…
+}
+gui-history-undo-downgrade = { $count ->
+    [one] Rétrograder ce paquet…
+   *[other] Rétrograder ces { $count } paquets…
+}
+gui-history-undo-remove = { $count ->
+    [one] Supprimer ce paquet…
+   *[other] Supprimer ces { $count } paquets…
+}
+gui-history-undo-reinstall = { $count ->
+    [one] Réinstaller ce paquet…
+   *[other] Réinstaller ces { $count } paquets…
+}
+gui-history-undo-note = Remet les versions précédentes des paquets.
+gui-history-undo-refused = Cette transaction ne peut pas être défaite{"\u00A0"}: { $reason }.
+gui-history-undo-later = Pour défaire cette transaction, défaites d'abord les plus récentes.
 gui-change-installed = installé
 gui-change-reinstalled = réinstallé
 gui-change-upgraded = mis à niveau
@@ -447,7 +468,7 @@ gui-request-remove = { $count ->
    *[other] Supprimer { $count } paquets
 }
 gui-request-upgrade = Mettre à jour le système
-gui-request-undo = Revenir avant la dernière transaction
+gui-request-undo = Défaire les derniers changements de paquets
 
 # Le plan à valider.
 gui-plan-summary = { $install ->
@@ -482,6 +503,7 @@ gui-plan-disk-grows = +{ $size }
 gui-plan-disk-shrinks = −{ $size }
 gui-plan-disk-same = Inchangé
 gui-plan-upgrade-review = Cette mise à jour diffère de la liste affichée. Vérifiez-la avant de l'appliquer.
+gui-plan-undo-scope = Seuls les paquets changent. Vos réglages, vos données et ce que les scriptlets ont fait ne reviennent pas à un état antérieur.
 gui-plan-notes = Remarques
 gui-plan-warnings = Avertissements
 gui-plan-held-title = { $count ->
@@ -515,7 +537,10 @@ gui-plan-reason-unneeded = n'est plus nécessaire
 gui-plan-reason-blocking = empêche la demande d'aboutir
 gui-plan-install-apply = Appliquer
 gui-plan-upgrade-apply = Mettre à jour
-gui-plan-undo-apply = Revenir en arrière
+gui-plan-undo-apply = Défaire ces changements
+gui-plan-undo-upgrade = Remettre à niveau
+gui-plan-undo-downgrade = Rétrograder
+gui-plan-undo-reinstall = Réinstaller
 gui-plan-remove-apply = Supprimer
 gui-held-confirm-title = { $count ->
     [one] Supprimer un paquet protégé{" "}?
@@ -602,7 +627,14 @@ gui-end-removed = { $count ->
    *[other] { $count } paquets sont supprimés
 }
 gui-end-upgraded = Le système est à jour
-gui-end-undone = La transaction est défaite
+gui-end-undone = { $count ->
+    [one] La version précédente du paquet est réinstallée
+   *[other] Les versions précédentes des paquets sont réinstallées
+}
+gui-end-undone-removed = { $count ->
+    [one] Le paquet ajouté est supprimé
+   *[other] Les paquets ajoutés sont supprimés
+}
 gui-end-refreshed = Les dépôts sont rafraîchis
 gui-end-refreshed-detail = { $count ->
     [one] { $count } dépôt vérifié.
