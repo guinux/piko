@@ -3836,8 +3836,20 @@ impl UpdatedKernel {
         self.root.path().join(crate::kept_modules::RECORD_DIR).join(release)
     }
 
-    fn clean(&self, running: &str) -> Result<crate::session::CleanedModules> {
-        crate::session::clean_modules_except(self.root.path(), self.db.path(), running)
+    /// Installs an unrelated package while the kernel `running` runs.
+    fn install_another(&self, running: &str) -> Result<Report> {
+        let package = write_raw_package(
+            self.cache.path(),
+            "foo",
+            "1.0.0-1",
+            &[
+                ("usr/", tar::EntryType::Directory),
+                ("usr/bin/", tar::EntryType::Directory),
+                ("usr/bin/foo", tar::EntryType::Regular),
+            ],
+        );
+        let steps = vec![install_step(package)];
+        run_steps_on(running, self.cache.path(), self.db.path(), self.root.path(), steps)
     }
 }
 
@@ -3887,8 +3899,8 @@ fn the_running_kernel_is_installed_again_over_its_kept_modules() {
     assert!(system.modules(RUNNING, "vmlinuz").is_file());
     assert!(!system.modules("6.12.2-1-MANJARO", "").exists());
     // The record is still there, and its files have an owner again.
-    let cleaned = system.clean("6.6.1-1-lts").unwrap();
-    assert_eq!(cleaned.deleted, [RUNNING]);
+    let report = system.install_another("6.6.1-1-lts").unwrap();
+    assert!(report.warnings().is_empty(), "{report:?}");
     assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
     assert!(!system.record(RUNNING).exists());
 }
@@ -3908,21 +3920,31 @@ fn a_file_no_record_lists_is_still_a_conflict() {
 }
 
 #[test]
-fn the_cleanup_waits_for_another_kernel_then_deletes_what_was_kept() {
+fn the_first_transaction_under_another_kernel_deletes_what_was_kept() {
     let system = UpdatedKernel::new();
     // What `depmod` writes, and a file nobody recorded.
     std::fs::write(system.modules(RUNNING, "modules.dep"), b"").unwrap();
 
-    assert!(system.clean(RUNNING).unwrap().deleted.is_empty());
+    system.install_another(RUNNING).unwrap();
     assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
 
-    let cleaned = system.clean("6.12.2-1-MANJARO").unwrap();
-    assert_eq!(cleaned.deleted, [RUNNING]);
-    assert!(cleaned.problems.is_empty(), "{:?}", cleaned.problems);
+    let report = system.install_another("6.12.2-1-MANJARO").unwrap();
+    assert!(report.warnings().is_empty(), "{report:?}");
     assert!(!system.modules(RUNNING, "").exists());
     assert!(!system.record(RUNNING).exists());
     assert!(system.modules("6.12.2-1-MANJARO", "kernel/usb.ko.zst").is_file());
-    assert!(!system.db.path().join("db.lck").exists());
+}
+
+/// The user can answer a refusal with an undo, which takes the files back.
+#[test]
+fn a_refused_transaction_deletes_no_kept_module() {
+    let system = UpdatedKernel::new();
+    std::fs::create_dir_all(system.root.path().join("usr/bin")).unwrap();
+    std::fs::write(system.root.path().join("usr/bin/foo"), b"the user's").unwrap();
+    let refused = system.install_another("6.12.2-1-MANJARO");
+    assert!(matches!(refused, Err(Error::FileConflicts { .. })), "{refused:?}");
+    assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
+    assert!(system.record(RUNNING).is_file());
 }
 
 #[test]
@@ -3930,7 +3952,7 @@ fn the_cleanup_leaves_a_file_it_did_not_record() {
     let system = UpdatedKernel::new();
     let own = system.modules(RUNNING, "kernel/own.ko");
     std::fs::write(&own, b"the user's").unwrap();
-    assert_eq!(system.clean("6.12.2-1-MANJARO").unwrap().deleted, [RUNNING]);
+    system.install_another("6.12.2-1-MANJARO").unwrap();
     assert!(own.is_file());
     assert!(!system.modules(RUNNING, "kernel/usb.ko.zst").exists());
 }
@@ -3946,31 +3968,24 @@ fn the_cleanup_follows_no_link() {
     std::fs::remove_dir_all(&kernel).unwrap();
     std::os::unix::fs::symlink(&moved, &kernel).unwrap();
 
-    let cleaned = system.clean("6.12.2-1-MANJARO").unwrap();
-    assert_eq!((cleaned.deleted.len(), cleaned.problems.len()), (0, 1), "{cleaned:?}");
+    let report = system.install_another("6.12.2-1-MANJARO").unwrap();
+    assert_eq!(report.modules_problems.len(), 1, "{report:?}");
     assert!(moved.join("usb.ko.zst").is_file());
     assert!(system.record(RUNNING).is_file());
 }
 
-/// A lock, a stopped transaction or a file list that cannot be read: who owns a file is not known.
+/// With a file list that cannot be read, who owns a file is not known.
 #[test]
 fn the_cleanup_deletes_nothing_when_the_owners_are_not_known() {
+    use crate::kept_modules::Problem;
+
     let system = UpdatedKernel::new();
-    let refused = || {
-        let error = system.clean("6.12.2-1-MANJARO").unwrap_err();
-        assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
-        error
-    };
-    let lock = DbLock::acquire(system.db.path()).unwrap();
-    assert!(matches!(refused(), Error::Database(_)));
-    lock.release().unwrap();
-
-    let journal = Journal::begin(system.db.path(), system.root.path(), &[], None).unwrap();
-    assert!(matches!(refused(), Error::UnfinishedTransaction { .. }));
-    journal.finish().unwrap();
-
     std::fs::write(system.db.path().join("local/linux-6.12.2-1/files"), b"\xff").unwrap();
-    assert!(matches!(refused(), Error::UnreadableEntry { .. }));
+    let (root, db) = (system.root.path(), system.db.path());
+    let problems = crate::kept_modules::clean(root, db, "6.12.2-1-MANJARO");
+    assert!(matches!(problems.as_slice(), [Problem::NotCleaned { .. }]), "{problems:?}");
+    assert!(system.modules(RUNNING, "kernel/usb.ko.zst").is_file());
+    assert!(system.record(RUNNING).is_file());
 }
 
 /// What an interrupted write of a record left lists nothing, and goes.
@@ -3979,8 +3994,8 @@ fn the_cleanup_deletes_a_record_that_was_cut_short() {
     let system = UpdatedKernel::new();
     let cut = system.record("6.12.9-1-MANJARO.new");
     std::fs::write(&cut, b"usr/lib/modules/6.12.9-1-MANJ").unwrap();
-    let cleaned = system.clean(RUNNING).unwrap();
-    assert!(cleaned.problems.is_empty(), "{:?}", cleaned.problems);
+    let report = system.install_another(RUNNING).unwrap();
+    assert!(report.warnings().is_empty(), "{report:?}");
     assert!(!cut.exists());
 }
 

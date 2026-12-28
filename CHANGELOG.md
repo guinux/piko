@@ -34,10 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The history of piko (`piko-history`) records the architecture and the install reason of each
   package that a transaction replaced or removed, and a checksum of the packages installed before
   it. A transaction made before this version has none of them.
-- An update of the running kernel leaves its modules on disk until the system restarts, so a device
-  plugged in before that still works. `piko-clean-modules.service` deletes them at the first start
-  with another kernel. A package of piko installs this unit and its link in
-  `multi-user.target.wants`, as `just install` does.
+- An update of the running kernel leaves its modules on disk, so a device plugged in before the
+  restart still works. The first transaction after a restart with another kernel deletes them.
 - After a transaction, piko names the services that still run the old version of a file it replaced,
   and asks which ones to restart. The default answer is none. With `--noconfirm`, it only shows the
   `systemctl` command. The end page of a transaction in `piko-gui` has a check box for each service,
@@ -91,8 +89,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     services. `piko_db::Limits` has `process_bytes`;
   - the D-Bus service sends `ServicesStale` before `Finished`, and has the method `RestartServices`,
     which asks polkit for `org.manjaro.Piko1.restart-services`;
-  - `piko_txn::Report` has `modules_kept`, `modules_problem` and `modules_note`,
-    `piko_txn::session::clean_kept_modules` deletes the modules, and
+  - `piko_txn::Report` has `modules_kept`, `modules_problems` and `modules_note`, and
     `piko_txn::conflict::FilesystemContext` has `kept_module`;
   - `piko_txn::history::Former` is a package as it was before a transaction, and
     `piko_txn::history::Record` has `former`, `marked`, `undoes`, `set_before` and `destroyed`. Code

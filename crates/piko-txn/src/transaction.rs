@@ -161,8 +161,9 @@ pub struct Report {
     /// The release of the running kernel, when the transaction left its modules on disk without an
     /// owner. See [`crate::kept_modules`].
     pub modules_kept: Option<String>,
-    /// Why the modules of the running kernel were deleted instead.
-    pub modules_problem: Option<crate::kept_modules::Problem>,
+    /// Why the modules of the running kernel were deleted instead, and why those kept for a kernel
+    /// that does not run any more are still there.
+    pub modules_problems: Vec<crate::kept_modules::Problem>,
     /// The programs that still run a file this transaction replaced or removed. A frontend can
     /// offer [`crate::services::restart`] for the services.
     ///
@@ -203,8 +204,8 @@ impl Report {
     ///
     /// It covers a scriptlet or a hook whose output was cut, a hook that failed or was skipped,
     /// a hook file that could not be used, a record that could not be written, a backup file
-    /// that was not preserved, a file that could not be removed, and modules of the running kernel
-    /// that were not kept. None of them changes the outcome of the transaction.
+    /// that was not preserved, a file that could not be removed, and modules that were not kept,
+    /// or not deleted later. None of them changes the outcome of the transaction.
     ///
     /// The hook that stopped a transaction is not here: the error names it.
     ///
@@ -226,7 +227,7 @@ impl Report {
             Message::new("txn-error-quoted").arg("text", piko_db::printable_lines(&problem))
         }));
         warnings.extend(self.history_problems.iter().map(piko_i18n::Localize::message));
-        warnings.extend(self.modules_problem.iter().map(piko_i18n::Localize::message));
+        warnings.extend(self.modules_problems.iter().map(piko_i18n::Localize::message));
         for run in &self.hooks {
             let hook = piko_db::printable(&run.name);
             if run.outcome.as_ref().is_some_and(|outcome| outcome.truncated) {
@@ -2296,7 +2297,7 @@ impl Transaction<Staged<'_>> {
                         commit.report.modules_kept = Some(kept.release.clone());
                         let _ = recorded_modules.set(kept);
                     }
-                    Err(problem) => commit.report.modules_problem = Some(problem),
+                    Err(problem) => commit.report.modules_problems.push(problem),
                 }
             }
             match step {
@@ -2388,7 +2389,9 @@ impl Transaction<Staged<'_>> {
         link_update.write(&self.dbpath);
         // The transaction is complete. A read of `/proc` can wait for a process that is stuck, so
         // it must not keep the journal open.
-        if self.running.is_some() {
+        if let Some(running) = &self.running {
+            let problems = kept_modules::clean(&self.root_path, &self.dbpath, running);
+            commit.report.modules_problems.extend(problems);
             commit.report.stale = crate::services::left_by(&summary, &self.root_path);
         }
         Ok(())

@@ -1,10 +1,10 @@
-//! The modules of the running kernel, kept on disk until the system restarts.
+//! The modules of the running kernel, kept on disk while it runs.
 //!
 //! The kernel loads a module when a device or a program first needs it, from
 //! `/usr/lib/modules/<release>`. An update of the running kernel deletes that directory, so a
 //! device plugged in afterwards, a file system mounted for the first time or a new firewall rule
-//! fails until the restart. libalpm deletes it. piko leaves the files where they are, and
-//! [`crate::session::clean_kept_modules`] deletes them once another kernel runs.
+//! fails until the restart. libalpm deletes it. piko leaves the files where they are, and the first
+//! transaction that completes while another kernel runs deletes them.
 //!
 //! # What stays
 //!
@@ -28,13 +28,14 @@
 //! - which files a package can take back. An undo before the restart installs the same kernel over
 //!   them, and they are not a conflict.
 //!
-//! The directory is outside the database path, because the systemd unit that runs the cleanup
-//! names it.
-//!
 //! # It never stops a transaction
 //!
 //! When the record cannot be written, the modules are deleted as libalpm does, and the report
 //! has a [`Problem`]. Without a record, the files would stay forever.
+//!
+//! The cleanup runs once the transaction is complete. So a transaction that is refused or stops
+//! part-way deletes none of them, and the database names the owner of each file. A cleanup that
+//! fails is a [`Problem`] too, and the next transaction tries again.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
@@ -49,8 +50,8 @@ use crate::error::{Error, IoAction, Result};
 use crate::hook::Summary;
 use crate::rootfs::{self, RootDir};
 
-/// Where the records are, relative to the root. The systemd unit of the cleanup names it.
-pub const RECORD_DIR: &str = "var/lib/piko/kept-modules";
+/// Where the records are, relative to the root.
+pub(crate) const RECORD_DIR: &str = "var/lib/piko/kept-modules";
 
 /// The directory of all kernels, relative to the root.
 const MODULES: &str = "usr/lib/modules";
@@ -97,7 +98,7 @@ pub enum Problem {
         /// What the system answered.
         reason: String,
     },
-    /// The cleanup could not delete the modules of a kernel. The next one tries again.
+    /// The modules kept for a kernel that does not run any more could not be deleted.
     #[error(
         "the kept modules of the kernel {} are not deleted: {}",
         piko_db::printable(release),
@@ -106,6 +107,13 @@ pub enum Problem {
     NotDeleted {
         /// The release of the kernel.
         release: String,
+        /// Why.
+        reason: String,
+    },
+    /// Nothing was deleted, because the kernels that have kept modules, or the owners of these
+    /// files, could not be read.
+    #[error("the kept modules of the old kernels are not deleted: {}", piko_db::printable(reason))]
+    NotCleaned {
         /// Why.
         reason: String,
     },
@@ -233,7 +241,15 @@ fn releases(root: &Path) -> Result<Vec<String>> {
     let failed = |source| Error::io(&directory, IoAction::Read, source);
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // A file in the place of a directory holds no record either.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
         Err(error) => return Err(failed(error)),
     };
     let mut releases = Vec::new();
@@ -282,28 +298,34 @@ fn read(root: &Path, release: &str) -> Result<BTreeSet<PathBuf>> {
         .collect()
 }
 
-/// The kernels that have a record under `root` and do not run, by release.
-pub(crate) fn stale(root: &Path, running: &str) -> Result<Vec<String>> {
-    let mut releases = self::releases(root)?;
-    releases.retain(|release| release != running);
-    Ok(releases)
+/// Deletes the modules kept for each kernel other than `running`, and returns what went wrong.
+///
+/// The caller holds `db.lck`, and no transaction is part-way: the database at `dbpath` then names
+/// the owner of each file.
+pub(crate) fn clean(root: &Path, dbpath: &Path, running: &str) -> Vec<Problem> {
+    let cleaned = self::releases(root).and_then(|mut releases| {
+        releases.retain(|release| release != running);
+        if releases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = dbpath.join("local");
+        let local = LocalDatabase::open(&path).map_err(|error| Error::local_db(path, error))?;
+        self::delete(root, &local, &releases)
+    });
+    cleaned
+        .unwrap_or_else(|error| vec![Problem::NotCleaned { reason: piko_db::with_causes(&error) }])
 }
 
 /// Deletes the files recorded for each of `releases` that no package of `local` owns, then the
 /// index `depmod` wrote, the directories this empties, and the record.
 ///
-/// Returns the kernels whose modules are gone, and a [`Problem`] for each other one. The record of
-/// such a kernel stays. The caller holds `db.lck`.
+/// Returns a [`Problem`] for each kernel whose modules are still there. Its record stays.
 ///
 /// # Errors
 ///
 /// When the file list of an installed package cannot be read, because one of the files can be in
 /// it, and when the root cannot be opened.
-pub(crate) fn delete(
-    root: &Path,
-    local: &LocalDatabase,
-    releases: &[String],
-) -> Result<(Vec<String>, Vec<Problem>)> {
+fn delete(root: &Path, local: &LocalDatabase, releases: &[String]) -> Result<Vec<Problem>> {
     let prefix = format!("{MODULES}/");
     let mut owned: HashSet<PathBuf> = HashSet::new();
     for package in local {
@@ -318,17 +340,12 @@ pub(crate) fn delete(
         owned.extend(files.filter(|path| path.starts_with(&prefix)).map(PathBuf::from));
     }
     let directory = RootDir::open(root)?;
-    let (mut deleted, mut problems) = (Vec::new(), Vec::new());
-    for release in releases {
-        match self::delete_one(root, &directory, &owned, release) {
-            Ok(()) => deleted.push(release.clone()),
-            Err(error) => problems.push(Problem::NotDeleted {
-                release: release.clone(),
-                reason: piko_db::with_causes(&error),
-            }),
-        }
-    }
-    Ok((deleted, problems))
+    let problems = releases.iter().filter_map(|release| {
+        let error = self::delete_one(root, &directory, &owned, release).err()?;
+        let reason = piko_db::with_causes(&error);
+        Some(Problem::NotDeleted { release: release.clone(), reason })
+    });
+    Ok(problems.collect())
 }
 
 fn delete_one(
@@ -506,9 +523,8 @@ mod tests {
         std::fs::write(records.join(RUNNING), format!("{module}\n")).unwrap();
         std::fs::create_dir_all(root.path().join(&module)).unwrap();
 
-        let (deleted, problems) = delete(root.path(), &local, &[RUNNING.to_owned()]).unwrap();
+        let problems = delete(root.path(), &local, &[RUNNING.to_owned()]).unwrap();
 
-        assert!(deleted.is_empty(), "{deleted:?}");
         assert_eq!(problems.len(), 1, "{problems:?}");
         let said = problems.first().unwrap().to_string();
         assert!(said.contains("a.ko: Is a directory"), "{said}");

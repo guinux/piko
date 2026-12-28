@@ -432,6 +432,9 @@ impl Localize for kept_modules::Problem {
         let (id, release, reason) = match self {
             Self::NotKept { release, reason } => ("txn-modules-not-kept", release, reason),
             Self::NotDeleted { release, reason } => ("txn-modules-not-deleted", release, reason),
+            Self::NotCleaned { reason } => {
+                return Message::new("txn-modules-not-cleaned").arg("reason", said(reason));
+            }
         };
         Message::new(id).arg("release", piko_db::printable(release)).arg("reason", said(reason))
     }
@@ -1186,7 +1189,8 @@ mod tests {
         let release = || "6.12.1-1-MANJARO".to_owned();
         let modules = [
             kept_modules::Problem::NotKept { release: release(), reason: reason.clone() },
-            kept_modules::Problem::NotDeleted { release: release(), reason },
+            kept_modules::Problem::NotDeleted { release: release(), reason: reason.clone() },
+            kept_modules::Problem::NotCleaned { reason },
         ];
         all.extend(modules.iter().map(|each| (each.to_string(), each.message())));
         let undo = [

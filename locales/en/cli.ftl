@@ -566,8 +566,6 @@ services-prompt = Enter the numbers of the services to restart, or y for all (de
 services-prompt-one = Restart this service? [y/N]
 services-command = To restart them: { $command }
 services-restarted = The restarted services run the new version.
-# In the log of the system unit that runs when the system starts.
-clean-modules-deleted = deleted the modules of the kernel { $release }, which does not run any more
 txn-siglevel-never-hint = set SigLevel = Never in pacman.conf to install without checking signatures
 conf-unknown-directive = unknown directive '{ $directive }'
 history-bad-time = { $time } is not a time this understands; use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS+ZZZZ

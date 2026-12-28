@@ -260,9 +260,10 @@ txn-links-not-checked = the libraries that { $path } of { $package } needs are n
 
 # The modules of the running kernel, which piko leaves on disk after an update of that kernel.
 # $release is a version of the kernel, and $reason what the system answered.
-txn-modules-kept = the modules of the running kernel { $release } stay on disk until the system restarts
+txn-modules-kept = the modules of the running kernel { $release } stay on disk: the first transaction after a restart deletes them
 txn-modules-not-kept = the modules of the running kernel { $release } are not kept: { $reason }
 txn-modules-not-deleted = the kept modules of the kernel { $release } are not deleted: { $reason }
+txn-modules-not-cleaned = the kept modules of the old kernels are not deleted: { $reason }
 
 # The programs that still run a file the transaction replaced. $outcome says how `systemctl` ended.
 txn-stale-programs = programs of your session or of the system still run the old version of files that the transaction replaced; log out or restart the system to end them

@@ -69,15 +69,10 @@ piko-assets:
 _piko-copy: piko-assets
     {{sudo}} install -Dm755 target/release/piko {{destdir}}/usr/bin/piko
     cd target/share && find . -type f -exec {{sudo}} install -Dm644 {} {{absolute_destdir}}/usr/share/{} \;
-    {{sudo}} install -Dm644 {{piko_data}}/piko-clean-modules.service {{destdir}}/usr/lib/systemd/system/piko-clean-modules.service
-    {{sudo}} install -d {{destdir}}/usr/lib/systemd/system/multi-user.target.wants
-    {{sudo}} ln -sfn ../piko-clean-modules.service {{destdir}}/usr/lib/systemd/system/multi-user.target.wants/piko-clean-modules.service
 
 # Removes what `piko-install` installed.
 piko-uninstall:
     sudo rm -f /usr/bin/piko \
-        /usr/lib/systemd/system/piko-clean-modules.service \
-        /usr/lib/systemd/system/multi-user.target.wants/piko-clean-modules.service \
         /usr/share/bash-completion/completions/piko \
         /usr/share/fish/vendor_completions.d/piko.fish \
         /usr/share/zsh/site-functions/_piko \

@@ -230,9 +230,10 @@ txn-links-not-checked = les bibliothèques dont { $path } de { $package } a beso
 
 # The modules of the running kernel, which piko leaves on disk after an update of that kernel.
 # $release is a version of the kernel, and $reason what the system answered.
-txn-modules-kept = les modules du noyau en cours { $release } restent sur le disque jusqu'au redémarrage
+txn-modules-kept = les modules du noyau en cours { $release } restent sur le disque{"\u00A0"}: la première transaction après un redémarrage les supprimera
 txn-modules-not-kept = les modules du noyau en cours { $release } ne sont pas gardés{"\u00A0"}: { $reason }
 txn-modules-not-deleted = les modules gardés du noyau { $release } ne sont pas supprimés{"\u00A0"}: { $reason }
+txn-modules-not-cleaned = les modules gardés des anciens noyaux ne sont pas supprimés{"\u00A0"}: { $reason }
 
 # The programs that still run a file the transaction replaced. $outcome says how `systemctl` ended.
 txn-stale-programs = des programmes de votre session ou du système utilisent encore l'ancienne version de fichiers que la transaction a remplacés{"\u00A0"}; fermez la session ou redémarrez le système pour y mettre fin

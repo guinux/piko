@@ -591,8 +591,6 @@ services-prompt = Entrez les numéros des services à relancer, ou o pour tous (
 services-prompt-one = Relancer ce service{"\u00A0"}? [o/N]
 services-command = Pour les relancer{"\u00A0"}: { $command }
 services-restarted = Les services relancés utilisent la nouvelle version.
-# In the log of the system unit that runs when the system starts.
-clean-modules-deleted = modules du noyau { $release } supprimés{"\u00A0"}: il n'est plus en cours d'exécution
 txn-siglevel-never-hint = mettez SigLevel = Never dans pacman.conf pour installer sans vérifier les signatures
 conf-unknown-directive = directive inconnue '{ $directive }'
 history-bad-time = { $time } n'est pas une date comprise{"\u00A0"}; utilisez YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS+ZZZZ
