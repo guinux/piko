@@ -1650,7 +1650,7 @@ fn stage_detail(stage: Stage, state: State, tracker: &Tracker, download: u64) ->
     match stage {
         Stage::Download => tr!(
             "gui-stage-download-detail",
-            count = tracker.files.0,
+            count = tracker.files.len(),
             size = i18n::size(tracker.bytes.1)
         ),
         Stage::Verify => {

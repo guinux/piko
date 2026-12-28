@@ -61,6 +61,9 @@ const BROKEN_LINKS: &str = "txn-error-broken-links";
 /// The identifier of the remedy that names the command `piko update`.
 const UPDATE: &str = "txn-remedy-update";
 
+/// The identifier of the remedy that names the command `piko refresh`.
+const REFRESH: &str = "txn-remedy-refresh";
+
 #[derive(Debug)]
 pub(crate) struct TransactionDialog {
     /// The system, once it is read.
@@ -908,13 +911,14 @@ impl TransactionDialog {
     }
 }
 
-/// What `message` says in the window: the remedy that names a command names the screen that does
-/// the same, and any other message is rendered as it is.
+/// What `message` says in the window: the remedy that names a command names the screen or the
+/// action that does the same, and any other message is rendered as it is.
 fn notice_text(message: &Message) -> String {
-    if message.id() == UPDATE {
-        return tr!("gui-remedy-update", screen = tr!("gui-screen-updates"));
+    match message.id() {
+        UPDATE => tr!("gui-remedy-update", screen = tr!("gui-screen-updates")),
+        REFRESH => tr!("gui-remedy-refresh", action = tr!("gui-refresh")),
+        _ => i18n::render(message),
     }
-    i18n::render(message)
 }
 
 /// The lock path `message` names when it is the local database's lock refusal, or a message
@@ -946,10 +950,13 @@ mod tests {
     }
 
     #[test]
-    fn the_remedy_of_an_update_names_the_screen_and_no_command() {
-        let text = notice_text(&Message::new(UPDATE)).replace(['\u{2068}', '\u{2069}'], "");
-        assert!(text.contains("“Updates”"), "{text}");
-        assert!(!text.contains("piko"), "{text}");
+    fn a_remedy_names_the_screen_or_the_action_and_no_command() {
+        for (id, named) in [(UPDATE, "“Updates”"), (REFRESH, "“Refresh the repositories”")]
+        {
+            let text = notice_text(&Message::new(id)).replace(['\u{2068}', '\u{2069}'], "");
+            assert!(text.contains(named), "{text}");
+            assert!(!text.contains("piko"), "{text}");
+        }
         let other = Message::new("txn-remedy-unfinished");
         assert_eq!(notice_text(&other), i18n::render(&other));
     }

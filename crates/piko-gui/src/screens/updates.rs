@@ -244,8 +244,7 @@ impl Component for Updates {
             .halign(gtk::Align::Center)
             .css_classes(["pill"])
             .build();
-        let states =
-            States::new(&scrolled, "object-select-symbolic").success_icon().empty_child(&refresh);
+        let states = States::new(&scrolled, "object-select-symbolic").empty_child(&refresh);
         let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
         top.append(&banner);
         top.append(&freshness);
@@ -387,11 +386,23 @@ impl Updates {
         widgets.dated.set_label(&dated);
         widgets.dated.set_visible(!dated.is_empty());
         if self.count == Some(0) {
-            widgets
-                .states
-                .empty(&tr!("gui-updates-none"), (!dated.is_empty()).then_some(dated.as_str()));
+            let (title, unknown) = no_update(&system.unchecked());
+            widgets.states.judge_empty(unknown.is_empty());
+            let detail = if unknown.is_empty() { dated } else { unknown };
+            widgets.states.empty(&title, (!detail.is_empty()).then_some(detail.as_str()));
         }
     }
+}
+
+/// What a screen says when it finds no update: a title, and what is not known, or nothing.
+/// `unchecked` is [`System::unchecked`]. The system is up to date only when it is empty.
+pub(crate) fn no_update(unchecked: &[String]) -> (String, String) {
+    if unchecked.is_empty() {
+        return (tr!("gui-updates-none"), String::new());
+    }
+    let unknown =
+        tr!("gui-updates-unchecked", count = unchecked.len(), names = unchecked.join(", "));
+    (tr!("gui-updates-none-found"), unknown)
 }
 
 /// How recent the repository databases are, as text. Each text is empty when it has nothing
@@ -830,6 +841,14 @@ fn find(system: &System) -> Found {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_is_up_to_date_only_when_every_repository_was_read() {
+        assert_eq!(no_update(&[]), (tr!("gui-updates-none"), String::new()));
+        let (title, unknown) = no_update(&["core".to_owned()]);
+        assert_eq!(title, tr!("gui-updates-none-found"));
+        assert!(unknown.contains("core"), "{unknown}");
+    }
 
     #[test]
     fn the_newest_database_dates_the_repositories_and_each_wrong_age_is_named() {

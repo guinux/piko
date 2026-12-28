@@ -299,7 +299,7 @@ impl Home {
     fn show(&self, widgets: &HomeWidgets, sender: &ComponentSender<Self>) {
         let (Some(system), Some(found)) = (&self.system, &self.found) else { return };
         let recency = updates::recency(system);
-        widgets.status.show(&found.updates, &recency.dated);
+        widgets.status.show(&found.updates, &system.unchecked(), &recency.dated);
         let rows = attention(found, &recency.warning, self.pending);
         widgets.attention.set_visible(!rows.is_empty());
         widgets.attention_list.remove_all();
@@ -372,11 +372,16 @@ impl Status {
     }
 
     /// Says whether the system is up to date, and `dated`, when its repositories were last
-    /// refreshed.
-    fn show(&self, updates: &Result<Totals, String>, dated: &str) {
+    /// refreshed. `unchecked` names the repositories whose updates cannot be known.
+    fn show(&self, updates: &Result<Totals, String>, unchecked: &[String], dated: &str) {
         let (icon, style, title, summary) = match updates {
             Ok(totals) if totals.count == 0 => {
-                ("object-select-symbolic", "success", tr!("gui-updates-none"), String::new())
+                let (title, unknown) = updates::no_update(unchecked);
+                if unknown.is_empty() {
+                    ("object-select-symbolic", "success", title, unknown)
+                } else {
+                    ("dialog-warning-symbolic", "warning", title, unknown)
+                }
             }
             Ok(totals) => (
                 Screen::Updates.icon(),

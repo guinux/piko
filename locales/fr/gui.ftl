@@ -106,6 +106,11 @@ gui-updates-more = { $count ->
    *[other] Afficher les { $count } autres mises à jour
 }
 gui-updates-none = Le système est à jour
+gui-updates-none-found = Aucune mise à jour trouvée
+gui-updates-unchecked = { $count ->
+    [one] La base de { $names } ne peut pas être ouverte{"\u00A0"}: ses mises à jour sont inconnues.
+   *[other] Les bases de { $names } ne peuvent pas être ouvertes{"\u00A0"}: leurs mises à jour sont inconnues.
+}
 gui-updates-held = { $count ->
     [one] { $count } mise à jour ignorée{"\u00A0"}: { $updates }
    *[other] { $count } mises à jour ignorées{"\u00A0"}: { $updates }
@@ -889,6 +894,8 @@ gui-broken-links-detail = Les paquets ci-dessus ne fonctionneront plus jusqu'à 
 gui-broken-links-button = Continuer et réessayer
 # Replaces txn-remedy-update, which names a command. $screen is gui-screen-updates.
 gui-remedy-update = Le remède habituel est de mettre à jour tout le système, depuis l'écran «{" "}{ $screen }{" "}»
+# Replaces txn-remedy-refresh, which names a command. $action is gui-refresh.
+gui-remedy-refresh = Choisissez «{" "}{ $action }{" "}» pour télécharger ce qui manque ou ce qui est endommagé
 gui-merge-choose = Choisissez un fichier
 gui-merge-choose-detail = Un paquet a livré une nouvelle version d'un fichier de configuration que vous avez modifié. Choisissez un fichier pour comparer les deux versions et décider quoi garder. Lire les deux fichiers demande une authentification administrateur.
 

@@ -2190,6 +2190,7 @@ dependencies = [
  "piko-i18n",
  "piko-txn",
  "relm4",
+ "tempfile",
  "zbus",
  "zbus_polkit",
 ]

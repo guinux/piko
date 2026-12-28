@@ -1,6 +1,8 @@
 //! How far a transaction is, from its `Progress` signals: which stage runs, which are done, and
 //! the numbers of the stage that runs.
 
+use std::collections::BTreeSet;
+
 use crate::transaction::client::Progress;
 
 /// A stage of a committed transaction, in the order the service runs them.
@@ -58,8 +60,9 @@ pub(crate) struct Tracker {
     over: bool,
     /// The bytes downloaded, and the bytes to download.
     pub(crate) bytes: (u64, u64),
-    /// The files whose download started, and those whose download ended.
-    pub(crate) files: (u64, u64),
+    /// The files whose download started. A signature has the name of its file, and a file asked of
+    /// a second server starts again: each counts once.
+    pub(crate) files: BTreeSet<String>,
     /// The packages checked, and the packages to check.
     pub(crate) verified: (u64, u64),
     /// The step that runs, counted from 1, and the number of steps.
@@ -94,9 +97,9 @@ impl Tracker {
             Stage::Download if progress.subject.is_empty() => {
                 self.bytes = (progress.done, progress.total);
             }
-            // A file starts with a done count of 0, and ends with 1 of 1.
-            Stage::Download if progress.done == 0 => self.files.0 = self.files.0.saturating_add(1),
-            Stage::Download => self.files.1 = self.files.1.saturating_add(1),
+            Stage::Download => {
+                self.files.insert(progress.subject.clone());
+            }
             Stage::Verify => self.verified = (progress.done, progress.total),
             Stage::Commit if progress.phase == piko_dbus::phase::SYNC => {
                 self.syncing = progress.total;
@@ -183,12 +186,14 @@ mod tests {
     }
 
     #[test]
-    fn a_download_counts_the_files_that_start_and_end() {
+    fn a_download_counts_each_file_once() {
         let mut tracker = Tracker::new(0);
         tracker.apply(&progress(piko_dbus::phase::DOWNLOAD, "a.pkg.tar.zst", 0, 10));
         tracker.apply(&progress(piko_dbus::phase::DOWNLOAD, "b.pkg.tar.zst", 0, 0));
         tracker.apply(&progress(piko_dbus::phase::DOWNLOAD, "a.pkg.tar.zst", 1, 1));
-        assert_eq!(tracker.files, (2, 1));
+        // Its signature, under the same name.
+        tracker.apply(&progress(piko_dbus::phase::DOWNLOAD, "a.pkg.tar.zst", 0, 310));
+        assert_eq!(tracker.files.len(), 2);
         // Nothing to divide by.
         assert_eq!(tracker.percent(), None);
     }

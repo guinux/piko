@@ -246,6 +246,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko-gui` gives the cause of an error that stops a transaction or a refresh, such as "No space left
   on device". It gave the file only.
 - `piko-gui` counts the verified packages up to their number. It showed one more, as in "3 of 2".
+- `piko-gui` no longer says that the system is up to date when the database of a repository cannot be
+  opened. It says that it found no update, and names the repository.
+- `piko-gui` reads the system again when the user comes back to it and another tool changed it. A
+  package that `pacman` had removed was still shown as installed.
+- `piko-gui` counts the files of a download without their signatures.
 - The progress of a download ends at 100 %. It went past it when a download resumed, or when a server
   sent a package again from its start.
 - piko asks a server on this machine (`http://localhost`) directly. It sent the request to the proxy

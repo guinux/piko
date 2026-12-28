@@ -5,9 +5,10 @@
 //! every screen shares the result through an `Arc`: the databases are `Send + Sync` and need no
 //! lock once they are open.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use alpm_types::{FullVersion, Name, PackageRelation, RelationOrSoname};
 use piko_db::config::{DbUsage, PacmanConfig};
@@ -27,6 +28,9 @@ const CONFIG_PATH: &str = "/etc/pacman.conf";
 
 /// The local database lives in this subdirectory of the database path.
 const LOCAL_DIR: &str = "local";
+
+/// The repository databases live in this subdirectory of the database path.
+const SYNC_DIR: &str = "sync";
 
 /// What [`System::load`] gives each screen: the system, or why it could not be read.
 pub(crate) type Loaded = Result<Arc<System>, String>;
@@ -72,6 +76,23 @@ fn drop_when_free(receiver: &Receiver<Arc<System>>) {
     }
 }
 
+/// When the files the window reads last changed, to find what another tool did since.
+///
+/// pacman and piko create, rename or remove an entry of the local database for each package, and
+/// rename each database they download into its directory, so the dates of the two directories
+/// tell. A changed install reason alone rewrites a file inside an entry, and does not show here.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Stamp(Vec<Option<SystemTime>>);
+
+impl Stamp {
+    /// The dates now, for the databases below `dbpath`. A file that is missing has none.
+    pub(crate) fn of(dbpath: &Path) -> Self {
+        let paths = [PathBuf::from(CONFIG_PATH), dbpath.join(LOCAL_DIR), dbpath.join(SYNC_DIR)];
+        let date = |path: &PathBuf| std::fs::metadata(path).and_then(|data| data.modified()).ok();
+        Self(paths.iter().map(date).collect())
+    }
+}
+
 /// The number of each read a component asks for, so the result of an older read is dropped.
 ///
 /// Two reads can run at once: the window reads the system again after a transaction, and when the
@@ -84,6 +105,11 @@ impl Reads {
     /// Starts a read, and returns its number. Each read started before it is now old.
     pub(crate) fn start(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+
+    /// The number of the last read started.
+    pub(crate) const fn last(&self) -> u64 {
         self.0
     }
 
@@ -101,6 +127,8 @@ impl Reads {
 /// The system as the window reads it.
 #[derive(Debug)]
 pub(crate) struct System {
+    /// The dates of the files, taken before the first one was read.
+    pub(crate) stamp: Stamp,
     /// The installed packages.
     pub(crate) local: LocalDatabase,
     /// Each repository `pacman.conf` registers, in priority order.
@@ -176,6 +204,16 @@ fn problems(
     problems
 }
 
+/// The rule of [`System::unchecked`] over the name of each repository, its `Usage`, and whether a
+/// database of it opened. A repository that supplies no package has no update to miss.
+fn unchecked<'a>(repositories: impl Iterator<Item = (&'a str, DbUsage, bool)>) -> Vec<String> {
+    let supplies = DbUsage::INSTALL.union(DbUsage::UPGRADE);
+    repositories
+        .filter(|(_, usage, opened)| !opened && usage.intersects(supplies))
+        .map(|(name, ..)| name.to_owned())
+        .collect()
+}
+
 impl System {
     /// Reads `/etc/pacman.conf`, then the databases it names.
     ///
@@ -189,6 +227,7 @@ impl System {
     pub(crate) fn load() -> Result<Self, String> {
         let config = PacmanConfig::open(CONFIG_PATH).map_err(|error| i18n::localized(&error))?;
         let dbpath = config.options.db_path.clone();
+        let stamp = Stamp::of(&dbpath);
         let local =
             LocalDatabase::open(dbpath.join(LOCAL_DIR)).map_err(|error| i18n::localized(&error))?;
         let check = UpdateCheck::of_user();
@@ -221,6 +260,7 @@ impl System {
             None => history::last_refresh(log_file, &dbpath),
         };
         Ok(Self {
+            stamp,
             local,
             repositories,
             ignores,
@@ -242,6 +282,14 @@ impl System {
     /// in.
     pub(crate) fn newest(&self) -> impl Iterator<Item = &RepoDatabase> {
         self.repositories.iter().filter_map(Repository::newest)
+    }
+
+    /// The repositories whose updates cannot be known, because no database of theirs opened.
+    pub(crate) fn unchecked(&self) -> Vec<String> {
+        let repositories = self.repositories.iter();
+        unchecked(
+            repositories.map(|each| (each.name.as_str(), each.usage, each.newest().is_some())),
+        )
     }
 
     /// Whether a check found a newer database than the system has. An upgrade must then refresh
@@ -442,6 +490,36 @@ mod tests {
         assert!(!reads.is_last(first));
         reads.forget();
         assert!(!reads.is_last(second));
+    }
+
+    /// The window reads the system again when another tool installed, removed or refreshed
+    /// something, and only then.
+    #[test]
+    fn a_change_by_another_tool_changes_the_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        for database in [LOCAL_DIR, SYNC_DIR] {
+            std::fs::create_dir(dir.path().join(database)).unwrap();
+        }
+        let old = SystemTime::now() - std::time::Duration::from_secs(60);
+        for (database, entry) in [(LOCAL_DIR, "foo-1-1"), (SYNC_DIR, "core.db")] {
+            let changed = dir.path().join(database);
+            std::fs::File::open(&changed).unwrap().set_modified(old).unwrap();
+            let before = Stamp::of(dir.path());
+            assert_eq!(Stamp::of(dir.path()), before);
+            std::fs::create_dir(changed.join(entry)).unwrap();
+            assert_ne!(Stamp::of(dir.path()), before, "{database}");
+        }
+    }
+
+    #[test]
+    fn a_repository_that_supplies_packages_and_has_no_database_is_unchecked() {
+        let supplies = DbUsage::INSTALL.union(DbUsage::UPGRADE);
+        let repositories = [
+            ("core", supplies, false),
+            ("extra", supplies, true),
+            ("searched", DbUsage::SEARCH, false),
+        ];
+        assert_eq!(unchecked(repositories.into_iter()), ["core"]);
     }
 
     fn name(text: &str) -> Name {

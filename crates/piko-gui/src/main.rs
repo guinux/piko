@@ -54,6 +54,7 @@ const STYLE: &str = "
 .count-badge { min-width: 22px; min-height: 22px; padding: 0 7px; border-radius: 11px; color: var(--accent-fg-color); background-color: var(--accent-bg-color); font-size: 0.85em; font-weight: 600; }
 .count-badge.warning { color: var(--warning-fg-color); background-color: var(--warning-bg-color); }
 statuspage.success-icon .icon { color: var(--success-color); opacity: 1; }
+statuspage.warning-icon .icon { color: var(--warning-color); opacity: 1; }
 .tile { padding: 14px 16px; }
 .merged-lines { padding: 0 6px; }
 .merged-lines label { line-height: 1.5em; }

@@ -104,6 +104,11 @@ gui-updates-more = { $count ->
    *[other] Show { $count } more updates
 }
 gui-updates-none = The system is up to date
+gui-updates-none-found = No updates found
+gui-updates-unchecked = { $count ->
+    [one] The database of { $names } cannot be opened, so its updates are not known.
+   *[other] The databases of { $names } cannot be opened, so their updates are not known.
+}
 gui-updates-held = { $count ->
     [one] One update ignored: { $updates }
    *[other] { $count } updates ignored: { $updates }
@@ -862,6 +867,8 @@ gui-broken-links-detail = The packages above stop working until an update brings
 gui-broken-links-button = Continue and retry
 # Replaces txn-remedy-update, which names a command. $screen is gui-screen-updates.
 gui-remedy-update = The usual remedy is to update the whole system from the “{ $screen }” screen
+# Replaces txn-remedy-refresh, which names a command. $action is gui-refresh.
+gui-remedy-refresh = Choose “{ $action }” to download what is missing or damaged
 gui-merge-choose = Choose a file
 gui-merge-choose-detail = A package shipped a new version of a configuration file you changed. Choose a file to compare the two versions and decide what to keep. Reading the two files asks for an administrator password.
 

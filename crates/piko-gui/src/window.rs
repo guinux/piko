@@ -28,7 +28,7 @@ use crate::screens::updates::{Updates, UpdatesInput};
 use crate::selection::{self, Kind};
 use crate::shortcuts;
 use crate::sidebar::{Sidebar, SidebarInput};
-use crate::system::{self, Loaded, Reads, System};
+use crate::system::{self, Loaded, Reads, Stamp, System};
 use crate::transaction::client::Request;
 use crate::transaction::{self, TransactionDialog, TransactionInput, TransactionOutput};
 use crate::widgets::boxed_list;
@@ -127,6 +127,10 @@ pub(crate) enum WindowInput {
     ShowUpdates,
     /// Show the members of the group of this name: a link of the details asks for it.
     ShowGroup(String),
+    /// The user came back to the window: another tool can have changed the system since.
+    Active,
+    /// The files of the system have these dates, found for this read of the system.
+    Dated(u64, Stamp),
     /// What the home screen asks for, or found.
     Home(HomeOutput),
     /// The service listed this many pending files.
@@ -280,6 +284,12 @@ impl Component for Window {
 
         let unattended = Unattended::default();
         background::install(&root, &unattended);
+        let input = sender.input_sender().clone();
+        root.connect_is_active_notify(move |window| {
+            if window.is_active() {
+                let _ = input.send(WindowInput::Active);
+            }
+        });
         add_actions(&root, &sender);
         shortcuts::install(&relm4::main_application());
         let input = sender.input_sender().clone();
@@ -326,6 +336,23 @@ impl Component for Window {
                 self.select(widgets, Screen::Updates);
                 // The first read runs already.
                 if self.latest.is_some() {
+                    read_system(&mut self.reads, &sender);
+                }
+            }
+            // A transaction changes the files as it runs, and its end reads the system again.
+            WindowInput::Active if self.parts.transaction.widget().parent().is_none() => {
+                if let Some(Ok(system)) = &self.latest {
+                    let (dbpath, read) = (system.dbpath.clone(), self.reads.last());
+                    let input = sender.input_sender().clone();
+                    relm4::spawn_blocking(move || {
+                        let _ = input.send(WindowInput::Dated(read, Stamp::of(&dbpath)));
+                    });
+                }
+            }
+            WindowInput::Active => {}
+            WindowInput::Dated(read, stamp) => {
+                let changed = matches!(&self.latest, Some(Ok(system)) if system.stamp != stamp);
+                if changed && self.reads.is_last(read) {
                     read_system(&mut self.reads, &sender);
                 }
             }

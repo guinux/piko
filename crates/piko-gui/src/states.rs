@@ -52,11 +52,15 @@ impl States {
         Self { stack, error, empty }
     }
 
-    /// Shows the icon of the empty state in the success color: the empty state of a screen
-    /// whose empty content is good news, as an up-to-date system.
-    pub(crate) fn success_icon(self) -> Self {
-        self.empty.add_css_class("success-icon");
-        self
+    /// Shows whether the empty state is good news, as an up-to-date system, or a warning.
+    pub(crate) fn judge_empty(&self, good: bool) {
+        let (icon, class) = if good {
+            ("object-select-symbolic", "success-icon")
+        } else {
+            ("dialog-warning-symbolic", "warning-icon")
+        };
+        self.empty.set_icon_name(Some(icon));
+        self.empty.set_css_classes(&[class]);
     }
 
     /// Puts `child` under the text of the empty state, as a button that offers what to do.
