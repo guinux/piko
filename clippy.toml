@@ -8,4 +8,4 @@
 #
 # It also stops clippy suggesting MSRV-too-new constructs, e.g. `collapsible_if` proposing
 # a let-chain.
-msrv = "1.90"
+msrv = "1.93"

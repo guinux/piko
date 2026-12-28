@@ -81,7 +81,7 @@ Keyring management (`piko key`, like `pacman-key`):
 
 ## Building the project
 
-piko runs on Linux 5.6 or later. It needs Rust 1.90 or newer. `piko-gui` needs Rust 1.93, and
+piko runs on Linux 5.6 or later. It needs Rust 1.93 or newer. `piko-gui` also needs
 the system libraries GTK 4.20 and libadwaita 1.8 or newer.
 
 Build the workspace: `cargo build --workspace --release`

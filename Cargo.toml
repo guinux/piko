@@ -18,12 +18,10 @@ members = [
 [workspace.package]
 version = "1.2.1"
 edition = "2024"
-# Measured by bisection, not taken from a dependency: 1.88 and 1.89 fail, 1.90 builds.
-# `alpm-types` 0.11.2 declares 1.85 but moves out of `ParseIntError::kind()`, and
-# `IntErrorKind` is `Copy` only from 1.90. `crc-fast` 1.10 needs 1.89. Bisect again after a
-# dependency update: `cargo update` can raise the floor without a change to a declared value.
-# `piko-gui` alone declares 1.93, because cargo refuses `relm4` 0.11 below its declared 1.93.
-rust-version = "1.90"
+# One value for every crate: `relm4` 0.11 declares 1.93, and cargo refuses it below. piko targets
+# Arch Linux, which ships a recent Rust, so this is a version known to build, not the lowest one.
+# Raise it when a dependency or a language feature needs it, up to the version that Arch ships.
+rust-version = "1.93"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/guinux/piko"
 authors = ["piko contributors"]
@@ -134,7 +132,6 @@ serde = { version = "1.0.200", features = ["derive"] }
 # The client of polkit's `org.freedesktop.PolicyKit1.Authority`, over the same zbus.
 zbus_polkit = "7.1"
 # The graphical frontend: Relm4 over GTK 4 and libadwaita, both linked from the system.
-# 0.11 asks for Rust 1.93, so `piko-gui` alone has that `rust-version`; the libraries keep theirs.
 # `gnome_49` asks the system for GTK 4.20 and libadwaita 1.8 (`AdwShortcutsDialog`), and no
 # newer: a newer feature raises what a distribution must ship.
 # The default `css` feature is left out: the frontend uses libadwaita's own style classes.

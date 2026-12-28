@@ -135,6 +135,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Every crate needs Rust 1.93 to build, as `piko-gui` already did. The libraries and the command built
+  with Rust 1.90.
 - `piko install`, `piko update`, `piko plan` and `piko-gui` refuse a transaction when the database of a
   repository is missing or cannot be used, as pacman does, and say to refresh. They went on without
   that repository: an update left out its packages, and could say that there was nothing to do. A

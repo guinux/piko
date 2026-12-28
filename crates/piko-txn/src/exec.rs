@@ -13,7 +13,7 @@
 //! - `Command::pre_exec` is `unsafe`. The workspace forbids `unsafe_code`.
 //! - `libc::chroot` is `unsafe` for the same reason.
 //! - `std::os::unix::process::CommandExt::chroot` needs no `unsafe` and would fit exactly. It
-//!   is still nightly-only (`process_chroot`, rust#141298), and the MSRV here is a stable 1.90.
+//!   is still nightly-only (`process_chroot`, rust#141298), and the MSRV here is a stable release.
 //!
 //! So piko starts *itself* instead. [`HELPER_ARG`] is a hidden subcommand. The helper process
 //! calls `chroot` and `umask` — safe functions, in its own process, with no `fork` window to

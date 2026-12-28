@@ -61,7 +61,5 @@ jobs:
       # rust/cargo/rustfmt packages on Arch, hence the removal first.
       - run: pacman -Rns --noconfirm rust cargo || true
       - run: pacman -Syu --noconfirm rustup
-      - run: rustup toolchain install 1.90 1.93 --profile minimal
-      # piko-gui has a rust-version of its own, the one its Relm4 declares.
-      - run: cargo +1.90 check --workspace --exclude piko-gui --all-targets
-      - run: cargo +1.93 check -p piko-gui --all-targets
+      - run: rustup toolchain install 1.93 --profile minimal
+      - run: cargo +1.93 check --workspace --all-targets
