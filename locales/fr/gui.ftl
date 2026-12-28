@@ -278,7 +278,7 @@ gui-history-title-removal = { $others ->
    *[other] Supprimer { $name } et { $others } autres paquets
 }
 gui-history-title-other = Aucun paquet modifié
-gui-history-title-undo = Changements de paquets défaits
+gui-history-title-undo = Changements de paquets inversés
 gui-history-installed = { $count ->
     [one] 1 installé
    *[other] { $count } installés
@@ -308,11 +308,11 @@ gui-history-changes = Changements
 gui-history-command = Commande
 gui-history-hooks = Hooks
 gui-history-left = Fichiers .pacnew et .pacsave laissés
-gui-history-undone = Défaite
-# Le bouton qui défait une transaction. Il nomme ce qui arrive aux paquets : personne ne doit le
+gui-history-undone = Inversée
+# Le bouton qui inverse une transaction. Il nomme ce qui arrive aux paquets : personne ne doit le
 # prendre pour une restauration du système. Le premier texte sert quand plusieurs
 # choses changent.
-gui-history-undo = Défaire ces changements de paquets…
+gui-history-undo = Inverser ces changements de paquets…
 gui-history-undo-resume = Reprendre l'opération interrompue…
 gui-history-undo-upgrade = { $count ->
     [one] Remettre à niveau ce paquet…
@@ -331,8 +331,8 @@ gui-history-undo-reinstall = { $count ->
    *[other] Réinstaller ces { $count } paquets…
 }
 gui-history-undo-note = Remet les versions précédentes des paquets.
-gui-history-undo-refused = Cette transaction ne peut pas être défaite{"\u00A0"}: { $reason }.
-gui-history-undo-later = Pour défaire cette transaction, défaites d'abord les plus récentes.
+gui-history-undo-refused = Cette transaction ne peut pas être inversée{"\u00A0"}: { $reason }.
+gui-history-undo-later = Pour inverser cette transaction, inversez d'abord les plus récentes.
 gui-change-installed = installé
 gui-change-reinstalled = réinstallé
 gui-change-upgraded = mis à niveau
@@ -468,7 +468,8 @@ gui-request-remove = { $count ->
    *[other] Supprimer { $count } paquets
 }
 gui-request-upgrade = Mettre à jour le système
-gui-request-undo = Défaire les derniers changements de paquets
+gui-request-undo = Inverser les derniers changements de paquets
+gui-undo-subject = cette opération inverse la transaction du { $date } à { $time }
 
 # Le plan à valider.
 gui-plan-summary = { $install ->
@@ -537,7 +538,7 @@ gui-plan-reason-unneeded = n'est plus nécessaire
 gui-plan-reason-blocking = empêche la demande d'aboutir
 gui-plan-install-apply = Appliquer
 gui-plan-upgrade-apply = Mettre à jour
-gui-plan-undo-apply = Défaire ces changements
+gui-plan-undo-apply = Inverser ces changements
 gui-plan-undo-upgrade = Remettre à niveau
 gui-plan-undo-downgrade = Rétrograder
 gui-plan-undo-reinstall = Réinstaller

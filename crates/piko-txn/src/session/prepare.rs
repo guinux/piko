@@ -81,6 +81,9 @@ pub enum PrepareFailure {
     Install(InstallFailure),
     /// A removal target that is a pattern could not be expanded.
     Expansion(ExpansionFailure),
+    /// The packages that an undo leads back to do not satisfy each other. The remedies of the
+    /// diagnosis do not apply: an undo takes no other package, and leaves none out.
+    FormerState(Box<Diagnosis>),
 }
 
 impl PrepareFailure {
@@ -102,6 +105,14 @@ impl PrepareFailure {
             }
             Self::Install(failure) => Refusal::new(failure.message()),
             Self::Expansion(failure) => Refusal::new(failure.message()),
+            Self::FormerState(diagnosis) => {
+                let mut refusal = Refusal { remedies: Vec::new(), ..Refusal::diagnosed(diagnosis) };
+                // A solver that gave up proved nothing about the packages.
+                if !diagnosis.gave_up() {
+                    refusal.facts.push(Message::new("txn-undo-former-state"));
+                }
+                refusal
+            }
         }
     }
 }

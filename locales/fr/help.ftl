@@ -438,7 +438,7 @@ help-mark-long-about =
 
     Quand l'un des noms n'est pas installé, rien n'est changé. Un nom est un nom de paquet, jamais un groupe ni un motif glob.
 
-    `piko history` montre le changement, et `piko undo` garde la nouvelle raison quand il annule une transaction plus ancienne. Pour revenir en arrière, relancez la commande avec l'autre option.
+    `piko history` montre le changement, et `piko undo` garde la nouvelle raison quand il inverse une transaction plus ancienne. Pour revenir en arrière, relancez la commande avec l'autre option.
 help-mark-arg-root =
     Où les paquets sont installés. Utilisez `/` pour le système en cours
 help-mark-arg-packages =
@@ -448,17 +448,17 @@ help-mark-arg-asdeps =
 help-mark-arg-asexplicit =
     Enregistre les paquets comme installés explicitement
 help-undo-about =
-    Annule la dernière transaction
+    Inverse la dernière transaction
 help-undo-long-about =
-    Annule la dernière transaction.
+    Inverse la dernière transaction.
 
     Réinstalle depuis le cache des paquets chaque version que la transaction a remplacée ou supprimée, et supprime chaque paquet qu'elle a installé. `piko plan --undo` est l'aperçu de cette commande.
 
-    Relancez-la pour annuler la transaction précédente, et ainsi de suite. Aucune transaction n'est sautée{" "}: la plupart des paquets nomment leurs dépendances sans version, donc annuler seule une transaction plus ancienne pourrait casser les paquets installés ensuite. Pour la même raison, une transaction exécutée par pacman arrête l'annulation. Une transaction qui n'a fait que réinstaller des paquets n'a aucune version à ramener, et la raison d'installation qu'elle a choisie reste.
+    Relancez-la pour inverser la transaction précédente, et ainsi de suite. Aucune transaction n'est sautée{" "}: la plupart des paquets nomment leurs dépendances sans version, donc inverser seule une transaction plus ancienne pourrait casser les paquets installés ensuite. Pour la même raison, `piko undo` s'arrête à une transaction exécutée par pacman. Une transaction qui n'a fait que réinstaller des paquets n'a aucune version à ramener, et la raison d'installation qu'elle a choisie reste.
 
-    Rien n'est téléchargé. Jusqu'où l'annulation peut remonter dépend donc du cache des paquets{" "}: quand une version n'y est pas, l'annulation est refusée et rien ne change. Un paquet doit avoir une signature valide, sauf si `SigLevel` vaut `Never`.
+    Rien n'est téléchargé. Jusqu'où l'on peut remonter dépend donc du cache des paquets{" "}: quand une version n'y est pas, l'opération est refusée et rien ne change. Un paquet doit avoir une signature valide, sauf si `SigLevel` vaut `Never`.
 
-    Un fichier que `--overwrite` a remplacé, ou que `--nosave` a supprimé, ne revient pas. Ce qu'un scriptlet a fait et les données qu'une version plus récente a converties non plus.
+    L'ancien contenu d'un fichier que `--overwrite` a remplacé, ou que `--nosave` a supprimé, ne revient pas. Ce qu'un scriptlet a fait et les données qu'une version plus récente a converties non plus.
 help-undo-arg-root =
     Où la transaction a été exécutée. Utilisez `/` pour le système en cours
 help-undo-arg-overwrite =
@@ -512,7 +512,7 @@ help-report-about =
 help-report-long-about =
     Décrit une transaction inachevée, si la base en enregistre une.
 
-    En lecture seule{" "}: la commande décrit ce qui a été interrompu et jusqu'où la transaction est allée, et affiche les commandes qui la terminent. Elle ne peut pas défaire ce qui a été appliqué. `piko undo` annule une transaction qui s'est terminée.
+    En lecture seule{" "}: la commande décrit ce qui a été interrompu et jusqu'où la transaction est allée, et affiche les commandes qui la terminent. Elle ne peut pas inverser ce qui a été appliqué. `piko undo` inverse une transaction qui s'est terminée.
 help-report-arg-root =
     Le `--root` de la transaction. Utilisez `/` pour le système en cours
 help-history-about =
@@ -524,7 +524,7 @@ help-history-long-about =
 
     Les transactions de piko portent plus que ce que le format du journal peut contenir{" "}: la ligne de commande exacte, les fichiers `.pacnew` laissés, et la raison de l'échec d'une transaction. Ce détail vient de `<dbpath>/piko-history`, et il est fusionné là où il existe.
 
-    En lecture seule. `piko undo` annule la dernière transaction. Une transaction annulée est signalée comme telle.
+    En lecture seule. `piko undo` inverse la dernière transaction. Une transaction inversée est signalée comme telle.
 help-history-arg-last =
     Affiche au plus ce nombre de transactions. Les plus récentes sont gardées
 help-history-arg-package =

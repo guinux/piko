@@ -824,6 +824,13 @@ pub(crate) fn report_prepare_failure(failure: &PrepareFailure) {
         PrepareFailure::Universe(error) => report_error(error),
         PrepareFailure::Install(failure) => crate::cmd::plan::report_install_failure(failure),
         PrepareFailure::Expansion(failure) => crate::cmd::plan::report_expansion_failure(failure),
+        PrepareFailure::FormerState(diagnosis) => {
+            crate::cmd::plan::print_explanation(diagnosis);
+            if !diagnosis.gave_up() {
+                let reason = crate::i18n::render(&piko_i18n::Message::new("txn-undo-former-state"));
+                eprintln!("{}", crate::i18n::note(&reason));
+            }
+        }
         PrepareFailure::Repositories(_) => {
             let refusal = failure.refusal();
             eprintln!("{}", crate::i18n::error(&crate::i18n::render(&refusal.summary)));
@@ -1378,7 +1385,7 @@ pub fn report(
             for line in leftovers.lock_note() {
                 emit!(out, "{line}");
             }
-            emit!(out, "{}", crate::i18n::tr!("report-cannot-undo-remove"));
+            emit!(out, "{}", crate::i18n::tr!("report-remove-first"));
             for command in leftovers.commands() {
                 emit!(out, "  {command}");
             }

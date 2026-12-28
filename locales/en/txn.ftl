@@ -270,7 +270,7 @@ txn-services-not-restarted = not every service was restarted: systemctl { $outco
 
 # Why no transaction can be undone. $packages and $architectures are lists separated by commas.
 txn-undo-nothing = there is no transaction to undo
-txn-undo-other-tool = the last transaction was not run by piko ({ $tool }), and piko undoes only its own
+txn-undo-other-tool = the last transaction was run by another tool, and piko undoes only its own
 txn-undo-not-recorded = the last transaction has no record in the history of this database
 txn-undo-changed = { $name } changed after the transaction, and the history does not say how
 txn-undo-set-mismatch = the installed packages do not match the history of the transaction
@@ -278,24 +278,25 @@ txn-undo-undated = the install date of { $name } cannot be read, so it may have 
 txn-undo-not-cached = the package cache does not hold { $packages }
 txn-undo-several-architectures = the package cache holds { $package } for several architectures: { $architectures }
 txn-undo-remedy-not-cached = an undo downloads nothing; put these packages in a cache directory to undo the transaction
+txn-undo-former-state = the packages from before the transaction had a missing dependency or a conflict, and an undo does not go back to such a state
 
 # Before an undo is confirmed. $paths lists the first files, and $more counts the others.
 txn-undo-subject = this undoes the transaction of { $when }
 # The history has no install reason for these packages. $packages is a list separated by commas.
-txn-undo-assumed-explicit = the history does not say why { $packages } was installed; it comes back as explicitly installed
+txn-undo-assumed-explicit = the history does not hold the install reason of these packages; they come back as explicitly installed: { $packages }
 txn-undo-lost =
-    the transaction destroyed these files, and no package holds them; they do not come back: { $paths }{ $more ->
+    the transaction overwrote or deleted these files, and their former content does not come back: { $paths }{ $more ->
         [0] {""}
        *[other] , and { $more } more
     }
-txn-undo-lost-unnamed = the transaction could overwrite or delete files, and the history does not name them; they do not come back
+txn-undo-lost-unnamed = the transaction could overwrite or delete files that the history does not name; their former content does not come back
 txn-undo-merged =
     the .pacnew of these configuration files was merged or deleted since the transaction; check that the previous version can read them: { $paths }{ $more ->
         [0] {""}
        *[other] , and { $more } more
     }
 txn-undo-left =
-    the transaction left these files, and the undo does not change them: { $paths }{ $more ->
+    the transaction left these files; the undo merges none of them, and can replace a .pacnew with the one of the previous version: { $paths }{ $more ->
         [0] {""}
        *[other] , and { $more } more
     }

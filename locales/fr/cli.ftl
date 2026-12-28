@@ -399,7 +399,7 @@ history-verb-downgraded = rétrogradé
 history-verb-reinstalled = réinstallé
 history-verb-removed = supprimé
 # After a transaction that `piko undo` undid.
-history-undone = annulée
+history-undone = inversée
 # Before the path of a file whose content the transaction did not keep.
 history-destroyed = détruit
 history-unfinished = une transaction inachevée est enregistrée{"\u00A0"}; lancez `piko report` pour la voir
@@ -535,19 +535,19 @@ mark-stopped = { $package } et les paquets suivants n'ont pas été marqués
 ## piko undo.
 
 # $when is a date. $command is a command line.
-undo-heading = Annulation de la transaction du { $when }{"\u00A0"}:
-undo-heading-command = Annulation de la transaction du { $when }, `{ $command }`{"\u00A0"}:
-undo-prompt = Annuler cette transaction{"\u00A0"}? [O/n]
+undo-heading = Transaction à inverser, du { $when }{"\u00A0"}:
+undo-heading-command = Transaction à inverser, du { $when }, `{ $command }`{"\u00A0"}:
+undo-prompt = Inverser cette transaction{"\u00A0"}? [O/n]
 
 ## piko report : une transaction inachevée.
 
 report-none = Aucune transaction inachevée n'est enregistrée
 report-never-started = Une transaction a été enregistrée mais n'a jamais commencé{"\u00A0"}; le système n'a pas changé
 report-remove-journal = Pour effacer cette transaction inachevée, supprimez son journal{"\u00A0"}:
-report-cannot-undo-remove = Les étapes appliquées ne peuvent pas être annulées. Supprimez le journal{"\u00A0"}:
+report-remove-first = Supprimez le journal{"\u00A0"}:
 report-run-again = Puis relancez l'opération
-report-finish = Les étapes appliquées ne peuvent pas être annulées. Pour terminer la transaction, lancez dans l'ordre{"\u00A0"}:
-report-finish-undo = Cette transaction est une annulation. Pour la terminer, lancez dans l'ordre{"\u00A0"}:
+report-finish = Pour terminer la transaction, lancez dans l'ordre{"\u00A0"}:
+report-finish-undo = Cette transaction en inverse une autre. Pour la terminer, lancez dans l'ordre{"\u00A0"}:
 report-cut-undo =
     L'interruption a pu couper un paquet en cours de route. Certains de ses
     fichiers sont alors sur le disque sans paquet qui les possède, et `piko undo`
@@ -610,6 +610,7 @@ progress-checking-conflicts = Recherche des conflits de fichiers
 progress-checking-links = Vérification des bibliothèques dont les programmes ont besoin
 progress-checking-space = Vérification de l'espace disque disponible
 progress-updating = Mise à jour de { $package }
+progress-downgrading = Rétrogradation de { $package }
 progress-installing = Installation de { $package }
 progress-removing = Suppression de { $package }
 progress-scriptlet = Exécution du script { $kind } de { $package }

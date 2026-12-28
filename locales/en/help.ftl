@@ -458,7 +458,7 @@ help-undo-long-about =
 
     Nothing is downloaded. So how far back an undo goes depends on the package cache: when a version is not there, the undo is refused, and nothing changes. A package must have a valid signature, unless `SigLevel` is `Never`.
 
-    A file that `--overwrite` replaced, or that `--nosave` deleted, does not come back. Neither does what a scriptlet did, nor the data a newer version converted.
+    The former content of a file that `--overwrite` replaced, or that `--nosave` deleted, does not come back. Neither does what a scriptlet did, nor the data a newer version converted.
 help-undo-arg-root =
     Where the transaction was run. Use `/` for the running system
 help-undo-arg-overwrite =

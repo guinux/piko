@@ -4256,8 +4256,8 @@ fn a_removal_with_no_recorded_reason_comes_back_as_explicit() {
 
     let seen = sandbox.undone();
 
-    assert!(seen.contains("does not say why foo was installed"), "{seen}");
-    assert!(seen.contains("the history does not name them"), "{seen}");
+    assert!(seen.contains("come back as explicitly installed: foo\n"), "{seen}");
+    assert!(seen.contains("files that the history does not name"), "{seen}");
     let desc = std::fs::read_to_string(sandbox.path("db/local/foo-1.0.0-1/desc")).unwrap();
     assert!(!desc.contains("%REASON%\n1"), "{desc}");
 }
@@ -4297,7 +4297,7 @@ fn a_transaction_of_pacman_stops_the_undo() {
 
     let seen = sandbox.undo_refused();
 
-    assert!(seen.contains("not run by piko (ALPM)"), "{seen}");
+    assert!(seen.contains("run by another tool"), "{seen}");
 }
 
 /// A package installed later by a tool that writes to another log can be built against what the
@@ -4417,6 +4417,10 @@ fn the_preview_of_an_undo_names_its_steps_and_changes_nothing() {
     assert!(output.status.success(), "{seen}");
     assert!(seen.contains("downgrade") && seen.contains("1.0.0-1"), "{seen}");
     assert_eq!((sandbox.state(), sandbox.history(), sandbox.log()), before);
+
+    // The progress names the direction that the plan names.
+    let seen = sandbox.undone();
+    assert!(seen.contains("Downgrading foo") && !seen.contains("Updating foo"), "{seen}");
 }
 
 impl Sandbox {
@@ -4428,8 +4432,8 @@ impl Sandbox {
     }
 }
 
-/// No package holds the file that `--overwrite` replaced, nor the edited file that `--nosave`
-/// deleted. The undo names each one before it asks.
+/// No package holds what `--overwrite` replaced, nor the edits that `--nosave` deleted. The undo
+/// names each file before it asks.
 #[test]
 fn an_undo_names_the_files_that_do_not_come_back() {
     let sandbox = Sandbox::new();
@@ -4441,7 +4445,7 @@ fn an_undo_names_the_files_that_do_not_come_back() {
     assert!(sandbox.history().contains("destroyed etc/foo.conf\n"), "{}", sandbox.history());
 
     let seen = sandbox.undone();
-    assert!(seen.contains(&format!("do not come back: {}\n", conf.display())), "{seen}");
+    assert!(seen.contains(&format!("does not come back: {}\n", conf.display())), "{seen}");
     assert_eq!(std::fs::read_to_string(&conf).unwrap(), "shipped");
 
     let data = sandbox.path("root/usr/share/app/data");
@@ -4452,12 +4456,13 @@ fn an_undo_names_the_files_that_do_not_come_back() {
     assert!(installed.status.success(), "{}", text(&installed));
 
     let seen = sandbox.undone();
-    assert!(seen.contains(&format!("do not come back: {}\n", data.display())), "{seen}");
+    assert!(seen.contains(&format!("does not come back: {}\n", data.display())), "{seen}");
     assert!(!data.exists());
 }
 
 /// A configuration file merged for the newer version stays as it is, and the previous version can
-/// fail to read it. A `.pacnew` that still waits tells that nothing was merged.
+/// fail to read it. A `.pacnew` that still waits tells that nothing was merged, and the undo writes
+/// the one of the previous version over it.
 #[test]
 fn an_undo_warns_of_a_configuration_file_merged_since() {
     let sandbox = Sandbox::new();
@@ -4470,13 +4475,65 @@ fn an_undo_warns_of_a_configuration_file_merged_since() {
     let waiting = sandbox.undone();
     assert!(!waiting.contains(&warning), "{waiting}");
     assert!(waiting.contains("only the packages change"), "{waiting}");
+    let pacnew = sandbox.path("root/etc/foo.conf.pacnew");
+    let left = format!(
+        "can replace a .pacnew with the one of the previous version: {}\n",
+        pacnew.display()
+    );
+    assert!(waiting.contains(&left), "{waiting}");
+    assert_eq!(std::fs::read_to_string(&pacnew).unwrap(), "one");
 
-    std::fs::remove_file(sandbox.path("root/etc/foo.conf.pacnew")).unwrap();
+    std::fs::remove_file(&pacnew).unwrap();
     assert!(sandbox.install_with_backup("2.0.0-1", "two").status.success());
-    std::fs::rename(sandbox.path("root/etc/foo.conf.pacnew"), &conf).unwrap();
+    std::fs::remove_file(&pacnew).unwrap();
+    std::fs::write(&conf, "edited for two").unwrap();
 
     let merged = sandbox.undone();
     assert!(merged.contains(&warning), "{merged}");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "edited for two");
+}
+
+/// The undo replaces a `.pacnew` that the user took whole, and moves away the file of a package it
+/// removes. No previous version reads either one.
+#[test]
+fn an_undo_does_not_warn_of_a_configuration_file_it_does_not_keep() {
+    let sandbox = Sandbox::new();
+    let conf = sandbox.path("root/etc/foo.conf");
+    let pacnew = sandbox.path("root/etc/foo.conf.pacnew");
+    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    std::fs::write(&conf, "mine").unwrap();
+    assert!(sandbox.install_with_backup("1.0.0-1", "one").status.success());
+    std::fs::remove_file(&pacnew).unwrap();
+    assert!(sandbox.install_with_backup("2.0.0-1", "two").status.success());
+    std::fs::rename(&pacnew, &conf).unwrap();
+
+    let replaced = sandbox.undone();
+    assert!(!replaced.contains("can read them"), "{replaced}");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "one");
+
+    std::fs::write(&conf, "edited").unwrap();
+    let removed = sandbox.undone();
+    assert!(!removed.contains("can read them"), "{removed}");
+    assert!(!conf.exists());
+}
+
+/// Neither letting a package be removed nor leaving one out is an option of an undo, so the refusal
+/// offers no such change.
+#[test]
+fn a_broken_former_state_refuses_the_undo() {
+    let sandbox = Sandbox::new();
+    write_package_depending_on(&sandbox.path("cache"), "app", "1.0.0-1", &["foo"]);
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    sandbox.write_repo(&[("app", "1.0.0-1", &["foo"]), ("foo", "1.0.0-1", &[])]);
+    assert!(sandbox.run_install(&["app"], &[]).status.success());
+    assert!(sandbox.run_remove(&["foo"], &["--nodeps", "--noconfirm"], None).status.success());
+    assert!(sandbox.run_install(&["foo"], &[]).status.success());
+
+    let seen = sandbox.undo_refused();
+
+    assert!(seen.contains("does not go back to such a state"), "{seen}");
+    assert!(seen.contains("app 1.0.0-1 (installed) requires foo"), "{seen}");
+    assert!(!seen.contains("Try:"), "{seen}");
 }
 
 /// An undo can overwrite a file too, and an empty `destroyed` line would say that it did not.

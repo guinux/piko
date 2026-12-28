@@ -804,8 +804,8 @@ pub enum Command {
     /// version is not there, the undo is refused, and nothing changes. A package must have a valid
     /// signature, unless `SigLevel` is `Never`.
     ///
-    /// A file that `--overwrite` replaced, or that `--nosave` deleted, does not come back. Neither
-    /// does what a scriptlet did, nor the data a newer version converted.
+    /// The former content of a file that `--overwrite` replaced, or that `--nosave` deleted, does
+    /// not come back. Neither does what a scriptlet did, nor the data a newer version converted.
     Undo {
         /// Where the transaction was run. Use `/` for the running system.
         #[arg(long, value_parser = resolved_path)]

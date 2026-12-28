@@ -32,7 +32,7 @@ use piko_db::printable;
 use piko_dbus::{TransactionProxy, WireMessage};
 use piko_i18n::{Arg, Message};
 use relm4::adw::prelude::*;
-use relm4::{Component, ComponentParts, ComponentSender, MessageBroker, Sender, adw};
+use relm4::{Component, ComponentParts, ComponentSender, MessageBroker, Sender, adw, gtk};
 
 use crate::i18n::{self, tr};
 use crate::selection;
@@ -77,6 +77,9 @@ const ALLOW_REMOVAL: &str = "solve-remedy-allow-removal";
 /// The identifier of the note that says what no undo brings back. The plan shows it at its top
 /// (`gui-plan-undo-scope`), so the notes leave it out.
 const UNDO_LIMITS: &str = "txn-undo-limits";
+
+/// The identifier of the note that names, by its date, the transaction an undo takes.
+const UNDO_SUBJECT: &str = "txn-undo-subject";
 
 /// The identifier of the refusal that names the packages that would lose a library. The plan of
 /// the retry shows it again.
@@ -959,8 +962,23 @@ fn notice_text(message: &Message) -> String {
     match message.id() {
         UPDATE => tr!("gui-remedy-update", screen = tr!("gui-screen-updates")),
         REFRESH => tr!("gui-remedy-refresh", action = tr!("gui-refresh")),
+        UNDO_SUBJECT => undo_subject(message).unwrap_or_else(|| i18n::render(message)),
         _ => i18n::render(message),
     }
+}
+
+/// The note that names the transaction an undo takes, with its date written as in the history
+/// screen. The service sends the date as the log spells it.
+fn undo_subject(message: &Message) -> Option<String> {
+    let when = message.args().iter().find_map(|(name, value)| match value {
+        Arg::Text(when) if name == "when" => Some(when),
+        _ => None,
+    })?;
+    let started = piko_txn::history::parse_timestamp(when)?;
+    let started = gtk::glib::DateTime::from_unix_local(started).ok()?;
+    let date = started.format("%-d %B %Y").ok()?;
+    let time = started.format("%H:%M").ok()?;
+    Some(tr!("gui-undo-subject", date = date.to_string(), time = time.to_string()))
 }
 
 /// The lock path `message` names when it is the local database's lock refusal, or a message
@@ -1001,6 +1019,18 @@ mod tests {
         }
         let other = Message::new("txn-remedy-unfinished");
         assert_eq!(notice_text(&other), i18n::render(&other));
+    }
+
+    /// The history screen writes its dates this way, and the log format is not for a window.
+    #[test]
+    fn the_undone_transaction_is_named_by_a_date_a_user_reads() {
+        let text = |when: &str| {
+            notice_text(&Message::new(UNDO_SUBJECT).arg("when", when))
+                .replace(['\u{2068}', '\u{2069}'], "")
+        };
+        let read = text("2026-12-15T12:00:00+0000");
+        assert!(read.contains("December 2026 at ") && !read.contains("2026-12"), "{read}");
+        assert!(text("1798480285").contains("1798480285"), "an unknown spelling is shown as it is");
     }
 
     /// The user can ask again only when nothing was restarted: a service that did not start again

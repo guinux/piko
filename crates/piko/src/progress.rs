@@ -22,6 +22,7 @@
 //! `.pacnew`/`.pacsave` notice, or a warning.
 
 use std::{
+    cmp::Ordering,
     collections::BTreeSet,
     str::FromStr,
     sync::{Mutex, PoisonError},
@@ -401,16 +402,19 @@ fn indent_for(depth: usize) -> String {
 /// `replaces` is the entry [`piko_txn::progress::Event::StepStarted`] says this step's install
 /// will replace, if any. It is what tells "installing" from "updating" apart before the step
 /// has run; `Step::Remove` never carries one. `replaces` alone is `alpm-hooks(5)`'s "upgrade"
-/// ("was already there"), not a version-direction comparison: it is `Some` for a plain
-/// reinstall too. So this compares versions itself rather than trusting `is_some()`. A
+/// ("was already there"), not a version-direction comparison: it is `Some` for a downgrade and a
+/// plain reinstall too. So this compares versions itself rather than trusting `is_some()`. A
 /// reinstall displays as "installing", matching what it actually changes on disk.
 fn describe_step(step: &piko_txn::Step, replaces: Option<&piko_db::EntryName>) -> String {
     match step {
         piko_txn::Step::Install { package, .. } => {
-            if replaces.is_some_and(|old| old.version() != package.version()) {
-                crate::i18n::tr!("progress-updating", package = package.name().to_string())
-            } else {
-                crate::i18n::tr!("progress-installing", package = package.name().to_string())
+            let name = package.name().to_string();
+            match replaces.map(|old| package.version().cmp(old.version())) {
+                Some(Ordering::Greater) => crate::i18n::tr!("progress-updating", package = name),
+                Some(Ordering::Less) => crate::i18n::tr!("progress-downgrading", package = name),
+                Some(Ordering::Equal) | None => {
+                    crate::i18n::tr!("progress-installing", package = name)
+                }
             }
         }
         piko_txn::Step::Remove { entry, .. } => {

@@ -239,33 +239,34 @@ txn-stale-programs = des programmes de votre session ou du système utilisent en
 txn-services-not-restarted = au moins un service n'a pas été relancé{"\u00A0"}: systemctl { $outcome }
 
 # Why no transaction can be undone. $packages and $architectures are lists separated by commas.
-txn-undo-nothing = il n'y a aucune transaction à annuler
-txn-undo-other-tool = la dernière transaction n'a pas été exécutée par piko ({ $tool }), et piko n'annule que les siennes
+txn-undo-nothing = il n'y a aucune transaction à inverser
+txn-undo-other-tool = la dernière transaction a été exécutée par un autre outil, et piko n'inverse que les siennes
 txn-undo-not-recorded = la dernière transaction n'est pas décrite dans l'historique de cette base
 txn-undo-changed = { $name } a changé après la transaction, et l'historique ne dit pas comment
 txn-undo-set-mismatch = les paquets installés ne correspondent pas à l'historique de la transaction
 txn-undo-undated = la date d'installation de { $name } est illisible, donc il a pu changer après la transaction
 txn-undo-not-cached = le cache des paquets ne contient pas { $packages }
 txn-undo-several-architectures = le cache des paquets contient { $package } pour plusieurs architectures{"\u00A0"}: { $architectures }
-txn-undo-remedy-not-cached = une annulation ne télécharge rien{"\u00A0"}; placez ces paquets dans un répertoire de cache pour annuler la transaction
+txn-undo-remedy-not-cached = piko ne télécharge rien pour inverser une transaction{"\u00A0"}; placez ces paquets dans un répertoire de cache
+txn-undo-former-state = les paquets d'avant la transaction avaient une dépendance manquante ou un conflit, et piko ne revient pas à un tel état
 
 # Before an undo is confirmed. $paths lists the first files, and $more counts the others.
-txn-undo-subject = ceci annule la transaction du { $when }
+txn-undo-subject = cette opération inverse la transaction du { $when }
 # The history has no install reason for these packages. $packages is a list separated by commas.
-txn-undo-assumed-explicit = l'historique ne dit pas pourquoi { $packages } était installé{"\u00A0"}; il revient comme installé explicitement
+txn-undo-assumed-explicit = l'historique ne contient pas la raison d'installation de ces paquets{"\u00A0"}; ils reviennent comme installés explicitement{"\u00A0"}: { $packages }
 txn-undo-lost =
-    la transaction a détruit ces fichiers, et aucun paquet ne les contient{"\u00A0"}; ils ne reviennent pas{"\u00A0"}: { $paths }{ $more ->
+    la transaction a écrasé ou supprimé ces fichiers, et leur ancien contenu ne revient pas{"\u00A0"}: { $paths }{ $more ->
         [0] {""}
        *[other] {" "}et { $more } de plus
     }
-txn-undo-lost-unnamed = la transaction pouvait écraser ou supprimer des fichiers, et l'historique ne les nomme pas{"\u00A0"}; ils ne reviennent pas
+txn-undo-lost-unnamed = la transaction pouvait écraser ou supprimer des fichiers que l'historique ne nomme pas{"\u00A0"}; leur ancien contenu ne revient pas
 txn-undo-merged =
     le .pacnew de ces fichiers de configuration a été fusionné ou supprimé depuis la transaction{"\u00A0"}; vérifiez que la version précédente peut les lire{"\u00A0"}: { $paths }{ $more ->
         [0] {""}
        *[other] {" "}et { $more } de plus
     }
 txn-undo-left =
-    la transaction a laissé ces fichiers, et l'annulation n'y touche pas{"\u00A0"}: { $paths }{ $more ->
+    la transaction a laissé ces fichiers{"\u00A0"}; aucun n'est fusionné, et un .pacnew peut être remplacé par celui de la version précédente{"\u00A0"}: { $paths }{ $more ->
         [0] {""}
        *[other] {" "}et { $more } de plus
     }

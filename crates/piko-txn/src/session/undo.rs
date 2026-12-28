@@ -36,12 +36,13 @@ use piko_sig::Policy;
 use super::{PrepareFailure, Settings, held};
 use piko_i18n::Message;
 
-use crate::extract::PackageLimits;
+use crate::extract::{PackageLimits, backup};
 use crate::file_target::{self, FileTarget};
 use crate::history::{
     Action, CALLER, LocalZone, Record, render_timestamp, set_checksum, strip_pacnew, undone,
 };
 use crate::plan::Undoing;
+use crate::rootfs::RootDir;
 use crate::source::{KeptCache, MAX_CACHE_ENTRIES, cached_packages};
 use crate::{Error, PackageOrigins, PackageSource, ReasonPolicy, TransactionPlan};
 
@@ -74,7 +75,7 @@ pub struct Undo {
     pub left: Vec<PathBuf>,
     /// The configuration files, relative to the root, whose `.pacnew` the transaction left and that
     /// has gone since: the user merged it or deleted it. A merged file can hold what only the newer
-    /// version reads, and an undo does not change it.
+    /// version reads, and an undo keeps it. A file that the undo replaces or removes is left out.
     pub merged: Vec<PathBuf>,
     /// The install reason of each file in [`Undo::files`] that the history holds, by name. A
     /// package whose reason changed since is left out.
@@ -186,12 +187,10 @@ pub enum UndoFailure {
     #[error("there is no transaction to undo")]
     NothingToUndo,
     /// Another tool ran the transaction.
-    #[error(
-        "the last transaction was not run by piko ({}), and piko undoes only its own",
-        piko_db::printable(tool)
-    )]
+    #[error("the last transaction was run by another tool, and piko undoes only its own")]
     OtherTool {
-        /// The tool, as the log names it.
+        /// The tool, as the log names it: `ALPM` for every tool that uses libalpm, so the message
+        /// does not show it.
         tool: String,
     },
     /// The log names the transaction, and the history store does not describe it: it was
@@ -441,6 +440,27 @@ fn check_dates(selected: &Selected<'_>, local: &LocalDatabase) -> Result<(), Und
     Ok(())
 }
 
+/// Whether the undo of `changes` leaves an edited configuration file at `path`, for a previous
+/// version to read.
+///
+/// The undo replaces a file that is still the one the installed package shipped. It saves or
+/// removes the file of a package it removes. A file that cannot be read counts as edited: a preview
+/// can run without the right to read it.
+fn is_kept(path: &Path, changes: &[Change<'_>], local: &LocalDatabase, root: &Path) -> bool {
+    changes.iter().all(|change| {
+        let Some(package) = local.get_str(change.name) else { return true };
+        let backups = package.backups().unwrap_or_default();
+        let Some(backup) = backups.iter().find(|backup| backup.path.inner() == path) else {
+            return true;
+        };
+        if change.before.is_none() {
+            return false;
+        }
+        let on_disk = RootDir::open(root).ok().and_then(|root| backup::hash_of(&root, path));
+        on_disk.is_none() || on_disk != backup.md5
+    })
+}
+
 /// Whether `command`, a recorded command line, let the transaction overwrite a file of the system
 /// or delete an edited configuration file.
 fn loses_files(command: &str) -> bool {
@@ -616,7 +636,7 @@ pub fn find_undo(
             .iter()
             .filter(|path| !exists(path))
             .map(|path| strip_pacnew(path))
-            .filter(|path| exists(path))
+            .filter(|path| exists(path) && self::is_kept(path, &selected.changes, local, root))
             .collect(),
         reasons,
     })
@@ -643,8 +663,9 @@ pub struct PreparedUndo<'a> {
 ///
 /// # Errors
 ///
-/// [`PrepareFailure::Universe`] when the databases cannot be indexed, and
-/// [`PrepareFailure::Install`] when the packages do not fit together.
+/// [`PrepareFailure::Universe`] when the databases cannot be indexed,
+/// [`PrepareFailure::FormerState`] when the packages do not fit together, and
+/// [`PrepareFailure::Install`] when the solver fails.
 pub fn prepare_undo<'a>(
     local: &'a LocalDatabase,
     undo: &'a Undo,
@@ -676,7 +697,7 @@ pub fn prepare_undo<'a>(
         Ok(Ok(planned)) => planned,
         Ok(Err(encoded)) => {
             let diagnosis = Box::new(encoded.diagnose(&universe, &limits));
-            return Err(PrepareFailure::Install(InstallFailure::Unsatisfiable(diagnosis)));
+            return Err(PrepareFailure::FormerState(diagnosis));
         }
         Err(error) => {
             return Err(PrepareFailure::Install(InstallFailure::Planner(Box::new(error))));
@@ -743,6 +764,8 @@ impl PreparedUndo<'_> {
     reason = "a failing assertion in a test should abort it loudly"
 )]
 mod tests {
+    use piko_db::fixture::{DbFixture, PackageSpec};
+
     use super::*;
     use crate::history::Outcome;
 
@@ -945,5 +968,35 @@ mod tests {
             panic!("a missing package was not refused");
         };
         assert_eq!(packages, ["bar-1-1", "baz-1-1"]);
+    }
+
+    /// A service sends the refusal, and its client shows each remedy as something to do.
+    #[test]
+    fn the_refusal_of_a_broken_former_state_has_no_remedy() {
+        let fixture = DbFixture::new();
+        for spec in
+            [PackageSpec::new("app", "1-1").depends(["dep"]), PackageSpec::new("dep", "1-1")]
+        {
+            fixture.package(&spec.entry()).desc(&spec.local_desc()).files("").build();
+        }
+        let local = LocalDatabase::open(fixture.path()).unwrap();
+        let undo = Undo {
+            transaction: record("a", vec![installed("dep", "1-1")]),
+            id: "a".to_owned(),
+            files: Vec::new(),
+            removals: vec!["dep".to_owned()],
+            assumed_explicit: Vec::new(),
+            lost: Vec::new(),
+            lost_unnamed: false,
+            left: Vec::new(),
+            merged: Vec::new(),
+            reasons: HashMap::new(),
+        };
+
+        let refusal = prepare_undo(&local, &undo, &[], &[]).unwrap_err().refusal();
+
+        assert_eq!(refusal.remedies, []);
+        assert!(refusal.facts.len() > 1, "{refusal:?}");
+        assert_eq!(refusal.facts.last().unwrap().id(), "txn-undo-former-state");
     }
 }

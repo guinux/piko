@@ -502,7 +502,7 @@ impl Localize for UndoFailure {
     fn message(&self) -> Message {
         match self {
             Self::NothingToUndo => Message::new("txn-undo-nothing"),
-            Self::OtherTool { tool } => Message::new("txn-undo-other-tool").arg("tool", said(tool)),
+            Self::OtherTool { .. } => Message::new("txn-undo-other-tool"),
             Self::NotRecorded => Message::new("txn-undo-not-recorded"),
             Self::Changed { name } => Message::new("txn-undo-changed").arg("name", name),
             Self::SetMismatch => Message::new("txn-undo-set-mismatch"),

@@ -249,6 +249,14 @@ impl InstallQuestions for Preview {
 /// [`piko_db::solve::Shape`], never from the call site, so two commands cannot name one
 /// failure two ways.
 pub(crate) fn print_diagnosis(diagnosis: &Diagnosis) {
+    print_explanation(diagnosis);
+    if !diagnosis.gave_up() {
+        print_remedies(diagnosis);
+    }
+}
+
+/// Prints a diagnosis without the changes to try.
+pub(crate) fn print_explanation(diagnosis: &Diagnosis) {
     eprintln!("{}", crate::i18n::error(&localized(diagnosis.shape())));
     // Distinguishing this from a failure there was nothing to say about is the point of
     // reporting it. Both leave an empty listing behind.
@@ -265,7 +273,6 @@ pub(crate) fn print_diagnosis(diagnosis: &Diagnosis) {
     if dropped > 0 {
         eprintln!("  {}", tr!("cli-facts-not-shown", count = dropped));
     }
-    print_remedies(diagnosis);
 }
 
 /// Prints the single changes that would leave the request solvable.

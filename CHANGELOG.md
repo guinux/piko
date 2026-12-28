@@ -12,10 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the transaction replaced or removed, and removes each package it installed. Run it again to undo
   the one before. `piko plan --undo` shows what it would do. It downloads nothing, and refuses when
   a version is not in the cache, when pacman ran the last transaction, or when another tool changed
-  the installed packages since. A file that `--overwrite`
-  replaced or `--nosave` deleted does not come back, and piko names it before it asks. It also names
-  each configuration file whose `.pacnew` was merged or deleted since the transaction: the previous
-  version can fail to read it.
+  the installed packages since. The former content of a file that `--overwrite` replaced or
+  `--nosave` deleted does not come back, and piko names the file before it asks. It also names each
+  configuration file that it keeps and whose `.pacnew` was merged or deleted since the transaction:
+  the previous version can fail to read it.
 - `piko history` marks each transaction that was undone, and names each file that `--overwrite`
   replaced or `--nosave` deleted.
 - `piko mark --asdeps` and `piko mark --asexplicit` change why installed packages are installed, like
@@ -107,6 +107,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `piko_txn::history::undone` names the transactions that were undone.
     `piko_txn::session::next_undo` names the transaction that an undo takes, and lists what the undo
     does to each package;
+  - `piko_txn::session::PrepareFailure` has `FormerState`, for an undo that would lead back to
+    packages that do not satisfy each other;
   - the D-Bus service has the method `Undo`, which takes the option `overwrite` and asks polkit for
     `org.manjaro.Piko1.undo`;
   - `piko_txn::Report` has `destroyed`, the files that `--overwrite` replaced or `--nosave` deleted;
@@ -164,6 +166,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   package file still installs when a database is missing.
 - `piko report` has `--root`. When a transaction with `--root`, `--dbpath` or `--config` stops, piko gives
   the whole command that shows what it left.
+- `piko report` no longer says that the steps of a stopped transaction cannot be undone: `piko undo`
+  undoes the ones of a transaction that was cancelled, once the journal is removed.
+- The progress of a package that goes back to an older version says "Downgrading". It said "Updating".
 - `piko update --force --norefresh` is refused. `--force` did nothing.
 - The D-Bus methods `Install` and `InstallFiles` with the option `refresh` ask polkit for the install
   action alone, before the refresh, as `Upgrade` does for its own. They opened two dialogs, and

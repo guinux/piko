@@ -442,6 +442,7 @@ gui-request-remove = { $count ->
 }
 gui-request-upgrade = Update the system
 gui-request-undo = Undo the last package changes
+gui-undo-subject = this undoes the transaction of { $date } at { $time }
 
 # The plan to review.
 gui-plan-summary = { $install ->
