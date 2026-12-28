@@ -65,3 +65,64 @@ solve-breaks-more = { $count ->
        *[other] { $count } more broken dependencies are not listed
     }
 solve-lost-file-candidate = the universe lost a package file candidate
+
+## Plan notes: what a plan decided that its steps do not show. The CLI prints one after "Warning:"
+## or "Note:". The wordings of the ignored changes are libalpm's.
+
+# $details is one of the lines below, or several joined by solve-note-join.
+solve-note-detailed = { $note } ({ $details })
+solve-note-join = { $head }; { $tail }
+# $reason names the list and the pattern that matched, as pacman.conf spells them.
+solve-note-ignored-by = { $reason }
+# $pattern is the pattern as the user typed it.
+solve-note-matched =
+    { $pattern } matched { $packages ->
+        [one] 1 package
+       *[other] { $packages } packages
+    }
+solve-note-matched-groups =
+    { $pattern } matched { $groups ->
+        [one] 1 group
+       *[other] { $groups } groups
+    } and { $packages ->
+        [one] 1 package
+       *[other] { $packages } packages
+    }
+solve-note-names = { $list }
+solve-note-groups = Groups: { $list }
+solve-note-packages = Packages: { $list }
+solve-note-and-more = { $shown }, and { $rest } more
+solve-note-ignoring-package = ignoring package { $package }
+solve-note-ignoring-upgrade = { $name }: ignoring package upgrade ({ $old } => { $new })
+solve-note-ignoring-downgrade = { $name }: ignoring package downgrade ({ $old } => { $new })
+solve-note-ignoring-replacement = ignoring package replacement ({ $old } => { $new })
+solve-note-blocked-replacement = cannot replace { $old } by { $new } from { $repository }: { $held } is already in the transaction
+solve-note-questions-withheld =
+    { $count ->
+        [one] 1 further provider question not asked; the first candidate was taken
+       *[other] { $count } further provider questions not asked; the first candidate was taken
+    }
+solve-note-dependency-cycle = { $name } is on a dependency cycle; it may be installed before something it depends on
+solve-note-depends-unreadable = the dependencies of { $name } cannot be read; it may be installed before something it depends on
+solve-note-problems-dropped =
+    { $count ->
+        [one] 1 further problem not shown
+       *[other] { $count } further problems not shown
+    }
+solve-note-broken-dependency = { $name } requires { $relation }, which nothing installed provides
+solve-note-broken-dropped =
+    { $count ->
+        [one] 1 further broken dependency not shown
+       *[other] { $count } further broken dependencies not shown
+    }
+solve-note-divergences =
+    { $count ->
+        [one] 1 dependency requirement was satisfied by a candidate pacman would not have tried first; the plan is valid and may differ from `pacman -Sp`
+       *[other] { $count } dependency requirements were satisfied by a candidate pacman would not have tried first; the plan is valid and may differ from `pacman -Sp`
+    }
+solve-note-divergence = { $name } requires { $relation }: took { $taken }, pacman would have tried { $preferred }
+solve-note-divergences-dropped =
+    { $count ->
+        [one] 1 further requirement not shown
+       *[other] { $count } further requirements not shown
+    }

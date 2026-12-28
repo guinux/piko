@@ -18,8 +18,8 @@ use piko_db::local::LocalDatabase;
 use piko_db::repo::RepoDatabase;
 use piko_db::resolve::IgnoreList;
 use piko_db::solve::{
-    Ambiguity, GroupChoice, GroupTarget, InstallQuestions, NoCache, SolvableId, StepDetail,
-    Universe, describe_steps,
+    Ambiguity, Expansion, GroupChoice, GroupTarget, InstallQuestions, NoCache, PlanNote, Reach,
+    ResolutionNotes, SolvableId, StepDetail, Universe, describe_steps,
 };
 use piko_dbus::{HISTORY_COMMAND, level, outcome, phase, question, refreshed, step};
 use piko_i18n::{Localize, Message};
@@ -145,7 +145,7 @@ pub(crate) struct Worker {
     /// Asked to withdraw the authentication dialog of a `Commit` once the transaction ends.
     pub(crate) authority: Arc<Authority>,
     pub(crate) connection: zbus::Connection,
-    /// Dropped with the worker, which frees the service for the next transaction.
+    /// Ended before `Finished`, or dropped with a worker whose thread never starts.
     pub(crate) reservation: Reservation,
     pub(crate) phase: SharedPhase,
     pub(crate) control: Receiver<Control>,
@@ -168,21 +168,22 @@ struct System {
 }
 
 impl Worker {
-    /// Runs the transaction to its end, sends `Finished`, removes the object, and frees the
-    /// service for the next one.
+    /// Runs the transaction to its end, frees the service for the next one, sends `Finished`, and
+    /// removes the object.
     pub(crate) fn run(self, request: &Request) {
         let outcome = guarded(&self.phase, || self.drive(request));
         // A `Commit` may still wait for polkit: a cancel, a caller that left or a plan that
         // ran out of time ended the transaction while the user was asked.
         zbus::block_on(self.authority.cancel_transaction(self.reservation.number));
         self.phase.set(Phase::Finished);
+        let path = self.reservation.path.clone();
+        // Before `Finished`: a caller that reads it can ask for its next transaction at once.
+        let ending = self.reservation.end();
         self.emitter.finished(outcome);
-        let removed = self
-            .connection
-            .object_server()
-            .remove::<TransactionObject, _>(self.reservation.path.as_str());
+        let removed = self.connection.object_server().remove::<TransactionObject, _>(path.as_str());
         // The object is gone either way once the connection closes.
         let _ = zbus::block_on(removed);
+        drop(ending);
     }
 
     /// The transaction from `Start` to its outcome.
@@ -310,6 +311,14 @@ impl Worker {
         outcome::REFUSED
     }
 
+    /// Sends the notes of the library about a plan, which the CLI prints too.
+    fn notes(&self, notes: &[PlanNote]) {
+        for note in notes {
+            let level = if note.is_warning { level::WARNING } else { level::NOTE };
+            self.emitter.notice(level, &note.joined());
+        }
+    }
+
     /// Sends `error` as the reason the transaction stops.
     fn fail<E: std::error::Error + Localize>(&self, error: &E) -> &'static str {
         self.emitter.notice(level::ERROR, &with_cause(error));
@@ -336,7 +345,8 @@ impl Worker {
 
     /// Refreshes every configured database, and sends `DatabaseRefreshed` for each.
     ///
-    /// `COMMITTED` when every database was refreshed, `INCOMPLETE` when one was not.
+    /// `COMMITTED` when every database was refreshed, `INCOMPLETE` when one was not, and `DECLINED`
+    /// when a cancel stopped it before the last one.
     fn refresh(&self, system: &System, force: bool, files: bool) -> &'static str {
         // The refresh writes its line to the `LogFile`, as `piko refresh` and pacman do, and
         // records the databases it checked.
@@ -370,9 +380,12 @@ impl Worker {
         let date = |at: u64| {
             piko_txn::history::render_timestamp(i64::try_from(at).unwrap_or(i64::MAX), zone)
         };
+        let cancelled = self.cancel.is_requested();
         let mut remedies = Vec::new();
         for database in &report.databases {
             let result = match &database.result {
+                // The refresh did not reach it, so it did not fail. The history leaves it out too.
+                Err(_) if cancelled => continue,
                 Ok(done) => {
                     // The notes first, then the conclusion they lead to when the database in
                     // place was kept.
@@ -411,10 +424,7 @@ impl Worker {
         if let Some(error) = &report.lock_not_removed {
             self.emitter.notice(level::WARNING, &with_cause(error));
         }
-        if self.cancel.is_requested() {
-            return outcome::DECLINED;
-        }
-        if report.complete() { outcome::COMMITTED } else { outcome::INCOMPLETE }
+        refresh_outcome(report.complete(), cancelled)
     }
 
     /// Refreshes before an install or an upgrade. `None` to go on; the outcome to end with
@@ -422,6 +432,7 @@ impl Worker {
     /// does this.
     fn refresh_first(&self, system: &System) -> Option<&'static str> {
         match self.refresh(system, false, false) {
+            outcome::COMMITTED if self.cancel.is_requested() => Some(outcome::DECLINED),
             outcome::COMMITTED => None,
             stopped => Some(stopped),
         }
@@ -447,10 +458,16 @@ impl Worker {
                 Ok(prepared) => prepared,
                 Err(failure) => return self.refuse(&failure.refusal()),
             };
+        // Before the outcome: a refusal can name a package that only a pattern selected.
+        let expansions: Vec<PlanNote> = prepared.expansions.iter().map(Expansion::note).collect();
+        self.notes(&expansions);
         let removable = match prepared.outcome {
             Ok(removable) => removable,
             Err(refusal) => return self.refuse(&refusal.refusal()),
         };
+        if let Some(solved) = &removable.solved {
+            self.notes(&solved.plan.notes(&solved.universe, Reach::NamedTargets));
+        }
         if removable.transaction.steps().is_empty() {
             return outcome::NOTHING_TO_DO;
         }
@@ -514,6 +531,7 @@ impl Worker {
             let level = if note.is_warning { level::WARNING } else { level::NOTE };
             self.emitter.notice(level, &note.message);
         }
+        self.notes(&prepared.plan.notes(&prepared.universe, Reach::NamedTargets));
         let details = describe_steps(&prepared.universe, &prepared.plan, None, &NoCache);
         let disk_change = prepared.plan.installed_size_delta();
         if !self.confirm(&plan, Some((&details, disk_change)), &prepared.held, 0) {
@@ -582,6 +600,8 @@ impl Worker {
         }
         let candidates = targets.candidates();
 
+        let reach =
+            if wanted.sysupgrade.is_some() { Reach::WholeSystem } else { Reach::NamedTargets };
         let mut questions = Questions { worker: self, next: 1, declined: false };
         let prepared = session::prepare_install(
             catalog,
@@ -601,6 +621,7 @@ impl Worker {
         for repository in prepared.unopened {
             self.emitter.notice(level::WARNING, &repository.message());
         }
+        self.notes(&prepared.plan.plan.notes(&prepared.universe, reach));
         if let Err(error) = prepared.check(&system.settings) {
             return self.fail(&error);
         }
@@ -883,7 +904,24 @@ fn every_index(choices: &[String]) -> Vec<u32> {
     (0..choices.len()).map(|index| u32::try_from(index).unwrap_or(u32::MAX)).collect()
 }
 
+/// The outcome of a refresh. A cancel that comes after the last database has nothing left to stop.
+const fn refresh_outcome(complete: bool, cancelled: bool) -> &'static str {
+    match (complete, cancelled) {
+        (true, _) => outcome::COMMITTED,
+        (false, true) => outcome::DECLINED,
+        (false, false) => outcome::INCOMPLETE,
+    }
+}
+
 impl InstallQuestions for Questions<'_> {
+    fn resolved(&mut self, universe: &Universe<'_>, notes: &ResolutionNotes<'_>) {
+        self.worker.notes(&notes.notes(universe));
+    }
+
+    fn withheld(&mut self, count: usize) {
+        self.worker.notes(&[PlanNote::withheld(count)]);
+    }
+
     fn groups(
         &mut self,
         universe: &Universe<'_>,
@@ -1099,12 +1137,7 @@ impl Staging {
         let dir_error = |action, source| {
             piko_db_write::Error::Io { path: dir.to_path_buf(), action, source }.message()
         };
-        match std::fs::remove_dir_all(dir) {
-            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
-                return Err(dir_error(piko_db_write::IoAction::Remove, source).into());
-            }
-            _ => {}
-        }
+        remove_copies(dir).map_err(|source| dir_error(piko_db_write::IoAction::Remove, source))?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -1123,6 +1156,19 @@ impl Staging {
             staging.paths.push(copy_one(dir, index, file, cancel, &mut add)?);
         }
         Ok(staging)
+    }
+}
+
+/// Removes the copies in `dir` that a killed service left behind: up to `piko_dbus::MAX_FILES` times
+/// `piko_dbus::MAX_FILE_SIZE` bytes, which nothing else removes until the next copy.
+///
+/// # Errors
+///
+/// Why the directory cannot be removed. One that is not there is not an error.
+pub(crate) fn remove_copies(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -1223,6 +1269,14 @@ mod tests {
         assert_eq!(left, ["/mnt/etc/a.conf.pacnew", "/mnt/etc/b.conf.pacsave"]);
     }
 
+    #[test]
+    fn a_cancel_does_not_undo_a_refresh_that_is_complete() {
+        assert_eq!(refresh_outcome(true, false), outcome::COMMITTED);
+        assert_eq!(refresh_outcome(true, true), outcome::COMMITTED);
+        assert_eq!(refresh_outcome(false, true), outcome::DECLINED);
+        assert_eq!(refresh_outcome(false, false), outcome::INCOMPLETE);
+    }
+
     /// Each list has its signal, and an empty one has none.
     #[test]
     fn what_calls_for_a_restart_is_sent_to_the_caller() {
@@ -1306,6 +1360,7 @@ mod tests {
         assert_eq!(copied, bytes.get(..10).unwrap());
         drop(staging);
         assert!(!dir.exists());
+        assert!(remove_copies(&dir).is_ok(), "nothing left behind is not an error");
     }
 
     /// A cancel stops the copy before its next block, and removes the directory.

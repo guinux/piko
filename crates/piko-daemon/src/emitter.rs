@@ -3,6 +3,7 @@
 use piko_db::solve::{Cause, RemovalCause, StepDetail, StepKind};
 use piko_dbus::{
     ConflictEntry, MAX_CONFLICTS, StepEntry, blocker, cause, change, encode_message, phase,
+    without_nul,
 };
 use piko_i18n::Message;
 use piko_txn::conflict::{Blocker, FileConflict};
@@ -17,6 +18,9 @@ use crate::transaction::TransactionObject;
 /// Each signal has a destination: the caller that created the transaction. Another user on the
 /// bus does not see which packages it installs. A signal that cannot be sent is dropped: the
 /// caller has left, and the service sees that through `NameOwnerChanged`.
+///
+/// Every text that is not piko's own goes through [`without_nul`]. The bus closes the connection of
+/// a service that sends a NUL, and a closed bus stops the transaction that runs.
 #[derive(Debug)]
 pub(crate) struct Emitter {
     emitter: SignalEmitter<'static>,
@@ -52,7 +56,15 @@ impl Emitter {
         choices: &[String],
         defaults: &[u32],
     ) {
-        self.send(TransactionObject::question(&self.emitter, id, kind, subject, choices, defaults));
+        let (subject, choices) = (without_nul(subject), clean(choices));
+        self.send(TransactionObject::question(
+            &self.emitter,
+            id,
+            kind,
+            &subject,
+            &choices,
+            defaults,
+        ));
     }
 
     pub(crate) fn notice(&self, level: &str, message: &Message) {
@@ -64,7 +76,8 @@ impl Emitter {
     }
 
     pub(crate) fn progress(&self, phase: &str, subject: &str, done: u64, total: u64) {
-        self.send(TransactionObject::progress(&self.emitter, phase, subject, done, total));
+        let subject = without_nul(subject);
+        self.send(TransactionObject::progress(&self.emitter, phase, &subject, done, total));
     }
 
     pub(crate) fn plan_details(&self, details: &[StepDetail], disk_change: i64) {
@@ -81,7 +94,7 @@ impl Emitter {
     }
 
     pub(crate) fn pending_left(&self, paths: &[String]) {
-        self.send(TransactionObject::pending_left(&self.emitter, paths));
+        self.send(TransactionObject::pending_left(&self.emitter, &clean(paths)));
     }
 
     /// The installed packages that call for a restart, as `piko_txn::Report::restart_advised`
@@ -117,16 +130,18 @@ impl Emitter {
             package,
             kind,
             succeeded,
-            lines,
+            &clean(lines),
         ));
     }
 
     pub(crate) fn scriptlet_line(&self, package: &str, kind: &str, line: &str) {
-        self.send(TransactionObject::scriptlet_line(&self.emitter, package, kind, line));
+        let line = without_nul(line);
+        self.send(TransactionObject::scriptlet_line(&self.emitter, package, kind, &line));
     }
 
     pub(crate) fn hook_line(&self, hook: &str, line: &str) {
-        self.send(TransactionObject::hook_line(&self.emitter, hook, line));
+        let (hook, line) = (without_nul(hook), without_nul(line));
+        self.send(TransactionObject::hook_line(&self.emitter, &hook, &line));
     }
 
     pub(crate) fn database_refreshed(&self, file: &str, result: &str) {
@@ -136,6 +151,11 @@ impl Emitter {
     pub(crate) fn finished(&self, outcome: &str) {
         self.send(TransactionObject::finished(&self.emitter, outcome));
     }
+}
+
+/// Each of `texts`, as the wire can carry it.
+pub(crate) fn clean(texts: &[String]) -> Vec<String> {
+    texts.iter().map(|text| without_nul(text).into_owned()).collect()
 }
 
 /// One step of `PlanDetails`, as the wire carries it.
@@ -188,8 +208,8 @@ fn conflict_entry(conflict: &FileConflict) -> ConflictEntry {
     };
     ConflictEntry {
         package: conflict.package.clone(),
-        path: conflict.path.to_string_lossy().into_owned(),
+        path: without_nul(&conflict.path.to_string_lossy()).into_owned(),
         blocker: kind.to_owned(),
-        other,
+        other: without_nul(&other).into_owned(),
     }
 }

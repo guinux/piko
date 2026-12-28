@@ -22,6 +22,7 @@ mod install;
 mod integrity;
 mod justify;
 mod label;
+mod notes;
 mod plan;
 mod removal;
 mod solver;
@@ -56,6 +57,7 @@ pub use integrity::{InstalledConflict, Integrity, SharedFile, Unsatisfied, check
 pub use justify::Alternative;
 pub use justify::{Cause, PlanExplanation, Verdict, describe_cause, explain_plan};
 pub use label::{CandidateLabel, describe_candidate};
+pub use notes::{PlanNote, Reach};
 pub use plan::{Change, Plan, PlanDiagnostic, Step};
 pub use removal::NamedRemoval;
 pub use removal::{

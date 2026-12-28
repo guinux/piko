@@ -7,6 +7,8 @@ use piko_dbus::{WireMessage, encode_message as encode};
 use piko_i18n::{Localize, Message};
 use piko_txn::services;
 
+use crate::emitter::clean;
+
 /// Restarts those of `names` that still run old versions on the system `pacman_conf` names: why it
 /// failed, or an empty message, and what `systemctl` printed.
 ///
@@ -21,7 +23,7 @@ pub(crate) fn services(names: &[String], pacman_conf: &Path) -> (WireMessage, Ve
     match services::restart(&config.options.root_dir, names, &mut |_| {}) {
         Ok(Some(outcome)) => {
             let problem = services::problem(&outcome).map(|problem| encode(&problem));
-            (problem.unwrap_or_default(), outcome.output)
+            (problem.unwrap_or_default(), clean(&outcome.output))
         }
         // Each one restarted since the transaction named it.
         Ok(None) => (WireMessage::new(), Vec::new()),

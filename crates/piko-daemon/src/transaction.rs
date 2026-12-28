@@ -153,7 +153,8 @@ impl TransactionObject {
         self.phase.advance(Phase::Planned, Phase::Authorizing, "Commit")?;
         self.send(Control::Wait)?;
         for action in &self.commit_actions {
-            if let Err(refused) = self.authority.check(&header, action, Some(self.number)).await {
+            let transaction = Some((self.number, &self.cancel));
+            if let Err(refused) = self.authority.check(&header, action, transaction).await {
                 // The transaction may have ended while polkit asked; then nothing is left to
                 // commit, and the refusal is the answer either way.
                 if self.phase.advance(Phase::Authorizing, Phase::Planned, "Commit").is_ok() {

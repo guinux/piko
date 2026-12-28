@@ -894,6 +894,7 @@ impl Pages {
             }
             Failure::Dismissed => (tr!("gui-failed-dismissed"), tr!("gui-failed-nothing-changed")),
             Failure::Busy => (tr!("gui-locked-title"), tr!("gui-locked-busy")),
+            Failure::Stopping => (tr!("gui-failed-stopping"), tr!("gui-failed-stopping-detail")),
             Failure::Unavailable(reason) => (tr!("gui-failed-unavailable"), printable(reason)),
             Failure::Stopped => (tr!("gui-failed-stopped"), tr!("gui-failed-stopped-detail")),
             Failure::File(path, reason) => (
@@ -1018,6 +1019,7 @@ fn file_name(path: &Path) -> String {
 pub(crate) fn failure_text(failure: &Failure) -> String {
     let reason = match failure {
         Failure::Busy => tr!("gui-locked-busy"),
+        Failure::Stopping => tr!("gui-failed-stopping"),
         Failure::NotAuthorized => tr!("gui-failed-not-authorized"),
         Failure::Dismissed => tr!("gui-failed-dismissed"),
         Failure::Stopped => tr!("gui-failed-stopped"),

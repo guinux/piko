@@ -54,8 +54,8 @@ pub(crate) struct Config {
     /// which runs as root; a test that is not root cannot set them.
     pub(crate) ownership: Ownership,
     /// The directory a transaction copies the package files it is given into. The service
-    /// creates it with mode 0700 for each copy, and removes it after. It is on a disk: a copy
-    /// can be as large as a package file.
+    /// creates it with mode 0700 for each copy, and removes it after. Not in `/run`, which a
+    /// tmpfs holds in memory: a copy can be as large as a package file.
     pub(crate) staging: PathBuf,
 }
 
@@ -101,6 +101,8 @@ struct State {
     held: Option<&'static str>,
     /// The calls of the manager in progress. An idle service waits for them before it exits.
     calls: usize,
+    /// The transactions that are over, and whose caller is not told yet ([`Ending`]).
+    ending: usize,
 }
 
 impl State {
@@ -115,16 +117,16 @@ impl State {
         }
     }
 
-    /// Whether a transaction or a [`Hold`] runs: work that changes the system, which even a
-    /// shutdown waits for.
+    /// Whether a transaction or a [`Hold`] runs, or a transaction ends: what even a shutdown waits
+    /// for.
     const fn working(&self) -> bool {
-        self.active.is_some() || self.held.is_some()
+        self.active.is_some() || self.held.is_some() || self.ending > 0
     }
 }
 
 /// The refusal of a service that exits.
 fn stopping() -> Error {
-    Error::Busy("the service is stopping; call again".to_owned())
+    Error::Stopping("the service is stopping; call again".to_owned())
 }
 
 #[derive(Debug)]
@@ -182,9 +184,40 @@ pub(crate) struct Reservation {
     service: Arc<Service>,
 }
 
+impl Reservation {
+    /// Frees the service for the next transaction, and keeps it running until the [`Ending`] is
+    /// dropped.
+    ///
+    /// A caller can ask for its next transaction as soon as it reads `Finished`, so the service is
+    /// free before that signal is sent.
+    pub(crate) fn end(self) -> Ending {
+        let service = Arc::clone(&self.service);
+        let mut state = service.state();
+        state.ending = state.ending.saturating_add(1);
+        drop(state);
+        // `self` is dropped here: the count above is there first, so the service never looks idle.
+        Ending(service)
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.service.release(self.number);
+    }
+}
+
+/// A transaction that is over, while the service sends `Finished` and removes its object. Another
+/// one can start. The service does not exit until this is dropped.
+#[derive(Debug)]
+pub(crate) struct Ending(Arc<Service>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.ending = state.ending.saturating_sub(1);
+        state.idle_since = Instant::now();
+        drop(state);
+        self.0.ended.notify_all();
     }
 }
 
@@ -200,6 +233,7 @@ impl Service {
                 closing: false,
                 held: None,
                 calls: 0,
+                ending: 0,
             }),
             ended: Condvar::new(),
             listing_keys: Arc::new(AtomicUsize::new(0)),
@@ -226,7 +260,7 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// [`Error::Busy`] when the service exits: a new instance takes the call.
+    /// [`Error::Stopping`] when the service exits: a new instance takes the call.
     pub(crate) fn enter(self: &Arc<Self>) -> Result<Call, Error> {
         let mut state = self.state();
         if state.closing {
@@ -241,7 +275,8 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// [`Error::Busy`] when another transaction or a [`Hold`] runs, or when the service exits.
+    /// [`Error::Busy`] when another transaction or a [`Hold`] runs, and [`Error::Stopping`] when
+    /// the service exits.
     pub(crate) fn reserve(
         self: &Arc<Self>,
         owner: Option<String>,
@@ -271,7 +306,8 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// [`Error::Busy`] when a transaction or another [`Hold`] runs, or when the service exits.
+    /// [`Error::Busy`] when a transaction or another [`Hold`] runs, and [`Error::Stopping`] when
+    /// the service exits.
     pub(crate) fn hold(self: &Arc<Self>, busy: &'static str) -> Result<Hold, Error> {
         let mut state = self.state();
         if let Some(busy) = state.busy() {
@@ -324,9 +360,9 @@ impl Service {
         self.ended.notify_all();
     }
 
-    /// Blocks until the service has been idle for [`Timeouts::idle`], or until no transaction
-    /// and no [`Hold`] runs after [`Service::shut_down`]. From then on it refuses every new
-    /// transaction and every new call.
+    /// Blocks until the service has been idle for [`Timeouts::idle`], or until no transaction, no
+    /// [`Hold`] and no [`Ending`] is left after [`Service::shut_down`]. From then on it refuses every
+    /// new transaction and every new call.
     ///
     /// An idle service also waits for the calls in progress, and is idle from the end of the
     /// last one. A shutdown does not wait for them: they write nothing, and a stop must not
@@ -399,6 +435,25 @@ mod tests {
         assert!(service.reserve(None, Cancel::new(), control).is_ok());
     }
 
+    /// The service takes the next transaction before the caller of the last one is told that it
+    /// ended, and does not exit until that caller is told.
+    #[test]
+    fn an_ending_transaction_frees_the_service_and_keeps_it_running() {
+        let service = service(Duration::from_secs(3600));
+        let (control, _receiver) = mpsc::channel();
+        let ending = service.reserve(None, Cancel::new(), control.clone()).unwrap().end();
+        let next = service.reserve(None, Cancel::new(), control);
+        drop(next.unwrap());
+
+        service.shut_down();
+        let waiting = Arc::clone(&service);
+        let exit = std::thread::spawn(move || waiting.wait_until_idle());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!exit.is_finished(), "the service exited before `Finished` was sent");
+        drop(ending);
+        exit.join().unwrap();
+    }
+
     /// Only the caller's own departure cancels its transaction.
     #[test]
     fn a_caller_that_leaves_the_bus_cancels_its_transaction() {
@@ -428,7 +483,7 @@ mod tests {
         service.shut_down();
         assert!(cancel.is_requested());
         assert!(matches!(receiver.try_recv(), Ok(Control::Cancel)));
-        assert!(matches!(service.check_free(), Err(Error::Busy(_))));
+        assert!(matches!(service.check_free(), Err(Error::Stopping(_))));
 
         let waiting = Arc::clone(&service);
         let exit = std::thread::spawn(move || waiting.wait_until_idle());
@@ -452,7 +507,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(!exit.is_finished(), "the idle time did not start again at the end of the call");
         exit.join().unwrap();
-        assert!(matches!(service.enter(), Err(Error::Busy(_))), "an exiting service took a call");
+        assert!(matches!(service.enter(), Err(Error::Stopping(_))), "it took a call");
 
         let stopping = self::service(Duration::from_secs(3600));
         let _call = stopping.enter().unwrap();
@@ -492,7 +547,7 @@ mod tests {
         let service = service(Duration::from_millis(10));
         service.wait_until_idle();
         let (control, _receiver) = mpsc::channel();
-        assert!(matches!(service.check_free(), Err(Error::Busy(_))));
+        assert!(matches!(service.check_free(), Err(Error::Stopping(_))));
         assert!(service.reserve(None, Cancel::new(), control).is_err());
     }
 }

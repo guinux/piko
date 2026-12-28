@@ -63,7 +63,7 @@ pub fn localized(value: &impl Localize) -> String {
 /// is, and a `usize` or a `u64` is a count, which selects a plural form.
 ///
 /// ```text
-/// tr!("cli-pattern-matched", pattern = expansion.pattern.as_str(), packages = names.len())
+/// tr!("cli-and-more", shown = shown.as_str(), rest = names.len())
 /// ```
 ///
 /// The unit tests read every call in this crate and check that the identifier exists and that
@@ -216,7 +216,7 @@ mod tests {
     fn a_count_selects_the_plural_form() {
         let english = build(Language::English);
         let message = |groups: usize, packages: usize| {
-            Message::new("cli-pattern-matched-groups")
+            Message::new("solve-note-matched-groups")
                 .arg("pattern", "x*")
                 .arg("groups", groups)
                 .arg("packages", packages)

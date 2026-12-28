@@ -1,7 +1,7 @@
 //! The service on a real bus: a private `dbus-daemon`, with a stand-in for polkit on it.
 //!
 //! The socket-pair tests cannot hold what needs a bus: a sender on each message, signals that go
-//! to one name, and `NameOwnerChanged`. These tests start `/usr/bin/dbus-daemon`, which is not
+//! to one name, `NameOwnerChanged`, and a bus that closes the connection of a malformed message. These tests start `/usr/bin/dbus-daemon`, which is not
 //! part of the build, so they are `#[ignore]`d. Run them with
 //! `cargo test -p piko-daemon -- --ignored`.
 
@@ -21,8 +21,9 @@ use zbus::message::Type;
 use zbus::{MatchRule, MessageStream, OwnedVariant, interface};
 
 use crate::authority::Authority;
+use crate::emitter::Emitter;
 use crate::service::Service;
-use crate::tests::{Guard, System, next, service};
+use crate::tests::{Guard, System, config, next};
 
 /// A private bus, stopped when this is dropped.
 struct Bus {
@@ -135,7 +136,7 @@ fn serve_polkit(bus: &Bus, system: &System, stand_in: Polkit) -> Served {
     })
     .unwrap();
 
-    let service = service(system.conf());
+    let service = Service::new(config(system.conf()));
     let connection = bus.connect();
     let (authority, departures) = zbus::block_on(async {
         let authority = Arc::new(Authority::polkit(&connection).await?);
@@ -289,4 +290,72 @@ fn a_caller_that_leaves_frees_the_service() {
     assert!(system.installed());
     let next_caller = bus.connect();
     assert!(zbus::block_on(remove_foo(&next_caller)).is_ok());
+}
+
+/// The bus closes the connection of a service that sends a NUL, which would stop the commit that
+/// runs. A program a package runs chooses its output, so a NUL in it is replaced.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_nul_in_the_output_of_a_program_keeps_the_service_on_the_bus() {
+    let _guard = Guard::new();
+    let bus = Bus::start();
+    let (server, client) = (bus.connect(), bus.connect());
+    let owner = client.unique_name().unwrap().as_str().to_owned();
+    let path = "/org/manjaro/Piko1/Transaction/1";
+    let (mut scriptlet, mut hook, mut progress, mut output) = zbus::block_on(async {
+        server.request_name(piko_dbus::BUS_NAME).await.unwrap();
+        let transaction = transaction(&client, path.try_into().unwrap()).await;
+        (
+            transaction.receive_scriptlet_line().await.unwrap(),
+            transaction.receive_hook_line().await.unwrap(),
+            transaction.receive_progress().await.unwrap(),
+            transaction.receive_scriptlet_output().await.unwrap(),
+        )
+    });
+
+    let emitter = Emitter::new(&server, path, Some(&owner)).unwrap();
+    let dirty = "before\0after";
+    emitter.scriptlet_line("foo", "post_install", dirty);
+    emitter.hook_line(dirty, dirty);
+    emitter.progress(piko_dbus::phase::HOOKS, dirty, 0, 1);
+    emitter.scriptlet_output("foo", "post_install", true, &[dirty.to_owned()]);
+
+    let clean = "before\u{fffd}after";
+    zbus::block_on(async {
+        // First: a signal that the bus refused never comes, and the wait for it never ends.
+        let bus = zbus::fdo::DBusProxy::new(&server).await.unwrap();
+        assert!(bus.get_id().await.is_ok(), "the bus closed the connection of the service");
+        assert_eq!(next(&mut scriptlet).await.args().unwrap().line, clean);
+        assert_eq!(next(&mut hook).await.args().unwrap().line, clean);
+        assert_eq!(next(&mut progress).await.args().unwrap().subject, clean);
+        assert_eq!(next(&mut output).await.args().unwrap().lines, [clean]);
+    });
+}
+
+/// A service that starts removes the copies a killed one left. It leaves them alone while another
+/// process owns the name, which can be copying.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_service_that_starts_removes_the_copies_of_a_killed_one() {
+    let _guard = Guard::new();
+    let (bus, system) = (Bus::start(), System::new());
+    let service = Service::new(config(system.conf()));
+    let staging = &service.config.staging;
+    let leave_a_copy = || {
+        std::fs::create_dir_all(staging).unwrap();
+        std::fs::write(staging.join("0"), "a package").unwrap();
+    };
+    let start = |connection: &zbus::Connection| {
+        zbus::block_on(crate::start(&service, connection, Arc::new(Authority::fixed(true))))
+    };
+
+    let (first, second) = (bus.connect(), bus.connect());
+    leave_a_copy();
+    start(&first).unwrap();
+    assert!(!staging.exists());
+
+    leave_a_copy();
+    let _ = start(&second);
+    assert!(staging.exists());
+    std::fs::remove_dir_all(staging).unwrap();
 }

@@ -5,14 +5,14 @@
 
 use std::{path::Path, process::ExitCode};
 
-use piko_db::local::LocalDatabase;
+use piko_db::{local::LocalDatabase, solve::Reach};
 use piko_txn::{
     conflict::Overwrite,
     history::{LocalZone, Query},
     session::{Settings, Undo, find_undo, prepare_undo},
 };
 
-use super::plan::{Format, Reach, print_diagnostics, print_steps};
+use super::plan::{Format, print_notes, print_steps};
 use super::txn::{Progress, RunSettings, SideEffects, proceed, report_prepare_failure, run};
 use crate::i18n::tr;
 use crate::output::{emit, report as report_error};
@@ -50,7 +50,7 @@ pub fn undo(
             return ExitCode::FAILURE;
         }
     };
-    print_diagnostics(&prepared.universe, &prepared.plan, Reach::NamedTargets);
+    print_notes(&prepared.plan.notes(&prepared.universe, Reach::NamedTargets));
     if !super::removal::hold_allows(&prepared.held, options.noconfirm, out) {
         return ExitCode::FAILURE;
     }
@@ -133,7 +133,7 @@ pub fn preview(
             return ExitCode::FAILURE;
         }
     };
-    print_diagnostics(&prepared.universe, &prepared.plan, Reach::NamedTargets);
+    print_notes(&prepared.plan.notes(&prepared.universe, Reach::NamedTargets));
     // A preview asks nothing, so a held package refuses it, as for `piko plan -R`.
     if !super::removal::hold_allows(&prepared.held, true, out) {
         return ExitCode::FAILURE;

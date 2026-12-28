@@ -18,12 +18,12 @@
 //! with the path of a new transaction object. `Install`, `Remove`, `Upgrade` and `Undo` ask
 //! for [`action::PLAN`] alone, which an active session gets with no password, so a caller shows the
 //! plan before the user types one. `Commit` asks for the action of the change. `InstallFiles` and
-//! the `refresh` option write as root before the plan, so they ask for their action at once. A
-//! dictionary lets a later version add an option without a new method signature. The service
-//! refuses a key it does not know, and a value of another type than the key takes, so a caller
-//! never believes an option applied when it did not. Each key is a boolean, apart from `overwrite`,
-//! a list of patterns that asks polkit for its own action. [`option`] lists the keys of each
-//! method.
+//! the `refresh` option write as root before the plan, so they ask for the change at once, and
+//! `Commit` does not ask for it again. A dictionary lets a later version add an option without a
+//! new method signature. The service refuses a key it does not know, and a value of another type
+//! than the key takes, so a caller never believes an option applied when it did not. Each key is a
+//! boolean, apart from `overwrite`, a list of patterns that asks polkit for its own action.
+//! [`option`] lists the keys of each method.
 //!
 //! `InstallFiles` installs package files, as `pacman -U`. The caller opens each file and passes
 //! its descriptor, never a path: the service reads what the caller could read, and nothing
@@ -60,7 +60,8 @@
 //! succeed, `RetryWith` names those options first, for a refused plan and for a refused commit.
 //!
 //! `Cancel` stops the transaction at any step. A caller that leaves the bus cancels it too. One
-//! transaction runs at a time: a second request is answered with [`Error::Busy`].
+//! transaction runs at a time: a second request is answered with [`Error::Busy`]. The service is
+//! free again before it sends `Finished`, so a caller can ask for its next transaction at once.
 //!
 //! The service waits a bounded time for `Start`, each `Answer` and `Commit`, and cancels a
 //! transaction whose caller does not answer.
@@ -109,7 +110,7 @@ use zbus::{OwnedObjectPath, Type, Variant, proxy};
 
 pub use message::{
     CUT, MAX_NODES, WireArg, WireMessage, WireNode, decode as decode_message,
-    encode as encode_message,
+    encode as encode_message, without_nul,
 };
 
 /// The well-known name the service owns on the system bus.
@@ -249,8 +250,8 @@ pub mod option {
     /// `--asexplicit`.
     pub const AS_EXPLICIT: &str = "as-explicit";
     /// `Install`, `InstallFiles`, `Upgrade`: download the repository databases first, as
-    /// `-Sy`. An install asks polkit for the refresh action too. An upgrade asks for the upgrade
-    /// action at once, which covers the refresh, and its `Commit` does not ask for it again.
+    /// `-Sy`. The method asks polkit for the action of the change at once. It covers the refresh,
+    /// and `Commit` does not ask for it again.
     pub const REFRESH: &str = "refresh";
     /// `Upgrade`: accept a repository version older than the installed one, as `-Suu`.
     pub const DOWNGRADE: &str = "downgrade";
@@ -585,8 +586,8 @@ pub mod outcome {
     pub const COMMITTED: &str = "committed";
     /// The plan has no step. Nothing was done.
     pub const NOTHING_TO_DO: &str = "nothing-to-do";
-    /// The caller cancelled, left, or did not answer before the transaction started. Nothing
-    /// changed.
+    /// The caller cancelled, left, or did not answer before the transaction started. No package
+    /// changed. A database that was refreshed first is new: its `DatabaseRefreshed` said so.
     pub const DECLINED: &str = "declined";
     /// The transaction was refused before it changed anything: its plan, the lock, its
     /// verification, or its staging. A `Notice` of level `error` says why, apart from a fault
@@ -624,11 +625,17 @@ pub enum Error {
     Dismissed(String),
     /// The arguments are refused before anything else is done. The message says which one.
     InvalidArguments(String),
-    /// Another transaction runs. Only one runs at a time.
+    /// Another request holds the service: a transaction, a resolution of a pending file, a restart
+    /// of services, or too many listings or reads. Call again once it ends.
     Busy(String),
     /// The transaction is not at the step this method belongs to: `Commit` before `Planned`,
     /// or `Answer` to a question not asked.
     InvalidState(String),
+    /// The service exits, and takes nothing more. Call again: the bus then starts a new one.
+    Stopping(String),
+    /// The service could not do its work, for a fault of its own or of the system. Its journal
+    /// says more. The message is for a developer.
+    Failed(String),
 }
 
 /// The client proxy of [`MANAGER_INTERFACE`].
@@ -841,7 +848,8 @@ pub trait Transaction {
     /// One database of a refresh is done. `file` is its file name, such as `core.db`, and
     /// `result` one of [`refreshed`]. A `warning` [`notice`] before it says what the refresh of
     /// that database learned that the user must read, such as a server whose newer database was
-    /// refused for its signature.
+    /// refused for its signature. A refresh that the caller cancels sends none for a database it
+    /// did not reach.
     ///
     /// [`notice`]: TransactionProxy::receive_notice
     #[zbus(signal)]

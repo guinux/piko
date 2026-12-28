@@ -38,7 +38,6 @@ plan-closest-candidate = le candidat le plus proche est { $nearest }
 plan-pattern-ignored = tous les paquets correspondant à { $pattern } sont ignorés
 plan-target-ignored = tous les paquets satisfaisant { $target } sont ignorés
 plan-never-installs-ignored = piko n'installe jamais un paquet ignoré{"\u00A0"}; modifiez IgnorePkg ou IgnoreGroup dans pacman.conf pour l'autoriser
-plan-ignoring-package = paquet { $package } ignoré
 plan-pattern-not-found = aucun paquet ni groupe correspondant à { $pattern } n'a été trouvé dans les dépôts configurés
 plan-pattern-not-installed = aucun paquet installé ni groupe ne correspond à { $pattern }
 plan-pattern-too-broad = { $pattern } correspond à plus de { $limit } paquets
@@ -46,31 +45,7 @@ plan-pattern-too-broad-note = nommez les paquets, ou restreignez le motif
 plan-pattern-versioned = { $target } est un motif glob avec une contrainte de version
 plan-pattern-versioned-note = un motif ne s'étend qu'à des noms{"\u00A0"}; nommez le paquet pour contraindre sa version
 
-## Mises à jour ignorées.
-
-plan-ignoring-upgrade = { $name }{"\u00A0"}: mise à jour ignorée ({ $old } => { $new })
-plan-ignoring-downgrade = { $name }{"\u00A0"}: rétrogradation ignorée ({ $old } => { $new })
-plan-ignoring-replacement = remplacement de paquet ignoré ({ $old } => { $new })
-plan-blocked-replacement = impossible de remplacer { $old } par { $new } du dépôt { $repository }{"\u00A0"}: { $held } est déjà dans la transaction
 plan-lost-file-candidate = Erreur interne{"\u00A0"}: l'univers a perdu un candidat de fichier de paquet
-
-## Motifs glob. $pattern est le motif tel que l'utilisateur l'a tapé.
-
-cli-pattern-matched =
-    { $pattern } correspond à { $packages ->
-        [one] { $packages } paquet
-       *[other] { $packages } paquets
-    }
-cli-pattern-matched-groups =
-    { $pattern } correspond à { $groups ->
-        [one] { $groups } groupe
-       *[other] { $groups } groupes
-    } et { $packages ->
-        [one] { $packages } paquet
-       *[other] { $packages } paquets
-    }
-cli-groups-list = Groupes{"\u00A0"}: { $list }
-cli-packages-list = Paquets{"\u00A0"}: { $list }
 
 ## Pourquoi une demande n'a pas de solution.
 
@@ -86,21 +61,8 @@ cli-changes-not-tried =
        *[other] ... et { $count } autres changements non essayés
     }
 
-## Ce qu'un plan a remarqué en étant assemblé.
+## Partagé par les remarques sur un plan.
 
-plan-dependency-cycle = { $name } fait partie d'un cycle de dépendances{"\u00A0"}; il peut être installé avant une de ses dépendances
-plan-broken-dependency = { $name } dépend de { $relation }, que rien d'installé ne fournit
-plan-broken-not-shown =
-    { $count ->
-        [one] { $count } autre dépendance cassée non affichée
-       *[other] { $count } autres dépendances cassées non affichées
-    }
-plan-divergences =
-    { $count ->
-        [one] { $count } dépendance a été satisfaite par un candidat que pacman n'aurait pas essayé en premier{"\u00A0"}; le plan est valide et peut différer de `pacman -Sp`
-       *[other] { $count } dépendances ont été satisfaites par un candidat que pacman n'aurait pas essayé en premier{"\u00A0"}; le plan est valide et peut différer de `pacman -Sp`
-    }
-plan-divergence = { $name } dépend de { $relation }{"\u00A0"}: { $taken } a été pris, pacman aurait essayé { $preferred }
 cli-requirements-not-shown =
     { $count ->
         [one] { $count } autre dépendance non affichée
@@ -640,11 +602,6 @@ services-restarted = Les services relancés utilisent la nouvelle version.
 # In the log of the system unit that runs when the system starts.
 clean-modules-deleted = modules du noyau { $release } supprimés{"\u00A0"}: il n'est plus en cours d'exécution
 txn-siglevel-never-hint = mettez SigLevel = Never dans pacman.conf pour installer sans vérifier les signatures
-txn-questions-withheld =
-    { $count ->
-        [one] { $count } autre question sur un fournisseur n'a pas été posée{"\u00A0"}; le premier candidat a été pris
-       *[other] { $count } autres questions sur un fournisseur n'ont pas été posées{"\u00A0"}; le premier candidat a été pris
-    }
 conf-unknown-directive = directive inconnue '{ $directive }'
 history-bad-time = { $time } n'est pas une date comprise{"\u00A0"}; utilisez YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS+ZZZZ
 plan-url-not-loaded = impossible de planifier { $url }{"\u00A0"}: prévisualiser l'URL d'un paquet obligerait à la télécharger{"\u00A0"}; utilisez `piko install` à la place

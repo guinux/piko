@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 
 use piko_dbus::Error;
+use piko_net::Cancel;
 use zbus::message::Header;
 use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 
@@ -172,7 +173,7 @@ impl Authority {
     }
 
     /// Whether the sender of the message `header` describes may run `action`. `transaction` is
-    /// the number of the transaction whose `Commit` asks, if one does.
+    /// the number and the cancel flag of the transaction whose `Commit` asks, if one does.
     ///
     /// The subject is the sender's unique bus name, which the bus itself vouches for. polkit
     /// may ask the user to authenticate, through the agent of their session, so this call can
@@ -182,20 +183,28 @@ impl Authority {
     /// # Errors
     ///
     /// [`Error::NotAuthorized`] when polkit refuses, when the message names no sender, when
-    /// polkit cannot be asked at all, and when the service withdrew the check. Each refuses: the
-    /// check fails closed. [`Error::Dismissed`] when polkit refuses because the user dismissed
-    /// its authentication dialog.
+    /// polkit cannot be asked at all, when the service withdrew the check, and when the
+    /// transaction is cancelled already. Each refuses: the check fails closed.
+    /// [`Error::Dismissed`] when polkit refuses because the user dismissed its authentication
+    /// dialog.
     pub(crate) async fn check(
         &self,
         header: &Header<'_>,
         action: &str,
-        transaction: Option<u64>,
+        transaction: Option<(u64, &Cancel)>,
     ) -> Result<(), Error> {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let id = format!("piko-daemon-{number}");
         let caller = header.sender().map(|name| name.as_str().to_owned());
-        self.waiting().push(Waiting { id: id.clone(), caller, transaction });
+        let of = transaction.map(|(number, _)| number);
+        self.waiting().push(Waiting { id: id.clone(), caller, transaction: of });
         let _registered = Registered { authority: self, id: id.clone() };
+        // Read once the check is in the list. The cancel raises the flag, then withdraws what the
+        // list holds: so either it withdraws this check, or this sees the flag. Otherwise the second
+        // action of a `Commit` could ask for a password for a transaction that is over.
+        if transaction.is_some_and(|(_, cancel)| cancel.is_requested()) {
+            return Err(Error::NotAuthorized(format!("{action}: the transaction is cancelled")));
+        }
         self.ask(header, action, &id).await
     }
 
@@ -292,8 +301,25 @@ impl Authority {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use super::*;
+
+    /// A `Commit` that asks for a second action after its transaction was cancelled opens no dialog:
+    /// the withdrawal is over, and nothing would close it.
+    #[test]
+    fn a_check_for_a_cancelled_transaction_asks_nothing() {
+        let gate = Arc::new(Gate::default());
+        let authority = Authority::gate(Arc::clone(&gate));
+        let message = zbus::Message::method_call("/", "Commit").build(&()).unwrap();
+        let cancel = Cancel::new();
+        cancel.request();
+        let action = piko_dbus::action::OVERWRITE;
+        let refused =
+            zbus::block_on(authority.check(&message.header(), action, Some((1, &cancel))));
+        assert!(matches!(refused, Err(Error::NotAuthorized(_))), "{refused:?}");
+        assert!(!gate.asked());
+    }
 
     /// A withdrawal selects the checks of its transaction, or of its caller, and no other. A
     /// check leaves the list once it is answered.

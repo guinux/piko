@@ -6,7 +6,7 @@
 //! steps, with no size.
 
 use piko_db::printable;
-
+use piko_i18n::Message;
 use piko_txn::conflict::Overwrite;
 
 use crate::transaction::client::{self, Conflict, Detail, Details, Options, Request, Step};
@@ -128,24 +128,34 @@ pub(crate) fn summarize_steps(steps: &[Step]) -> Summary {
     summary
 }
 
+/// Whether a notice of `level`, sent before the plan, makes the plan of an update one to review.
+///
+/// A note does not: it names a mirror that is behind. A `solve-note-` message does not either,
+/// whatever its level: it is about what the steps leave out, and the updates screen already lists
+/// the packages that `IgnorePkg` holds back. The end page shows both.
+pub(crate) fn calls_for_review(level: &str, message: Option<&Message>) -> bool {
+    level != piko_dbus::level::NOTE
+        && !message.is_some_and(|message| message.id().starts_with("solve-note-"))
+}
+
 /// Whether the plan of `request` runs as soon as it comes, with no page to review it.
 ///
 /// Only an update of the system does, and only when its plan is the list the updates screen showed
 /// before the user asked for it: each step the service described updates a listed package to the
-/// listed version, no listed update is missing, and the service sent no notice but notes, and no
-/// removal `HoldPkg` covers. A note names a mirror that is behind, and the end page lists it. So an update that refreshes the databases first shows for review when it finds
-/// another update, or a newer version. Applying the plan still asks polkit for the change, unless
-/// the service asked for it before a refresh.
+/// listed version, no listed update is missing, no notice calls for a review
+/// ([`calls_for_review`]), and there is no removal that `HoldPkg` covers. So an update that refreshes
+/// the databases first shows for review when it finds another update, or a newer version. Applying
+/// the plan still asks polkit for the change, unless the service asked for it before a refresh.
 pub(crate) fn applies_at_once(
     request: &Request,
     details: Option<&Details>,
-    notices: &[(String, String)],
+    review: bool,
     held: &[String],
 ) -> bool {
     let (Request::Upgrade { listed, .. }, Some(details)) = (request, details) else {
         return false;
     };
-    notices.iter().all(|(level, _)| level == piko_dbus::level::NOTE)
+    !review
         && held.is_empty()
         && !details.steps.is_empty()
         && details.steps.len() == listed.len()
@@ -311,10 +321,10 @@ mod tests {
         let plan = |steps: Vec<Detail>| Details { steps, disk_change: 0 };
         let updates = plan(vec![upgrade("zsh"), upgrade("bash")]);
         let install = Request::Install(vec!["bash".to_owned()]);
-        assert!(!applies_at_once(&install, Some(&updates), &[], &[]), "only an update");
+        assert!(!applies_at_once(&install, Some(&updates), false, &[]), "only an update");
         for refresh in [false, true] {
             let update = update(refresh);
-            let at_once = |steps| applies_at_once(&update, Some(&plan(steps)), &[], &[]);
+            let at_once = |steps| applies_at_once(&update, Some(&plan(steps)), false, &[]);
             assert!(at_once(vec![upgrade("zsh"), upgrade("bash")]));
             assert!(!at_once(vec![upgrade("zsh"), upgrade("bash"), upgrade("nano")]), "one more");
             assert!(!at_once(vec![upgrade("bash"), upgrade("nano")]), "another one");
@@ -332,14 +342,24 @@ mod tests {
                 assert!(!at_once(vec![upgrade("bash"), other]), "{change}");
             }
 
-            assert!(!applies_at_once(&update, None, &[], &[]), "a plan not described");
-            let warning = [(piko_dbus::level::WARNING.to_owned(), "local is newer".to_owned())];
-            assert!(!applies_at_once(&update, Some(&updates), &warning, &[]));
-            let note = [(piko_dbus::level::NOTE.to_owned(), "a mirror is behind".to_owned())];
-            assert!(applies_at_once(&update, Some(&updates), &note, &[]), "a note");
+            assert!(!applies_at_once(&update, None, false, &[]), "a plan not described");
+            assert!(!applies_at_once(&update, Some(&updates), true, &[]), "a warning");
             let held = ["glibc".to_owned()];
-            assert!(!applies_at_once(&update, Some(&updates), &[], &held));
+            assert!(!applies_at_once(&update, Some(&updates), false, &held));
         }
+    }
+
+    /// A user with an `IgnorePkg` still updates with one click: the updates screen shows what it
+    /// holds back.
+    #[test]
+    fn a_note_about_the_plan_does_not_call_for_a_review() {
+        use piko_dbus::level::{NOTE, WARNING};
+        let kept = Message::new("net-note-kept");
+        let withheld = piko_db::solve::PlanNote::withheld(1).message;
+        assert!(calls_for_review(WARNING, Some(&kept)));
+        assert!(calls_for_review(WARNING, None), "a message that cannot be read");
+        assert!(!calls_for_review(NOTE, Some(&kept)));
+        assert!(!calls_for_review(WARNING, Some(&withheld)));
     }
 
     fn conflict(path: &str, blocker: &str) -> Conflict {

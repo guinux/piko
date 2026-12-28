@@ -41,8 +41,8 @@ use crate::output::{emit, report};
 /// the machine-readable answer. The warning goes where every other diagnostic goes, which is
 /// also what keeps `--quiet` a clean list of names.
 ///
-/// The warning is `cmd::plan::print_ignored_change`, the same line `piko update` prints for
-/// the same package. Only [`IgnoredChange::Upgrade`] is reachable from here, since
+/// The warning is [`IgnoredChange::note`], the same line `piko update` prints for the same
+/// package. Only [`IgnoredChange::Upgrade`] is reachable from here, since
 /// [`LocalDatabase::check_updates`] reports a strictly newer repository version and nothing
 /// else.
 ///
@@ -107,12 +107,12 @@ pub fn check_updates(
     }
 
     for (update, reason) in &ignored {
-        crate::cmd::plan::print_ignored_change(
+        let note = IgnoredChange::Upgrade.note(
             (update.installed().name().as_ref(), &update.installed().version().to_string()),
             (update.available().name().as_ref(), &update.available().version().to_string()),
-            IgnoredChange::Upgrade,
             reason,
         );
+        crate::cmd::plan::print_notes(&[note]);
     }
     ExitCode::SUCCESS
 }

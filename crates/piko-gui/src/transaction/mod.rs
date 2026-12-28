@@ -106,6 +106,8 @@ struct Run {
     dismissed: bool,
     /// Each notice, with its level, rendered.
     notices: Vec<(String, String)>,
+    /// Whether a notice calls for a review of the plan of an update.
+    review: bool,
     /// The lock path a refusal names, when the local database is locked.
     locked: Option<String>,
     /// What the service said about each step of the plan, until the plan comes.
@@ -154,6 +156,7 @@ impl Run {
             cancelled: false,
             dismissed: false,
             notices: Vec::new(),
+            review: false,
             locked: None,
             details: None,
             planned: None,
@@ -467,6 +470,7 @@ impl Component for TransactionDialog {
             Command::Call(generation, failure) if generation == self.generation => {
                 // A call that fails leaves the transaction where it is; its signals still come.
                 if let Some(run) = &mut self.run {
+                    run.review = true;
                     run.notices.push((
                         piko_dbus::level::WARNING.to_owned(),
                         pages::failure_text(&failure),
@@ -666,7 +670,7 @@ impl TransactionDialog {
     fn planned(&mut self, pages: &Pages, planned: Planned, sender: &ComponentSender<Self>) {
         let Some(run) = &mut self.run else { return };
         let as_listed =
-            plan::applies_at_once(&run.request, run.details.as_ref(), &run.notices, &planned.held);
+            plan::applies_at_once(&run.request, run.details.as_ref(), run.review, &planned.held);
         let reviewed =
             self.last.as_ref().is_some_and(|(_, asked)| plan::skips_review(as_listed, asked));
         let at_once = reviewed && !run.cancelled;
@@ -721,6 +725,7 @@ impl TransactionDialog {
                     _ => {}
                 }
                 pages.log(&text);
+                run.review |= plan::calls_for_review(&level, message.as_ref());
                 run.notices.push((level, text));
             }
             Event::PlanDetails(details) => run.details = Some(details),

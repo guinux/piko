@@ -68,25 +68,30 @@ pub(crate) fn unused_service() -> Arc<Service> {
 
 /// A service that reads `pacman_conf`, and waits a few seconds for a caller.
 pub(crate) fn service(pacman_conf: PathBuf) -> Arc<Service> {
-    let wait = Duration::from_secs(20);
-    service_with(pacman_conf, Timeouts { start: wait, answer: wait, confirm: wait, idle: wait })
+    Service::new(config(pacman_conf))
 }
 
 /// A service that reads `pacman_conf`, and waits for a caller as `timeouts` says.
+fn service_with(pacman_conf: PathBuf, timeouts: Timeouts) -> Arc<Service> {
+    Service::new(Config { timeouts, ..config(pacman_conf) })
+}
+
+/// The configuration of a service that reads `pacman_conf`, and waits a few seconds for a caller.
 ///
 /// Each service has a staging directory of its own: a copy removes what its directory holds,
 /// and the tests run in parallel.
-fn service_with(pacman_conf: PathBuf, timeouts: Timeouts) -> Arc<Service> {
+pub(crate) fn config(pacman_conf: PathBuf) -> Config {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    Service::new(Config {
+    let wait = Duration::from_secs(20);
+    Config {
         pacman_conf,
-        timeouts,
+        timeouts: Timeouts { start: wait, answer: wait, confirm: wait, idle: wait },
         zone: LocalZone::UTC,
         ownership: piko_txn::extract::Ownership::Inherit,
         staging: std::env::temp_dir()
             .join(format!("piko-daemon-test-{}-{number}", std::process::id())),
-    })
+    }
 }
 
 /// A root with `foo` installed, and a `pacman.conf` that names it.
@@ -681,6 +686,52 @@ fn a_refresh_and_an_upgrade_run_through_the_libraries() {
     assert_eq!(refreshed, outcome::COMMITTED);
     assert_eq!(upgraded, outcome::NOTHING_TO_DO);
     assert!(system.installed());
+}
+
+/// An update that `IgnorePkg` holds back is a warning, as the CLI prints it. Without it, the user
+/// reads that there is nothing to do, and never learns of the new version.
+#[test]
+fn an_upgrade_that_ignore_pkg_holds_back_says_so() {
+    let _guard = Guard::new();
+    let system = System::new();
+    let sync = system.root().join("var/lib/pacman/sync");
+    std::fs::create_dir_all(&sync).unwrap();
+    let desc = piko_db::fixture::PackageSpec::new("foo", "2.0.0-1").repo_desc();
+    let archive = piko_db::fixture::gzip_tar(&[("foo-2.0.0-1/desc", desc.as_bytes())]);
+    std::fs::write(sync.join("core.db"), archive).unwrap();
+    let mut conf = std::fs::read_to_string(system.conf()).unwrap();
+    conf.push_str("IgnorePkg = fo*\n[core]\nSigLevel = Never\nServer = https://example.org/core\n");
+    std::fs::write(system.conf(), conf).unwrap();
+
+    let (_server, client) = connect(true, service(system.conf()));
+    let (notices, outcome) = zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let path = manager.upgrade(HashMap::new()).await.unwrap();
+        let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        notices_until_finished(&transaction, false).await
+    });
+
+    assert_eq!(outcome, outcome::NOTHING_TO_DO);
+    let warning = (piko_dbus::level::WARNING.to_owned(), "solve-note-detailed".to_owned());
+    assert_eq!(notices, [warning]);
+}
+
+/// The target of a removal that is a pattern says what it selected, before the plan.
+#[test]
+fn a_pattern_of_a_removal_says_what_it_selected() {
+    let _guard = Guard::new();
+    let system = System::new();
+    let (_server, client) = connect(true, service(system.conf()));
+    let (notices, outcome) = zbus::block_on(async {
+        let manager = ManagerProxy::new(&client).await.unwrap();
+        let path = manager.remove(&["fo*"], HashMap::new()).await.unwrap();
+        let transaction = TransactionProxy::builder(&client).path(path).build().await.unwrap();
+        notices_until_finished(&transaction, true).await
+    });
+
+    assert_eq!(outcome, outcome::COMMITTED);
+    let note = (piko_dbus::level::NOTE.to_owned(), "solve-note-detailed".to_owned());
+    assert_eq!(notices, [note]);
 }
 
 /// Installs `baz`, which depends on `foo`, beside `foo`. Returns its entry directory.

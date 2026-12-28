@@ -40,7 +40,6 @@ plan-closest-candidate = the closest candidate is { $nearest }
 plan-pattern-ignored = every package matching { $pattern } is ignored
 plan-target-ignored = every package satisfying { $target } is ignored
 plan-never-installs-ignored = piko never installs an ignored package; edit IgnorePkg or IgnoreGroup in pacman.conf to allow it
-plan-ignoring-package = ignoring package { $package }
 plan-pattern-not-found = no package or group matching { $pattern } was found in any configured repository
 plan-pattern-not-installed = no installed package or group matches { $pattern }
 plan-pattern-too-broad = { $pattern } matches more than { $limit } packages
@@ -48,31 +47,7 @@ plan-pattern-too-broad-note = name the packages, or narrow the pattern
 plan-pattern-versioned = { $target } is a glob pattern with a version requirement
 plan-pattern-versioned-note = a pattern expands to names only; name the package to constrain its version
 
-## Ignored upgrades. The wordings are libalpm's.
-
-plan-ignoring-upgrade = { $name }: ignoring package upgrade ({ $old } => { $new })
-plan-ignoring-downgrade = { $name }: ignoring package downgrade ({ $old } => { $new })
-plan-ignoring-replacement = ignoring package replacement ({ $old } => { $new })
-plan-blocked-replacement = cannot replace { $old } by { $new } from { $repository }: { $held } is already in the transaction
 plan-lost-file-candidate = Internal error: the universe lost a package file candidate
-
-## Glob targets. $pattern is the pattern as the user typed it.
-
-cli-pattern-matched =
-    { $pattern } matched { $packages ->
-        [one] 1 package
-       *[other] { $packages } packages
-    }
-cli-pattern-matched-groups =
-    { $pattern } matched { $groups ->
-        [one] 1 group
-       *[other] { $groups } groups
-    } and { $packages ->
-        [one] 1 package
-       *[other] { $packages } packages
-    }
-cli-groups-list = Groups: { $list }
-cli-packages-list = Packages: { $list }
 
 ## Why a request has no solution.
 
@@ -88,21 +63,8 @@ cli-changes-not-tried =
        *[other] ... and { $count } further changes not tried
     }
 
-## What a plan noticed while it was assembled.
+## Shared by the notes about a plan.
 
-plan-dependency-cycle = { $name } is on a dependency cycle; it may be installed before something it depends on
-plan-broken-dependency = { $name } requires { $relation }, which nothing installed provides
-plan-broken-not-shown =
-    { $count ->
-        [one] 1 further broken dependency not shown
-       *[other] { $count } further broken dependencies not shown
-    }
-plan-divergences =
-    { $count ->
-        [one] 1 dependency requirement was satisfied by a candidate pacman would not have tried first; the plan is valid and may differ from `pacman -Sp`
-       *[other] { $count } dependency requirements were satisfied by a candidate pacman would not have tried first; the plan is valid and may differ from `pacman -Sp`
-    }
-plan-divergence = { $name } requires { $relation }: took { $taken }, pacman would have tried { $preferred }
 cli-requirements-not-shown =
     { $count ->
         [one] 1 further requirement not shown
@@ -615,11 +577,6 @@ services-restarted = The restarted services run the new version.
 # In the log of the system unit that runs when the system starts.
 clean-modules-deleted = deleted the modules of the kernel { $release }, which does not run any more
 txn-siglevel-never-hint = set SigLevel = Never in pacman.conf to install without checking signatures
-txn-questions-withheld =
-    { $count ->
-        [one] 1 further provider question not asked; the first candidate was taken
-       *[other] { $count } further provider questions not asked; the first candidate was taken
-    }
 conf-unknown-directive = unknown directive '{ $directive }'
 history-bad-time = { $time } is not a time this understands; use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS+ZZZZ
 plan-url-not-loaded = cannot plan { $url }: previewing a package URL would have to download it; use `piko install` instead

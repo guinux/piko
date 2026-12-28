@@ -3,13 +3,11 @@
 use std::process::ExitCode;
 
 use piko_db::{
-    solve::Ambiguity, solve::BlockedReplacement, solve::Diagnosis, solve::Expansion,
-    solve::ExpansionFailure, solve::Fidelity, solve::GroupChoice, solve::GroupTarget,
-    solve::IgnoredChange, solve::IgnoredTarget, solve::IgnoredUpgrade, solve::InstallFailure,
-    solve::InstallQuestions, solve::Origin, solve::PackageCache, solve::Plan,
-    solve::PlanDiagnostic, solve::PlanExplanation, solve::ResolutionNotes, solve::Side,
-    solve::SolvableId, solve::TargetResolutionFailure, solve::Universe, solve::describe_cause,
-    solve::describe_steps,
+    solve::Ambiguity, solve::Diagnosis, solve::Expansion, solve::ExpansionFailure,
+    solve::GroupChoice, solve::GroupTarget, solve::InstallFailure, solve::InstallQuestions,
+    solve::PackageCache, solve::Plan, solve::PlanExplanation, solve::PlanNote, solve::Reach,
+    solve::ResolutionNotes, solve::Side, solve::SolvableId, solve::TargetResolutionFailure,
+    solve::Universe, solve::describe_cause, solve::describe_steps,
 };
 
 use piko_txn::session::{
@@ -26,7 +24,7 @@ use crate::context::{
     transaction_settings,
 };
 use crate::error::Error;
-use crate::i18n::{localized, print_error, print_note, print_warning, tr};
+use crate::i18n::{localized, print_error, print_note, tr};
 use crate::output::{emit, report};
 use crate::style::ChangeKind;
 
@@ -166,78 +164,6 @@ pub(crate) fn report_target_resolution_failure(failure: &TargetResolutionFailure
     }
 }
 
-/// Warns about the members of a named group that `IgnorePkg`/`IgnoreGroup` left out.
-///
-/// libalpm's `resolvedep` prints exactly this line on its non-prompt path
-/// (`"ignoring package %s-%s\n"`, `deps.c:670`). Printed before the step list, for the reason
-/// `cmd::removal::hold_allows` gives: a warning under a plan is a warning nobody reads.
-pub(crate) fn print_ignored_targets(ignored: &[IgnoredTarget]) {
-    for target in ignored {
-        print_warning!(
-            "plan-ignoring-package",
-            package = format!("{}-{}", target.name, target.version)
-        );
-        if let Some(detail) = ignore_detail(target.name.as_ref(), &target.reason) {
-            eprintln!("  {detail}");
-        }
-    }
-}
-
-/// How many names an expansion lists before it stops and counts the rest.
-const EXPANSION_PREVIEW: usize = 20;
-
-/// Says what each glob target selected, before the plan that acts on it.
-///
-/// A step list whose package set has no visible cause is a bad message. The pattern is the
-/// cause, and the pattern is the one thing the list below cannot show. Printed on stderr, like
-/// every other diagnostic here, so a piped step list stays machine-readable.
-pub(crate) fn print_expansions(expansions: &[Expansion]) {
-    for expansion in expansions {
-        eprintln!("{}", crate::i18n::note(&matched(expansion)));
-        if !expansion.groups.is_empty() {
-            eprintln!("  {}", tr!("cli-groups-list", list = listed(&expansion.groups)));
-            eprintln!("  {}", tr!("cli-packages-list", list = listed(&expansion.names)));
-        } else {
-            eprintln!("  {}", listed(&expansion.names));
-        }
-    }
-}
-
-/// `"gnome-* matched 4 packages"`, or `"… matched 2 groups and 47 packages"` when a group was
-/// matched too.
-fn matched(expansion: &Expansion) -> String {
-    let pattern = &expansion.pattern;
-    let packages = expansion.names.len();
-    if expansion.groups.is_empty() {
-        tr!("cli-pattern-matched", pattern = pattern.as_str(), packages = packages)
-    } else {
-        let groups = expansion.groups.len();
-        tr!(
-            "cli-pattern-matched-groups",
-            pattern = pattern.as_str(),
-            groups = groups,
-            packages = packages
-        )
-    }
-}
-
-/// `items`, comma-separated, cut off at [`EXPANSION_PREVIEW`] entries.
-///
-/// Each item is escaped by `piko_db::printable`. A group name is `%GROUPS%` text, which a
-/// mirror chooses.
-fn listed(items: &[String]) -> String {
-    let shown = items
-        .iter()
-        .take(EXPANSION_PREVIEW)
-        .map(|item| piko_db::printable(item))
-        .collect::<Vec<_>>()
-        .join(", ");
-    match items.len().checked_sub(EXPANSION_PREVIEW) {
-        Some(rest) if rest > 0 => tr!("cli-and-more", shown = shown, rest = rest),
-        _ => shown,
-    }
-}
-
 /// Says why a glob target could not be expanded.
 ///
 /// Shared by the install and removal sides, so one pattern gets one wording whichever command
@@ -265,103 +191,6 @@ pub(crate) fn report_expansion_failure(failure: &ExpansionFailure) {
         }
         // A failure this frontend does not know yet.
         other => print_error!("cli-unknown-failure", failure = format!("{other:?}")),
-    }
-}
-
-/// Warns about every change `-u` would have made had `IgnorePkg`/`IgnoreGroup` not covered
-/// one of the packages involved.
-///
-/// The three wordings are libalpm's own (`sync.c:96`, `sync.c:106`, `sync.c:156`). Without
-/// them, a held-back package looks like one the repositories have not moved on from. That is
-/// the state a user consults `pacman.conf` to explain.
-pub(crate) fn print_ignored_upgrades(universe: &Universe<'_>, ignored: &[IgnoredUpgrade]) {
-    for entry in ignored {
-        let Some(installed) = universe.get(entry.installed) else { continue };
-        print_ignored_change(
-            (installed.name().as_ref(), &installed.version().to_string()),
-            (entry.name.as_ref(), &entry.version.to_string()),
-            entry.kind,
-            &entry.reason,
-        );
-    }
-}
-
-/// Warns about every replacement `-u` left out because the transaction already holds another
-/// package of that name.
-///
-/// This is the `cannot replace %s by %s` of libalpm (`sync.c:173`). It also names the repository
-/// of the replacement and the package that stands in its place, because the two have one name.
-pub(crate) fn print_blocked_replacements(universe: &Universe<'_>, blocked: &[BlockedReplacement]) {
-    for entry in blocked {
-        let (Some(installed), Some(replacement), Some(held)) = (
-            universe.get(entry.installed),
-            universe.get(entry.replacement),
-            universe.get(entry.held),
-        ) else {
-            continue;
-        };
-        let Origin::Repository(index) = replacement.origin() else { continue };
-        let Some(repository) = universe.repository_name(index) else { continue };
-        print_warning!(
-            "plan-blocked-replacement",
-            old = format!("{}-{}", installed.name(), installed.version()),
-            new = format!("{}-{}", replacement.name(), replacement.version()),
-            repository = repository.to_string(),
-            held = format!("{}-{}", held.name(), held.version())
-        );
-    }
-}
-
-/// Prints one "ignoring package …" warning, in the terms libalpm prints it.
-///
-/// A package held back is the same event whichever command noticed it, so this is the single place
-/// the wordings are written. It takes plain name/version pairs rather than a [`Universe`], because
-/// `check-updates` builds none.
-pub(crate) fn print_ignored_change(
-    installed: (&str, &str),
-    available: (&str, &str),
-    kind: IgnoredChange,
-    reason: &piko_db::resolve::IgnoreReason,
-) {
-    let (old_name, old_version) = installed;
-    let (new_name, new_version) = available;
-    match kind {
-        IgnoredChange::Upgrade => print_warning!(
-            "plan-ignoring-upgrade",
-            name = old_name,
-            old = old_version,
-            new = new_version
-        ),
-        IgnoredChange::Downgrade => print_warning!(
-            "plan-ignoring-downgrade",
-            name = old_name,
-            old = old_version,
-            new = new_version
-        ),
-        IgnoredChange::Replacement => print_warning!(
-            "plan-ignoring-replacement",
-            old = format!("{old_name}-{old_version}"),
-            new = format!("{new_name}-{new_version}")
-        ),
-    }
-    if let Some(detail) = ignore_detail(old_name, reason) {
-        eprintln!("  {detail}");
-    }
-}
-
-/// The extra line naming *why* a package is ignored, or `None` when the reason is already
-/// obvious from the message above it.
-///
-/// `IgnorePkg = gedit` covering `gedit` explains itself, and pacman prints nothing more. A
-/// glob or a group does not. `IgnorePkg = linux*` holding back `linux-firmware` is otherwise
-/// a decision with no visible cause. The user then has to guess which entry to edit.
-///
-/// The line is escaped: an `IgnoreGroup` reason names the group that matched, and a group name
-/// is `%GROUPS%` text, which a mirror chooses.
-fn ignore_detail(name: &str, reason: &piko_db::resolve::IgnoreReason) -> Option<String> {
-    match reason {
-        piko_db::resolve::IgnoreReason::Package { pattern } if pattern == name => None,
-        other => Some(crate::output::escaped(other)),
     }
 }
 
@@ -396,11 +225,8 @@ struct Preview;
 
 impl InstallQuestions for Preview {
     fn resolved(&mut self, universe: &Universe<'_>, notes: &ResolutionNotes<'_>) {
-        print_expansions(notes.expansions);
-        print_ignored_targets(notes.ignored);
+        print_notes(&notes.notes(universe));
         crate::cmd::group::report_defaults(universe, notes.groups);
-        print_ignored_upgrades(universe, notes.ignored_upgrades);
-        print_blocked_replacements(universe, notes.blocked_replacements);
     }
 
     fn groups(&mut self, _: &Universe<'_>, _: &[GroupTarget]) -> Option<Vec<GroupChoice>> {
@@ -462,64 +288,27 @@ fn print_remedies(diagnosis: &Diagnosis) {
     }
 }
 
-/// Which installed packages a command speaks for.
+/// Prints the notes of the library about a plan, each with its supporting lines below it.
 ///
-/// A broken dependency belongs to a package the transaction does not touch. Reporting it fits
-/// a command that already decides something about every installed package. It is noise under
-/// `piko install foo`, which was asked about `foo`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Reach {
-    /// `piko update`, and `piko plan -u` which previews it.
-    WholeSystem,
-    /// `piko install`, `piko plan` without `-u`, and `piko remove`.
-    NamedTargets,
-}
-
-/// Prints a plan's diagnostics: what it noticed while assembling steps, not the steps
-/// themselves. Shared with `cmd::txn::install`, which assembles a plan the same way `piko
-/// plan` does before turning it into commit-engine steps.
-pub(crate) fn print_diagnostics(universe: &Universe<'_>, built: &Plan, reach: Reach) {
-    for diagnostic in built.diagnostics() {
-        match diagnostic {
-            PlanDiagnostic::DependencyCycle { package } => {
-                let name = universe
-                    .get(*package)
-                    .map_or_else(|| tr!("cli-unknown"), |solvable| solvable.name().to_string());
-                print_warning!("plan-dependency-cycle", name = name);
-            }
-            // `PlanDiagnostic` is `#[non_exhaustive]`. A kind added later must still be
-            // shown, not silently dropped.
-            other => print_warning!("cli-unknown-failure", failure = format!("{other:?}")),
+/// They go to stderr, like every other diagnostic, so a piped step list stays machine-readable.
+pub(crate) fn print_notes(notes: &[PlanNote]) {
+    for note in notes {
+        let text = crate::i18n::render(&note.message);
+        if note.is_warning {
+            eprintln!("{}", crate::i18n::warning(&text));
+        } else {
+            eprintln!("{}", crate::i18n::note(&text));
+        }
+        for detail in &note.details {
+            eprintln!("  {}", crate::i18n::render(detail));
         }
     }
-    if built.diagnostics_dropped() > 0 {
-        print_warning!("cli-problems-not-shown", count = built.diagnostics_dropped());
-    }
-    print_broken_dependencies(universe, built, reach);
-    print_divergences(universe, built);
 }
 
-/// Names the installed packages whose `%DEPENDS%` nothing installed answers.
-///
-/// Printed only for [`Reach::WholeSystem`]. pacman never reports this at all.
-///
-/// What it names is the state a forced removal leaves behind. That state belongs to the
-/// system, not to the targets. So the command that already speaks for the whole system is the
-/// one that says it.
-fn print_broken_dependencies(universe: &Universe<'_>, built: &Plan, reach: Reach) {
-    if reach != Reach::WholeSystem {
-        return;
-    }
-    for entry in built.broken_dependencies() {
-        let name = universe
-            .get(entry.dependent)
-            .map_or_else(|| tr!("cli-unknown"), |solvable| solvable.name().to_string());
-        let relation = relation_of(universe, entry.dependent, entry.dependency);
-        print_warning!("plan-broken-dependency", name = name, relation = relation);
-    }
-    if built.broken_dependencies_dropped() > 0 {
-        print_warning!("plan-broken-not-shown", count = built.broken_dependencies_dropped());
-    }
+/// Says what each pattern target of a removal selected.
+pub(crate) fn print_expansions(expansions: &[Expansion]) {
+    let notes: Vec<PlanNote> = expansions.iter().map(Expansion::note).collect();
+    print_notes(&notes);
 }
 
 /// Quotes one of `package`'s `%DEPENDS%` entries, the way the solver named it: a requirement
@@ -537,34 +326,6 @@ pub(crate) fn relation_of(
         .and_then(|solvable| solvable.depends().ok())
         .and_then(|depends| depends.get(dependency).map(ToString::to_string))
         .unwrap_or_else(|| "?".to_owned())
-}
-
-/// Reports the requirements where the solver did not take libalpm's first choice.
-///
-/// This is not a failure. Both situations that produce a divergence still leave pacman able to
-/// plan the transaction. pacman simply plans a different one, of the same size or larger. Its
-/// answer depends on the order targets were named, and this one does not. It is not a case
-/// pacman would have failed on.
-fn print_divergences(universe: &Universe<'_>, built: &Plan) {
-    let Fidelity::Diverged { requirements } = built.fidelity() else { return };
-
-    let name_of =
-        |id| universe.get(id).map_or_else(|| tr!("cli-unknown"), |s| s.name().to_string());
-    print_note!("plan-divergences", count = requirements);
-    for divergence in built.divergences() {
-        let relation = relation_of(universe, divergence.dependent, divergence.dependency);
-        let line = tr!(
-            "plan-divergence",
-            name = name_of(divergence.dependent),
-            relation = relation,
-            taken = name_of(divergence.selected),
-            preferred = name_of(divergence.preferred)
-        );
-        eprintln!("  {line}");
-    }
-    if built.divergences_dropped() > 0 {
-        eprintln!("  {}", tr!("cli-requirements-not-shown", count = built.divergences_dropped()));
-    }
 }
 
 /// Splits `targets` into names to resolve and package files to read.
@@ -742,7 +503,7 @@ fn render(
     explanation: Option<&PlanExplanation>,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    print_diagnostics(universe, built, reach);
+    print_notes(&built.notes(universe, reach));
     print_steps(universe, built, format, cache, explanation, out)
 }
 

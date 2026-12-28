@@ -164,6 +164,8 @@ pub(crate) struct Conflict {
 pub(crate) enum Failure {
     /// Another transaction runs.
     Busy,
+    /// The service exits, and the next call starts a new one.
+    Stopping,
     /// polkit did not authorize the user.
     NotAuthorized,
     /// The user dismissed the authentication dialog of polkit.
@@ -478,6 +480,7 @@ fn event(message: &zbus::Message) -> zbus::Result<Option<Event>> {
 pub(crate) fn failure(error: zbus::Error) -> Failure {
     match piko_dbus::Error::from(error) {
         piko_dbus::Error::Busy(_) => Failure::Busy,
+        piko_dbus::Error::Stopping(_) => Failure::Stopping,
         piko_dbus::Error::NotAuthorized(_) => Failure::NotAuthorized,
         piko_dbus::Error::Dismissed(_) => Failure::Dismissed,
         piko_dbus::Error::ZBus(zbus::Error::MethodError(name, text, _))

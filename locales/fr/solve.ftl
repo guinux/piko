@@ -61,3 +61,63 @@ solve-breaks-more = { $count ->
        *[other] { $count } autres dépendances cassées ne sont pas affichées
     }
 solve-lost-file-candidate = l'univers a perdu un fichier de paquet candidat
+
+## Remarques sur un plan : ce qu'il a décidé et que ses étapes ne montrent pas.
+
+# $details est une des lignes ci-dessous, ou plusieurs jointes par solve-note-join.
+solve-note-detailed = { $note } ({ $details })
+solve-note-join = { $head }{"\u00A0"}; { $tail }
+# $reason nomme la liste et le motif, tels que pacman.conf les écrit.
+solve-note-ignored-by = { $reason }
+# $pattern est le motif tel que l'utilisateur l'a tapé.
+solve-note-matched =
+    { $pattern } correspond à { $packages ->
+        [one] { $packages } paquet
+       *[other] { $packages } paquets
+    }
+solve-note-matched-groups =
+    { $pattern } correspond à { $groups ->
+        [one] { $groups } groupe
+       *[other] { $groups } groupes
+    } et { $packages ->
+        [one] { $packages } paquet
+       *[other] { $packages } paquets
+    }
+solve-note-names = { $list }
+solve-note-groups = Groupes{"\u00A0"}: { $list }
+solve-note-packages = Paquets{"\u00A0"}: { $list }
+solve-note-and-more = { $shown }, et { $rest } de plus
+solve-note-ignoring-package = paquet { $package } ignoré
+solve-note-ignoring-upgrade = { $name }{"\u00A0"}: mise à jour ignorée ({ $old } => { $new })
+solve-note-ignoring-downgrade = { $name }{"\u00A0"}: rétrogradation ignorée ({ $old } => { $new })
+solve-note-ignoring-replacement = remplacement de paquet ignoré ({ $old } => { $new })
+solve-note-blocked-replacement = impossible de remplacer { $old } par { $new } du dépôt { $repository }{"\u00A0"}: { $held } est déjà dans la transaction
+solve-note-questions-withheld =
+    { $count ->
+        [one] { $count } autre question sur un fournisseur n'a pas été posée{"\u00A0"}; le premier candidat a été pris
+       *[other] { $count } autres questions sur un fournisseur n'ont pas été posées{"\u00A0"}; le premier candidat a été pris
+    }
+solve-note-dependency-cycle = { $name } fait partie d'un cycle de dépendances{"\u00A0"}; il peut être installé avant une de ses dépendances
+solve-note-depends-unreadable = les dépendances de { $name } ne peuvent pas être lues{"\u00A0"}; il peut être installé avant une de ses dépendances
+solve-note-problems-dropped =
+    { $count ->
+        [one] { $count } autre problème non affiché
+       *[other] { $count } autres problèmes non affichés
+    }
+solve-note-broken-dependency = { $name } dépend de { $relation }, que rien d'installé ne fournit
+solve-note-broken-dropped =
+    { $count ->
+        [one] { $count } autre dépendance cassée non affichée
+       *[other] { $count } autres dépendances cassées non affichées
+    }
+solve-note-divergences =
+    { $count ->
+        [one] { $count } dépendance a été satisfaite par un candidat que pacman n'aurait pas essayé en premier{"\u00A0"}; le plan est valide et peut différer de `pacman -Sp`
+       *[other] { $count } dépendances ont été satisfaites par un candidat que pacman n'aurait pas essayé en premier{"\u00A0"}; le plan est valide et peut différer de `pacman -Sp`
+    }
+solve-note-divergence = { $name } dépend de { $relation }{"\u00A0"}: { $taken } a été pris, pacman aurait essayé { $preferred }
+solve-note-divergences-dropped =
+    { $count ->
+        [one] { $count } autre dépendance non affichée
+       *[other] { $count } autres dépendances non affichées
+    }

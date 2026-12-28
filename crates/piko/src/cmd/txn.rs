@@ -8,7 +8,8 @@ use std::{
 use alpm_types::PackageInstallReason;
 use piko_db::local::LocalDatabase;
 use piko_db::solve::{
-    Ambiguity, GroupChoice, GroupTarget, InstallQuestions, ResolutionNotes, SolvableId, Universe,
+    Ambiguity, GroupChoice, GroupTarget, InstallQuestions, PlanNote, Reach, ResolutionNotes,
+    SolvableId, Universe,
 };
 use piko_txn::{
     CacheDirSource, PackageSource, Step, TargetKind, Transaction, TransactionPlan,
@@ -176,12 +177,8 @@ pub fn install(
     };
     warn_unopened(prepared.unopened);
     let (universe, built) = (&prepared.universe, &prepared.plan.plan);
-    let reach = if options.sysupgrade.is_some() {
-        crate::cmd::plan::Reach::WholeSystem
-    } else {
-        crate::cmd::plan::Reach::NamedTargets
-    };
-    crate::cmd::plan::print_diagnostics(universe, built, reach);
+    let reach = if options.sysupgrade.is_some() { Reach::WholeSystem } else { Reach::NamedTargets };
+    crate::cmd::plan::print_notes(&built.notes(universe, reach));
 
     if built.steps().is_empty() {
         emit!(out, "{}", crate::i18n::tr!("txn-nothing-to-do"));
@@ -332,21 +329,9 @@ impl<W: std::io::Write> Prompts<'_, W> {
 
 impl<W: std::io::Write> InstallQuestions for Prompts<'_, W> {
     fn resolved(&mut self, universe: &Universe<'_>, notes: &ResolutionNotes<'_>) {
-        if !notes.expansions.is_empty() {
-            self.steplist.suspend(|| crate::cmd::plan::print_expansions(notes.expansions));
-        }
-        if !notes.ignored.is_empty() {
-            self.steplist.suspend(|| crate::cmd::plan::print_ignored_targets(notes.ignored));
-        }
-        if !notes.ignored_upgrades.is_empty() {
-            self.steplist.suspend(|| {
-                crate::cmd::plan::print_ignored_upgrades(universe, notes.ignored_upgrades);
-            });
-        }
-        if !notes.blocked_replacements.is_empty() {
-            self.steplist.suspend(|| {
-                crate::cmd::plan::print_blocked_replacements(universe, notes.blocked_replacements);
-            });
+        let notes = notes.notes(universe);
+        if !notes.is_empty() {
+            self.steplist.suspend(|| crate::cmd::plan::print_notes(&notes));
         }
     }
 
@@ -384,7 +369,7 @@ impl<W: std::io::Write> InstallQuestions for Prompts<'_, W> {
 
     fn withheld(&mut self, count: usize) {
         self.steplist.suspend(|| {
-            crate::i18n::print_warning!("txn-questions-withheld", count = count);
+            crate::cmd::plan::print_notes(&[PlanNote::withheld(count)]);
         });
     }
 }
@@ -788,11 +773,8 @@ fn confirmed_removal(
         }
     };
     if let Some(solved) = &removable.solved {
-        crate::cmd::plan::print_diagnostics(
-            &solved.universe,
-            &solved.plan,
-            crate::cmd::plan::Reach::NamedTargets,
-        );
+        let notes = solved.plan.notes(&solved.universe, Reach::NamedTargets);
+        crate::cmd::plan::print_notes(&notes);
     }
 
     // Before the step list is printed, and whatever the flags select: see `hold_allows`.

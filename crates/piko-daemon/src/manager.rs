@@ -38,17 +38,17 @@ impl Manager {
         Self { authority, service }
     }
 
-    /// Checks the arguments, that no transaction runs, then the caller's authorization for each
-    /// of `actions`, and returns the options. The `overwrite` action, which a call with
-    /// patterns needs, is asked for at `Commit`, with the change ([`commit_actions`]).
+    /// Checks the arguments, that no transaction runs, then the caller's authorization for
+    /// `action`, and returns the options. The `overwrite` action, which a call with patterns
+    /// needs, is asked for at `Commit`, with the change ([`commit_actions`]).
     ///
     /// In that order: a request the service refuses anyway must not make a user type a
-    /// password first. With `auth_admin_keep`, a second action asks nothing more of a user who
-    /// just authenticated for the first.
+    /// password first. One action and not a list: `auth_admin_keep` keeps the answer for the same
+    /// action alone, so each other action opens a dialog of its own.
     async fn admit(
         &self,
         header: &Header<'_>,
-        actions: &[&str],
+        action: &str,
         targets: Option<&[String]>,
         options: &HashMap<String, OwnedVariant>,
         known: &[&'static str],
@@ -65,9 +65,7 @@ impl Manager {
             )));
         }
         self.service.check_free()?;
-        for action in actions {
-            self.authority.check(header, action, None).await?;
-        }
+        self.authority.check(header, action, None).await?;
         Ok(flags)
     }
 
@@ -137,7 +135,7 @@ impl Manager {
             // The worker was dropped with its thread, and its reservation with it: the service
             // is free. The object it would have removed is removed here.
             let _ = connection.object_server().remove::<TransactionObject, _>(path.as_str()).await;
-            return Err(Error::Busy(format!("the transaction could not be started: {error}")));
+            return Err(Error::Failed(format!("the transaction could not be started: {error}")));
         }
         Ok(object_path)
     }
@@ -154,10 +152,9 @@ impl Manager {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
         let _call = self.service.enter()?;
-        let actions = plan_actions(&options);
-        let flags =
-            self.admit(&header, &actions, Some(&targets), &options, &option::INSTALL).await?;
-        let commit = commit_actions(Some(action::INSTALL), &flags);
+        let (first, change) = split_actions(action::INSTALL, &options);
+        let flags = self.admit(&header, first, Some(&targets), &options, &option::INSTALL).await?;
+        let commit = commit_actions(change, &flags);
         let request = Request::Install { targets, files: Vec::new(), options: install(flags) };
         self.create(&header, connection, request, commit).await
     }
@@ -174,9 +171,9 @@ impl Manager {
         let _call = self.service.enter()?;
         let files = check_files(files)?;
         // The service copies each file before the plan, as root, so the change is asked for
-        // first: a caller must not fill the disk of the service without authenticating.
-        let actions = install_actions(&options);
-        let flags = self.admit(&header, &actions, None, &options, &option::INSTALL).await?;
+        // first: a caller must not fill the disk of the service without authenticating. It covers
+        // the refresh, as in `split_actions`.
+        let flags = self.admit(&header, action::INSTALL, None, &options, &option::INSTALL).await?;
         let commit = commit_actions(None, &flags);
         let request = Request::Install { targets: Vec::new(), files, options: install(flags) };
         self.create(&header, connection, request, commit).await
@@ -192,7 +189,7 @@ impl Manager {
     ) -> Result<OwnedObjectPath, Error> {
         let _call = self.service.enter()?;
         let flags =
-            self.admit(&header, &[action::PLAN], Some(&targets), &options, &option::REMOVE).await?;
+            self.admit(&header, action::PLAN, Some(&targets), &options, &option::REMOVE).await?;
         let commit = commit_actions(Some(action::REMOVE), &flags);
         let options = RemovalRequest {
             recursive: flags.has(option::RECURSIVE),
@@ -212,8 +209,8 @@ impl Manager {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
         let _call = self.service.enter()?;
-        let (first, change) = upgrade_actions(&options);
-        let flags = self.admit(&header, &[first], None, &options, &option::UPGRADE).await?;
+        let (first, change) = split_actions(action::UPGRADE, &options);
+        let flags = self.admit(&header, first, None, &options, &option::UPGRADE).await?;
         let commit = commit_actions(change, &flags);
         let options = UpgradeOptions {
             refresh: flags.has(option::REFRESH),
@@ -232,7 +229,7 @@ impl Manager {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<OwnedObjectPath, Error> {
         let _call = self.service.enter()?;
-        let flags = self.admit(&header, &[action::PLAN], None, &options, &option::UNDO).await?;
+        let flags = self.admit(&header, action::PLAN, None, &options, &option::UNDO).await?;
         let commit = commit_actions(Some(action::UNDO), &flags);
         let request = Request::Undo { overwrite: flags.overwrite };
         self.create(&header, connection, request, commit).await
@@ -374,7 +371,7 @@ impl Manager {
     ) -> Result<OwnedObjectPath, Error> {
         let _call = self.service.enter()?;
         let flags =
-            self.admit(&header, &[action::REFRESH], None, &options, &option::REFRESH_KEYS).await?;
+            self.admit(&header, action::REFRESH, None, &options, &option::REFRESH_KEYS).await?;
         let options =
             RefreshOptions { force: flags.has(option::FORCE), files: flags.has(option::FILES) };
         // A refresh has no plan, and no `Commit`: the refresh action, asked for above, covers it.
@@ -382,41 +379,18 @@ impl Manager {
     }
 }
 
-/// The polkit actions an install asks for before its plan: the plan action, and the refresh
-/// action too when it refreshes first, because the refresh writes the databases as root.
-fn plan_actions(options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
-    with_refresh(action::PLAN, options)
-}
-
-/// The polkit actions of an install of package files, asked for before its plan: the install
-/// action, and the refresh action too when it refreshes first.
-fn install_actions(options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
-    with_refresh(action::INSTALL, options)
-}
-
-/// The polkit action an upgrade asks for before its plan, and the one it leaves to `Commit`.
+/// The polkit action a request asks for before its plan, and the one it leaves to `Commit`.
+/// `change` is the action of what the request does.
 ///
-/// An upgrade that refreshes first writes the databases as root before the plan, so it asks for
-/// something at once. It asks for the upgrade itself, which covers its refresh, and `Commit` then
+/// A request that refreshes first writes the databases as root before the plan, so it asks for
+/// something at once. It asks for the change itself, which covers its refresh, and `Commit` then
 /// asks for nothing more: the user types one password for one request. Who may refresh the
-/// databases and not upgrade the system is refused before the refresh.
-fn upgrade_actions(
+/// databases and not make the change is refused before the refresh.
+fn split_actions(
+    change: &'static str,
     options: &HashMap<String, OwnedVariant>,
 ) -> (&'static str, Option<&'static str>) {
-    if asks(options, option::REFRESH) {
-        (action::UPGRADE, None)
-    } else {
-        (action::PLAN, Some(action::UPGRADE))
-    }
-}
-
-/// `first`, and the refresh action when `options` asks for a refresh.
-fn with_refresh(first: &'static str, options: &HashMap<String, OwnedVariant>) -> Vec<&'static str> {
-    let mut actions = vec![first];
-    if asks(options, option::REFRESH) {
-        actions.push(action::REFRESH);
-    }
-    actions
+    if asks(options, option::REFRESH) { (change, None) } else { (action::PLAN, Some(change)) }
 }
 
 /// The polkit actions `Commit` asks for: `change`, when planning did not ask for it, and the
@@ -710,33 +684,55 @@ mod tests {
         assert_eq!(commit_actions(None, &patterns), [action::OVERWRITE]);
     }
 
-    /// An upgrade that refreshes first asks for the upgrade action once, before the refresh, and
-    /// never for the refresh action. Without a refresh, `Commit` asks for the change.
+    /// A request that refreshes first asks for its change once, before the refresh, and never for
+    /// the refresh action. Without a refresh, `Commit` asks for the change.
     #[test]
-    fn an_upgrade_that_refreshes_asks_for_the_upgrade_once() {
-        let upgrade = |allowed: Vec<&'static str>, refresh: bool| {
-            let (_server, client) = connect_with(Authority::only(allowed), unused_service());
-            zbus::block_on(async {
-                let proxy = ManagerProxy::new(&client).await.unwrap();
-                let options = HashMap::from([(option::REFRESH, Variant::from(refresh))]);
-                proxy.upgrade(options).await.map(drop).map_err(Error::from)
-            })
-        };
-        assert_eq!(upgrade(vec![action::UPGRADE], true), Ok(()));
-        assert_eq!(
-            upgrade(vec![action::PLAN, action::REFRESH], true),
-            Err(Error::NotAuthorized(action::UPGRADE.to_owned()))
-        );
-        assert_eq!(upgrade(vec![action::PLAN], false), Ok(()));
+    fn a_request_that_refreshes_asks_for_its_change_once() {
+        for change in [action::INSTALL, action::UPGRADE] {
+            let request = |allowed: Vec<&'static str>, refresh: bool| {
+                let (_server, client) = connect_with(Authority::only(allowed), unused_service());
+                zbus::block_on(async {
+                    let proxy = ManagerProxy::new(&client).await.unwrap();
+                    let options = HashMap::from([(option::REFRESH, Variant::from(refresh))]);
+                    let created = if change == action::INSTALL {
+                        proxy.install(&["foo"], options).await
+                    } else {
+                        proxy.upgrade(options).await
+                    };
+                    created.map(drop).map_err(Error::from)
+                })
+            };
+            assert_eq!(request(vec![change], true), Ok(()));
+            assert_eq!(
+                request(vec![action::PLAN, action::REFRESH], true),
+                Err(Error::NotAuthorized(change.to_owned()))
+            );
+            assert_eq!(request(vec![action::PLAN], false), Ok(()));
 
-        let at_commit = |refresh: bool| {
-            let options =
-                HashMap::from([(option::REFRESH.to_owned(), OwnedVariant::from(refresh))]);
-            let flags = read_options(&options, &option::UPGRADE).unwrap();
-            commit_actions(upgrade_actions(&options).1, &flags)
-        };
-        assert!(at_commit(true).is_empty());
-        assert_eq!(at_commit(false), [action::UPGRADE]);
+            let at_commit = |refresh: bool| {
+                let options =
+                    HashMap::from([(option::REFRESH.to_owned(), OwnedVariant::from(refresh))]);
+                let flags = read_options(&options, &option::UPGRADE).unwrap();
+                commit_actions(split_actions(change, &options).1, &flags)
+            };
+            assert!(at_commit(true).is_empty());
+            assert_eq!(at_commit(false), [change]);
+        }
+    }
+
+    /// The install of package files covers its refresh too: one dialog, before the copy.
+    #[test]
+    fn an_install_of_files_that_refreshes_asks_for_the_install_alone() {
+        let only = Authority::only(vec![action::INSTALL]);
+        let (_server, client) = connect_with(only, unused_service());
+        let file = std::fs::File::open(env!("CARGO_MANIFEST_DIR").to_owned() + "/Cargo.toml");
+        let descriptor = zbus::Fd::from(std::os::fd::OwnedFd::from(file.unwrap()));
+        let options = HashMap::from([(option::REFRESH, Variant::from(true))]);
+        let created = zbus::block_on(async {
+            let proxy = ManagerProxy::new(&client).await.unwrap();
+            proxy.install_files(&[descriptor], options).await
+        });
+        assert!(created.is_ok(), "{created:?}");
     }
 
     /// The list asks for the list action, and the other pending-file methods for the merge

@@ -144,6 +144,13 @@ async fn start(
     // An empty new owner: the name is gone. A unique name is its own owner, so this is a
     // connection that closed.
     let departures = bus.receive_name_owner_changed_with_args(&[(2, "")]).await?;
+    // Before the name is owned, so no caller of this process can have copies there. Another
+    // process that owns the name can.
+    if !bus.name_has_owner(piko_dbus::BUS_NAME.try_into()?).await?
+        && let Err(error) = worker::remove_copies(&service.config.staging)
+    {
+        eprintln!("piko-daemon: the package files of a killed service are still there: {error}");
+    }
     connection.request_name(piko_dbus::BUS_NAME).await?;
     Ok(departures)
 }

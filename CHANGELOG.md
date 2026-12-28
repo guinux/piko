@@ -54,7 +54,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   install the keyring package of the distribution first, or add and locally sign the key of another
   repository. `piko-gui` shows it under "What to do". The refusal of the signature of a package names
   its repository.
+- `piko-gui` shows, with the plan, what the command prints: the updates that `IgnorePkg` and `IgnoreGroup`
+  hold back, the replacements that are not made, the broken dependencies of the installed packages,
+  the dependency cycles, and the choices where pacman would have tried another package first. An
+  update that was held back said only that there was nothing to do.
 - For a frontend:
+  - `piko_db::solve::PlanNote` is one sentence about a plan. `piko_db::solve::ResolutionNotes::notes`,
+    `piko_db::solve::Plan::notes`, `piko_db::solve::Expansion::note` and
+    `piko_db::solve::IgnoredChange::note` build them. The D-Bus service sends them as notices of the
+    levels `warning` and `note`;
+  - `piko_dbus::Error` has `Stopping`, for a service that exits: call again. It has `Failed`, for a
+    fault of the service. Both were `Busy`;
+  - `piko_dbus::without_nul` makes a text that a D-Bus string can hold;
   - `piko_sig::Rejection` and `piko_net::Error` have `remedies`, and `piko_txn::Error::remedies` now
     answers for an unknown key. The D-Bus service sends them as notices of the level `remedy`, after
     a refresh too;
@@ -144,7 +155,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko report` has `--root`. When a transaction with `--root`, `--dbpath` or `--config` stops, piko gives
   the whole command that shows what it left.
 - `piko update --force --norefresh` is refused. `--force` did nothing.
-
+- The D-Bus methods `Install` and `InstallFiles` with the option `refresh` ask polkit for the install
+  action alone, before the refresh, as `Upgrade` does for its own. They opened two dialogs, and
+  `Install` opened another one at `Commit`.
+- The D-Bus service ends a refresh with `committed` when each database is done, even when the caller
+  cancelled it at the end. A refresh that a cancel stops sends no `DatabaseRefreshed` for the databases
+  that it did not reach. They were reported as failed.
 - The page of a refusal in `piko-gui` has a short title. The reason, which was the title, is under
   "Errors", and a notification still says it.
 - piko refuses an install, an update or a downgrade that breaks a dependency of an installed
@@ -174,6 +190,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A warning or an error about a file that piko could not read, write or remove says why, as in
   "Read-only file system". The scriptlets, the hooks, the files that a removal leaves, `piko merge`
   and the reason of a failure in `piko history` gave only the path.
+- A scriptlet or a hook that prints a NUL character no longer stops a transaction of `piko-gui`. The
+  system bus disconnected the service, which then cancelled the transaction part way.
+- A scriptlet that uses all the memory is killed alone. systemd stopped the whole piko service, in the
+  middle of the transaction.
+- A transaction that a frontend asks for as soon as the last one has finished is no longer refused as
+  `Busy`.
+- `piko-gui` no longer leaves an authentication dialog open for a transaction that was cancelled.
+- `piko-gui` says that the piko service is stopping, or that it failed. It said that another
+  transaction was in progress.
+- The copies of package files that a killed piko service left in `/var/cache/piko-daemon` are removed at
+  its next start. They stayed until the next installation of a package file.
 - A local user can no longer cut `piko-daemon` off from the system bus with one message whose header has
   an unknown field (RUSTSEC-2026-0724).
 - A package that names one group twice is listed once in that group.

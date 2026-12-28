@@ -46,7 +46,7 @@ impl Drop for Slot {
 ///
 /// # Errors
 ///
-/// [`Error::Busy`] when the thread cannot be started, or when it ends without an answer.
+/// [`Error::Failed`] when the thread cannot be started, or when it ends without an answer.
 pub(crate) async fn off_the_bus<T: Send + 'static>(
     name: &str,
     work: impl FnOnce() -> T + Send + 'static,
@@ -60,14 +60,14 @@ pub(crate) async fn off_the_bus<T: Send + 'static>(
             filled.0.lock().unwrap_or_else(PoisonError::into_inner).value = Some(value);
             drop(filled);
         })
-        .map_err(|error| Error::Busy(format!("the work could not be started: {error}")))?;
+        .map_err(|error| Error::Failed(format!("the work could not be started: {error}")))?;
     std::future::poll_fn(|context| {
         let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(value) = answer.value.take() {
             return Poll::Ready(Ok(value));
         }
         if answer.ended {
-            return Poll::Ready(Err(Error::Busy("the work ended without an answer".to_owned())));
+            return Poll::Ready(Err(Error::Failed("the work ended without an answer".to_owned())));
         }
         answer.waker = Some(context.waker().clone());
         Poll::Pending
@@ -109,6 +109,15 @@ mod tests {
         assert!(matches!(Slot::take(&running, 1, "busy"), Err(Error::Busy(_))));
         drop(first);
         assert!(Slot::take(&running, 1, "busy").is_ok());
+    }
+
+    /// Work that panics is a fault of the service, not a reason to call again.
+    #[test]
+    fn work_that_panics_is_a_failure() {
+        let answer = zbus::block_on(off_the_bus("panics", || {
+            std::panic::resume_unwind(Box::new("the work failed"))
+        }));
+        assert!(matches!(answer, Err::<(), _>(Error::Failed(_))), "{answer:?}");
     }
 
     /// The reads of the pending files run a few at a time.

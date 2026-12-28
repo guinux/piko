@@ -20,6 +20,8 @@
 //! long list keeps its first items and ends with that mark, and a peer can always decode what
 //! the encoder sends.
 
+use std::borrow::Cow;
+
 use piko_i18n::{Arg, Message};
 
 use crate::Error;
@@ -47,6 +49,21 @@ const COUNT: &str = "count";
 const SIZE: &str = "size";
 const MESSAGE: &str = "message";
 
+/// `text` as a D-Bus string can hold it: each NUL character becomes U+FFFD, the character that
+/// already stands for a byte that is not UTF-8.
+///
+/// zbus sends a string with a NUL, and the bus then closes the connection of the sender. So one NUL
+/// in the output of a scriptlet would take the service off the bus in the middle of a commit. Every
+/// text that a program printed or that a file holds goes through this before it is sent.
+#[must_use]
+pub fn without_nul(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', "\u{fffd}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// `message` as the service sends it, cut at [`MAX_NODES`] nodes.
 #[must_use]
 pub fn encode(message: &Message) -> WireMessage {
@@ -64,7 +81,9 @@ fn push(message: &Message, nodes: &mut WireMessage) -> usize {
     let mut args = Vec::with_capacity(message.args().len());
     for (name, value) in message.args() {
         let arg = match value {
-            Arg::Text(text) => (name.to_string(), TEXT.to_owned(), text.clone(), 0),
+            Arg::Text(text) => {
+                (name.to_string(), TEXT.to_owned(), without_nul(text).into_owned(), 0)
+            }
             Arg::Count(count) => (name.to_string(), COUNT.to_owned(), String::new(), *count),
             Arg::Size(size) => (name.to_string(), SIZE.to_owned(), String::new(), *size),
             Arg::Message(_) if nodes.len() >= MAX_NODES => {
@@ -161,6 +180,17 @@ mod tests {
             .arg("reason", reason)
             .arg("list", Arg::list([Message::new("a"), Message::new("b")], "join"));
         assert_eq!(decode(&encode(&message)).unwrap(), message);
+    }
+
+    /// A bus closes the connection that sends it a NUL, so none leaves the encoder.
+    #[test]
+    fn a_nul_never_reaches_the_bus() {
+        assert_eq!(without_nul("plain"), "plain");
+        assert_eq!(without_nul("a\0b\0"), "a\u{fffd}b\u{fffd}");
+        let nested = Message::new("inner").arg("line", "a\0b");
+        let wire = encode(&Message::new("outer").arg("text", "\0").arg("nested", nested));
+        let texts = wire.iter().flat_map(|(_, args)| args).map(|(_, _, text, _)| text);
+        assert!(texts.into_iter().all(|text| !text.contains('\0')), "{wire:?}");
     }
 
     /// A node that names itself, or one before it, would make a decoder loop.
