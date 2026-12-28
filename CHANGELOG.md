@@ -298,6 +298,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko check-updates --dbpath` dates the last refresh of the database it reads. It gave the date of the
   log of `pacman.conf`, which is about another database.
 - The columns of `piko list --groups` and of `piko history` line up when a name has accented letters.
+- `piko history`, `piko undo` and `piko-gui` say that the log or the history cannot be read, in the
+  language of the user. They said in English that it could not be written.
+- `piko undo` and `piko plan --undo` say in the language of the user why there is no undo. They said it
+  in English.
 
 ## [1.2.1] - 2026-12-24
 

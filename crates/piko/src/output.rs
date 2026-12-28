@@ -61,6 +61,12 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     if let Some(error) = error.downcast_ref::<piko_txn::Error>() {
         return crate::i18n::localized(error);
     }
+    if let Some(problem) = error.downcast_ref::<piko_txn::history::Problem>() {
+        return crate::i18n::localized(problem);
+    }
+    if let Some(failure) = error.downcast_ref::<piko_txn::session::UndoFailure>() {
+        return crate::i18n::localized(failure);
+    }
     if let Some(error) = error.downcast_ref::<piko_net::Error>() {
         return crate::i18n::localized(error);
     }
