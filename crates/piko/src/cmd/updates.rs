@@ -71,10 +71,12 @@ pub fn run(
             repos
         }
         Source::Databases => {
-            refreshed = piko_txn::history::last_refresh(
-                &resolve_log_file(cli, config),
-                &resolve_dbpath(cli, config),
-            );
+            let dbpath = resolve_dbpath(cli, config);
+            refreshed = if log_covers(cli, config, &dbpath) {
+                piko_txn::history::last_refresh(&resolve_log_file(cli, config), &dbpath)
+            } else {
+                piko_txn::history::last_recorded_refresh(&dbpath)
+            };
             open_all_repos(cli, config)?.into_iter().map(|(_, db)| db).collect()
         }
         Source::Copies { refresh } => {
@@ -158,6 +160,18 @@ pub fn source(cli: &Cli, archives: &[PathBuf], norefresh: bool) -> Source {
     } else {
         Source::Copies { refresh: !norefresh }
     }
+}
+
+/// Whether the log dates the refreshes of `dbpath`: `--logfile` names it for this database, or the
+/// configuration names both. The `LogFile` of the configuration says nothing about another
+/// database that `--dbpath` names.
+fn log_covers(cli: &Cli, config: &ConfigCache, dbpath: &Path) -> bool {
+    let same = |configured: &Path| match (configured.canonicalize(), dbpath.canonicalize()) {
+        (Ok(configured), Ok(dbpath)) => configured == dbpath,
+        _ => configured == dbpath,
+    };
+    cli.log_file.is_some()
+        || require_pacman_config(cli, config).is_ok_and(|parsed| same(&parsed.options.db_path))
 }
 
 /// Downloads the copies that a server has newer. `Ok` says whether every repository was checked:

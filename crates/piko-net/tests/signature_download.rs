@@ -241,6 +241,55 @@ fn a_signature_failure_on_every_mirror_fails_the_refresh() {
     assert!(!dir.path().join("core.db").exists(), "a database was installed anyway");
 }
 
+/// A database that lacks the signature its `SigLevel` requires is downloaded again with it, even
+/// from a server that says the database is current.
+///
+/// It is the state left by a `SigLevel` that was `Never`, and by a refresh cut between its two
+/// renames. Every command that opens the database refuses it.
+#[test]
+fn a_database_without_its_required_signature_is_not_up_to_date() {
+    let (home, keyring) = keyring();
+    let dir = SyncDir::new();
+    let body = database("a real database");
+    let dated = |status: &str, body: &[u8]| {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nLast-Modified: Tue, 18 Aug 2026 18:18:06 \
+             GMT\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    };
+    let required = Policy { check: true, optional: false, marginal_ok: false, unknown_ok: false };
+    let signed = home.path().join("core.db");
+    std::fs::write(&signed, &body).unwrap();
+    let output = Command::new("gpg")
+        .arg("--homedir")
+        .arg(home.path())
+        .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", "", "--detach-sign"])
+        .arg(&signed)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let signature = std::fs::read(home.path().join("core.db.sig")).unwrap();
+
+    let url = serve(vec![dated("200 OK", &body)]);
+    refresh(dir.path(), &url, None, never()).unwrap();
+    assert!(!dir.path().join("core.db.sig").exists());
+
+    let url = serve(vec![dated("200 OK", &body), ok_response(&signature)]);
+    let outcome = refresh(dir.path(), &url, Some(&keyring), required).unwrap();
+
+    assert_eq!(outcome, piko_net::Outcome::Updated);
+    assert_eq!(std::fs::read(dir.path().join("core.db.sig")).unwrap(), signature);
+
+    // With both in place, the request is conditional again.
+    let url = serve(vec![dated("304 Not Modified", b"")]);
+    let outcome = refresh(dir.path(), &url, Some(&keyring), required).unwrap();
+    assert_eq!(outcome, piko_net::Outcome::UpToDate);
+}
+
 /// Under `SigLevel = Never` nothing says whether the database is signed, so the file must stay.
 #[test]
 fn a_signature_is_left_alone_when_the_policy_never_asks_for_one() {

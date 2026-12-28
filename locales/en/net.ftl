@@ -17,6 +17,7 @@ net-error-duplicate-target = { $file } was listed more than once in a single bat
 net-error-wrong-lock = the lock at { $lock } does not belong to the database that holds { $sync_dir }
 net-error-too-large = { $file } exceeds the { $max } byte download limit
 net-error-larger-than-declared = { $file } is larger than the { $declared } bytes its repository declares
+net-error-smaller-than-declared = { $file } is { $received } bytes, and its repository declares { $declared }
 net-error-empty-download = the download of { $file } was empty (nothing was written)
 # $reason is a sig-rejection message.
 net-error-signature-rejected = the downloaded { $file } was rejected: { $reason } (the existing database is unchanged)
@@ -36,6 +37,7 @@ net-error-sandbox = the download sandbox failed: { $reason }
 net-uncheckable-unreachable = could not fetch { $url }: { $reason }
 net-uncheckable-status = { $url } answered HTTP { $status } rather than 200
 net-uncheckable-empty = { $url } returned an empty signature
+net-uncheckable-absent = { $url } does not exist, and the policy requires a signature
 net-uncheckable-no-keyring = the policy requires a signature but no keyring was given
 
 # Two lines of a list.
@@ -54,6 +56,8 @@ net-host-skipped = too many errors from { $host }, skipping it for the rest of t
 # name, such as core.db. $date is a date the program wrote. $candidate, $installed, $replaced and
 # $publication are net-publication messages. $age, $ahead and $limit are net-age messages.
 net-note-behind = The { $file } of { $server } is older than the one Piko already has (last modified { $date }). Piko tried the next server.
+# $reason is English text the library, a server or the download helper wrote.
+net-note-unavailable = Piko could not get the { $file } from { $server }: { $reason }. Piko tried the next server.
 net-note-lost-signature = Piko refused the { $file } from { $server }. It has no valid signature, and the one Piko already has is signed ({ $installed }). A mirror can do this to hold back updates.
 net-note-refused-older = Piko refused the signed { $file } from { $server } ({ $candidate }). It is older than the one Piko already has ({ $installed }). A mirror can do this to hold back updates.
 net-note-older = The { $file } of { $server } ({ $candidate }) is older than the one Piko already has ({ $installed }). Piko tried the next server.

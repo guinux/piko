@@ -50,6 +50,12 @@ impl Localize for Error {
                     .arg("file", file.as_str())
                     .arg("declared", *declared)
             }
+            Self::SmallerThanDeclared { file, declared, received } => {
+                Message::new("net-error-smaller-than-declared")
+                    .arg("file", file.as_str())
+                    .arg("declared", *declared)
+                    .arg("received", *received)
+            }
             Self::EmptyDownload { file } => {
                 Message::new("net-error-empty-download").arg("file", file.as_str())
             }
@@ -105,6 +111,7 @@ impl Localize for Uncheckable {
                 .arg("url", url.as_str())
                 .arg("status", status.to_string()),
             Self::Empty { url } => Message::new("net-uncheckable-empty").arg("url", url.as_str()),
+            Self::Absent { url } => Message::new("net-uncheckable-absent").arg("url", url.as_str()),
             Self::NoKeyring => Message::new("net-uncheckable-no-keyring"),
             Self::Keyring(error) => error.message(),
         }
@@ -120,7 +127,7 @@ impl FreshnessNote {
     #[must_use]
     pub fn is_warning(&self) -> bool {
         match self {
-            Self::Behind { .. } => false,
+            Self::Behind { .. } | Self::Unavailable { .. } => false,
             Self::RefusedOlder { candidate, comparison, .. } => {
                 matches!(comparison, Comparison::LostAuthentication)
                     || candidate.is_some_and(|candidate| candidate.tier == Tier::Authenticated)
@@ -146,6 +153,10 @@ impl FreshnessNote {
                 .arg("file", file)
                 .arg("server", server.as_str())
                 .arg("date", date(*last_modified)),
+            Self::Unavailable { server, reason } => Message::new("net-note-unavailable")
+                .arg("file", file)
+                .arg("server", server.as_str())
+                .arg("reason", reason.as_str()),
             Self::RefusedOlder { server, candidate, installed, comparison } => {
                 let id = if matches!(comparison, Comparison::LostAuthentication) {
                     "net-note-lost-signature"
@@ -307,6 +318,11 @@ mod tests {
             },
             Error::TooLarge { file: "core.db".to_owned(), max: 1024 },
             Error::LargerThanDeclared { file: "foo.pkg.tar.zst".to_owned(), declared: 2048 },
+            Error::SmallerThanDeclared {
+                file: "foo.pkg.tar.zst".to_owned(),
+                declared: 2048,
+                received: 26,
+            },
             Error::EmptyDownload { file: "core.db".to_owned() },
             Error::SignatureRejected {
                 file: "core.db".to_owned(),
@@ -321,6 +337,7 @@ mod tests {
                 status: 500,
             }),
             uncheckable(Uncheckable::Empty { url: "https://a.example/core.db.sig".to_owned() }),
+            uncheckable(Uncheckable::Absent { url: "https://a.example/core.db.sig".to_owned() }),
             uncheckable(Uncheckable::NoKeyring),
             uncheckable(Uncheckable::Keyring(piko_sig::Error::KeyringUnusable {
                 home: PathBuf::from("/etc/pacman.d/gnupg"),
@@ -351,6 +368,7 @@ mod tests {
                 | Error::WrongLock { .. }
                 | Error::TooLarge { .. }
                 | Error::LargerThanDeclared { .. }
+                | Error::SmallerThanDeclared { .. }
                 | Error::EmptyDownload { .. }
                 | Error::SignatureRejected { .. }
                 | Error::SignatureUncheckable { .. }
@@ -413,6 +431,10 @@ mod tests {
         let day = Duration::from_secs(86_400);
         vec![
             (FreshnessNote::Behind { server: server(), last_modified: 1 }, false),
+            (
+                FreshnessNote::Unavailable { server: server(), reason: "timed out".to_owned() },
+                false,
+            ),
             (
                 FreshnessNote::RefusedOlder {
                     server: server(),

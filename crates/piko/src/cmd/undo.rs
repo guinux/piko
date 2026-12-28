@@ -100,6 +100,7 @@ pub fn undo(
             hook_dirs: settings.hook_dirs,
             patterns: settings.patterns,
             recording: options.side_effects.recording,
+            report: options.side_effects.report,
             check_space: settings.check_space,
             signals: Some(signals),
             noconfirm: options.noconfirm,

@@ -362,7 +362,7 @@ help-update-arg-force =
 help-update-arg-force-long =
     Rafraîchit même une base que le serveur dit inchangée (`pacman -Syyu`).
 
-    Saute entièrement la requête conditionnelle, donc un `304` ne peut jamais revenir. Ignoré avec `--norefresh`, puisque rien n'est téléchargé dans ce cas.
+    Saute entièrement la requête conditionnelle, donc un `304` ne peut jamais revenir.
 
     Contrairement au `-Syy` de pacman, cette option n'accepte pas une base plus ancienne que celle installée. C'est le rôle de `--accept-older`.
 help-update-arg-accept_older =
@@ -517,6 +517,8 @@ help-report-long-about =
     Décrit une transaction inachevée, si la base en enregistre une.
 
     En lecture seule{" "}: la commande décrit ce qui a été interrompu et jusqu'où la transaction est allée, et affiche les commandes qui la terminent. Elle ne peut pas défaire ce qui a été appliqué. `piko undo` annule une transaction qui s'est terminée.
+help-report-arg-root =
+    Le `--root` de la transaction. Utilisez `/` pour le système en cours
 help-history-about =
     Affiche les transactions que ce système a exécutées, la plus récente en dernier
 help-history-long-about =

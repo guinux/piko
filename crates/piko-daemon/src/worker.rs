@@ -30,7 +30,7 @@ use piko_txn::history::{self, Query};
 use piko_txn::progress::{Event, VerifyEvent};
 use piko_txn::session::{
     self, Catalog, InstallRequest, Left, Observer, Overrides, RefreshObserver, RefreshRequest,
-    Refusal, RemovalRequest, Settings,
+    Refusal, RemovalRequest, RepositorySet, Settings,
 };
 use piko_txn::{
     CacheDirSource, PackageSource, ReasonPolicy, Step, TargetKind, Transaction, TransactionPlan,
@@ -311,8 +311,8 @@ impl Worker {
     }
 
     /// Sends `error` as the reason the transaction stops.
-    fn fail(&self, error: &impl Localize) -> &'static str {
-        self.emitter.notice(level::ERROR, &error.message());
+    fn fail<E: std::error::Error + Localize>(&self, error: &E) -> &'static str {
+        self.emitter.notice(level::ERROR, &with_cause(error));
         outcome::REFUSED
     }
 
@@ -393,7 +393,7 @@ impl Worker {
                     }
                 }
                 Err(error) => {
-                    self.emitter.notice(level::WARNING, &error.message());
+                    self.emitter.notice(level::WARNING, &with_cause(error));
                     // Several databases can lack the same key: each remedy is sent once.
                     for remedy in error.remedies() {
                         if !remedies.contains(&remedy) {
@@ -409,7 +409,7 @@ impl Worker {
             self.emitter.notice(level::REMEDY, remedy);
         }
         if let Some(error) = &report.lock_not_removed {
-            self.emitter.notice(level::WARNING, &error.message());
+            self.emitter.notice(level::WARNING, &with_cause(error));
         }
         if self.cancel.is_requested() {
             return outcome::DECLINED;
@@ -540,20 +540,19 @@ impl Worker {
             Ok(local) => local,
             Err(error) => return self.fail(&error),
         };
-        let mut opened = Vec::new();
-        for opening in session::open_repositories(&system.config, &system.dbpath) {
-            match opening.database {
-                Ok(database) => opened.push((opening.usage, database)),
-                // pacman goes on without a repository it cannot open, and says so.
-                Err(error) => self.emitter.notice(level::WARNING, &error.message()),
-            }
-        }
+        let RepositorySet { opened, unopened, .. } =
+            RepositorySet::new(session::open_repositories(&system.config, &system.dbpath));
         let repos: Vec<(DbUsage, &RepoDatabase)> =
             opened.iter().map(|(usage, database)| (*usage, database)).collect();
         let configs: Vec<_> = system.config.registered_repositories().cloned().collect();
         let ignores = IgnoreList::new(&system.settings.ignore_pkg, &system.settings.ignore_group);
-        let catalog =
-            Catalog { local: &local, repos: &repos, ignores: &ignores, configs: &configs };
+        let catalog = Catalog {
+            local: &local,
+            repos: &repos,
+            unopened: &unopened,
+            ignores: &ignores,
+            configs: &configs,
+        };
         // A caller's names are names, whatever they look like: a file comes as a descriptor,
         // and the service never reads a path a caller chose.
         let kinds: Vec<TargetKind> = names
@@ -599,6 +598,9 @@ impl Worker {
             Ok(prepared) => prepared,
             Err(failure) => return self.refuse(&failure.refusal()),
         };
+        for repository in prepared.unopened {
+            self.emitter.notice(level::WARNING, &repository.message());
+        }
         if let Err(error) = prepared.check(&system.settings) {
             return self.fail(&error);
         }
@@ -665,7 +667,7 @@ impl Worker {
         let mut observer = Signals { emitter: &self.emitter, hook: String::new(), problems_shown };
         let executed = session::execute(transaction, source, &mut observer);
         if let Some(error) = &executed.lock_not_removed {
-            self.emitter.notice(level::WARNING, &error.message());
+            self.emitter.notice(level::WARNING, &with_cause(error));
         }
         match executed.outcome {
             Ok(report) => {
@@ -678,7 +680,7 @@ impl Worker {
                 if let piko_txn::Error::FileConflicts { conflicts } = &stopped.error {
                     self.emitter.file_conflicts(conflicts);
                 }
-                self.emitter.notice(level::ERROR, &stopped.error.message());
+                self.emitter.notice(level::ERROR, &with_cause(&stopped.error));
                 for remedy in stopped.error.remedies() {
                     self.emitter.notice(level::REMEDY, &remedy);
                 }
@@ -773,21 +775,33 @@ fn download_sink(
     emitter: Arc<Emitter>,
     total: u64,
 ) -> impl Fn(piko_net::Event) + Send + Sync + 'static {
-    let received = Mutex::new((0_u64, None::<Instant>));
+    /// What the signals under an empty subject carry.
+    struct Sum {
+        received: u64,
+        total: u64,
+        sent: Option<Instant>,
+    }
+    let sum = Mutex::new(Sum { received: 0, total, sent: None });
     move |event| match event {
         piko_net::Event::Started { file, total: size, .. } => {
             emitter.download(&file, 0, size.unwrap_or(0));
         }
+        // The plan's download size counts no signature.
+        piko_net::Event::Progress { kind: piko_net::Kind::Signature, .. } => {}
         piko_net::Event::Progress { bytes, .. } => {
-            let mut state = received.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 = state.0.saturating_add(bytes);
-            let due = state.1.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
+            let mut sum = sum.lock().unwrap_or_else(PoisonError::into_inner);
+            sum.received = sum.received.saturating_add(bytes);
+            let due = sum.sent.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
             if due {
-                state.1 = Some(Instant::now());
-                let sum = state.0;
-                drop(state);
-                emitter.download("", sum, total);
+                sum.sent = Some(Instant::now());
+                let (received, total) = (sum.received, sum.total);
+                drop(sum);
+                emitter.download("", received, total);
             }
+        }
+        piko_net::Event::Discarded { bytes, .. } => {
+            let mut sum = sum.lock().unwrap_or_else(PoisonError::into_inner);
+            sum.total = sum.total.saturating_add(bytes);
         }
         piko_net::Event::Downloaded { file, .. } => emitter.download(&file, 1, 1),
         other => {
@@ -925,6 +939,18 @@ struct Signals<'a> {
     problems_shown: &'a [String],
 }
 
+/// The message of `error`, then its cause. The message leaves the cause to the source of the error,
+/// which a caller on the bus does not have: "No space left on device" is all that tells a full disk
+/// from another failure to write.
+fn with_cause<E: std::error::Error + Localize>(error: &E) -> Message {
+    match error.source() {
+        Some(cause) => Message::new("txn-error-caused")
+            .arg("error", error.message())
+            .arg("cause", piko_db::printable(&piko_db::with_causes(cause))),
+        None => error.message(),
+    }
+}
+
 /// `value` as a `u64`, which every `usize` fits on the platforms piko builds for.
 fn wide(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
@@ -934,12 +960,7 @@ impl Observer for Signals<'_> {
     fn verify(&mut self, event: VerifyEvent) {
         match event {
             VerifyEvent::PackageVerified { index, total, .. } => {
-                self.emitter.progress(
-                    phase::VERIFY,
-                    "",
-                    wide(index.saturating_add(1)),
-                    wide(total),
-                );
+                self.emitter.progress(phase::VERIFY, "", wide(index), wide(total));
             }
             VerifyEvent::ConflictCheckStarted => self.emitter.progress(phase::CONFLICTS, "", 0, 0),
             VerifyEvent::LinkCheckStarted => self.emitter.progress(phase::LINKS, "", 0, 0),
@@ -1228,6 +1249,33 @@ mod tests {
         });
     }
 
+    /// The sum of a download never passes the total it is sent against: bytes thrown away grow the
+    /// total, and a signature, which the plan does not count, is left out.
+    #[test]
+    fn the_download_sum_stays_within_its_total() {
+        use piko_net::{Event, Kind};
+
+        let _guard = Guard::new();
+        let (server, client) = connect(true, unused_service());
+        let path = "/org/manjaro/Piko1/Transaction/1";
+        let emitter = Arc::new(Emitter::new(&server, path, None).unwrap());
+        let mut progress = zbus::block_on(async {
+            let transaction = piko_dbus::TransactionProxy::builder(&client).path(path);
+            transaction.build().await.unwrap().receive_progress().await.unwrap()
+        });
+
+        let sink = download_sink(emitter, 100);
+        sink(Event::Discarded { kind: Kind::Package, bytes: 40 });
+        sink(Event::Progress { kind: Kind::Signature, bytes: 7 });
+        sink(Event::Progress { kind: Kind::Package, bytes: 140 });
+
+        zbus::block_on(async {
+            let signal = next(&mut progress).await;
+            let args = signal.args().unwrap();
+            assert_eq!((args.done, args.total), (140, 140));
+        });
+    }
+
     /// The copy holds the length the call checked, even when the file grew since, and goes
     /// into a directory of its own, made again with mode 0700 over what a killed process left.
     #[test]
@@ -1287,6 +1335,38 @@ mod tests {
         assert_eq!(guarded(&phase, || panic!("a fault while planning")), outcome::REFUSED);
         phase.set(Phase::Running);
         assert_eq!(guarded(&phase, || panic!("a fault while committing")), outcome::PART_WAY);
+    }
+
+    /// The library counts the packages it verified from one, so the last one is the total.
+    #[test]
+    fn the_last_verified_package_is_the_total() {
+        let _guard = Guard::new();
+        let (server, client) = connect(true, unused_service());
+        let emitter = Emitter::new(&server, "/org/manjaro/Piko1/Transaction/1", None).unwrap();
+        let mut stream = zbus::MessageStream::from(&client);
+        let mut signals = Signals { emitter: &emitter, hook: String::new(), problems_shown: &[] };
+
+        signals.verify(VerifyEvent::PackageVerified { index: 2, total: 2 });
+
+        zbus::block_on(async {
+            let verified = next(&mut stream).await.unwrap();
+            let body: (String, String, u64, u64) = verified.body().deserialize().unwrap();
+            assert_eq!(body, (phase::VERIFY.into(), String::new(), 2, 2));
+        });
+    }
+
+    #[test]
+    fn an_error_is_sent_with_its_cause() {
+        let error = piko_txn::Error::Download(piko_net::Error::Io {
+            path: "foo.pkg.tar.zst".into(),
+            action: piko_net::IoAction::WriteDownload,
+            source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+        });
+        let sent = Message::new("txn-error-caused")
+            .arg("error", error.message())
+            .arg("cause", std::io::Error::from(std::io::ErrorKind::StorageFull).to_string());
+        assert_eq!(with_cause(&error), sent);
+        assert_eq!(with_cause(&piko_net::Error::Cancelled), piko_net::Error::Cancelled.message());
     }
 
     /// The flush of a group of installs is a phase of its own, with the number of packages.

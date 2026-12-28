@@ -6,9 +6,9 @@ use std::{
 };
 
 use piko_db::repo::freshness::{self, Comparison, DEFAULT_MAX_AGE, Publication};
-use piko_sig::{Checked, Keyring, Policy, signature_path};
+use piko_sig::{Checked, Keyring, Policy, Verdict, signature_path};
 
-use crate::refresh::Outcome;
+use crate::refresh::{DatabaseKind, Outcome};
 
 /// How a refresh judges the age of what it downloads.
 ///
@@ -98,6 +98,16 @@ pub enum FreshnessNote {
         /// The `Last-Modified` it sent, in seconds since the Unix epoch.
         last_modified: u64,
     },
+    /// A server could not supply the database, and no other server settled the refresh.
+    ///
+    /// It comes only with [`Outcome::Kept`]. A failure that the next server made good is not
+    /// reported, and when every server failed, [`crate::Error::AllServersFailed`] names each one.
+    Unavailable {
+        /// The URL that failed.
+        server: String,
+        /// Why, as [`crate::Error::AllServersFailed`] says it.
+        reason: String,
+    },
     /// A server's database verified, but was older than the installed one, so it was
     /// discarded.
     RefusedOlder {
@@ -182,17 +192,22 @@ pub struct Refreshed {
     pub notes: Vec<FreshnessNote>,
 }
 
-/// The publication date of the installed database, computed at most once per refresh.
+/// What a refresh knows about the installed database: whether it can be used, and when it was
+/// published. Each is computed at most once per refresh.
 ///
-/// Computing it can mean a signature check or a full decompression, so it waits until a
-/// comparison or the age check actually needs it.
+/// Computing them can mean a signature check or a full decompression, so each waits until the
+/// refresh needs it.
 pub(crate) struct Baseline<'a> {
     path: &'a Path,
+    kind: DatabaseKind,
     keyring: Option<&'a Keyring>,
     policy: Policy,
     limits: piko_db::Limits,
     now: SystemTime,
     value: Option<Option<Publication>>,
+    signature: Option<InstalledSignature>,
+    /// The time of the newest archive member, or `None` for an archive that cannot be read.
+    newest_member: Option<Option<Option<u64>>>,
     /// The note for an installed date [`Baseline::reference`] refused to compare against, the
     /// first time it did.
     ignored: Option<FreshnessNote>,
@@ -201,22 +216,81 @@ pub(crate) struct Baseline<'a> {
 impl<'a> Baseline<'a> {
     pub(crate) const fn new(
         path: &'a Path,
+        kind: DatabaseKind,
         keyring: Option<&'a Keyring>,
         policy: Policy,
         limits: piko_db::Limits,
         now: SystemTime,
     ) -> Self {
-        Self { path, keyring, policy, limits, now, value: None, ignored: None }
+        Self {
+            path,
+            kind,
+            keyring,
+            policy,
+            limits,
+            now,
+            value: None,
+            signature: None,
+            newest_member: None,
+            ignored: None,
+        }
+    }
+
+    /// Whether the installed file can stay: it is there, its signature satisfies the policy, and
+    /// it reads as an archive.
+    ///
+    /// Only such a file may make a request conditional. Every later refresh would otherwise answer
+    /// "up to date" about a database that nothing can open. libalpm asks for the whole file for a
+    /// database it found invalid (`alpm_db_update`, `be_sync.c`), a `.sig` that does not match it
+    /// included.
+    ///
+    /// A `.files` archive is judged by its signature alone, as libalpm judges both: reading the
+    /// one of `extra` takes 1.1 s, against 0.2 s for its `.db`. A `.db` is read here at no cost,
+    /// because the age check needs the date that comes out of it.
+    pub(crate) fn is_usable(&mut self) -> bool {
+        if !self.path.is_file() {
+            return false;
+        }
+        let signature = self.signature();
+        signature.accepted
+            && (signature.signed_at.is_some()
+                || self.kind == DatabaseKind::Files
+                || self.newest_member().is_some())
     }
 
     /// The installed database's publication, computing it on first use.
+    ///
+    /// Its signature is checked first, under the same policy the download is held to. A
+    /// signature that verifies dates it. Otherwise the newest archive member does. A file that is
+    /// missing, or unreadable, has no date, and so no rollback check applies to what replaces it.
+    /// A broken installed database must stay replaceable.
     pub(crate) fn get(&mut self) -> Option<Publication> {
         if let Some(value) = self.value {
             return value;
         }
-        let value = installed_publication(self.path, self.keyring, self.policy, &self.limits);
+        let value = if self.path.is_file() {
+            let signed_at = self.signature().signed_at;
+            let newest_member =
+                if signed_at.is_none() { self.newest_member().flatten() } else { None };
+            Publication::new(signed_at, newest_member)
+        } else {
+            None
+        };
         self.value = Some(value);
         value
+    }
+
+    /// What the policy says of the installed file's signature, checked on first use.
+    fn signature(&mut self) -> InstalledSignature {
+        let (path, keyring, policy) = (self.path, self.keyring, self.policy);
+        *self.signature.get_or_insert_with(|| installed_signature(path, keyring, policy))
+    }
+
+    /// The time of the installed file's newest member, read on first use. The outer `None` is an
+    /// archive that cannot be read.
+    fn newest_member(&mut self) -> Option<Option<u64>> {
+        let (path, limits) = (self.path, &self.limits);
+        *self.newest_member.get_or_insert_with(|| freshness::newest_member_time(path, limits).ok())
     }
 
     /// The installed database's publication as a baseline for [`freshness::compare`].
@@ -245,45 +319,40 @@ impl<'a> Baseline<'a> {
         self.value.flatten()
     }
 
-    /// Records that `publication` is now the installed database.
+    /// Records that a database that verified, published at `publication`, is now installed.
     pub(crate) const fn replace(&mut self, publication: Option<Publication>) {
         self.value = Some(publication);
+        self.signature = Some(InstalledSignature { accepted: true, signed_at: None });
+        self.newest_member = Some(Some(None));
     }
 }
 
-/// Dates the database at `path`.
+/// What the policy says of the signature of an installed database.
+#[derive(Clone, Copy)]
+struct InstalledSignature {
+    /// Whether the policy accepts the file.
+    accepted: bool,
+    /// When the accepted signature was made, if one verified.
+    signed_at: Option<SystemTime>,
+}
+
+/// Checks the `.sig` beside the installed database at `path` under `policy`.
 ///
-/// Its signature is checked first, under the same policy the download is held to. A
-/// signature that verifies dates it. Otherwise the newest archive member does. A file that is
-/// missing, or unreadable, has no date, and so no rollback check applies to what replaces it.
-/// A broken installed database must stay replaceable.
-fn installed_publication(
+/// A signature that GnuPG cannot judge is not accepted: opening the database refuses it too.
+fn installed_signature(
     path: &Path,
     keyring: Option<&Keyring>,
     policy: Policy,
-    limits: &piko_db::Limits,
-) -> Option<Publication> {
-    if !path.is_file() {
-        return None;
-    }
-    let signed_at = match keyring {
-        Some(keyring) if policy.check => {
-            let signature = signature_path(path);
-            if signature.is_file() {
-                keyring
-                    .verify_detached(path, &signature)
-                    .ok()
-                    .and_then(|outcomes| Checked::from_outcomes(&outcomes, policy).signed_at)
-            } else {
-                None
-            }
+) -> InstalledSignature {
+    let checked = match keyring {
+        Some(keyring) => keyring.check_dated(path, policy).ok(),
+        None if policy.check && signature_path(path).exists() => None,
+        None => Some(Checked::from_outcomes(&[], policy)),
+    };
+    checked.map_or(InstalledSignature { accepted: false, signed_at: None }, |checked| {
+        InstalledSignature {
+            accepted: !policy.check || matches!(checked.verdict, Verdict::Accepted { .. }),
+            signed_at: checked.signed_at,
         }
-        _ => None,
-    };
-    let newest_member = if signed_at.is_none() {
-        freshness::newest_member_time(path, limits).ok().flatten()
-    } else {
-        None
-    };
-    Publication::new(signed_at, newest_member)
+    })
 }

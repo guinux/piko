@@ -1,7 +1,7 @@
 //! The restrictions the download helper puts on itself before it talks to a mirror.
 //!
 //! libalpm applies the same kind of restrictions in `alpm_sandbox_setup_child` (`sandbox.c`), with
-//! Landlock in `sandbox_fs.c` and seccomp in `sandbox_syscalls.c`. Three things differ here, and
+//! Landlock in `sandbox_fs.c` and seccomp in `sandbox_syscalls.c`. Five things differ here, and
 //! each one takes a right away rather than giving one:
 //!
 //! - Landlock grants no write access anywhere. libalpm must let its child write the download

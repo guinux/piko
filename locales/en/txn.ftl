@@ -323,5 +323,10 @@ txn-creating-cache = no { $path } cache exists, creating...
 # What to do after a transaction that would leave a package without a library.
 txn-remedy-update = The usual remedy is `piko update`, which updates every package together
 
+# A configured repository has no database that can be opened. $reason is another message.
+txn-repositories-unopened = a transaction needs the database of every configured repository
+txn-repository-unopened = the database of repository { $name } cannot be used: { $reason }
+txn-remedy-refresh = Run `piko refresh` to download what is missing or damaged
+
 # A previous transaction left its journal, and refuses every transaction.
 txn-remedy-unfinished = A previous transaction did not finish; run `piko report` to see it

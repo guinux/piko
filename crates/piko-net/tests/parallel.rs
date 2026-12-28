@@ -82,7 +82,7 @@ impl Seen {
 ///
 /// A `.sig` request gets a `404`. That means "the repository is simply not signed", the norm
 /// on real Arch mirrors. So these tests exercise the download path without needing a keyring.
-/// Anything else gets a `200` with a small body.
+/// Anything else gets a `200` with a small body: [`package_body`] for a package.
 ///
 /// The acceptor is detached rather than joined. It must keep serving for as long as the test
 /// needs it. There is no fixed request count to stop after, because workers decide who
@@ -127,9 +127,12 @@ fn serve_one(mut stream: std::net::TcpStream, seen: &Seen) {
     let response = if path.ends_with(".sig") {
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
     } else {
-        // A real archive, because a refresh dates an unsigned database by reading it as one.
-        // A package fetch does not look inside, so the same body serves for both.
-        let body = piko_db::fixture::gzip_tar_at(&[("foo-1.0.0-1/desc", b"x")], PUBLISHED);
+        // A real archive for a database, because a refresh dates an unsigned one by reading it.
+        let index = path.strip_prefix("/pkg").and_then(|rest| rest.split('-').next()?.parse().ok());
+        let body = index.map_or_else(
+            || piko_db::fixture::gzip_tar_at(&[("foo-1.0.0-1/desc", b"x")], PUBLISHED),
+            package_body,
+        );
         let mut out = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nLast-Modified: Wed, 26 Aug 2026 08:31:27 \
              GMT\r\n\r\n",
@@ -170,6 +173,11 @@ fn unsigned_package() -> Policy {
 
 fn package_name(index: usize) -> PackageFileName {
     PackageFileName::from_str(&format!("pkg{index}-1.0.0-1-x86_64.pkg.tar.zst")).unwrap()
+}
+
+/// What a mirror serves for [`package_name`]`(index)`: a higher index is a larger package.
+fn package_body(index: usize) -> Vec<u8> {
+    vec![7; 1000 + index]
 }
 
 /// Five transfers over four mirrors. The fastest two mirrors take two workers each. So no
@@ -240,14 +248,13 @@ fn packages_are_fetched_largest_first_but_reported_in_input_order() {
     let servers = vec![url];
 
     let names: Vec<PackageFileName> = (0..4).map(package_name).collect();
-    // Ascending sizes, so largest-first is the exact reverse of input order. Each is above the
-    // body the mirror serves, since a declared size also bounds the download.
+    // Ascending sizes, so largest-first is the exact reverse of input order.
     let wanted: Vec<PackageFetch<'_>> = names
         .iter()
         .enumerate()
         .map(|(index, file_name)| {
             PackageFetch::new(file_name, "core", &servers, unsigned_package())
-                .with_size(Some(1024 * 1024 + index as u64))
+                .with_size(Some(package_body(index).len() as u64))
         })
         .collect();
 

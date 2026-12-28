@@ -9,7 +9,7 @@ use std::{path::Path, process::ExitCode};
 use alpm_types::PackageInstallReason;
 use piko_txn::history::{Action, Marked, Outcome, Query, Record};
 
-use crate::output::{emit, report as report_error};
+use crate::output::{emit, padded, report as report_error};
 use crate::style::{ChangeKind, checkmark};
 
 #[derive(Clone, Debug)]
@@ -112,8 +112,9 @@ impl Widths {
             return widths;
         }
         for action in records.iter().flat_map(|record| shown_actions(record, options)) {
-            widths.verb = widths.verb.max(verb(action).chars().count());
-            widths.name = widths.name.max(piko_db::printable(action.name()).len());
+            widths.verb = widths.verb.max(console::measure_text_width(&verb(action)));
+            let name = piko_db::printable(action.name());
+            widths.name = widths.name.max(console::measure_text_width(&name));
         }
         widths
     }
@@ -221,9 +222,9 @@ fn print_record(
         // Padded as plain text before being colored. A `StyledObject` writes its ANSI codes
         // straight through `write!` rather than `Formatter::pad`. So an outer `{:width$}`
         // around a styled value pads the escapes. Same reason as `plan.rs`.
-        let prefix = kind.prefix(&format!("{:<verb_width$}", verb(action)));
-        let name = piko_db::printable(action.name());
-        emit!(out, "  {prefix} {name:name_width$} {}", versions(action, kind));
+        let prefix = kind.prefix(&padded(&verb(action), verb_width));
+        let name = padded(&piko_db::printable(action.name()), name_width);
+        emit!(out, "  {prefix} {name} {}", versions(action, kind));
     }
 
     for marked in shown_marks(record, options) {
@@ -242,7 +243,11 @@ fn print_record(
     }
     for path in record.destroyed.iter().flatten() {
         let path = piko_db::printable_path(path);
-        emit!(out, "    {} {path}", console::Style::new().yellow().apply_to("destroyed"));
+        emit!(
+            out,
+            "    {} {path}",
+            console::Style::new().yellow().apply_to(crate::i18n::tr!("history-destroyed"))
+        );
     }
     for path in &record.pacnew {
         let path = piko_db::printable_path(path);

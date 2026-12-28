@@ -73,6 +73,10 @@ fn required() -> Policy {
     Policy::for_package(piko_db::config::SigLevel::PACKAGE)
 }
 
+fn optional() -> Policy {
+    Policy { optional: true, ..required() }
+}
+
 fn unsigned() -> Policy {
     Policy::for_package(piko_db::config::SigLevel::default())
 }
@@ -248,17 +252,95 @@ fn no_signature_is_fetched_when_the_policy_does_not_check() {
     assert_eq!(requests.len(), 1, "{requests:?}");
 }
 
-/// A `404` for the signature is not an error. It means the package is simply unsigned.
-/// Accepting or rejecting that is the policy's business, not this crate's.
+/// Under `PackageOptional`, a `404` for the signature is not an error. It means the package is
+/// simply unsigned, which that policy accepts.
 #[test]
-fn a_missing_signature_is_not_an_error() {
+fn a_missing_optional_signature_is_not_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let (url, server) = serve(vec![ok_response(b"a real package"), not_found()]);
 
-    let path = fetch(dir.path(), &url, required()).unwrap();
+    let path = fetch(dir.path(), &url, optional()).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"a real package");
     assert!(!dir.path().join(format!("{NAME}.sig")).exists());
     drop(server.join());
+}
+
+/// Under `PackageRequired`, the server that lacks the signature has failed, and the next one is
+/// asked for it. The package is not sent twice.
+///
+/// Committed without its `.sig`, the package would be refused by this run and by each later one.
+#[test]
+fn a_missing_required_signature_is_asked_of_the_next_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = b"a real package";
+    let (first, first_server) = serve(vec![ok_response(body), not_found()]);
+    let (second, second_server) = serve(vec![ok_response(b"a signature")]);
+    let (file_name, servers) = (file_name(), [first, second]);
+
+    let wanted = wanted(&file_name, &servers, required(), Some(body.len() as u64));
+    let path = Refresher::default().fetch_package(dir.path(), wanted, &Cancel::new()).unwrap();
+
+    assert_eq!(std::fs::read(path).unwrap(), body);
+    assert_eq!(std::fs::read(dir.path().join(format!("{NAME}.sig"))).unwrap(), b"a signature");
+    assert_eq!(first_server.join().unwrap().len(), 2);
+    let asked = second_server.join().unwrap();
+    assert!(asked.first().unwrap().starts_with(&format!("GET /{NAME}.sig ")), "{asked:?}");
+}
+
+/// When no server has the required signature, the package does not reach the cache, and the
+/// error names what is missing.
+#[test]
+fn a_required_signature_no_server_has_keeps_the_package_out_of_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = serve(vec![ok_response(b"a real package"), not_found()]);
+
+    let error = fetch(dir.path(), &url, required()).unwrap_err();
+
+    assert!(error.to_string().contains(&format!("{NAME}.sig does not exist")), "{error}");
+    assert!(!dir.path().join(NAME).exists(), "a package its SigLevel refuses reached the cache");
+    drop(server.join());
+}
+
+/// A package in the cache that lacks only its signature gets it, and is not requested again.
+#[test]
+fn a_missing_signature_is_fetched_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(NAME), b"a real package").unwrap();
+    let (first, first_server) = serve(vec![not_found()]);
+    let (second, second_server) = serve(vec![ok_response(b"a signature")]);
+    let (file_name, servers) = (file_name(), [first, second]);
+
+    let wanted = wanted(&file_name, &servers, required(), None).with_signature_only(true);
+    let path = Refresher::default().fetch_package(dir.path(), wanted, &Cancel::new()).unwrap();
+
+    assert_eq!(std::fs::read(path).unwrap(), b"a real package");
+    assert_eq!(std::fs::read(dir.path().join(format!("{NAME}.sig"))).unwrap(), b"a signature");
+    for server in [first_server, second_server] {
+        let asked = server.join().unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked.first().unwrap().starts_with(&format!("GET /{NAME}.sig ")), "{asked:?}");
+    }
+}
+
+/// A failure of this machine stops the download. Each other server would send the file again,
+/// and the error would name every one of them for a disk that is full.
+#[test]
+fn a_local_failure_is_not_blamed_on_the_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    // The temporary of the signature cannot be created over a directory.
+    std::fs::create_dir(dir.path().join(format!("{NAME}.sig.new"))).unwrap();
+    let (first, first_server) = serve(vec![ok_response(b"a real package"), ok_response(b"sig")]);
+    // Never asked, so it is not joined.
+    let (second, second_server) = serve(vec![ok_response(b"a real package")]);
+    let (file_name, servers) = (file_name(), [first, second]);
+
+    let error = Refresher::default()
+        .fetch_package(dir.path(), wanted(&file_name, &servers, required(), None), &Cancel::new())
+        .unwrap_err();
+
+    assert!(matches!(error, piko_net::Error::Install(_)), "{error:?}");
+    assert_eq!(first_server.join().unwrap().len(), 2);
+    assert!(!second_server.is_finished(), "a second server was asked about a local failure");
 }
 
 /// No configured servers is refused before any I/O, naming the repository.
@@ -340,6 +422,41 @@ fn a_body_past_its_declared_size_is_refused() {
     assert!(matches!(error, piko_net::Error::AllServersFailed { .. }), "{error:?}");
     assert!(error.to_string().contains("larger than the 100 bytes"), "{error}");
     assert!(!dir.path().join(NAME).exists(), "a download past its size left a file behind");
+    drop(server.join());
+}
+
+/// A file smaller than the package is another file: the login page of a network answers every
+/// request with a `200`. The next server is asked, whether or not the size was announced.
+#[test]
+fn a_file_smaller_than_declared_moves_to_the_next_server() {
+    let page = b"<html>please log in</html>";
+    let unannounced = [b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".as_slice(), page].concat();
+    let body = b"a real package, longer than the page";
+    for answer in [ok_response(page), unannounced] {
+        let dir = tempfile::tempdir().unwrap();
+        let (portal, portal_server) = serve(vec![answer]);
+        let (mirror, mirror_server) = serve(vec![ok_response(body)]);
+        let (file_name, servers) = (file_name(), [portal, mirror]);
+
+        let wanted = wanted(&file_name, &servers, unsigned(), Some(body.len() as u64));
+        let path = Refresher::default().fetch_package(dir.path(), wanted, &Cancel::new()).unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), body);
+        drop(portal_server.join());
+        drop(mirror_server.join());
+    }
+}
+
+/// The page alone, from the only server, fails the download and says why.
+#[test]
+fn a_file_smaller_than_declared_never_reaches_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = serve(vec![ok_response(b"<html>please log in</html>")]);
+
+    let error = fetch_declared(dir.path(), &url, unsigned(), Some(4096)).unwrap_err();
+
+    assert!(error.to_string().contains("is 26 bytes, and its repository declares 4096"), "{error}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the page was kept");
     drop(server.join());
 }
 

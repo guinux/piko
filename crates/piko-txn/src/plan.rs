@@ -692,7 +692,12 @@ fn sources(universe: &Universe<'_>, built: &Plan, origins: PackageOrigins<'_>) -
                 repo_name: repo_name.to_string(),
                 servers,
                 cache_servers: config.cache_servers.len(),
-                policy,
+                // `%PGPSIG%` is verified in place of the `.sig`, so a repository that publishes
+                // it need not serve one.
+                policy: Policy {
+                    optional: policy.optional || desc.pgp_signature().is_some(),
+                    ..policy
+                },
                 size: repo_package.compressed_size(),
             },
         );
@@ -1134,6 +1139,24 @@ mod tests {
             assert!(plan.policies.get(&file_name).unwrap().check, "{file_name} is not checked");
         }
         assert!(matches!(plan.verification(), Verification::Enabled { .. }));
+    }
+
+    /// A package whose database publishes its signature is checked against that one, so its
+    /// download does not fail when the server has no `.sig`. The check itself stays required.
+    #[test]
+    fn a_published_signature_needs_no_signature_file() {
+        let required = [core_config(piko_db::config::SigLevel::PACKAGE)];
+        let keys = tempfile::tempdir().unwrap();
+        let lib = PackageSpec::new("lib", "1.0.0-1").pgp_signature("iHUEABYKAB0WIQ==");
+        let plan = app_plan_with(&required, keys.path(), lib).unwrap();
+
+        for (name, published) in [("lib", true), ("app", false)] {
+            let file_name = format!("{name}-1.0.0-1-x86_64.pkg.tar.zst");
+            let download = plan.downloads.get(&file_name).unwrap().policy;
+            assert!(download.check, "{name}");
+            assert_eq!(download.optional, published, "{name}");
+            assert!(!plan.policies.get(&file_name).unwrap().optional, "{name} may be unsigned");
+        }
     }
 
     /// A package from a repository the origins do not configure is refused, rather than

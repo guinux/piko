@@ -120,9 +120,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_txn::history::Record` has `pacnew_replaced`, the `.pacnew` files that took the place of an
     earlier one. Code that builds a `Record` must add it. `pacnew` and `pacsave` now also name the
     files that a transaction of pacman left;
-  - `piko_txn::hook::Problem` has `NotRun`, and `piko_txn::space::Problem` has `NotListed`.
+  - `piko_txn::hook::Problem` has `NotRun`, and `piko_txn::space::Problem` has `NotListed`;
+  - `piko_txn::session::Catalog` has `unopened`, the repositories whose database could not be opened.
+    Code that builds a `Catalog` must fill it: `piko_txn::session::RepositorySet::new` sorts what
+    `open_repositories` returns. The refusal is `PrepareFailure::Repositories`, and
+    `PreparedInstall::unopened` names the repositories the plan does without;
+  - `piko_net::Event` has `Discarded`, the bytes of a package that must be received again. A sink that
+    shows a sum against a total adds them to the total. `Event::Progress` no longer counts the bytes
+    that were already on disk, and the total of `Event::Started` is what is still to come;
+  - `piko_net::PackageFetch` has `signature_only`, which fetches the `.sig` of a package that is there
+    already. Code that builds a `PackageFetch` without `new` must add it;
+  - `piko_net::Error` has `SmallerThanDeclared`, `piko_net::Uncheckable` has `Absent`, and
+    `piko_net::FreshnessNote` has `Unavailable`.
 
 ### Changed
+
+- `piko install`, `piko update`, `piko plan` and `piko-gui` refuse a transaction when the database of a
+  repository is missing or cannot be used, as pacman does, and say to refresh. They went on without
+  that repository: an update left out its packages, and could say that there was nothing to do. A
+  package file still installs when a database is missing.
+- `piko report` has `--root`. When a transaction with `--root`, `--dbpath` or `--config` stops, piko gives
+  the whole command that shows what it left.
+- `piko update --force --norefresh` is refused. `--force` did nothing.
 
 - The page of a refusal in `piko-gui` has a short title. The reason, which was the title, is under
   "Errors", and a notification still says it.
@@ -214,6 +233,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - piko can open a keyring that it created or changed under a umask of `002`.
 - A file that does not match its signature is refused as such when the key is disabled too. The
   reason was the disabled key.
+- A refresh downloads again a database that is damaged, or that lacks the signature its `SigLevel`
+  requires. It said "up to date" as long as the server had nothing newer, and only `--force` repaired
+  it.
+- A package in the cache without the signature that `SigLevel` requires gets it from the servers. piko
+  refused the package at each run, until it was deleted from the cache.
+- When a server does not have the required signature of a package, piko asks the next one.
+- A file that is smaller than the package its repository declares, such as the login page of a network,
+  makes piko ask the next server. It went into the cache, and the checksum then refused it.
+- A disk that is full stops a download at once. piko sent the request to each server, and named all of
+  them in the error.
+- `piko-gui` gives the cause of an error that stops a transaction or a refresh, such as "No space left
+  on device". It gave the file only.
+- `piko-gui` counts the verified packages up to their number. It showed one more, as in "3 of 2".
+- The progress of a download ends at 100 %. It went past it when a download resumed, or when a server
+  sent a package again from its start.
+- piko asks a server on this machine (`http://localhost`) directly. It sent the request to the proxy
+  that the environment names.
+- When piko keeps a database because the servers have an older one, it also names the servers that
+  failed.
+- `piko key add`, `piko key lsign-key` and `piko key delete` fail when they are given nothing. They did
+  nothing, and exited with success.
+- `piko merge` fails when it could not read a pair of files. It named the pair, and exited with success.
+- `piko check-updates --dbpath` dates the last refresh of the database it reads. It gave the date of the
+  log of `pacman.conf`, which is about another database.
+- The columns of `piko list --groups` and of `piko history` line up when a name has accented letters.
 
 ## [1.2.1] - 2026-12-24
 

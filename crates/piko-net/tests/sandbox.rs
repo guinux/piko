@@ -442,12 +442,14 @@ fn failing_server_falls_through() {
     drop(second_server.join());
 }
 
-/// A `404` on a `.sig` travels as a status through the helper, so it still means "unsigned"
-/// rather than "the signature could not be fetched".
+/// A `404` on a `.sig` travels as a status through the helper, so it still means "unsigned",
+/// which `PackageOptional` accepts, rather than "the signature could not be fetched".
 fn missing_signature_is_absent() {
     let dir = tempfile::tempdir().unwrap();
     let (url, server) = serve(vec![ok_response(b"a package"), not_found()]);
-    let checked = Policy::for_package(piko_db::config::SigLevel::PACKAGE);
+    let checked = Policy::for_package(
+        piko_db::config::SigLevel::PACKAGE | piko_db::config::SigLevel::PACKAGE_OPTIONAL,
+    );
 
     let path = fetch(&sandboxed(), dir.path(), &[url], checked, &Cancel::new()).unwrap();
 

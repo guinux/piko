@@ -16,7 +16,7 @@ use piko_db::local::LocalDatabase;
 use piko_db::repo::RepoDatabase;
 use piko_db::solve::{Universe, UniverseOptions};
 
-use crate::output::{emit, report};
+use crate::output::{emit, padded, report};
 use crate::style::checkmark;
 
 /// One name/version line. Installed packages and a single repository's packages both reduce
@@ -55,7 +55,8 @@ fn print_rows(
         return ExitCode::SUCCESS;
     }
 
-    let group_width = rows.iter().filter_map(|row| row.group.as_deref()).map(str::len).max();
+    let group_width =
+        rows.iter().filter_map(|row| row.group.as_deref()).map(console::measure_text_width).max();
     let name_width = rows.iter().map(|row| row.name.len()).max().unwrap_or(0);
     let version_width = rows.iter().map(|row| row.version.len()).max().unwrap_or(0);
 
@@ -63,7 +64,7 @@ fn print_rows(
         let version =
             console::Style::new().cyan().apply_to(format!("{:<version_width$}", row.version));
         let group = group_width.map_or_else(String::new, |width| {
-            format!("{:<width$} ", row.group.as_deref().unwrap_or(""))
+            format!("{} ", padded(row.group.as_deref().unwrap_or(""), width))
         });
         if with_icon {
             emit!(out, "{} {group}{:<name_width$} {version}", checkmark(), row.name);

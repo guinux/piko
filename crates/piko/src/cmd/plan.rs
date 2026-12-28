@@ -22,7 +22,7 @@ use piko_txn::CacheDirSource;
 
 use crate::cli::Cli;
 use crate::context::{
-    ConfigCache, open_all_repos, open_local_db, require_pacman_config, resolve_root_dir,
+    ConfigCache, open_catalog_repos, open_local_db, require_pacman_config, resolve_root_dir,
     transaction_settings,
 };
 use crate::error::Error;
@@ -69,7 +69,8 @@ pub fn run(
     // which a preview never reads.
     let settings = transaction_settings(cli, parsed, &resolve_root_dir(cli, config), &[]);
     let local = open_local_db(cli, config)?;
-    let opened = open_all_repos(cli, config)?;
+    let piko_txn::session::RepositorySet { opened, unopened, .. } =
+        open_catalog_repos(cli, config)?;
     if sysupgrade {
         crate::cmd::freshness::report_stale_repos(opened.iter().map(|(_, db)| db), max_age, zone);
     }
@@ -85,7 +86,13 @@ pub fn run(
     };
     let registered: Vec<_> = parsed.registered_repositories().cloned().collect();
     let repos: Vec<_> = opened.iter().map(|(usage, db)| (*usage, db)).collect();
-    let catalog = Catalog { local: &local, repos: &repos, ignores: &ignores, configs: &registered };
+    let catalog = Catalog {
+        local: &local,
+        repos: &repos,
+        unopened: &unopened,
+        ignores: &ignores,
+        configs: &registered,
+    };
     Ok(plan(catalog, &settings, targets, mode, format, cache, explain, out))
 }
 
@@ -695,6 +702,7 @@ pub fn plan(
         };
 
     // On stderr, so `--names` stays diffable against `pacman -Sp`.
+    super::txn::warn_unopened(prepared.unopened);
     crate::cmd::provider::report_defaults(&prepared.universe, &prepared.plan.defaulted);
 
     // `piko install` refuses these when it builds the transaction, before it downloads anything.
@@ -978,7 +986,7 @@ impl Widths {
             widths.version = widths.version.max(row.version.len());
             widths.new_version =
                 widths.new_version.max(row.new_version.as_ref().map_or(0, String::len));
-            widths.repository = widths.repository.max(row.repository.len());
+            widths.repository = widths.repository.max(console::measure_text_width(&row.repository));
             widths.download = widths.download.max(console::measure_text_width(&row.download));
         }
         widths
@@ -999,7 +1007,7 @@ impl Widths {
             let gap = if self.repository == 0 { 0 } else { 2 };
             let padding = self
                 .repository
-                .saturating_sub(row.repository.len())
+                .saturating_sub(console::measure_text_width(&row.repository))
                 .saturating_add(gap)
                 .saturating_add(self.download)
                 .saturating_sub(console::measure_text_width(&row.download));

@@ -66,8 +66,10 @@ impl Cli {
             Command::Install { root, .. }
             | Command::Update { root, .. }
             | Command::Remove { root, .. }
+            | Command::Mark { root, .. }
             | Command::Undo { root, .. }
-            | Command::Merge { root, .. } => root.as_deref(),
+            | Command::Merge { root, .. }
+            | Command::Report { root } => root.as_deref(),
             _ => None,
         }
     }
@@ -666,12 +668,11 @@ pub enum Command {
         norefresh: bool,
         /// Refresh even a database the server reports as unchanged (`pacman -Syyu`).
         ///
-        /// Skips the conditional request entirely, so a `304` can never come back. Ignored
-        /// with `--norefresh`, since nothing is fetched either way.
+        /// Skips the conditional request entirely, so a `304` can never come back.
         ///
         /// Unlike pacman's `-Syy`, this does not accept a database older than the installed
         /// one. `--accept-older` does that.
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "norefresh")]
         force: bool,
         /// Install a repository database even when it is older than the installed one.
         ///
@@ -884,7 +885,11 @@ pub enum Command {
     /// Read-only: it describes what was interrupted and how far it got, and prints the
     /// commands that finish it. It cannot undo what was applied. `piko undo` undoes a
     /// transaction that ended.
-    Report,
+    Report {
+        /// The `--root` of the transaction. Use `/` for the running system.
+        #[arg(long, value_parser = resolved_path)]
+        root: Option<PathBuf>,
+    },
 
     /// Show the transactions this system has run, newest last.
     ///
@@ -1066,12 +1071,14 @@ pub enum KeyCommand {
     /// Import OpenPGP key material from one or more files.
     Add {
         /// Files to import, armored or binary.
+        #[arg(required = true)]
         files: Vec<PathBuf>,
     },
 
     /// Locally (non-exportably) sign one or more keys, establishing them in the web of trust.
     LsignKey {
         /// Fingerprints (or any GnuPG-accepted identifier) of the keys to sign.
+        #[arg(required = true)]
         keyids: Vec<String>,
 
         /// Skip the confirmation prompt and proceed as if the user answered yes.
@@ -1093,6 +1100,7 @@ pub enum KeyCommand {
     /// Delete one or more keys from the keyring. Deletes public keys only, unless `--secret`.
     Delete {
         /// Fingerprints (or any GnuPG-accepted identifier) of the keys to delete.
+        #[arg(required = true)]
         keyids: Vec<String>,
 
         /// Also delete a key's secret key, piko's own master key included. Without this
@@ -1127,4 +1135,45 @@ fn resolved_path(value: &str) -> Result<PathBuf, String> {
     std::fs::canonicalize(value).map_err(|error| {
         crate::i18n::tr!("cli-resolve-path-failed", path = value, reason = error.to_string())
     })
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    /// Each command that takes `--root` is one [`Cli::root`] answers for. Without it, the command
+    /// checks the privileges for one database and opens the one of the running system.
+    #[test]
+    fn every_command_with_a_root_gives_it() {
+        let mut seen = 0_usize;
+        for command in Cli::command().get_subcommands() {
+            if !command.get_arguments().any(|argument| argument.get_id() == "root") {
+                continue;
+            }
+            let start = ["piko", command.get_name(), "--root", "/"];
+            let parsed = [&[][..], &["foo"], &["--asdeps", "foo"]]
+                .iter()
+                .find_map(|rest| Cli::try_parse_from(start.iter().chain(*rest)).ok())
+                .unwrap();
+            assert_eq!(parsed.root(), Some(std::path::Path::new("/")), "{}", command.get_name());
+            seen = seen.saturating_add(1);
+        }
+        assert!(seen >= 7, "only {seen} commands take a root");
+    }
+
+    /// A command that would do nothing at all says so, instead of succeeding.
+    #[test]
+    fn a_command_line_that_asks_for_nothing_is_refused() {
+        for args in [
+            &["key", "add"][..],
+            &["key", "lsign-key"],
+            &["key", "delete"],
+            &["update", "--force", "--norefresh"],
+        ] {
+            assert!(Cli::try_parse_from(std::iter::once(&"piko").chain(args)).is_err(), "{args:?}");
+        }
+    }
 }

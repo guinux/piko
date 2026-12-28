@@ -56,6 +56,11 @@ pub enum Uncheckable {
         /// The URL of the signature, without credentials.
         url: String,
     },
+    /// The server has no signature for a package, and the policy requires one.
+    Absent {
+        /// The URL of the signature, without credentials.
+        url: String,
+    },
     /// The policy asks for a signature, and the caller gave no keyring.
     NoKeyring,
     /// GnuPG could not check the signature.
@@ -70,6 +75,9 @@ impl std::fmt::Display for Uncheckable {
                 write!(f, "{url} answered HTTP {status} rather than 200")
             }
             Self::Empty { url } => write!(f, "{url} returned an empty signature"),
+            Self::Absent { url } => {
+                write!(f, "{url} does not exist, and the policy requires a signature")
+            }
             Self::NoKeyring => {
                 f.write_str("the policy requires a signature but no keyring was given")
             }
@@ -171,6 +179,21 @@ pub enum Error {
         declared: u64,
     },
 
+    /// A package download is smaller than the size its repository database declares.
+    ///
+    /// It is another file, such as the login page of a network, or a copy that a mirror has not
+    /// finished to receive. The next server is asked, as the checksum of the package would only
+    /// refuse it after the last server was left out.
+    #[error("{file} is {received} bytes, and its repository declares {declared}")]
+    SmallerThanDeclared {
+        /// The file being downloaded.
+        file: String,
+        /// `%CSIZE%`.
+        declared: u64,
+        /// The size the server announced, or sent.
+        received: u64,
+    },
+
     /// The server answered with a body of zero bytes.
     ///
     /// A repository database or a package archive is a compressed tarball. It is never
@@ -255,8 +278,17 @@ pub enum Error {
 
 impl Error {
     /// Whether this error stops a whole transfer, rather than one server's attempt.
+    ///
+    /// Such an error comes from this machine, so every server would meet it too. Asked in turn
+    /// about a full disk, each mirror would send the file again and be named as the culprit.
     pub(crate) const fn stops_every_server(&self) -> bool {
-        matches!(self, Self::Cancelled | Self::Sandbox { .. })
+        matches!(
+            self,
+            Self::Cancelled
+                | Self::Sandbox { .. }
+                | Self::Install(_)
+                | Self::Io { action: IoAction::Create | IoAction::WriteDownload, .. }
+        )
     }
 }
 
@@ -340,6 +372,20 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("a.example"), "{message}");
         assert!(message.contains("timed out"), "{message}");
+    }
+
+    /// A disk that is full fails every server the same way, and a body that stops does not.
+    #[test]
+    fn a_failure_of_this_machine_stops_every_server() {
+        let io = |action| Error::Io {
+            path: PathBuf::from("core.db"),
+            action,
+            source: std::io::ErrorKind::StorageFull.into(),
+        };
+        assert!(io(IoAction::WriteDownload).stops_every_server());
+        assert!(io(IoAction::Create).stops_every_server());
+        assert!(!io(IoAction::ReadDownload).stops_every_server());
+        assert!(!Error::EmptyDownload { file: "core.db".to_owned() }.stops_every_server());
     }
 
     /// An attempt names its URL once. An error about another file still names that file.

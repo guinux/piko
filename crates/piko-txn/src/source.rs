@@ -496,10 +496,14 @@ impl CacheDirSource {
     fn serves(&self, path: &Path) -> bool {
         path.parent().is_some_and(|parent| self.directories.iter().any(|dir| dir == parent))
     }
-}
 
-impl PackageSource for CacheDirSource {
-    fn locate(&self, file_name: &PackageFileName) -> Result<Location> {
+    /// The first usable copy of `file_name` that `wanted` accepts, as [`PackageSource::locate`]
+    /// looks for one.
+    fn find(
+        &self,
+        file_name: &PackageFileName,
+        wanted: impl Fn(&Path) -> bool,
+    ) -> Result<Location> {
         let name = file_name.to_string();
         let mut skipped = Vec::new();
 
@@ -512,6 +516,9 @@ impl PackageSource for CacheDirSource {
                 Ok(metadata) if metadata.is_file() => {
                     if let Err(reason) = check_trusted(directory, trusted, &candidate, &metadata) {
                         skipped.push(Skipped { path: candidate, reason });
+                        continue;
+                    }
+                    if !wanted(&candidate) {
                         continue;
                     }
                     return Ok(Location { path: candidate, size: metadata.len(), skipped });
@@ -528,6 +535,12 @@ impl PackageSource for CacheDirSource {
         }
 
         Err(Error::NotAvailable { file_name: name, searched: self.directories.clone(), skipped })
+    }
+}
+
+impl PackageSource for CacheDirSource {
+    fn locate(&self, file_name: &PackageFileName) -> Result<Location> {
+        self.find(file_name, |_| true)
     }
 
     fn discard(&self, location: &Location) -> Result<bool> {
@@ -958,8 +971,10 @@ pub struct DownloadTarget {
     pub cache_servers: usize,
     /// Whether — and how — the package's signature should be checked.
     ///
-    /// This only decides whether it is worth downloading a `.sig` alongside the package. The
-    /// actual check happens later, in [`crate::transaction::Transaction::verify`]'s own
+    /// This only decides whether a `.sig` is downloaded alongside the package, and whether a
+    /// package without one is worth having. The policy of a package whose database publishes its
+    /// signature says `optional`, because the `.sig` is not what verifies it. The actual check
+    /// happens later, in [`crate::transaction::Transaction::verify`]'s own
     /// `policy_overrides`. See that module for why the two stay separate instead of verifying
     /// here too.
     pub policy: piko_sig::Policy,
@@ -978,6 +993,12 @@ pub struct DownloadTarget {
 /// miss is looked up in `targets` and, if found, downloaded through `piko-net` into the first
 /// *usable* configured cache directory. That is [`select_download_dir`], pacman's own convention
 /// for a download's destination. It comes back as an ordinary [`Location`].
+///
+/// A cached package that lacks the `.sig` its `SigLevel` requires is a miss too, and only the
+/// `.sig` is downloaded when the package is where a download goes. Served as it is, the package
+/// would be refused by every run, and nothing would ever get its signature. libalpm downloads
+/// both again (`sync.c:751`), and does so under `PackageOptional` too. That policy accepts the
+/// package as it is, so piko asks for nothing.
 /// **Nothing is verified here** — see
 /// `piko_net::Refresher::fetch_package_with_progress`'s documentation for why that
 /// responsibility stays with whoever calls `Keyring::check` afterward.
@@ -1064,11 +1085,44 @@ impl DownloadingSource {
     pub const fn download_dir(&self) -> &DownloadDir {
         &self.download_dir
     }
+
+    /// The cached copy of `file_name` that needs no download.
+    fn on_hand(&self, file_name: &PackageFileName) -> Result<Location> {
+        let signed = |path: &Path| piko_sig::signature_path(path).is_file();
+        let required = self.requires_signature(file_name);
+        self.cache.find(file_name, |path| !required || signed(path))
+    }
+
+    /// Whether `file_name` must have a `.sig` beside it that a server can supply.
+    fn requires_signature(&self, file_name: &PackageFileName) -> bool {
+        self.targets.get(&file_name.to_string()).is_some_and(|target| {
+            target.policy.check && !target.policy.optional && !target.servers.is_empty()
+        })
+    }
+
+    /// The download of `file_name` from `target`: of its `.sig` alone, when the package itself is
+    /// in the download directory already.
+    fn fetch_of<'a>(
+        &self,
+        file_name: &'a PackageFileName,
+        target: &'a DownloadTarget,
+    ) -> piko_net::PackageFetch<'a> {
+        let directory = self.download_dir.path();
+        let in_place = self.requires_signature(file_name)
+            && self
+                .cache
+                .find(file_name, |path| path.parent() == Some(directory))
+                .is_ok_and(|location| location.size() == target.size);
+        piko_net::PackageFetch::new(file_name, &target.repo_name, &target.servers, target.policy)
+            .with_cache_servers(target.cache_servers)
+            .with_size(Some(target.size))
+            .with_signature_only(in_place)
+    }
 }
 
 impl PackageSource for DownloadingSource {
     fn locate(&self, file_name: &PackageFileName) -> Result<Location> {
-        let skipped = match self.cache.locate(file_name) {
+        let skipped = match self.on_hand(file_name) {
             Ok(location) => return Ok(location),
             Err(Error::NotAvailable { skipped, .. }) => skipped,
             Err(other) => return Err(other),
@@ -1087,14 +1141,7 @@ impl PackageSource for DownloadingSource {
             .refresher
             .fetch_package_with_progress(
                 self.download_dir.path(),
-                piko_net::PackageFetch::new(
-                    file_name,
-                    &target.repo_name,
-                    &target.servers,
-                    target.policy,
-                )
-                .with_cache_servers(target.cache_servers)
-                .with_size(Some(target.size)),
+                self.fetch_of(file_name, target),
                 &self.cancel,
                 self.progress.as_ref(),
             )
@@ -1112,7 +1159,7 @@ impl PackageSource for DownloadingSource {
     /// — the opposite of what `_alpm_filecache_exists` (`util.c:891`) means. So this asks the
     /// cache and nothing else.
     fn contains(&self, file_name: &PackageFileName) -> bool {
-        self.cache.contains(file_name)
+        self.on_hand(file_name).is_ok()
     }
 
     /// Downloads every cache miss in `file_names` at once, so the `locate` calls that follow
@@ -1133,7 +1180,7 @@ impl PackageSource for DownloadingSource {
         ready: &(dyn Fn(&PackageFileName) + Sync),
     ) -> Result<()> {
         let (cached, missing): (Vec<_>, Vec<_>) =
-            file_names.iter().partition(|file_name| self.cache.contains(file_name));
+            file_names.iter().partition(|file_name| self.on_hand(file_name).is_ok());
         // Deduplicated: a batch refuses to fetch one destination twice. Two workers would
         // otherwise race for the same atomic-write temporary.
         let mut seen = std::collections::HashSet::new();
@@ -1142,16 +1189,7 @@ impl PackageSource for DownloadingSource {
             .filter_map(|file_name| {
                 let name = file_name.to_string();
                 let target = self.targets.get(&name)?;
-                seen.insert(name).then_some(
-                    piko_net::PackageFetch::new(
-                        file_name,
-                        &target.repo_name,
-                        &target.servers,
-                        target.policy,
-                    )
-                    .with_cache_servers(target.cache_servers)
-                    .with_size(Some(target.size)),
-                )
+                seen.insert(name).then(|| self.fetch_of(file_name, target))
             })
             .collect();
         if wanted.is_empty() {
@@ -1166,7 +1204,7 @@ impl PackageSource for DownloadingSource {
             let directory = self.download_dir.path();
             crate::space::check_download(
                 directory,
-                wanted.iter().filter_map(|fetch| {
+                wanted.iter().filter(|fetch| !fetch.signature_only).filter_map(|fetch| {
                     let size = fetch.size?;
                     Some(size.saturating_sub(partial_len_in(directory, fetch.file_name)))
                 }),
@@ -1928,10 +1966,15 @@ mod tests {
         out
     }
 
-    /// A target declaring 1 MiB, above every body these tests serve.
-    fn target(url: String) -> DownloadTarget {
+    /// A server that has `body`, and the target of a package that is `body`.
+    fn served(body: &[u8]) -> DownloadTarget {
+        target(serve(ok_response(body)), body)
+    }
+
+    /// The target of an unsigned package that is `body`, on the server at `url`.
+    fn target(url: String, body: &[u8]) -> DownloadTarget {
         DownloadTarget {
-            size: 1024 * 1024,
+            size: body.len() as u64,
             repo_name: "core".to_owned(),
             servers: vec![url],
             cache_servers: 0,
@@ -1965,9 +2008,8 @@ mod tests {
     fn a_miss_downloads_into_the_first_cache_directory() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let url = serve(ok_response(b"downloaded just now"));
 
-        let targets = HashMap::from([(PACKAGE.to_owned(), target(url))]);
+        let targets = HashMap::from([(PACKAGE.to_owned(), served(b"downloaded just now"))]);
         let source = DownloadingSource::new(
             [first.path().to_path_buf(), second.path().to_path_buf()],
             targets,
@@ -1989,10 +2031,11 @@ mod tests {
     #[test]
     fn a_download_past_its_declared_size_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let url = serve(ok_response(b"more than four bytes"));
 
-        let targets =
-            HashMap::from([(PACKAGE.to_owned(), DownloadTarget { size: 4, ..target(url) })]);
+        let targets = HashMap::from([(
+            PACKAGE.to_owned(),
+            DownloadTarget { size: 4, ..served(b"more than four bytes") },
+        )]);
         let source = DownloadingSource::new(
             [dir.path().to_path_buf()],
             targets,
@@ -2013,9 +2056,8 @@ mod tests {
     #[test]
     fn a_prefetch_fills_the_cache_so_locate_never_downloads() {
         let dir = tempfile::tempdir().unwrap();
-        let url = serve(ok_response(b"fetched ahead of time"));
 
-        let targets = HashMap::from([(PACKAGE.to_owned(), target(url))]);
+        let targets = HashMap::from([(PACKAGE.to_owned(), served(b"fetched ahead of time"))]);
         let source = DownloadingSource::new(
             [dir.path().to_path_buf()],
             targets,
@@ -2052,9 +2094,9 @@ mod tests {
         let name = |name: &str| format!("{name}-1.0.0-1-x86_64.pkg.tar.zst");
         write(dir.path(), &name("cached"), b"already here");
         let targets = HashMap::from([
-            (name("fetched"), target(serve(ok_response(b"just arrived")))),
+            (name("fetched"), served(b"just arrived")),
             // A port with nothing behind it.
-            (name("missing"), target("http://127.0.0.1:1".to_owned())),
+            (name("missing"), target("http://127.0.0.1:1".to_owned(), b"")),
         ]);
         let source = DownloadingSource::new(
             [dir.path().to_path_buf()],
@@ -2083,7 +2125,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let inner = DownloadingSource::new(
             [cache.path().to_path_buf()],
-            HashMap::from([(fetched.to_owned(), target(serve(ok_response(b"arrived"))))]),
+            HashMap::from([(fetched.to_owned(), served(b"arrived"))]),
             piko_net::Cancel::new(),
             piko_net::Concurrency::new(4),
             piko_net::DownloadSettings::unconfined(),
@@ -2106,8 +2148,8 @@ mod tests {
     fn a_prefetch_failure_is_left_for_locate_to_report() {
         let dir = tempfile::tempdir().unwrap();
         // A port with nothing behind it: every attempt fails, immediately.
-        let dead = "http://127.0.0.1:1".to_owned();
-        let targets = HashMap::from([(PACKAGE.to_owned(), target(dead))]);
+        let dead = target("http://127.0.0.1:1".to_owned(), b"");
+        let targets = HashMap::from([(PACKAGE.to_owned(), dead)]);
         let source = DownloadingSource::new(
             [dir.path().to_path_buf()],
             targets,
@@ -2129,11 +2171,10 @@ mod tests {
     #[test]
     fn a_cancelled_prefetch_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let url = serve(ok_response(b"never arrives"));
         let cancel = piko_net::Cancel::new();
         cancel.request();
 
-        let targets = HashMap::from([(PACKAGE.to_owned(), target(url))]);
+        let targets = HashMap::from([(PACKAGE.to_owned(), served(b"never arrives"))]);
         let source = DownloadingSource::new(
             [dir.path().to_path_buf()],
             targets,
@@ -2172,8 +2213,7 @@ mod tests {
     #[test]
     fn a_prefetch_deduplicates_before_it_reaches_the_batch() {
         let dir = tempfile::tempdir().unwrap();
-        let url = serve(ok_response(b"downloaded once"));
-        let targets = HashMap::from([(PACKAGE.to_owned(), target(url))]);
+        let targets = HashMap::from([(PACKAGE.to_owned(), served(b"downloaded once"))]);
         let source = DownloadingSource::new(
             [dir.path().to_path_buf()],
             targets,
@@ -2207,6 +2247,80 @@ mod tests {
         assert!(matches!(error, Error::NotAvailable { .. }), "{error:?}");
     }
 
+    /// The policy of a repository that signs its packages.
+    fn required() -> piko_sig::Policy {
+        piko_sig::Policy::for_package(piko_db::config::SigLevel::PACKAGE)
+    }
+
+    /// A source over `directories` that downloads [`PACKAGE`] from `target`.
+    fn downloading(directories: &[&Path], target: DownloadTarget) -> DownloadingSource {
+        DownloadingSource::new(
+            directories.iter().map(|directory| directory.to_path_buf()),
+            HashMap::from([(PACKAGE.to_owned(), target)]),
+            piko_net::Cancel::new(),
+            piko_net::Concurrency::new(1),
+            piko_net::DownloadSettings::unconfined(),
+            |_| {},
+        )
+        .unwrap()
+    }
+
+    /// A cached package that lacks its required signature gets it, and the package itself is not
+    /// downloaded. The server answers one request, so a request for the package would leave the
+    /// signature out.
+    #[test]
+    fn a_cached_package_without_its_required_signature_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = write(dir.path(), PACKAGE, b"cached unsigned");
+        let url = serve(ok_response(b"a signature"));
+        let target = DownloadTarget { policy: required(), ..target(url, b"cached unsigned") };
+        let source = downloading(&[dir.path()], target);
+        assert!(!source.contains(&file_name()), "the package cannot be used as it is");
+
+        assert_eq!(announced(&source, &[file_name()]), [PACKAGE]);
+
+        let signature = piko_sig::signature_path(&package);
+        assert_eq!(std::fs::read(signature).unwrap(), b"a signature");
+        assert_eq!(std::fs::read(&package).unwrap(), b"cached unsigned");
+        assert_eq!(source.locate(&file_name()).unwrap().path(), package);
+        assert!(source.contains(&file_name()));
+    }
+
+    /// A signed copy in a later cache directory is preferred to an unsigned one, without a
+    /// download.
+    #[test]
+    fn a_signed_copy_is_found_behind_an_unsigned_one() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(first.path(), PACKAGE, b"payload");
+        let signed = write(second.path(), PACKAGE, b"payload");
+        write(second.path(), &format!("{PACKAGE}.sig"), b"a signature");
+        let nobody = target("http://127.0.0.1:1".to_owned(), b"payload");
+        let source = downloading(
+            &[first.path(), second.path()],
+            DownloadTarget { policy: required(), ..nobody },
+        );
+
+        assert_eq!(source.locate(&file_name()).unwrap().path(), signed);
+    }
+
+    /// Only a required signature that a server can supply sends a cached package back to the
+    /// network. Otherwise the package is served, and the signature check judges it.
+    #[test]
+    fn a_cached_package_that_needs_no_signature_file_is_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = write(dir.path(), PACKAGE, b"payload");
+        let nobody = || target("http://127.0.0.1:1".to_owned(), b"payload");
+        let optional = piko_sig::Policy { optional: true, ..required() };
+        for target in [
+            nobody(),
+            DownloadTarget { policy: optional, ..nobody() },
+            DownloadTarget { policy: required(), servers: Vec::new(), ..nobody() },
+        ] {
+            let source = downloading(&[dir.path()], target);
+            assert_eq!(source.locate(&file_name()).unwrap().path(), package);
+        }
+    }
+
     /// Asking whether a package is on hand must not put it there.
     ///
     /// The inherited `PackageSource::contains` is `locate(...).is_ok()`. This source's `locate`
@@ -2216,9 +2330,8 @@ mod tests {
     #[test]
     fn asking_a_downloading_source_what_it_has_downloads_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let url = serve(ok_response(b"downloaded just now"));
 
-        let targets = HashMap::from([(PACKAGE.to_owned(), target(url))]);
+        let targets = HashMap::from([(PACKAGE.to_owned(), served(b"downloaded just now"))]);
         let source = DownloadingSource::new(
             [dir.path().to_path_buf()],
             targets,

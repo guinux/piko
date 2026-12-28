@@ -99,7 +99,7 @@ impl Bases {
         self.records
             .get_or_init(|| {
                 history::read(Some(&self.log_file), Some(&self.store), &history::Query::default())
-                    .map_err(|problem| crate::output::warn(&problem))
+                    .map_err(|problem| crate::output::warn(crate::output::describe(&problem)))
                     .ok()
             })
             .as_deref()
@@ -118,7 +118,7 @@ pub fn merge(root: &Path, db: &LocalDatabase, options: Options, out: &mut impl W
 
     let scan = merge::scan(&root_dir, db, &ScanLimits::default());
     for problem in scan.problems() {
-        crate::output::warn(problem);
+        crate::output::warn(crate::i18n::localized(problem));
     }
     report_dropped_diagnostics(scan.problems_dropped());
     if scan.pending_dropped() > 0 {
@@ -217,12 +217,13 @@ fn resolve_all(
         let decided = match entry.verdict {
             Verdict::Unreadable => {
                 // The scan already said why on stderr. No destructive action is offered for a
-                // pair piko could not read.
+                // pair piko could not read, and it stays unresolved.
                 let line = crate::i18n::tr!(
                     "merge-unreadable",
                     pacfile = piko_db::printable_path(&root.join(&entry.pacfile))
                 );
                 emit!(out, "{line}");
+                failed = true;
                 continue;
             }
             Verdict::Identical => self::drop_identical(root_dir, root, entry, out),

@@ -13,7 +13,7 @@ use piko_db::solve::{
 };
 use piko_i18n::{Localize, Message};
 
-use super::Settings;
+use super::{Settings, UnopenedRepository};
 use crate::file_target::{FileTarget, Targets};
 use crate::{PackageOrigins, ReasonPolicy, TransactionPlan};
 
@@ -24,6 +24,11 @@ pub struct Catalog<'a> {
     pub local: &'a LocalDatabase,
     /// The configured repositories, in priority order, each with its `Usage`.
     pub repos: &'a [(DbUsage, &'a RepoDatabase)],
+    /// The configured repositories whose database could not be opened.
+    ///
+    /// [`prepare_install`] refuses a transaction that needs one of them, and
+    /// [`PreparedInstall::unopened`] names those it does without.
+    pub unopened: &'a [UnopenedRepository],
     /// `IgnorePkg` and `IgnoreGroup`, built from [`Settings::ignore_pkg`] and
     /// [`Settings::ignore_group`].
     pub ignores: &'a IgnoreList,
@@ -67,6 +72,9 @@ pub struct RemovalRequest {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PrepareFailure {
+    /// The databases of some repositories could not be opened, and the transaction needs them.
+    /// Holds what to say of each: see [`Refusal::facts`].
+    Repositories(Vec<Message>),
     /// The databases could not be indexed for solving.
     Universe(piko_db::Error),
     /// The install has no plan.
@@ -80,6 +88,11 @@ impl PrepareFailure {
     #[must_use]
     pub fn refusal(&self) -> Refusal {
         match self {
+            Self::Repositories(facts) => Refusal {
+                facts: facts.clone(),
+                remedies: vec![Message::new("txn-remedy-refresh")],
+                ..Refusal::new(Message::new("txn-repositories-unopened"))
+            },
             Self::Universe(error) => Refusal::new(error.message()),
             Self::Install(InstallFailure::Unsatisfiable(diagnosis)) => {
                 Refusal::diagnosed(diagnosis)
@@ -142,6 +155,9 @@ pub struct PreparedInstall<'a> {
     pub universe: Universe<'a>,
     /// The plan, the targets the user named, and the provider questions answered by default.
     pub plan: InstallPlan,
+    /// The repositories the plan does without, because their database could not be opened. A
+    /// frontend warns with the message of each.
+    pub unopened: &'a [UnopenedRepository],
     configs: &'a [RepositoryConfig],
     files: &'a [FileTarget],
     reasons: ReasonPolicy,
@@ -202,7 +218,8 @@ impl PreparedInstall<'_> {
 ///
 /// # Errors
 ///
-/// [`PrepareFailure::Universe`] when the databases cannot be indexed, and
+/// [`PrepareFailure::Repositories`] when the database of a repository the transaction needs could
+/// not be opened, [`PrepareFailure::Universe`] when the databases cannot be indexed, and
 /// [`PrepareFailure::Install`] when the request has no plan.
 pub fn prepare_install<'a>(
     catalog: Catalog<'a>,
@@ -212,6 +229,16 @@ pub fn prepare_install<'a>(
     questions: &mut dyn InstallQuestions,
     cache: &dyn PackageCache,
 ) -> Result<PreparedInstall<'a>, PrepareFailure> {
+    let from_repositories = request.sysupgrade.is_some() || !targets.names.is_empty();
+    let needed: Vec<Message> = catalog
+        .unopened
+        .iter()
+        .filter(|repository| repository.refuses(from_repositories))
+        .map(Localize::message)
+        .collect();
+    if !needed.is_empty() {
+        return Err(PrepareFailure::Repositories(needed));
+    }
     let limits = Limits::default();
     let universe = Universe::build(
         catalog.local,
@@ -229,6 +256,7 @@ pub fn prepare_install<'a>(
     Ok(PreparedInstall {
         universe,
         plan,
+        unopened: catalog.unopened,
         configs: catalog.configs,
         files: &targets.files,
         reasons: request.reasons,
@@ -500,6 +528,7 @@ mod tests {
         let catalog = Catalog {
             local: scenario.local(),
             repos: &opened,
+            unopened: &[],
             ignores: &ignores,
             configs: &configs,
         };
@@ -530,6 +559,79 @@ mod tests {
             .collect();
         assert_eq!(names, ["bar", "foo"]);
         assert_eq!(prepared.plan.explicit.len(), 1);
+    }
+
+    /// What preparing an install says when `extra` could not be opened, for the reason `error`.
+    fn without_extra(
+        error: piko_db::Error,
+        usage: DbUsage,
+        names: &[&str],
+        sysupgrade: Option<bool>,
+    ) -> Result<usize, Refusal> {
+        let scenario = Scenario::new().repo("core", [PackageSpec::new("foo", "1.0-1")]).build();
+        let opened: Vec<(DbUsage, &RepoDatabase)> =
+            scenario.repos().iter().map(|db| (DbUsage::ALL, db)).collect();
+        let name = piko_db::repo::RepoName::parse("extra").unwrap();
+        let unopened = [UnopenedRepository { name, usage, error }];
+        let ignores = IgnoreList::default();
+        let catalog = Catalog {
+            local: scenario.local(),
+            repos: &opened,
+            unopened: &unopened,
+            ignores: &ignores,
+            configs: &[],
+        };
+        let targets = Targets { names: patterns(names), files: Vec::new() };
+        let candidates = targets.candidates();
+        let request = InstallRequest { sysupgrade, ..InstallRequest::default() };
+        prepare_install(catalog, &targets, &candidates, request, &mut NoQuestions, &solve::NoCache)
+            .map(|prepared| prepared.unopened.len())
+            .map_err(|failure| failure.refusal())
+    }
+
+    fn missing() -> piko_db::Error {
+        piko_db::Error::Io {
+            path: "/var/lib/pacman/sync/extra.db".into(),
+            action: piko_db::IoAction::Open,
+            source: std::io::ErrorKind::NotFound.into(),
+        }
+    }
+
+    fn refused() -> piko_db::Error {
+        piko_db::Error::ArchiveRefused { source: "the signature is invalid".into() }
+    }
+
+    /// A transaction refuses when the database of a repository it needs cannot be opened, as
+    /// libalpm's `_alpm_sync_prepare` does. An upgrade that went on would leave out the packages of
+    /// that repository and answer that nothing is to do.
+    #[test]
+    fn a_repository_that_cannot_be_opened_refuses_the_transaction() {
+        for error in [missing, refused] {
+            for (names, sysupgrade) in [(&["foo"][..], None), (&[], Some(false))] {
+                let refusal = without_extra(error(), DbUsage::ALL, names, sysupgrade).unwrap_err();
+                assert_eq!(refusal.summary.id(), "txn-repositories-unopened");
+                let facts: Vec<&str> = refusal.facts.iter().map(Message::id).collect();
+                assert_eq!(facts, ["txn-repository-unopened"]);
+                let remedies: Vec<&str> = refusal.remedies.iter().map(Message::id).collect();
+                assert_eq!(remedies, ["txn-remedy-refresh"]);
+            }
+        }
+    }
+
+    /// Package files alone take nothing from a repository, so one that was never downloaded is
+    /// only named. A database that is there and cannot be used refuses them too.
+    #[test]
+    fn package_files_need_no_database_that_was_never_downloaded() {
+        assert_eq!(without_extra(missing(), DbUsage::ALL, &[], None), Ok(1));
+        assert!(without_extra(refused(), DbUsage::ALL, &[], None).is_err());
+    }
+
+    /// A repository that is only searched supplies no package, so its database refuses nothing.
+    #[test]
+    fn a_repository_that_supplies_no_package_refuses_nothing() {
+        for error in [missing, refused] {
+            assert_eq!(without_extra(error(), DbUsage::SEARCH, &["foo"], None), Ok(1));
+        }
     }
 
     /// Answers no question: every group whole, every provider by default.

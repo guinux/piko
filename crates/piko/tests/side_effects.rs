@@ -901,7 +901,7 @@ fn a_leftover_journal_refuses_the_transaction() {
 
     assert!(!output.status.success(), "the transaction should have been refused:\n{seen}");
     assert!(seen.contains("records an unfinished transaction"), "{seen}");
-    assert!(seen.contains("piko report"), "{seen}");
+    assert!(seen.contains(" report --root "), "{seen}");
     assert!(!sandbox.path("root/usr/bin/foo").exists(), "files were written anyway");
     assert!(!sandbox.path("db/db.lck").exists(), "the lock was left behind");
     assert_eq!(
@@ -909,6 +909,47 @@ fn a_leftover_journal_refuses_the_transaction() {
         journal,
         "the journal was changed"
     );
+}
+
+/// With `--root` and no `--dbpath`, a mark changes the database inside that root, and the report
+/// of an unfinished transaction there reads it too. The refusal names the command that does.
+#[test]
+fn a_mark_and_a_report_read_the_database_of_their_root() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &[]).status.success());
+    let dbpath = sandbox.path("root/var/lib/pacman");
+    std::fs::create_dir_all(dbpath.parent().unwrap()).unwrap();
+    std::fs::rename(sandbox.path("db"), &dbpath).unwrap();
+    let run = |command: &str, args: &[&str]| {
+        let mut piko = piko_command();
+        piko.arg(command).arg("--config").arg(sandbox.path("pacman.conf"));
+        piko.arg("--root").arg(sandbox.path("root")).args(args);
+        piko.stdin(Stdio::null()).output().unwrap()
+    };
+
+    let marked = run("mark", &["--asdeps", "foo"]);
+    assert!(marked.status.success(), "{}", text(&marked));
+    let desc = std::fs::read_to_string(dbpath.join("local/foo-1.0.0-1/desc")).unwrap();
+    assert!(desc.contains("%REASON%\n1\n"), "{desc}");
+
+    let journal = format!(
+        "piko-journal 1\nroot {}\ndbpath {}\nstep 0 remove bar-1.0-1\nbegin\n",
+        sandbox.path("root").display(),
+        dbpath.display()
+    );
+    std::fs::write(dbpath.join("piko-journal"), journal).unwrap();
+    let report = format!(
+        "piko --config {} report --root {}",
+        sandbox.path("pacman.conf").display(),
+        sandbox.path("root").canonicalize().unwrap().display()
+    );
+    for refused in [run("mark", &["--asdeps", "foo"]), run("remove", &["--noconfirm", "foo"])] {
+        assert!(!refused.status.success(), "{}", text(&refused));
+        assert!(text(&refused).contains(&report), "{}", text(&refused));
+    }
+    let seen = text(&run("report", &[]));
+    assert!(seen.contains("bar-1.0-1"), "{seen}");
 }
 
 /// A journal this build cannot read still records a transaction that did not finish. A
@@ -926,7 +967,7 @@ fn a_journal_that_cannot_be_read_refuses_the_transaction() {
 
     assert!(!output.status.success(), "the transaction should have been refused:\n{seen}");
     assert!(seen.contains("cannot be read"), "{seen}");
-    assert!(seen.contains("piko report"), "{seen}");
+    assert!(seen.contains(" report --root "), "{seen}");
     assert!(!sandbox.path("root/usr/bin/foo").exists(), "files were written anyway");
     assert!(
         sandbox.path("db/local/foo-1.0.0-1").symlink_metadata().is_err(),
@@ -1819,6 +1860,37 @@ fn update_refreshes_repositories_by_default() {
     assert!(!sandbox.path("db/db.lck").exists(), "the lock was left behind");
 }
 
+/// A mirror on this machine is asked directly, whatever proxy the environment names. A proxy on
+/// another machine would look for the mirror on its own loopback.
+#[test]
+fn a_loopback_mirror_is_asked_without_the_proxy() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let body = piko_db::fixture::gzip_tar(&[(
+        "foo-1.0.0-1/desc",
+        repo_desc("foo", "1.0.0-1", &[], &Published::of(b"")).as_bytes(),
+    )]);
+    let sandbox = Sandbox::with_server(&serve_once(body));
+
+    let output = piko_command()
+        .arg("refresh")
+        .arg("--config")
+        .arg(sandbox.path("pacman.conf"))
+        .arg("--dbpath")
+        .arg(sandbox.path("db"))
+        .env("ALL_PROXY", &dead)
+        .env("http_proxy", &dead)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(sandbox.path("db/sync/test.db").exists(), "{}", text(&output));
+}
+
 /// The refresh takes `db.lck`, as libalpm's `alpm_db_update` does, so a held lock stops it
 /// before any download. `Server` points at a port with nothing listening. So a refresh that
 /// ignored the lock would fail on the connection instead, with a different message.
@@ -1849,15 +1921,51 @@ fn update_norefresh_skips_the_database_refresh() {
     drop(listener);
 
     let sandbox = Sandbox::with_server(&format!("http://127.0.0.1:{port}"));
+    sandbox.write_repo(&[("foo", "1.0.0-1", &[])]);
 
     let output = sandbox.run_update(&[], &["--norefresh"]);
     let seen = text(&output);
     assert!(output.status.success(), "{seen}");
     assert!(seen.contains("Nothing to do"), "{seen}");
-    assert!(
-        !sandbox.path("db/sync/test.db").exists(),
-        "--norefresh refreshed the database anyway:\n{seen}"
-    );
+}
+
+/// An update that cannot open the database of a repository does not answer that the system is up
+/// to date: it stops, and says what repairs the database. A preview answers the same.
+#[test]
+fn an_update_refuses_a_database_it_cannot_open() {
+    let sandbox = Sandbox::new();
+    let plan = || {
+        let mut command = piko_command();
+        command.args(["plan", "-u", "--config"]).arg(sandbox.path("pacman.conf"));
+        command.arg("--dbpath").arg(sandbox.path("db")).output().unwrap()
+    };
+    for damaged in [None, Some(b"garbage")] {
+        if let Some(bytes) = damaged {
+            std::fs::write(sandbox.path("db/sync/test.db"), bytes).unwrap();
+        }
+        for output in [sandbox.run_update(&[], &["--norefresh"]), plan()] {
+            let seen = text(&output);
+            assert!(!output.status.success(), "{seen}");
+            assert!(!seen.contains("Nothing to do"), "{seen}");
+            assert!(seen.contains("the database of repository test cannot be used"), "{seen}");
+            assert!(seen.contains("Run `piko refresh`"), "{seen}");
+        }
+    }
+}
+
+/// A package file takes nothing from a repository, so it installs before the first refresh.
+#[test]
+fn a_package_file_installs_before_the_first_refresh() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("root"), "1.0.0-1", None);
+    let file = sandbox.path("root/foo-1.0.0-1-x86_64.pkg.tar");
+
+    let output = sandbox.run_install(&[file.to_str().unwrap()], &[]);
+
+    let seen = text(&output);
+    assert!(output.status.success(), "{seen}");
+    assert!(seen.contains("the database of repository test cannot be used"), "{seen}");
+    assert!(sandbox.path("root/usr/bin/foo").exists(), "{seen}");
 }
 
 /// Serves `body` for exactly one HTTP GET request, then stops.
@@ -3120,6 +3228,24 @@ fn merge_output_lists_a_pacnew_and_changes_nothing() {
     assert_eq!(std::fs::read(sandbox.path("root/etc/foo.conf")).unwrap(), b"edited by the user");
 }
 
+/// A pair that cannot be read stays unresolved, so the run fails: a script that reads the exit code
+/// would take it for a merge that is done.
+#[test]
+fn merge_fails_over_a_pair_it_cannot_read() {
+    let sandbox = Sandbox::new();
+    sandbox.install_with_backup("1.0.0-1", "shipped by version one");
+    std::fs::write(sandbox.path("root/etc/foo.conf"), b"edited by the user").unwrap();
+    sandbox.install_with_backup("2.0.0-1", "shipped by version two");
+    let pacnew = sandbox.path("root/etc/foo.conf.pacnew");
+    std::fs::set_permissions(&pacnew, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+
+    let output = sandbox.run_merge(&[], None);
+
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("etc/foo.conf.pacnew"), "{}", text(&output));
+    assert!(pacnew.exists());
+}
+
 /// A path `--output` prints selects its pair again, under a root that is not `/`. A path that
 /// names no pending file is an error, not a silent success.
 #[test]
@@ -3604,9 +3730,19 @@ fn check_updates_says_when_the_repositories_were_last_refreshed() {
         "[2026-01-03T00:00:00+0000] [PAMAC] synchronizing package lists\n",
     )
     .unwrap();
-    let (stdout, stderr) = streams(&check(&[]));
+    let log = sandbox.path("pacman.log");
+    let (stdout, stderr) = streams(&check(&["--logfile", log.to_str().unwrap()]));
     assert!(stdout.contains("by pamac."), "{stdout}");
     assert!(!stderr.contains("could not check"), "{stderr}");
+
+    // The log of the configuration says nothing about another database than its own.
+    let (stdout, _) = streams(&check(&[]));
+    assert!(stdout.contains("by piko."), "{stdout}");
+    let conf = std::fs::read_to_string(sandbox.path("pacman.conf")).unwrap();
+    let own = format!("[options]\nDBPath = {}/\n", sandbox.path("db").display());
+    std::fs::write(sandbox.path("pacman.conf"), conf.replace("[options]\n", &own)).unwrap();
+    let (stdout, _) = streams(&check(&[]));
+    assert!(stdout.contains("by pamac."), "{stdout}");
 
     assert!(!sandbox.path("home").exists(), "a check of named databases has no copy");
 }

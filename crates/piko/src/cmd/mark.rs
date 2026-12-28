@@ -10,13 +10,15 @@ use piko_txn::history::Recording;
 use crate::i18n::tr;
 use crate::output::{emit, escaped, report, warn};
 
-/// Records `reason` for each package of `names`, and prints one line for each.
+/// Records `reason` for each package of `names`, and prints one line for each. `report_command` is
+/// the command that reports an unfinished transaction of this database.
 pub fn mark(
     root: &Path,
     dbpath: &Path,
     names: &[String],
     reason: PackageInstallReason,
     recording: &Recording,
+    report_command: &str,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
     let marking = match piko_txn::session::mark(root, dbpath, names, reason, recording) {
@@ -24,7 +26,10 @@ pub fn mark(
         Err(error) => {
             report(&error);
             for remedy in error.remedies() {
-                eprintln!("{}", crate::i18n::note(&crate::i18n::render(&remedy)));
+                eprintln!(
+                    "{}",
+                    crate::i18n::note(&super::txn::remedy_text(&remedy, report_command))
+                );
             }
             return ExitCode::FAILURE;
         }

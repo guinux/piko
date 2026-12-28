@@ -15,6 +15,7 @@ net-error-duplicate-target = { $file } figure plusieurs fois dans un même lot
 net-error-wrong-lock = le verrou { $lock } n'appartient pas à la base qui contient { $sync_dir }
 net-error-too-large = { $file } dépasse la limite de téléchargement de { $max } octets
 net-error-larger-than-declared = { $file } dépasse les { $declared } octets que son dépôt déclare
+net-error-smaller-than-declared = { $file } fait { $received } octets, et son dépôt en déclare { $declared }
 net-error-empty-download = le téléchargement de { $file } était vide (rien n'a été écrit)
 net-error-signature-rejected = { $file } téléchargé a été refusé{" "}: { $reason } (la base existante n'a pas changé)
 net-error-signature-uncheckable = impossible de vérifier la signature de { $file } téléchargé{" "}: { $reason }
@@ -29,6 +30,7 @@ net-error-sandbox = le bac à sable de téléchargement a échoué{" "}: { $rea
 net-uncheckable-unreachable = impossible de récupérer { $url }{" "}: { $reason }
 net-uncheckable-status = { $url } a répondu HTTP { $status } au lieu de 200
 net-uncheckable-empty = { $url } a renvoyé une signature vide
+net-uncheckable-absent = { $url } n'existe pas, et la politique exige une signature
 net-uncheckable-no-keyring = la politique exige une signature, mais aucun trousseau n'a été fourni
 
 net-join-lines =
@@ -44,6 +46,7 @@ net-host-skipped = trop d'erreurs de { $host }, il est ignoré jusqu'à la fin d
 # name, such as core.db. $date is a date the program wrote. $candidate, $installed, $replaced and
 # $publication are net-publication messages. $age, $ahead and $limit are net-age messages.
 net-note-behind = Le { $file } de { $server } est plus ancien que celui que Piko a déjà (modifié le { $date }). Piko a essayé le serveur suivant.
+net-note-unavailable = Piko n'a pas pu obtenir le { $file } de { $server }{" "}: { $reason }. Piko a essayé le serveur suivant.
 net-note-lost-signature = Piko a refusé le { $file } de { $server }. Il n'a pas de signature valide, et celui que Piko a déjà est signé ({ $installed }). Un miroir peut faire cela pour retenir des mises à jour.
 net-note-refused-older = Piko a refusé le { $file } signé de { $server } ({ $candidate }). Il est plus ancien que celui que Piko a déjà ({ $installed }). Un miroir peut faire cela pour retenir des mises à jour.
 net-note-older = Le { $file } de { $server } ({ $candidate }) est plus ancien que celui que Piko a déjà ({ $installed }). Piko a essayé le serveur suivant.

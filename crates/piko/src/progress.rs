@@ -100,6 +100,11 @@ impl Row {
         self.bar.inc(delta);
     }
 
+    /// Adds `delta` bytes to a [`Kind::Download`] row's total.
+    pub(crate) fn inc_length(&self, delta: u64) {
+        self.bar.inc_length(delta);
+    }
+
     /// Sets a [`Kind::Download`] row's total.
     ///
     /// Used where the total is not known until the download's own `Started` event reports it.
@@ -275,6 +280,7 @@ pub(crate) fn download_sink(
                 }
             }
             E::Progress { kind, bytes } if kind != Kind::Signature => row.inc(bytes),
+            E::Discarded { kind, bytes } if kind != Kind::Signature => row.inc_length(bytes),
             E::Downloaded { file, kind } if kind != Kind::Signature => {
                 if let Ok(mut live) = live.lock() {
                     live.remove(&file);

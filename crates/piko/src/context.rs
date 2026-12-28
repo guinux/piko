@@ -12,7 +12,7 @@ use piko_db::{
     local::OpenOptions, repo::ArchiveCheck, repo::RepoDatabase, repo::RepoName,
     repo::RepoOpenOptions,
 };
-use piko_txn::session::UpdateCheck;
+use piko_txn::session::{RepositorySet, UpdateCheck};
 
 use crate::cli::Cli;
 use crate::error::Error;
@@ -443,7 +443,7 @@ fn repository_error(error: piko_db::Error) -> Error {
 /// wants [`open_repos_for_packages`] instead, which opens no more repositories than it needs.
 ///
 /// A repository that fails to open is warned about and skipped. So this fails only when there is no
-/// configuration to read at all.
+/// configuration to read at all. A transaction, or its preview, wants [`open_catalog_repos`].
 ///
 /// # Errors
 ///
@@ -452,20 +452,32 @@ pub fn open_all_repos(
     cli: &Cli,
     config: &ConfigCache,
 ) -> Result<Vec<(DbUsage, RepoDatabase)>, ConfigUnavailable> {
-    let parsed = require_pacman_config(cli, config)?;
-    let dbpath = resolve_dbpath(cli, config);
-
-    let mut opened = Vec::with_capacity(parsed.repositories.len());
-    for opening in piko_txn::session::open_repositories(parsed, &dbpath) {
-        match opening.database {
-            Ok(db) => {
-                print_repo_diagnostics(&db);
-                opened.push((opening.usage, db));
-            }
-            Err(error) => warn_skipped(&opening.name, error),
-        }
+    let RepositorySet { opened, unopened, .. } = open_catalog_repos(cli, config)?;
+    for repository in unopened {
+        warn_skipped(&repository.name, repository.error);
     }
     Ok(opened)
+}
+
+/// Opens every repository configured in `pacman.conf`, as [`open_all_repos`]. It returns those that
+/// failed to open and prints nothing about them: `piko_txn::session::prepare_install` decides
+/// whether the transaction can do without them.
+///
+/// # Errors
+///
+/// [`ConfigUnavailable`] if `pacman.conf` could not be read.
+pub fn open_catalog_repos(
+    cli: &Cli,
+    config: &ConfigCache,
+) -> Result<RepositorySet, ConfigUnavailable> {
+    let parsed = require_pacman_config(cli, config)?;
+    let dbpath = resolve_dbpath(cli, config);
+    let openings = piko_txn::session::open_repositories(parsed, &dbpath);
+    let repos = RepositorySet::new(openings);
+    for (_, db) in &repos.opened {
+        print_repo_diagnostics(db);
+    }
+    Ok(repos)
 }
 
 /// Warns that `repo` is left out, because its database could not be opened.

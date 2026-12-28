@@ -43,7 +43,7 @@ pub enum Outcome {
     /// No server offered a database at least as new as the installed one, so it was kept.
     ///
     /// Not an error: the system keeps the best database any server had. The
-    /// [`Refreshed::notes`] say which servers were passed over and why.
+    /// [`Refreshed::notes`] say which servers were passed over or failed, and why.
     Kept,
 }
 
@@ -138,6 +138,23 @@ impl Bound {
         }
     }
 
+    /// Refuses `size`, the size a server gives to `name`, unless it is the one the repository
+    /// declares. A size no server or no repository gives is accepted.
+    ///
+    /// The checksum refuses the same file, but only once the package is in the cache, where no
+    /// other server is asked. A network that answers every request with its login page would then
+    /// fail each run, whatever the next servers hold. The announced size can only rule a server
+    /// out: what a body delivers is still counted against this bound.
+    fn refuse_other_size(self, name: &str, size: Option<u64>) -> Result<()> {
+        match (self, size) {
+            (Self::Declared(declared), Some(size)) if size > declared => Err(self.exceeded(name)),
+            (Self::Declared(declared), Some(size)) if size < declared => {
+                Err(Error::SmallerThanDeclared { file: name.to_owned(), declared, received: size })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The error for a download of `name` that went past this bound.
     fn exceeded(self, name: &str) -> Error {
         match self {
@@ -154,6 +171,15 @@ impl Bound {
 struct Controls<'a> {
     cancel: &'a Cancel,
     progress: &'a (dyn Fn(Event) + Sync),
+}
+
+/// Everything about one package download that stays the same from server to server.
+#[derive(Clone, Copy)]
+struct Package<'a> {
+    name: &'a str,
+    sig_destination: &'a Path,
+    policy: Policy,
+    bound: Bound,
 }
 
 /// What asking a server for a detached signature produced.
@@ -327,6 +353,11 @@ pub struct PackageFetch<'a> {
     /// `None` for a file no repository describes, such as a package URL named on the command
     /// line. [`Limits::max_package_bytes`] alone bounds it.
     pub size: Option<u64>,
+    /// Whether the package is at its destination already, and only its `.sig` is wanted.
+    ///
+    /// The package is not requested, read or replaced. The caller decides that the file there can
+    /// be used, and verifies it against the `.sig` afterwards, as it does any other.
+    pub signature_only: bool,
 }
 
 impl<'a> RepoRefresh<'a> {
@@ -355,7 +386,15 @@ impl<'a> PackageFetch<'a> {
         servers: &'a [String],
         policy: Policy,
     ) -> Self {
-        Self { file_name, repo_name, servers, cache_servers: 0, policy, size: None }
+        Self {
+            file_name,
+            repo_name,
+            servers,
+            cache_servers: 0,
+            policy,
+            size: None,
+            signature_only: false,
+        }
     }
 
     /// The same fetch, with the first `count` entries of [`Self::servers`] as `CacheServer`s.
@@ -369,6 +408,13 @@ impl<'a> PackageFetch<'a> {
     #[must_use]
     pub const fn with_size(mut self, size: Option<u64>) -> Self {
         self.size = size;
+        self
+    }
+
+    /// The same fetch, for the `.sig` alone when `only` is true: see [`Self::signature_only`].
+    #[must_use]
+    pub const fn with_signature_only(mut self, only: bool) -> Self {
+        self.signature_only = only;
         self
     }
 }
@@ -657,44 +703,62 @@ impl Refresher {
             controls: Controls { cancel, progress },
         };
         let mut baseline =
-            Baseline::new(&destination, keyring, policy, self.limits.archive, freshness.now);
+            Baseline::new(&destination, kind, keyring, policy, self.limits.archive, freshness.now);
 
         let order: Vec<&String> = concurrency.servers_for(servers, worker).collect();
         let mut notes = Vec::new();
-        let mut attempts = Vec::new();
+        let mut passed_over = false;
         let mut settled = None;
         let mut tried = 0_usize;
         for server in &order {
             tried = tried.saturating_add(1);
             let url = format!("{}/{name}", server.trim_end_matches('/'));
-            if self.health.skips(server) {
-                attempts
-                    .push((without_credentials(&url).into_owned(), health::skipped_reason(server)));
-                continue;
-            }
-            match self.attempt(&url, &attempt, force, &mut baseline)? {
-                Step::Installed(note) => {
-                    notes.extend(note);
-                    settled = Some(Outcome::Updated);
-                    break;
+            let reason = if self.health.skips(server) {
+                health::skipped_reason(server)
+            } else {
+                match self.attempt(&url, &attempt, force, &mut baseline)? {
+                    Step::Installed(note) => {
+                        notes.extend(note);
+                        settled = Some(Outcome::Updated);
+                        break;
+                    }
+                    Step::Current => {
+                        settled = Some(Outcome::UpToDate);
+                        break;
+                    }
+                    Step::PassedOver(note) => {
+                        notes.push(note);
+                        passed_over = true;
+                        continue;
+                    }
+                    Step::Failed(reason) => {
+                        self.report_failure(server, progress);
+                        reason
+                    }
                 }
-                Step::Current => {
-                    settled = Some(Outcome::UpToDate);
-                    break;
-                }
-                Step::PassedOver(note) => notes.push(note),
-                Step::Failed(reason) => {
-                    self.report_failure(server, progress);
-                    attempts.push((without_credentials(&url).into_owned(), reason));
-                }
-            }
+            };
+            let server = without_credentials(&url).into_owned();
+            notes.push(FreshnessNote::Unavailable { server, reason });
         }
         let mut outcome = match settled {
-            Some(outcome) => outcome,
+            Some(outcome) => {
+                // Another server made each of these good.
+                notes.retain(|note| !matches!(note, FreshnessNote::Unavailable { .. }));
+                outcome
+            }
             // Every server that answered offered something older. The installed database is
             // the best one available, so it stays, and the notes say why.
-            None if !notes.is_empty() => Outcome::Kept,
-            None => return Err(Error::AllServersFailed { file: name, attempts }),
+            None if passed_over => Outcome::Kept,
+            None => {
+                let attempts = notes
+                    .into_iter()
+                    .filter_map(|note| match note {
+                        FreshnessNote::Unavailable { server, reason } => Some((server, reason)),
+                        _ => None,
+                    })
+                    .collect();
+                return Err(Error::AllServersFailed { file: name, attempts });
+            }
         };
         // After the outcome, which counts only what the servers answered.
         notes.extend(baseline.take_note());
@@ -802,8 +866,10 @@ impl Refresher {
         //
         // A stamp later than the clock allows is not the server's answer to anything this client
         // can use. Trusted, it would pass over every honest server until the clock reached it, and
-        // `force` would not help. So it is ignored, and the request is unconditional.
-        let stamp = local_stamp(destination).filter(|stamp| *stamp <= latest_stamp);
+        // `force` would not help. So it is ignored, and the request is unconditional. So is the
+        // stamp of a file that cannot be used, which `Baseline::is_usable` explains.
+        let stamp =
+            local_stamp(destination).filter(|stamp| *stamp <= latest_stamp && baseline.is_usable());
         let since = if force { None } else { stamp.map(http_date) };
         let local = LocalCopy {
             since: since.as_deref(),
@@ -1008,6 +1074,8 @@ impl Refresher {
     ///   start anywhere else would join two parts that do not meet, so this server fails instead,
     ///   and the partial file stays as it is.
     /// - `200` is the whole file: the server ignored the range. The partial file starts again.
+    /// - A `200` or a `206` for a file of another size than the package's `%CSIZE%` is another
+    ///   file, so this server fails. Its body is not read, and the partial file stays as it is.
     /// - `416` says the range starts at or past the end of the server's file. The partial file
     ///   is then not a prefix of it, so it starts again, and the same server is asked once more
     ///   for the whole file. A package downloaded by URL has one server only.
@@ -1015,7 +1083,7 @@ impl Refresher {
     /// A partial file as large as the package's `%CSIZE%` is complete. Nothing is requested.
     ///
     /// On an error, the bytes received stay in `part`, for the next server or the next run to
-    /// continue. The bytes are not trusted: the caller verifies the complete package, as it does
+    /// continue, unless they are known to be no prefix of the package. The bytes are not trusted: the caller verifies the complete package, as it does
     /// one downloaded in a single attempt.
     fn fetch_resumable(
         &self,
@@ -1033,12 +1101,11 @@ impl Refresher {
         let mut existing = part.len()?;
         // More than the package can hold is not a prefix of it.
         if existing > bound.bytes() {
-            part.truncate(0)?;
+            start_over(part, bound, progress)?;
             existing = 0;
         }
         if existing > 0 && matches!(bound, Bound::Declared(size) if size == existing) {
-            progress(Event::Started { file: name.to_owned(), kind, total: Some(existing) });
-            progress(Event::Progress { kind, bytes: existing });
+            progress(Event::Started { file: name.to_owned(), kind, total: Some(0) });
             progress(Event::Downloaded { file: name.to_owned(), kind });
             return Ok(());
         }
@@ -1049,23 +1116,26 @@ impl Refresher {
             .map_err(|reason| server_failure(url, reason))?;
         match (response.status, range_start) {
             (200, _) => {
+                bound.refuse_other_size(name, response.content_length)?;
                 if existing > 0 {
-                    part.truncate(0)?;
+                    start_over(part, bound, progress)?;
                     existing = 0;
                 }
             }
             (206, Some(start)) => {
-                if response.content_range.as_deref().and_then(content_range_start) != Some(start) {
+                let range = response.content_range.as_deref().and_then(content_range);
+                let Some(range) = range.filter(|range| range.first == start) else {
                     return Err(server_failure(
                         url,
                         format!("the server did not resume the download at byte {start}"),
                     ));
-                }
+                };
+                bound.refuse_other_size(name, range.length)?;
             }
             (416, Some(_)) => {
                 // The body of a `416` is an error page. It is dropped unread with the response.
                 drop(response);
-                part.truncate(0)?;
+                start_over(part, bound, progress)?;
                 return self.fetch_resumable(url, part, name, bound, controls);
             }
             (other, _) => {
@@ -1074,13 +1144,9 @@ impl Refresher {
         }
 
         let stamp = response.last_modified.as_deref().and_then(parse_http_date);
-        // Display-only, as in `fetch`. Never fed into `bound`. For a `206` it counts the bytes
-        // still to come, so the bytes already present are added.
-        let total = response.content_length.map(|length| length.saturating_add(existing));
+        // For a `206` too, this counts the bytes still to come.
+        let total = response.content_length;
         progress(Event::Started { file: name.to_owned(), kind, total });
-        if existing > 0 {
-            progress(Event::Progress { kind, bytes: existing });
-        }
 
         let mut reader = response.body;
         let written =
@@ -1091,13 +1157,18 @@ impl Refresher {
             Ok(written) => written,
             // Bytes past the package's size are not part of it, nor are the bytes before them.
             Err(error @ (Error::TooLarge { .. } | Error::LargerThanDeclared { .. })) => {
-                part.truncate(0)?;
+                start_over(part, bound, progress)?;
                 return Err(error);
             }
             Err(error) => return Err(error),
         };
         if written == 0 {
             return Err(Error::EmptyDownload { file: name.to_owned() });
+        }
+        // The server announced no size, and ended the body as if it were complete.
+        if let Err(error) = bound.refuse_other_size(name, Some(written)) {
+            start_over(part, bound, progress)?;
+            return Err(error);
         }
         progress(Event::Downloaded { file: name.to_owned(), kind });
 
@@ -1318,7 +1389,15 @@ impl Refresher {
         cancel: &Cancel,
         progress: &(dyn Fn(Event) + Sync),
     ) -> Result<PathBuf> {
-        let PackageFetch { file_name, repo_name, servers, cache_servers, policy, size } = wanted;
+        let PackageFetch {
+            file_name,
+            repo_name,
+            servers,
+            cache_servers,
+            policy,
+            size,
+            signature_only,
+        } = wanted;
         let caches = servers.get(..cache_servers).unwrap_or(servers);
         let mirrors = servers.get(cache_servers..).unwrap_or_default();
         // The failure of a request to `server`, recorded unless `server` is a cache.
@@ -1338,11 +1417,16 @@ impl Refresher {
 
         let name = file_name.to_string();
         let destination = cache_dir.join(&name);
-        let controls = Controls { cancel, progress };
-        let bound = Bound::package(size, self.limits.max_package_bytes);
+        let sig_destination = cache_dir.join(format!("{name}.sig"));
+        let package = Package {
+            name: &name,
+            sig_destination: &sig_destination,
+            policy,
+            bound: Bound::package(size, self.limits.max_package_bytes),
+        };
         // One partial file for every server: what one server delivered before it failed, the
-        // next one continues.
-        let mut part = ResumableFile::open(&destination)?;
+        // next one continues. `None` when the package is in place already.
+        let mut part = if signature_only { None } else { Some(ResumableFile::open(&destination)?) };
 
         let mut attempts = Vec::new();
         // Every worker asks every cache first, in the configured order. Only the mirrors are
@@ -1355,39 +1439,23 @@ impl Refresher {
                     .push((without_credentials(&url).into_owned(), health::skipped_reason(server)));
                 continue;
             }
-            match self.fetch_resumable(&url, &mut part, &name, bound, controls) {
-                Ok(()) => {
-                    let sig_destination = cache_dir.join(format!("{name}.sig"));
-                    let signature = match self.fetch_signature(
-                        &url,
-                        &sig_destination,
-                        &name,
-                        policy,
-                        cancel,
-                        progress,
-                    ) {
-                        Ok(signature) => signature,
-                        Err(error) if error.stops_every_server() => return Err(error),
-                        // As in `refresh_one`, the next server is asked for the signature. The
-                        // complete package stays in `part`, and the next server sends no bytes
-                        // of it again when its `%CSIZE%` is known. A package's bytes never change
-                        // under its name, so a signature from another server vouches for the
-                        // same file, as a `.sig` left from an earlier download does.
-                        Err(error) => {
-                            failed(server);
-                            let reason = attempt_reason(&url, &error);
-                            attempts.push((without_credentials(&url).into_owned(), reason));
-                            continue;
-                        }
-                    };
+            match self.fetch_package_from(
+                &url,
+                part.as_mut(),
+                package,
+                Controls { cancel, progress },
+            ) {
+                Ok(signature) => {
                     // Nothing below talks to a server, so a failure here is local and final.
-                    part.commit()?;
-                    // Unlike a database, a package archive's name encodes its version, so the
-                    // bytes under a given file name never change. A `.sig` left from an
-                    // earlier download still vouches for exactly this file, so there is
-                    // nothing stale to clear away.
+                    //
+                    // The signature lands first. A `.sig` with no package beside it says nothing
+                    // false, because the bytes under a package's name never change. A package
+                    // with no `.sig` is one that `SigLevel` refuses.
                     if let Signature::Downloaded(signature) = signature {
                         signature.commit()?;
+                    }
+                    if let Some(part) = part.take() {
+                        part.commit()?;
                     }
                     progress(Event::Installed);
                     return Ok(destination);
@@ -1400,7 +1468,44 @@ impl Refresher {
                 }
             }
         }
-        Err(Error::AllServersFailed { file: name, attempts })
+        let file = if signature_only { format!("{name}.sig") } else { name };
+        Err(Error::AllServersFailed { file, attempts })
+    }
+
+    /// Asks one server for a package, into `part`, then for its signature. With no `part`, the
+    /// package is in place, and only the signature is asked for.
+    ///
+    /// The next server is asked for the signature that this one could not supply. The complete
+    /// package stays in `part`, and the next server sends no byte of it again when its `%CSIZE%`
+    /// is known. A package's bytes never change under its name, so a signature from another
+    /// server vouches for the same file, as a `.sig` left from an earlier download does.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`Self::fetch_resumable`] and [`Self::fetch_signature`] return, and
+    /// [`Uncheckable::Absent`] when the server has no signature and the policy requires one.
+    fn fetch_package_from(
+        &self,
+        url: &str,
+        part: Option<&mut ResumableFile>,
+        package: Package<'_>,
+        controls: Controls<'_>,
+    ) -> Result<Signature> {
+        let Package { name, sig_destination, policy, bound } = package;
+        let Controls { cancel, progress } = controls;
+        if let Some(part) = part {
+            self.fetch_resumable(url, part, name, bound, controls)?;
+        }
+        let signature =
+            self.fetch_signature(url, sig_destination, name, policy, cancel, progress)?;
+        if matches!(signature, Signature::Absent) && !policy.optional {
+            let url = without_credentials(&format!("{url}.sig")).into_owned();
+            return Err(Error::SignatureUncheckable {
+                file: name.to_owned(),
+                reason: Uncheckable::Absent { url },
+            });
+        }
+        Ok(signature)
     }
 
     /// Refreshes every repository in `repos`, `concurrency.downloads()` at a time.
@@ -1624,13 +1729,22 @@ fn server_failure(url: &str, reason: impl Into<String>) -> Error {
     Error::Request { url: without_credentials(url).into_owned(), reason: reason.into() }
 }
 
-/// The first byte a `Content-Range` value covers, if the value is well formed.
+/// What a `Content-Range` value says of the body that follows it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ContentRange {
+    /// The first byte the body covers.
+    first: u64,
+    /// The size of the whole file, or `None` when the server does not know it.
+    length: Option<u64>,
+}
+
+/// Parses a `Content-Range` value, if it is well formed.
 ///
 /// The grammar is `bytes <first>-<last>/<length>`, with `*` for an unknown length (RFC 9110
 /// §14.4). A value with `last` before `first`, or anything else in it, is refused whole. The
 /// helper's header is hostile input, and a lenient read here would join a body at the wrong
 /// byte.
-fn content_range_start(value: &str) -> Option<u64> {
+fn content_range(value: &str) -> Option<ContentRange> {
     let digits = |text: &str| {
         (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
             .then(|| text.parse::<u64>().ok())
@@ -1643,10 +1757,28 @@ fn content_range_start(value: &str) -> Option<u64> {
     if last < first {
         return None;
     }
-    if length != "*" && digits(length)? <= last {
-        return None;
+    let length = match length {
+        "*" => None,
+        length => Some(digits(length).filter(|length| *length > last)?),
+    };
+    Some(ContentRange { first, length })
+}
+
+/// Empties `part`, whose bytes are no prefix of the package, and tells the sink that they have to
+/// be received again.
+///
+/// A sink never counted more than the package can hold: a plan leaves out at most its size.
+fn start_over(
+    part: &mut ResumableFile,
+    bound: Bound,
+    progress: &(dyn Fn(Event) + Sync),
+) -> Result<()> {
+    let bytes = part.len()?.min(bound.bytes());
+    part.truncate(0)?;
+    if bytes > 0 {
+        progress(Event::Discarded { kind: Kind::Package, bytes });
     }
-    Some(first)
+    Ok(())
 }
 
 /// The existing database's mtime in seconds since the Unix epoch.
@@ -1794,8 +1926,11 @@ mod tests {
 
     #[test]
     fn a_content_range_is_read_strictly() {
-        assert_eq!(content_range_start("bytes 1000-4095/4096"), Some(1000));
-        assert_eq!(content_range_start("bytes 0-0/*"), Some(0));
+        assert_eq!(
+            content_range("bytes 1000-4095/4096"),
+            Some(ContentRange { first: 1000, length: Some(4096) })
+        );
+        assert_eq!(content_range("bytes 0-0/*"), Some(ContentRange { first: 0, length: None }));
         for bad in [
             "bytes 1000-999/4096",
             "bytes 1000-4096/4096",
@@ -1807,7 +1942,7 @@ mod tests {
             "bytes 1000-4095",
             "bytes 1000-4095/4096/1",
         ] {
-            assert_eq!(content_range_start(bad), None, "{bad:?}");
+            assert_eq!(content_range(bad), None, "{bad:?}");
         }
     }
 

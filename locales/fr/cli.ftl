@@ -438,6 +438,8 @@ history-verb-reinstalled = réinstallé
 history-verb-removed = supprimé
 # After a transaction that `piko undo` undid.
 history-undone = annulée
+# Before the path of a file whose content the transaction did not keep.
+history-destroyed = détruit
 history-unfinished = une transaction inachevée est enregistrée{"\u00A0"}; lancez `piko report` pour la voir
 history-unfinished-unreadable = une transaction inachevée est enregistrée, mais son journal est illisible{"\u00A0"}; lancez `piko report` pour la voir
 
@@ -554,8 +556,11 @@ txn-scriptlet-failed = scriptlet { $kind } de { $package }{"\u00A0"}: { $outcome
 txn-prompt-download = Procéder au téléchargement{"\u00A0"}? [O/n]
 txn-prompt-install = Procéder à l'installation{"\u00A0"}? [O/n]
 txn-nothing-changed = rien n'a été modifié{"\u00A0"}; aucune étape de la transaction n'a été exécutée
-txn-cancelled-recorded = les étapes exécutées sont enregistrées{"\u00A0"}; lancez `piko report` pour les voir, ainsi que les commandes qui terminent la transaction
-txn-stopped-part-way = la transaction s'est arrêtée en cours de route{"\u00A0"}; lancez `piko report` pour voir ce qui a été appliqué
+# $command is `piko report`, with the options that name the database of the transaction.
+txn-cancelled-recorded = les étapes exécutées sont enregistrées{"\u00A0"}; lancez `{ $command }` pour les voir, ainsi que les commandes qui terminent la transaction
+txn-stopped-part-way = la transaction s'est arrêtée en cours de route{"\u00A0"}; lancez `{ $command }` pour voir ce qui a été appliqué
+# Replaces txn-remedy-unfinished, which names no option.
+txn-unfinished-before = Une transaction précédente ne s'est pas terminée{"\u00A0"}; lancez `{ $command }` pour la voir
 
 ## piko mark. $package est un nom de paquet.
 

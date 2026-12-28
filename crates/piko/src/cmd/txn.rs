@@ -17,7 +17,7 @@ use piko_txn::{
     journal::{self, Intent},
     session::{
         Catalog, InstallRequest, Left, PrepareFailure, RemovalRefusal, RemovalRequest, Settings,
-        prepare_install, prepare_removal,
+        UnopenedRepository, prepare_install, prepare_removal,
     },
 };
 
@@ -91,6 +91,8 @@ pub struct SideEffects {
     /// Where the transaction is recorded: the `LogFile` pacman shares, and the history store
     /// beside the database. The default records nothing.
     pub recording: piko_txn::history::Recording,
+    /// The command that reports what a stop leaves: see [`report_command`].
+    pub report: String,
 }
 
 /// Installs packages, as `piko plan` plans them. With `options.sysupgrade` set, this also runs
@@ -172,6 +174,7 @@ pub fn install(
             return ExitCode::FAILURE;
         }
     };
+    warn_unopened(prepared.unopened);
     let (universe, built) = (&prepared.universe, &prepared.plan.plan);
     let reach = if options.sysupgrade.is_some() {
         crate::cmd::plan::Reach::WholeSystem
@@ -267,6 +270,7 @@ pub fn install(
         hook_dirs: settings.hook_dirs,
         patterns: settings.patterns,
         recording: options.side_effects.recording.clone(),
+        report: options.side_effects.report,
         check_space: settings.check_space,
         signals: Some(signals.clone()),
         noconfirm: options.noconfirm,
@@ -592,7 +596,8 @@ fn download_only(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report_error(&error);
-            report_remedies(&error);
+            // A download reads no journal, so no remedy names the command that reports one.
+            report_remedies(&error, "piko report");
             ExitCode::FAILURE
         }
     }
@@ -720,6 +725,7 @@ pub fn remove(
         // before deleting, so a file the user told piko never to touch survives a removal.
         patterns: settings.patterns,
         recording: side_effects.recording,
+        report: side_effects.report,
         // A removal writes no file, but it does save modified configuration files.
         report_pending: true,
         signals,
@@ -836,8 +842,25 @@ pub(crate) fn report_prepare_failure(failure: &PrepareFailure) {
         PrepareFailure::Universe(error) => report_error(error),
         PrepareFailure::Install(failure) => crate::cmd::plan::report_install_failure(failure),
         PrepareFailure::Expansion(failure) => crate::cmd::plan::report_expansion_failure(failure),
+        PrepareFailure::Repositories(_) => {
+            let refusal = failure.refusal();
+            eprintln!("{}", crate::i18n::error(&crate::i18n::render(&refusal.summary)));
+            for fact in &refusal.facts {
+                eprintln!("  {}", piko_db::printable_lines(&crate::i18n::render(fact)));
+            }
+            for remedy in &refusal.remedies {
+                eprintln!("{}", crate::i18n::render(remedy));
+            }
+        }
         // A failure this frontend does not know yet.
         other => crate::i18n::print_error!("cli-unknown-failure", failure = format!("{other:?}")),
+    }
+}
+
+/// Warns about each repository the plan does without, because its database cannot be used.
+pub(crate) fn warn_unopened(unopened: &[UnopenedRepository]) {
+    for repository in unopened {
+        crate::output::warn(crate::i18n::localized(repository));
     }
 }
 
@@ -897,6 +920,8 @@ pub(super) struct RunSettings {
     /// The packages whose `.PKGINFO` problems were shown before the prompt, by `pkgname`: the
     /// named files. `verify` reads every package again, and these are not named twice.
     pub(super) problems_shown: Vec<String>,
+    /// [`SideEffects::report`].
+    pub(super) report: String,
 }
 
 /// The live step list `run` drives, bundled so its own parameter count stays under clippy's
@@ -945,6 +970,7 @@ pub(super) fn run(
         return ExitCode::SUCCESS;
     }
 
+    let report_command = settings.report;
     let transaction = Transaction::from_plan(root, dbpath, plan)
         .overwrite(settings.overwrite)
         .allow_broken_links(settings.allow_broken_links)
@@ -979,7 +1005,7 @@ pub(super) fn run(
             (ExitCode::SUCCESS, Some(report))
         }
         Err(stopped) if stopped.left == Left::Refused => {
-            report_refusal(&stopped.error, root);
+            report_refusal(&stopped.error, root, &report_command);
             (ExitCode::FAILURE, None)
         }
         Err(stopped) => {
@@ -987,7 +1013,7 @@ pub(super) fn run(
             // comes last, where the user looks for it.
             report_side_effects(&stopped.report, root);
             report_error(&stopped.error);
-            if let Some(note) = stop_note(&stopped.error, stopped.left) {
+            if let Some(note) = stop_note(&stopped.error, stopped.left, &report_command) {
                 eprintln!("{note}");
             }
             (ExitCode::FAILURE, Some(stopped.report))
@@ -1149,8 +1175,9 @@ impl<W: std::io::Write> piko_txn::session::Observer for Display<'_, W> {
 
 /// The line printed after a commit that failed, telling the user what the failure left.
 ///
-/// `left` is what [`piko_txn::session::execute`] found on disk after the stop.
-fn stop_note(error: &piko_txn::Error, left: Left) -> Option<String> {
+/// `left` is what [`piko_txn::session::execute`] found on disk after the stop, and `command` is the
+/// one that reports it.
+fn stop_note(error: &piko_txn::Error, left: Left, command: &str) -> Option<String> {
     match (error, left) {
         // A hook that aborted the run explains itself through the error, which already
         // carries what it printed. See `Error::HookAborted`. It never leaves a journal.
@@ -1160,19 +1187,21 @@ fn stop_note(error: &piko_txn::Error, left: Left) -> Option<String> {
         (_, Left::Unchanged) => Some(crate::i18n::note(&crate::i18n::tr!("txn-nothing-changed"))),
         // The user requested this stop, so it is not reported as a breakage.
         (_, Left::Cancelled) => {
-            Some(crate::i18n::note(&crate::i18n::tr!("txn-cancelled-recorded")))
+            Some(crate::i18n::note(&crate::i18n::tr!("txn-cancelled-recorded", command = command)))
         }
-        (_, Left::PartWay) => Some(crate::i18n::error(&crate::i18n::tr!("txn-stopped-part-way"))),
+        (_, Left::PartWay) => {
+            Some(crate::i18n::error(&crate::i18n::tr!("txn-stopped-part-way", command = command)))
+        }
     }
 }
 
 /// Reports an error that refused a transaction before it changed anything.
 ///
 /// A journal left by a previous run is refused by `Transaction::verify`, and again by `stage`.
-/// Either way the user is sent to `piko report`, which prints what that run did.
-fn report_refusal(error: &piko_txn::Error, root: &Path) {
+/// Either way the user is sent to `command`, which prints what that run did.
+fn report_refusal(error: &piko_txn::Error, root: &Path, command: &str) {
     report_error(error);
-    report_remedies(error);
+    report_remedies(error, command);
     if let piko_txn::Error::FileConflicts { conflicts } = error
         && let Some(options) = overwrite_options(conflicts, root)
     {
@@ -1184,10 +1213,19 @@ fn report_refusal(error: &piko_txn::Error, root: &Path) {
 }
 
 /// Prints what the user can do about `error`, one remedy on each line.
-fn report_remedies(error: &piko_txn::Error) {
+fn report_remedies(error: &piko_txn::Error, command: &str) {
     for remedy in error.remedies() {
-        eprintln!("{}", crate::i18n::render(&remedy));
+        eprintln!("{}", remedy_text(&remedy, command));
     }
+}
+
+/// What `remedy` says on this command line: the one that names `piko report` names `command`, and
+/// any other is rendered as it is.
+pub(super) fn remedy_text(remedy: &piko_i18n::Message, command: &str) -> String {
+    if remedy.id() == "txn-remedy-unfinished" {
+        return crate::i18n::tr!("txn-unfinished-before", command = command);
+    }
+    crate::i18n::render(remedy)
 }
 
 /// How many files [`overwrite_options`] names. A package that collides on more of them is worth
@@ -1536,6 +1574,13 @@ fn undo_commands(
     commands
 }
 
+/// The `piko report` that reads the journal of this run: with the flags, and the `--root`, that the
+/// command line gave. Without them, it reads the database of the running system.
+pub fn report_command(flags: GlobalFlags<'_>, root: Option<&Path>) -> String {
+    let root = root.map(|root| format!(" --root {}", shell_word(&root.to_string_lossy())));
+    format!("{} report{}", piko_word(flags), root.unwrap_or_default())
+}
+
 /// `piko`, with the global flags a printed command repeats.
 fn piko_word(flags: GlobalFlags<'_>) -> String {
     let mut piko = String::from("piko");
@@ -1672,14 +1717,25 @@ mod tests {
         let cancelled = piko_txn::Error::Cancelled { completed: 0, total: 2 };
 
         for error in [&failure, &cancelled] {
-            let note = stop_note(error, Left::Unchanged).unwrap();
+            let note = stop_note(error, Left::Unchanged, "piko report").unwrap();
             assert!(note.contains("nothing was changed"), "{note}");
             assert!(!note.contains("piko report"), "{note}");
-            assert_eq!(stop_note(error, Left::Refused), None);
+            assert_eq!(stop_note(error, Left::Refused, "piko report"), None);
         }
-        assert!(stop_note(&failure, Left::PartWay).unwrap().contains("stopped part-way"));
-        let note = stop_note(&cancelled, Left::Cancelled).unwrap();
+        let command = report_command(
+            GlobalFlags { config: None, dbpath: Some(Path::new("/a b/db")) },
+            Some(Path::new("/mnt")),
+        );
+        assert_eq!(command, "piko --dbpath '/a b/db' report --root /mnt");
+        let note = stop_note(&failure, Left::PartWay, &command).unwrap();
+        assert!(note.contains("stopped part-way"), "{note}");
+        assert!(note.contains(&command), "{note}");
+        let note = stop_note(&cancelled, Left::Cancelled, &command).unwrap();
         assert!(note.contains("steps that ran are recorded"), "{note}");
+        assert!(note.contains(&command), "{note}");
+        let remedy = piko_i18n::Message::new("txn-remedy-unfinished");
+        assert!(remedy_text(&remedy, &command).contains(&command));
+        assert_eq!(report_command(GlobalFlags::default(), None), "piko report");
     }
 
     /// The journal goes first, since piko refuses every transaction while it is there. The cut

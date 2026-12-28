@@ -21,7 +21,7 @@ use piko_db::local::LocalDatabase;
 use piko_db::repo::RepoDatabase;
 use piko_db::search::{Placement, Relevance, compare, hide_installed};
 
-use crate::output::{emit, escaped};
+use crate::output::{emit, escaped, padded};
 use crate::style::checkmark;
 
 /// One result line, already reduced to exactly what [`print_rows`] needs to render it.
@@ -102,8 +102,11 @@ fn print_rows(
         return ExitCode::SUCCESS;
     }
 
-    let name_width =
-        rows.iter().map(|row| row.prefix.len().saturating_add(row.name.len())).max().unwrap_or(0);
+    let name_width = rows
+        .iter()
+        .map(|row| console::measure_text_width(&row.prefix).saturating_add(row.name.len()))
+        .max()
+        .unwrap_or(0);
     let version_width = rows.iter().map(|row| row.version.len()).max().unwrap_or(0);
 
     for row in rows {
@@ -112,7 +115,7 @@ fn print_rows(
         // differently. A `StyledObject`'s ANSI codes would otherwise throw off a `{:width$}`
         // padding built around the whole colored string. This is the same reason `plan.rs`
         // pads a version before, not after, applying its color.
-        let padded = format!("{:<name_width$}", format!("{}{}", row.prefix, row.name));
+        let padded = padded(&format!("{}{}", row.prefix, row.name), name_width);
         let (prefix_part, name_part) = padded.split_at(row.prefix.len());
         emit!(
             out,

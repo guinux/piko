@@ -253,6 +253,63 @@ fn every_mirror_older_keeps_the_installed_database() {
     assert_eq!(refreshed.publication.map(|publication| publication.at), Some(T2));
 }
 
+/// A server that failed beside those that are behind is named too, in the order they were asked:
+/// the one that has the update can be the one that failed.
+#[test]
+fn a_server_that_failed_is_named_when_the_installed_database_is_kept() {
+    let sync = SyncDir::new();
+    install(sync.path(), &database("installed", T2), T2);
+    let missing = || b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let (failed, _) = serve(vec![missing()]);
+    let (behind, _) = serve(vec![ok(&database("behind", T1), T1)]);
+
+    let servers = [failed.clone(), behind.clone()];
+    let refreshed = refresh(sync.path(), &servers, policy_at(T2 + 3_600), false).unwrap();
+
+    assert_eq!(refreshed.outcome, Outcome::Kept);
+    assert_eq!(
+        refreshed.notes,
+        [
+            FreshnessNote::Unavailable {
+                server: format!("{failed}/core.db"),
+                reason: "unexpected HTTP status 404".to_owned()
+            },
+            FreshnessNote::Behind { server: format!("{behind}/core.db"), last_modified: T1 }
+        ]
+    );
+
+    // The next server made the failure good, so nothing is said of it.
+    let (failed, _) = serve(vec![missing()]);
+    let (current, _) = serve(vec![not_modified()]);
+    let refreshed = refresh(sync.path(), &[failed, current], policy_at(T2 + 3_600), false).unwrap();
+    assert_eq!((refreshed.outcome, refreshed.notes.as_slice()), (Outcome::UpToDate, &[][..]));
+}
+
+/// An installed database that no longer reads as an archive is downloaded again, whatever its
+/// file time says. A mirror that is only current would otherwise confirm it for ever.
+#[test]
+fn a_damaged_database_is_not_up_to_date() {
+    let whole = database("installed", T2);
+    let cut = whole.get(..whole.len() / 2).unwrap();
+    // `force` asks for the whole file anyway, and must not pass over a mirror for a file time that
+    // says nothing.
+    for (damaged, force, stamp) in
+        [(b"garbage".as_slice(), false, T2), (cut, false, T2), (b"", false, T2), (cut, true, T3)]
+    {
+        let sync = SyncDir::new();
+        install(sync.path(), damaged, stamp);
+        let (mirror, requests) = serve(vec![ok(&whole, T2)]);
+
+        let refreshed = refresh(sync.path(), &[mirror], policy_at(T3 + 3_600), force).unwrap();
+
+        assert_eq!(refreshed.outcome, Outcome::Updated);
+        assert_eq!(installed(sync.path()), whole);
+        let requests = requests.join().unwrap();
+        let asked = requests.first().unwrap().to_ascii_lowercase();
+        assert!(!asked.contains("if-modified-since"), "{asked}");
+    }
+}
+
 /// `force` re-downloads, and nothing more. pacman's `-yy` also switches off libcurl's time
 /// condition. A habitual forced refresh must not switch off the rollback check with it.
 #[test]

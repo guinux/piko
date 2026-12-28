@@ -15,6 +15,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     str::FromStr as _,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use alpm_types::PackageFileName;
@@ -238,14 +239,19 @@ fn a_transfer_cut_on_one_mirror_resumes_on_the_next() {
 
 /// The bytes already present count toward `%CSIZE%`. A resumed download never grows past what
 /// one download in a single attempt could, and its bytes are dropped when it tries.
+///
+/// The server does not give the size of its file, so only the bytes that arrive can show it.
 #[test]
 fn the_bound_counts_the_bytes_already_present() {
     let cache = tempfile::tempdir().unwrap();
     let body = body();
-    let mut longer = body.clone();
-    longer.extend_from_slice(&[0_u8; 100]);
     std::fs::write(part(cache.path()), body.get(..1000).unwrap()).unwrap();
-    let (url, server) = serve(vec![partial(&longer, 1000, 1000)]);
+    let mut answer = b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\n\
+        Content-Range: bytes 1000-4195/*\r\n\r\n"
+        .to_vec();
+    answer.extend_from_slice(body.get(1000..).unwrap());
+    answer.extend_from_slice(&[0_u8; 100]);
+    let (url, server) = serve(vec![answer]);
 
     let error = fetch(cache.path(), &[url], Some(body.len() as u64)).unwrap_err();
 
@@ -254,6 +260,85 @@ fn the_bound_counts_the_bytes_already_present() {
     assert!(!part(cache.path()).exists(), "the bytes of an oversized download were kept");
     assert!(!cache.path().join(NAME).exists());
     drop(server.join());
+}
+
+/// A server whose file has another size than the package cannot continue it, and says nothing
+/// about the bytes already received. They stay, for the next server.
+#[test]
+fn a_server_with_a_file_of_another_size_leaves_the_partial_file_alone() {
+    let body = body();
+    let mut longer = body.clone();
+    longer.extend_from_slice(&[0_u8; 100]);
+    let shorter = body.get(..2000).unwrap();
+    let size = Some(body.len() as u64);
+    for answer in [
+        partial(&longer, 1000, 1000),
+        partial(shorter, 1000, 1000),
+        ok(b"<html>please log in</html>"),
+    ] {
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(part(cache.path()), body.get(..1000).unwrap()).unwrap();
+        let (other, other_server) = serve(vec![answer]);
+        let (right, right_server) = serve(vec![partial(&body, 1000, 1000)]);
+
+        let path = fetch(cache.path(), &[other, right], size).unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), body);
+        drop(other_server.join());
+        assert_eq!(range(right_server.join().unwrap().first().unwrap()), Some("1000-"));
+    }
+}
+
+/// The bytes counted by the events of one download, and the total they are shown against: the
+/// size of the package without what `part` held, plus what was thrown away.
+fn counted(servers: &[String], held: usize) -> (u64, u64) {
+    let cache = tempfile::tempdir().unwrap();
+    let body = body();
+    if held > 0 {
+        std::fs::write(part(cache.path()), body.get(..held).unwrap()).unwrap();
+    }
+    let received = AtomicU64::new(0);
+    let total = AtomicU64::new((body.len().saturating_sub(held)) as u64);
+    let file_name = file_name();
+    Refresher::default()
+        .fetch_package_with_progress(
+            cache.path(),
+            PackageFetch::new(&file_name, "core", servers, unsigned())
+                .with_size(Some(body.len() as u64)),
+            &Cancel::new(),
+            &|event| match event {
+                Event::Progress { bytes, .. } => {
+                    received.fetch_add(bytes, Ordering::Relaxed);
+                }
+                Event::Discarded { bytes, .. } => {
+                    total.fetch_add(bytes, Ordering::Relaxed);
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+    (received.into_inner(), total.into_inner())
+}
+
+/// A progress bar ends exactly at its end, whatever was on disk and whichever servers failed.
+/// Its total is a plan's download size, which leaves out the bytes already on disk.
+#[test]
+fn the_progress_of_a_download_ends_at_its_total() {
+    let body = body();
+    let one = |answer: Vec<u8>| serve(vec![answer]).0;
+
+    // Resumed: only the rest is received, and only the rest is counted.
+    assert_eq!(counted(&[one(partial(&body, 1000, 1000))], 1000), (3096, 3096));
+    // Cut on one server, and continued on the next.
+    let servers = [one(cut(&body, 1500)), one(partial(&body, 1500, 1500))];
+    assert_eq!(counted(&servers, 0), (4096, 4096));
+    // The next server ignores the range, and sends the first 1500 bytes again.
+    assert_eq!(counted(&[one(cut(&body, 1500)), one(ok(&body))], 0), (5596, 5596));
+    // The bytes on disk are no prefix of the server's file.
+    let (url, _server) = serve(vec![unsatisfiable(4096), ok(&body)]);
+    assert_eq!(counted(&[url], 1000), (4096, 4096));
+    // Nothing is left to receive.
+    assert_eq!(counted(&[one(ok(&body))], 4096), (0, 0));
 }
 
 /// The point of a partial file: a cancellation keeps what was received, and the next call

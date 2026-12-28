@@ -362,7 +362,7 @@ help-update-arg-force =
 help-update-arg-force-long =
     Refresh even a database the server reports as unchanged (`pacman -Syyu`).
 
-    Skips the conditional request entirely, so a `304` can never come back. Ignored with `--norefresh`, since nothing is fetched either way.
+    Skips the conditional request entirely, so a `304` can never come back.
 
     Unlike pacman's `-Syy`, this does not accept a database older than the installed one. `--accept-older` does that.
 help-update-arg-accept_older =
@@ -517,6 +517,8 @@ help-report-long-about =
     Report an unfinished transaction, if the database records one.
 
     Read-only: it describes what was interrupted and how far it got, and prints the commands that finish it. It cannot undo what was applied. `piko undo` undoes a transaction that ended.
+help-report-arg-root =
+    The `--root` of the transaction. Use `/` for the running system
 help-history-about =
     Show the transactions this system has run, newest last
 help-history-long-about =

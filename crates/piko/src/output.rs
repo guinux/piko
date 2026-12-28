@@ -101,6 +101,16 @@ pub fn warn(message: impl std::fmt::Display) {
     eprintln!("{}", warning(&piko_db::printable_lines(&message.to_string())));
 }
 
+/// `text`, followed by the spaces that bring it to `width` displayed columns.
+///
+/// For a column that can hold a group name, a repository name, a translated word or a name read
+/// from the log. Such a text can hold characters of two bytes, or of two columns, and
+/// `{:<width$}` counts characters.
+pub fn padded(text: &str, width: usize) -> String {
+    let missing = width.saturating_sub(console::measure_text_width(text));
+    format!("{text}{}", " ".repeat(missing))
+}
+
 /// `value` as text, escaped by [`fn@piko_db::printable`].
 ///
 /// For a value a package, a mirror or a key chose, printed on one line of output: a
@@ -621,6 +631,16 @@ mod tests {
     use piko_txn::history::LocalZone;
 
     use super::*;
+
+    /// A column is as wide as what the terminal shows: an accented letter takes one column and
+    /// two bytes, and an ideograph takes two columns.
+    #[test]
+    fn a_column_is_padded_in_displayed_columns() {
+        for (text, spaces) in [("base", 4), ("supprimé", 0), ("日本", 4), ("longer than it", 0)]
+        {
+            assert_eq!(padded(text, 8), format!("{text}{}", " ".repeat(spaces)));
+        }
+    }
 
     /// An error whose message and cause quote bytes a mirror chose.
     #[derive(Debug)]

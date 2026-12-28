@@ -26,7 +26,7 @@ use piko_db::resolve::IgnoreList;
 
 use crate::cli::{Cli, Command};
 use crate::context::{
-    ConfigCache, cache_dirs, open_all_repos, open_local_db, open_named_repo,
+    ConfigCache, cache_dirs, open_all_repos, open_catalog_repos, open_local_db, open_named_repo,
     open_repos_for_packages, path_patterns, recording, recording_into, require_pacman_config,
     resolve_dbpath, resolve_gpg_dir, resolve_log_file, resolve_root_dir, transaction_settings,
 };
@@ -433,7 +433,11 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     nodeps: *nodeps,
                     noconfirm: *noconfirm,
                 },
-                cmd::txn::SideEffects { scriptlets: !*noscriptlet, recording: record },
+                cmd::txn::SideEffects {
+                    scriptlets: !*noscriptlet,
+                    recording: record,
+                    report: report_command(cli),
+                },
                 &mut out,
             )
         }
@@ -451,7 +455,15 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
             } else {
                 alpm_types::PackageInstallReason::Explicit
             };
-            cmd::mark::mark(&root, &dbpath, packages, reason, &record, &mut out)
+            cmd::mark::mark(
+                &root,
+                &dbpath,
+                packages,
+                reason,
+                &record,
+                &report_command(cli),
+                &mut out,
+            )
         }
         Command::Undo { root, overwrite, noscriptlet, hookdir, noconfirm, clear_stash } => {
             let root = root.clone().unwrap_or_else(|| resolve_root_dir(cli, &config));
@@ -476,6 +488,7 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                     side_effects: cmd::txn::SideEffects {
                         scriptlets: !*noscriptlet,
                         recording: record,
+                        report: report_command(cli),
                     },
                     noconfirm: *noconfirm,
                 },
@@ -511,16 +524,11 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 &record,
             )
         }
-        Command::Report => {
-            let flags = cmd::txn::GlobalFlags {
-                config: Some(cli.config.as_path())
-                    .filter(|path| *path != Path::new(cli::DEFAULT_CONFIG_PATH)),
-                dbpath: cli.dbpath.as_deref(),
-            };
+        Command::Report { root: _ } => {
             let dbpath = resolve_dbpath(cli, &config);
             cmd::txn::report(
                 &dbpath,
-                flags,
+                global_flags(cli),
                 context::configured_hook_dirs(cli, &config),
                 &context::cache_dirs(&config, cli),
                 &mut out,
@@ -692,10 +700,24 @@ fn info_repositories(
     }
 }
 
+/// The global flags of `cli` that a printed command repeats.
+fn global_flags(cli: &Cli) -> cmd::txn::GlobalFlags<'_> {
+    cmd::txn::GlobalFlags {
+        config: Some(cli.config.as_path())
+            .filter(|path| *path != Path::new(cli::DEFAULT_CONFIG_PATH)),
+        dbpath: cli.dbpath.as_deref(),
+    }
+}
+
+/// The command that reports what a transaction of this command line leaves when it stops.
+fn report_command(cli: &Cli) -> String {
+    cmd::txn::report_command(global_flags(cli), cli.root())
+}
+
 /// Runs `piko install` or `piko update`. It gathers everything either needs from the configuration,
 /// then makes the one call that plans and commits.
 ///
-/// `update`'s pre-refresh step lives here, since it decides what `open_all_repos` below reads. Only
+/// `update`'s pre-refresh step lives here, since it decides what `open_catalog_repos` below reads. Only
 /// this path installs the signal handler ahead of the confirmation prompt. It threads the same
 /// `Cancel` into `InstallOptions::pre_cancel`, so the refresh and the transaction that follows
 /// share one registration.
@@ -732,7 +754,8 @@ fn sync(
     } else {
         None
     };
-    let opened = open_all_repos(cli, config)?;
+    let piko_txn::session::RepositorySet { opened, unopened, .. } =
+        open_catalog_repos(cli, config)?;
     // The refresh above already reported each database's age, after asking other mirrors. With
     // `--norefresh`, the plan rests on whatever is on disk, and only an age can be reported.
     if !args.refresh && args.sysupgrade.is_some() {
@@ -751,6 +774,7 @@ fn sync(
         piko_txn::session::Catalog {
             local: &local,
             repos: &repos,
+            unopened: &unopened,
             ignores: &ignores,
             configs: &registered,
         },
@@ -764,6 +788,7 @@ fn sync(
             side_effects: cmd::txn::SideEffects {
                 scriptlets: !args.noscriptlet,
                 recording: record,
+                report: report_command(cli),
             },
             noconfirm: args.noconfirm,
             sysupgrade: args.sysupgrade,

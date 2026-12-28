@@ -79,7 +79,9 @@ pub use prepare::{
 pub use refresh::{
     DatabaseRefresh, RefreshFailure, RefreshObserver, RefreshReport, RefreshRequest, refresh,
 };
-pub use repositories::{RepositoryOpening, open_repositories, open_repository};
+pub use repositories::{
+    RepositoryOpening, RepositorySet, UnopenedRepository, open_repositories, open_repository,
+};
 pub use settings::{Overrides, Settings, Signing, cache_dirs};
 pub use undo::{
     NextUndo, PreparedUndo, Undo, UndoFailure, UndoNote, find_undo, next_undo, prepare_undo,

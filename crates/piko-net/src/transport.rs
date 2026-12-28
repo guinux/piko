@@ -114,7 +114,9 @@ impl Transport {
 /// redirect to `http` would hand the transfer to anyone on the path of that second connection.
 /// A repository database is usually unsigned, and then TLS is all that authenticates it. An
 /// `http` URL, which [`is_permitted`] allows only on the loopback, follows no redirect at all:
-/// one could lead off the machine, and ureq cannot limit it to the loopback.
+/// one could lead off the machine, and ureq cannot limit it to the loopback. Nor does it use the
+/// proxy of the environment, which can be on another machine: that one would then read the request
+/// in clear, and look for the server on its own loopback.
 ///
 /// `range_start` adds `Range: bytes=<start>-`, the request libcurl's `CURLOPT_RESUME_FROM_LARGE`
 /// sends for pacman. A server can ignore it and answer `200` with the whole body; the caller
@@ -129,7 +131,7 @@ pub(crate) fn request(
     if is_https(url) {
         request = request.config().https_only(true).build();
     } else {
-        request = request.config().max_redirects(0).build();
+        request = request.config().max_redirects(0).proxy(None).build();
     }
     if let Some(value) = if_modified_since {
         request = request.header("If-Modified-Since", value);

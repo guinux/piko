@@ -13,8 +13,8 @@
 /// A sink is called from whichever worker owns the transfer, so with `ParallelDownloads > 1`
 /// events for different files interleave. So every event but [`Event::Installed`] does one of
 /// two things. It names its file, as [`Event::Started`] and [`Event::Downloaded`] do. Or it is
-/// safe to add up across files, as [`Event::Progress`] is. That one reports a delta rather than
-/// a running total, for exactly this reason. A sink that needs to know which transfers are live pairs `Started`
+/// safe to add up across files, as [`Event::Progress`] and [`Event::Discarded`] are. Those report
+/// a delta rather than a running total, for exactly this reason. A sink that needs to know which transfers are live pairs `Started`
 /// with `Downloaded` by file name.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -25,7 +25,8 @@ pub enum Event {
         file: String,
         /// What kind of file this is.
         kind: Kind,
-        /// `Content-Length`, when the server disclosed one.
+        /// How many bytes are still to come, when the server disclosed it: `Content-Length`.
+        /// Bytes that an earlier attempt left on disk are not part of it.
         ///
         /// Display-only. [`crate::refresh::Limits::max_bytes`] is enforced against bytes
         /// actually received, never against this field. A mirror's header is a claim, not a
@@ -38,11 +39,25 @@ pub enum Event {
         /// total it is showing for the package or database beside it.
         kind: Kind,
         /// Bytes received since the previous event for this file — a delta, not a running
-        /// total.
+        /// total. Bytes that were already on disk are never reported here.
         ///
         /// A total becomes unusable the moment two files are in flight at once. A sink adds
         /// several files' bytes into one figure. It cannot subtract the previous value of a
         /// file it did not last hear from. Summing deltas needs no per-file bookkeeping.
+        bytes: u64,
+    },
+    /// Bytes of a package that were on disk are thrown away, and must be received again.
+    ///
+    /// They were counted: by an earlier [`Event::Progress`], or by the plan, whose download size
+    /// leaves out what an earlier run received. A sink that shows a sum against a total adds
+    /// them to the total. Without that, the sum goes past the total.
+    ///
+    /// Only a package sends this event. A database or a signature that a server cut starts again
+    /// from nothing, with a new [`Event::Started`].
+    Discarded {
+        /// What kind of file they belonged to.
+        kind: Kind,
+        /// How many bytes were thrown away.
         bytes: u64,
     },
     /// A file's bytes are fully received into a temporary, not yet verified or installed.
