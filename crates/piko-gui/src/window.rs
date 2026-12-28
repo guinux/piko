@@ -103,17 +103,16 @@ impl Parts {
         }
     }
 
-    /// Gives `loaded` to the transaction dialog, and tells the screens that ask the service to
-    /// ask again.
-    fn reload(&self, loaded: &Loaded) {
+    /// Gives `loaded` to the transaction dialog, and tells the screens that ask the service that
+    /// their lists are old. `screen` is the one that shows: it alone asks again now.
+    fn reload(&self, loaded: &Loaded, screen: Screen) {
         self.transaction.emit(TransactionInput::Loaded(loaded.clone()));
         // A transaction can change the keyring: a keyring package runs `pacman-key` in its
         // scriptlet.
-        self.keys.emit(KeysInput::Reload);
-        // A transaction can leave a `.pacnew`. The screen counts the files again for the
-        // sidebar, when the service lists them with no password, and asks for the list itself
-        // only when it is shown.
-        self.merge.emit(MergeInput::Reload);
+        self.keys.emit(KeysInput::Reload { shown: screen == Screen::Keys });
+        // A transaction can leave a `.pacnew`. A hidden screen still counts the files again for
+        // the sidebar, when the service lists them with no password.
+        self.merge.emit(MergeInput::Reload { shown: screen == Screen::Merge });
     }
 }
 
@@ -162,6 +161,8 @@ pub(crate) struct WindowWidgets {
     selection: SelectionBar,
     /// The overlay that shows a toast over the window.
     toasts: adw::ToastOverlay,
+    /// The dialog that shows the transaction, until it closes.
+    transaction: Option<adw::Dialog>,
 }
 
 /// The bar under the page: what the selection marks, and the buttons that apply or clear it.
@@ -318,6 +319,7 @@ impl Component for Window {
                 content_view,
                 selection: selection_bar,
                 toasts,
+                transaction: None,
             },
         }
     }
@@ -340,15 +342,18 @@ impl Component for Window {
                 }
             }
             // A transaction changes the files as it runs, and its end reads the system again.
-            WindowInput::Active if self.parts.transaction.widget().parent().is_none() => {
-                if let Some(Ok(system)) = &self.latest {
+            WindowInput::Active if widgets.transaction.is_none() => match &self.latest {
+                Some(Ok(system)) => {
                     let (dbpath, read) = (system.dbpath.clone(), self.reads.last());
                     let input = sender.input_sender().clone();
                     relm4::spawn_blocking(move || {
                         let _ = input.send(WindowInput::Dated(read, Stamp::of(&dbpath)));
                     });
                 }
-            }
+                // The user can have corrected what stopped the last read, as `pacman.conf`.
+                Some(Err(_)) => read_system(&mut self.reads, &sender),
+                None => {}
+            },
             WindowInput::Active => {}
             WindowInput::Dated(read, stamp) => {
                 let changed = matches!(&self.latest, Some(Ok(system)) if system.stamp != stamp);
@@ -367,12 +372,7 @@ impl Component for Window {
                 self.parts.home.emit(HomeInput::Pending(count));
             }
             WindowInput::Transaction(TransactionOutput::Started) => {
-                let dialog = self.parts.transaction.widget();
-                // A dialog that shows is in the window already.
-                if dialog.parent().is_none() {
-                    dialog.present(Some(&widgets.window));
-                    self.parts.transaction.emit(TransactionInput::Presented);
-                }
+                self.present_transaction(widgets);
             }
             WindowInput::Transaction(TransactionOutput::Unattended) => self.unattended.start(),
             WindowInput::Transaction(TransactionOutput::Away) => {
@@ -389,15 +389,18 @@ impl Component for Window {
                 }
             }
             // The dialog cannot close on its own: it decided to close.
-            WindowInput::Transaction(TransactionOutput::Leave) => {
-                self.parts.transaction.widget().force_close();
+            WindowInput::Transaction(TransactionOutput::Leave) => leave_transaction(widgets),
+            WindowInput::Transaction(TransactionOutput::Locked(path)) => {
+                leave_transaction(widgets);
+                let input = self.parts.transaction.sender();
+                transaction::pages::locked(path.as_deref(), &widgets.window, input);
             }
             WindowInput::Transaction(TransactionOutput::History) => {
-                self.parts.transaction.widget().force_close();
+                leave_transaction(widgets);
                 self.select(widgets, Screen::History);
             }
             WindowInput::Transaction(TransactionOutput::ShowPending(path)) => {
-                self.parts.transaction.widget().force_close();
+                leave_transaction(widgets);
                 self.parts.merge.emit(MergeInput::Reveal(path));
                 self.select(widgets, Screen::Merge);
             }
@@ -436,13 +439,22 @@ impl Component for Window {
             }
             return;
         }
-        // A mark the last transaction did is gone: an install that is installed, a removal that
-        // is not. What it did not do stays marked, to try again.
-        if let Ok(system) = &loaded {
-            selection::prune(|name| system.local.get_str(name).is_some());
+        // Each screen says so already.
+        if let (Some(Err(last)), Err(reason)) = (&self.latest, &loaded)
+            && last == reason
+        {
+            return;
         }
-        self.parts.reload(&loaded);
-        let first = self.latest.is_none();
+        // A mark that a transaction which stopped, or another tool, did is gone: an install that
+        // is installed now, a removal that is not. What is left stays marked, to try again.
+        if let Ok(system) = &loaded {
+            let before = self.latest.as_ref().and_then(|latest| latest.as_ref().ok());
+            selection::prune(
+                |name| before.is_none_or(|before| before.local.get_str(name).is_some()),
+                |name| system.local.get_str(name).is_some(),
+            );
+        }
+        self.parts.reload(&loaded, self.screen);
         if let Some(Ok(replaced)) = self.latest.replace(loaded) {
             system::release(replaced);
         }
@@ -452,9 +464,9 @@ impl Component for Window {
         // the end page of a transaction.
         self.stale = Screen::ALL.to_vec();
         self.refresh(self.screen);
-        if first {
-            // The home screen also counts the updates for the sidebar. The user can have left it
-            // before the first read ended.
+        // The sidebar shows the count of the updates, which these two screens alone find. The home
+        // screen finds it on a worker thread, and has few widgets to build.
+        if self.screen != Screen::Updates {
             self.refresh(Screen::Home);
         }
     }
@@ -483,6 +495,23 @@ impl Window {
         }
         // When the window is collapsed, a selection in the sidebar opens the page.
         widgets.split.set_show_content(true);
+    }
+
+    /// Shows the transaction in a dialog over the window, unless one shows it already.
+    fn present_transaction(&self, widgets: &mut WindowWidgets) {
+        if widgets.transaction.is_some() {
+            return;
+        }
+        let content = self.parts.transaction.widget();
+        // The last dialog can still hold the content while it closes.
+        let closing = content.ancestor(adw::Dialog::static_type());
+        if let Some(closing) = closing.and_downcast::<adw::Dialog>() {
+            closing.set_child(gtk::Widget::NONE);
+        }
+        let dialog = transaction::dialog(content, self.parts.transaction.sender());
+        dialog.present(Some(&widgets.window));
+        widgets.transaction = Some(dialog);
+        self.parts.transaction.emit(TransactionInput::Presented);
     }
 
     /// Does what the home screen asks for.
@@ -550,6 +579,13 @@ impl Window {
         }
         // The bar shows while a package is marked.
         widgets.content_view.set_reveal_bottom_bars(!current.is_empty());
+    }
+}
+
+/// Closes the dialog that shows the transaction.
+fn leave_transaction(widgets: &mut WindowWidgets) {
+    if let Some(dialog) = widgets.transaction.take() {
+        dialog.force_close();
     }
 }
 

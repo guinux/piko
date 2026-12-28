@@ -126,17 +126,17 @@ impl Selection {
         self.names.len() != count
     }
 
-    /// Removes the marks a transaction has done: a package to install that is installed, and a
-    /// package to remove that is not. `installed` says whether a package is installed. Whether
-    /// a mark was removed.
-    fn prune(&mut self, installed: impl Fn(&str) -> bool) -> bool {
+    /// Removes the marks that have nothing left to do: a package to install that `installed`
+    /// holds and `before` did not, and a package to remove that `installed` does not hold. A
+    /// package to install that was installed before is marked to be reinstalled. Whether a mark
+    /// was removed.
+    fn prune(&mut self, before: impl Fn(&str) -> bool, installed: impl Fn(&str) -> bool) -> bool {
         let count = self.names.len();
-        let done = match self.kind {
-            Some(Kind::Install) => true,
-            Some(Kind::Remove) => false,
-            None => return false,
-        };
-        self.names.retain(|name| installed(name) != done);
+        match self.kind {
+            Some(Kind::Install) => self.names.retain(|name| before(name) || !installed(name)),
+            Some(Kind::Remove) => self.names.retain(|name| installed(name)),
+            None => {}
+        }
         self.names.len() != count
     }
 
@@ -215,10 +215,10 @@ pub(crate) fn clear() {
     }
 }
 
-/// Removes the marks a transaction has done, once the system is read again. `installed` says
-/// whether a package is installed.
-pub(crate) fn prune(installed: impl Fn(&str) -> bool) {
-    if SELECTION.with_borrow_mut(|selection| selection.prune(installed)) {
+/// Removes the marks that have nothing left to do, once the system is read again. `before` says
+/// whether a package was installed at the read before, and `installed` whether it is now.
+pub(crate) fn prune(before: impl Fn(&str) -> bool, installed: impl Fn(&str) -> bool) {
+    if SELECTION.with_borrow_mut(|selection| selection.prune(before, installed)) {
         send(&Event::Changed);
     }
 }
@@ -341,15 +341,25 @@ mod tests {
         install.toggle("zsh", Kind::Install);
         install.toggle("fish", Kind::Install);
         // zsh is installed now, and fish is not: the transaction stopped before it.
-        assert!(install.prune(|name| name == "zsh"));
+        assert!(install.prune(|_| false, |name| name == "zsh"));
         assert_eq!(names(&install), ["fish"]);
 
         let mut remove = Selection::default();
         remove.toggle("vim", Kind::Remove);
         remove.toggle("nano", Kind::Remove);
-        assert!(remove.prune(|name| name == "nano"));
+        assert!(remove.prune(|_| true, |name| name == "nano"));
         assert_eq!(names(&remove), ["nano"]);
-        assert!(!remove.prune(|name| name == "nano"));
+        assert!(!remove.prune(|_| true, |name| name == "nano"));
+    }
+
+    /// The system is read again whenever another tool changes it. The databases do not tell a
+    /// reinstall that is done from one that is not.
+    #[test]
+    fn a_package_marked_to_be_reinstalled_stays_marked_when_the_system_is_read_again() {
+        let mut selection = Selection::default();
+        selection.toggle("nano", Kind::Install);
+        assert!(!selection.prune(|_| true, |_| true));
+        assert_eq!(names(&selection), ["nano"]);
     }
 
     #[test]

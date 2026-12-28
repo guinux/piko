@@ -13,7 +13,9 @@ use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::accessible;
 use crate::i18n::{self, tr};
+use crate::listing::Listing;
 use crate::service;
+use crate::side_pane::PinnedPane;
 use crate::states::States;
 use crate::transaction::client::Failure;
 use crate::transaction::pages::failure_text;
@@ -213,10 +215,7 @@ fn short_fingerprint(fingerprint: &str) -> String {
 
 #[derive(Debug)]
 pub(crate) struct Keys {
-    /// Whether the screen was shown once: it lists the keys only then.
-    shown: bool,
-    /// The number of the last listing. A listing of an older number is dropped.
-    generation: u64,
+    listing: Listing,
     /// The keys of the last listing.
     keys: Vec<Key>,
     /// The groups of those keys.
@@ -231,19 +230,32 @@ pub(crate) struct Keys {
 
 #[derive(Debug)]
 pub(crate) enum KeysInput {
-    /// The screen is shown: list the keys the first time.
+    /// The screen is shown: list the keys the first time, after a change and after a failure.
     Shown,
-    /// The system was read again, after a transaction: list the keys again if they were.
-    Reload,
+    /// The system was read again: a transaction can have changed the keyring. `shown` when this
+    /// screen shows.
+    Reload { shown: bool },
     /// Show the details of the key at this index.
     Select(usize),
     /// List every key of the group at this index.
     Expand(usize),
 }
 
+/// What a worker task reports.
+#[derive(Debug)]
+pub(crate) enum KeysCommand {
+    /// The keys of the request of this number.
+    Listed(u64, Result<KeyList, Failure>),
+    /// The keys of the quiet request of this number, if the service listed them with no
+    /// password.
+    ListedQuietly(u64, Option<KeyList>),
+}
+
 #[derive(Debug)]
 pub(crate) struct KeysWidgets {
     states: States,
+    /// The list of the keys beside the details of one.
+    pane: PinnedPane,
     page: adw::PreferencesPage,
     shown_groups: Vec<adw::PreferencesGroup>,
     details: gtk::Box,
@@ -255,7 +267,7 @@ impl Component for Keys {
     type Init = ();
     type Root = gtk::Box;
     type Widgets = KeysWidgets;
-    type CommandOutput = (u64, Result<KeyList, Failure>);
+    type CommandOutput = KeysCommand;
 
     fn init_root() -> Self::Root {
         gtk::Box::new(gtk::Orientation::Vertical, 0)
@@ -267,7 +279,6 @@ impl Component for Keys {
         _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let page = adw::PreferencesPage::new();
-        page.set_width_request(320);
         let details = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(20)
@@ -280,29 +291,19 @@ impl Component for Keys {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&details)
             .width_request(300)
-            .css_classes(["view"])
             .build();
-        let paned = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .start_child(&page)
-            .end_child(&aside)
-            .shrink_start_child(false)
-            .shrink_end_child(false)
-            .position(LIST_WIDTH)
-            .vexpand(true)
-            .build();
-        let states = States::new(&paned, "channel-secure-symbolic");
+        let pane = PinnedPane::new(&page, &aside, LIST_WIDTH);
+        let states = States::new(pane.widget(), "channel-secure-symbolic");
         root.append(states.widget());
         let model = Self {
-            shown: false,
-            generation: 0,
+            listing: Listing::default(),
             keys: Vec::new(),
             groups: Vec::new(),
             expanded: Vec::new(),
             selected: None,
             zone: LocalZone::capture(),
         };
-        let widgets = KeysWidgets { states, page, shown_groups: Vec::new(), details };
+        let widgets = KeysWidgets { states, pane, page, shown_groups: Vec::new(), details };
         ComponentParts { model, widgets }
     }
 
@@ -314,16 +315,25 @@ impl Component for Keys {
         _root: &Self::Root,
     ) {
         match input {
-            KeysInput::Shown if !self.shown => {
-                self.shown = true;
-                self.list(widgets, &sender);
+            KeysInput::Shown => {
+                if let Some(number) = self.listing.shown() {
+                    widgets.states.loading();
+                    sender.oneshot_command(async move {
+                        KeysCommand::Listed(number, service::list_keys().await)
+                    });
+                }
             }
-            KeysInput::Shown => {}
-            KeysInput::Reload if self.shown => self.list(widgets, &sender),
-            KeysInput::Reload => {}
+            KeysInput::Reload { shown } => {
+                if let Some(number) = self.listing.changed()
+                    && shown
+                {
+                    list_quietly(number, &sender);
+                }
+            }
             KeysInput::Select(index) => {
                 self.selected = Some(index);
                 self.show_details(widgets);
+                widgets.pane.open();
             }
             KeysInput::Expand(group) => {
                 self.expanded.push(group);
@@ -335,12 +345,21 @@ impl Component for Keys {
     fn update_cmd_with_view(
         &mut self,
         widgets: &mut Self::Widgets,
-        (generation, listed): Self::CommandOutput,
+        command: Self::CommandOutput,
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
-        if generation != self.generation {
+        let (number, listed) = match command {
+            KeysCommand::Listed(number, listed) => (number, listed),
+            KeysCommand::ListedQuietly(number, Some(listed)) => (number, Ok(listed)),
+            KeysCommand::ListedQuietly(_, None) => return,
+        };
+        if !self.listing.is_last(number) {
             return;
+        }
+        let readable = matches!(&listed, Ok((error, ..)) if error.is_empty());
+        if let Some(number) = self.listing.answered(readable) {
+            list_quietly(number, &sender);
         }
         let (error, home, entries, problems) = match listed {
             Ok(listed) => listed,
@@ -386,14 +405,6 @@ impl Component for Keys {
 }
 
 impl Keys {
-    /// Asks the service for the keys.
-    fn list(&mut self, widgets: &KeysWidgets, sender: &ComponentSender<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        widgets.states.loading();
-        sender.oneshot_command(async move { (generation, service::list_keys().await) });
-    }
-
     /// Builds the groups again, with the status and the problems of the last listing.
     fn fill(&self, widgets: &mut KeysWidgets, sender: &ComponentSender<Self>) {
         let status_group = widgets.shown_groups.first().cloned();
@@ -433,8 +444,11 @@ impl Keys {
     fn add_groups(&self, widgets: &mut KeysWidgets, sender: &ComponentSender<Self>) {
         for (index, group) in self.groups.iter().enumerate() {
             let (title, description) = group_title(group);
-            let widget =
-                adw::PreferencesGroup::builder().title(title).description(description).build();
+            // A group reads its texts as markup, and the name of a keyring is the name of a file.
+            let widget = adw::PreferencesGroup::builder()
+                .title(gtk::glib::markup_escape_text(&title))
+                .description(gtk::glib::markup_escape_text(&description))
+                .build();
             widget.set_header_suffix(Some(
                 &gtk::Label::builder()
                     .label(tr!("gui-keys-count", count = group.keys.len()))
@@ -535,6 +549,13 @@ impl Keys {
         }
         facts
     }
+}
+
+/// Asks the service for the keys again, if it lists them with no password.
+fn list_quietly(number: u64, sender: &ComponentSender<Keys>) {
+    sender.oneshot_command(async move {
+        KeysCommand::ListedQuietly(number, service::list_keys_quietly().await)
+    });
 }
 
 fn status_card(status: Status, home: &str) -> gtk::Box {

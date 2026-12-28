@@ -13,6 +13,10 @@
 //! asks whether to close the window, and let the transaction end in the background. At the
 //! end, closing it leaves the end page.
 //!
+//! The component holds the content of the dialog, and the window puts it in a new [`dialog`] each
+//! time it shows. libadwaita leaves the content of a dialog without input when the dialog closes
+//! under an alert or during its opening, so a dialog that closed must not be presented again.
+//!
 //! The dialog decides nothing about packages. It shows what the service sends, and what the
 //! databases of the window say about each package of the plan.
 
@@ -28,9 +32,10 @@ use piko_db::printable;
 use piko_dbus::{TransactionProxy, WireMessage};
 use piko_i18n::{Arg, Message};
 use relm4::adw::prelude::*;
-use relm4::{Component, ComponentParts, ComponentSender, MessageBroker, adw};
+use relm4::{Component, ComponentParts, ComponentSender, MessageBroker, Sender, adw};
 
 use crate::i18n::{self, tr};
+use crate::selection;
 use crate::service;
 use crate::system::{Loaded, System};
 use crate::transaction::client::{Conflict, Details, Event, Failure, Options, Planned, Request};
@@ -45,6 +50,21 @@ pub(crate) static REQUESTS: MessageBroker<TransactionInput> = MessageBroker::new
 pub(crate) fn ask(request: Request) {
     // The dialog lives as long as the window, and nothing is left to ask once it is gone.
     let _ = REQUESTS.sender().send(TransactionInput::Request(request));
+}
+
+/// A new dialog around `content`, the root of the component whose inputs are `input`.
+pub(crate) fn dialog(content: &adw::Bin, input: &Sender<TransactionInput>) -> adw::Dialog {
+    // The dialog never closes on its own: `Dismiss` decides, and the window closes it.
+    let dialog = adw::Dialog::builder()
+        .title(tr!("gui-transaction-title"))
+        .content_width(820)
+        .content_height(720)
+        .can_close(false)
+        .child(content)
+        .build();
+    let input = input.clone();
+    dialog.connect_close_attempt(move |_| input.emit(TransactionInput::Dismiss));
+    dialog
 }
 
 /// The identifier of the message the local database's lock refusal carries.
@@ -90,6 +110,8 @@ pub(crate) struct TransactionDialog {
     /// The request to plan once the transaction that runs ends: the user changed an option of
     /// its plan, or asked for another request after closing the dialog.
     replan: Option<(Request, Options)>,
+    /// The dialog that waits for an answer to the transaction that runs.
+    prompt: Option<pages::Prompt>,
 }
 
 /// One transaction, from its request to its end.
@@ -273,6 +295,9 @@ pub(crate) enum TransactionOutput {
     },
     /// Close the dialog.
     Leave,
+    /// Close the dialog, and say that another transaction holds the system: the service, or the
+    /// lock file at this path.
+    Locked(Option<String>),
     /// The user tried to close the dialog while the transaction runs on its own: ask whether
     /// to close the window, and let the transaction end in the background. Closing the window
     /// while the dialog shows comes here too.
@@ -304,18 +329,12 @@ impl Component for TransactionDialog {
     type Input = TransactionInput;
     type Output = TransactionOutput;
     type Init = ();
-    type Root = adw::Dialog;
+    type Root = adw::Bin;
     type Widgets = Pages;
     type CommandOutput = Command;
 
     fn init_root() -> Self::Root {
-        // The dialog never closes on its own: `Dismiss` decides, and the window closes it.
-        adw::Dialog::builder()
-            .title(tr!("gui-transaction-title"))
-            .content_width(820)
-            .content_height(720)
-            .can_close(false)
-            .build()
+        adw::Bin::new()
     }
 
     fn init(
@@ -325,8 +344,6 @@ impl Component for TransactionDialog {
     ) -> ComponentParts<Self> {
         let pages = Pages::new(sender.input_sender());
         root.set_child(Some(pages.widget()));
-        let input = sender.input_sender().clone();
-        root.connect_close_attempt(move |_| input.emit(TransactionInput::Dismiss));
         let model = Self {
             system: None,
             generation: 0,
@@ -338,6 +355,7 @@ impl Component for TransactionDialog {
             broken_links: false,
             accepted: None,
             replan: None,
+            prompt: None,
         };
         ComponentParts { model, widgets: pages }
     }
@@ -363,7 +381,7 @@ impl Component for TransactionDialog {
                     // The dialog was closed, and the transaction is being cancelled: the
                     // request starts at its end.
                     Some(run) if run.dismissed => {
-                        pages.waiting(&pages::title(&request), false);
+                        pages.cancelling(&pages::title(&request));
                         self.replan = Some((request, Options::default()));
                     }
                     // One transaction at a time: a second request shows the first.
@@ -379,7 +397,7 @@ impl Component for TransactionDialog {
                     .map(|plan| plan.held.clone());
                 match held {
                     Some(held) if !held.is_empty() => {
-                        pages::confirm_held(&held, root, sender.input_sender())
+                        self.prompt = Some(pages::confirm_held(&held, root, sender.input_sender()));
                     }
                     Some(_) => self.commit(pages, &sender),
                     None => {}
@@ -395,6 +413,8 @@ impl Component for TransactionDialog {
                     && self.run.is_none()
                 {
                     self.start(pages, request, options, &sender);
+                    // The lock dialog asks once the transaction dialog closed.
+                    let _ = sender.output(TransactionOutput::Started);
                 }
             }
             TransactionInput::Overwrite => {
@@ -617,15 +637,10 @@ impl TransactionDialog {
         let Some(run) = &mut self.run else { return };
         // Once a transaction is cancelled, only its end is shown.
         run.cancelled = true;
-        match run.proxy {
-            Some(_) => {
-                pages.waiting(&tr!("gui-transaction-cancelling"), false);
-                self.call(sender, |proxy| async move { proxy.cancel().await });
-            }
-            // The service has not answered the request yet: the transaction is cancelled as
-            // soon as it exists.
-            None => pages.waiting(&tr!("gui-transaction-cancelling"), false),
-        }
+        pages.cancelling(&tr!("gui-transaction-cancelling"));
+        // Nothing is called while the service has not answered the request: the transaction is
+        // cancelled as soon as it exists.
+        self.call(sender, |proxy| async move { proxy.cancel().await });
     }
 
     /// Closes the dialog, as the transaction allows. A transaction that waits for an answer is
@@ -669,11 +684,14 @@ impl TransactionDialog {
     /// or shows it.
     fn planned(&mut self, pages: &Pages, planned: Planned, sender: &ComponentSender<Self>) {
         let Some(run) = &mut self.run else { return };
+        // The service sent the plan before it read the cancel.
+        if run.cancelled {
+            return;
+        }
         let as_listed =
             plan::applies_at_once(&run.request, run.details.as_ref(), run.review, &planned.held);
-        let reviewed =
+        let at_once =
             self.last.as_ref().is_some_and(|(_, asked)| plan::skips_review(as_listed, asked));
-        let at_once = reviewed && !run.cancelled;
         run.differs = matches!(run.request, Request::Upgrade { .. }) && !as_listed;
         run.summary = match run.details.take() {
             Some(details) => plan::summarize(&details),
@@ -692,7 +710,7 @@ impl TransactionDialog {
         pages: &Pages,
         event: Event,
         sender: &ComponentSender<Self>,
-        root: &adw::Dialog,
+        root: &adw::Bin,
     ) {
         let Some(run) = &mut self.run else { return };
         match event {
@@ -710,7 +728,11 @@ impl TransactionDialog {
                     pages.planning();
                 }
             }
-            Event::Question(question) => pages::ask(&question, root, sender.input_sender()),
+            // The service asked before it read the cancel, which is the answer.
+            Event::Question(_) if run.cancelled => {}
+            Event::Question(question) => {
+                self.prompt = Some(pages::ask(&question, root, sender.input_sender()));
+            }
             Event::Notice(level, message) => {
                 if let Some(message) = &message {
                     run.locked = run.locked.take().or_else(|| lock_path(message));
@@ -739,7 +761,9 @@ impl TransactionDialog {
                 if matches!(run.request, Request::Refresh { .. }) {
                     pages.refresh_progress(&progress);
                 } else if run.planned.is_none() && progress.phase == piko_dbus::phase::COPY {
-                    pages.copying(&progress);
+                    if !run.cancelled {
+                        pages.copying(&progress);
+                    }
                 } else if run.planned.is_some() {
                     // Before the plan, an upgrade that refreshes first downloads databases. The
                     // stages count the packages alone.
@@ -777,19 +801,21 @@ impl TransactionDialog {
                 pages.refreshed(&file, &result);
                 run.refreshed.push((file, result));
             }
-            Event::Finished(outcome) => self.finish(pages, &outcome, sender, root),
-            Event::Failed(failure) => self.fail(pages, &failure, sender, root),
+            Event::Finished(outcome) => self.finish(pages, &outcome, sender),
+            Event::Failed(failure) => self.fail(pages, &failure, sender),
         }
     }
 
-    fn finish(
-        &mut self,
-        pages: &Pages,
-        outcome: &str,
-        sender: &ComponentSender<Self>,
-        root: &adw::Dialog,
-    ) {
+    /// Closes the dialog that waits for an answer, once the transaction ended.
+    fn withdraw_prompt(&mut self) {
+        if let Some(prompt) = self.prompt.take() {
+            prompt.withdraw();
+        }
+    }
+
+    fn finish(&mut self, pages: &Pages, outcome: &str, sender: &ComponentSender<Self>) {
         let Some(mut run) = self.run.take() else { return };
+        self.withdraw_prompt();
         let changed = matches!(
             outcome,
             piko_dbus::outcome::COMMITTED
@@ -797,6 +823,13 @@ impl TransactionDialog {
                 | piko_dbus::outcome::PART_WAY
                 | piko_dbus::outcome::INCOMPLETE
         ) || !run.refreshed.is_empty();
+        // The targets of a transaction that did its work are marked no more. Neither a reinstall,
+        // nor a virtual package or a group, shows as done in the databases.
+        if outcome == piko_dbus::outcome::COMMITTED
+            && let Request::Install(targets) | Request::Remove(targets) = &run.request
+        {
+            selection::unmark_all(targets);
+        }
         if let Some((request, options)) = self.replan.take()
             && (outcome == piko_dbus::outcome::DECLINED || run.dismissed)
         {
@@ -812,7 +845,9 @@ impl TransactionDialog {
             return;
         }
         run.tracker.finish();
-        if outcome == piko_dbus::outcome::DECLINED {
+        // The service also declines when it had no answer in time, and when it is asked to stop:
+        // the end page then says so.
+        if outcome == piko_dbus::outcome::DECLINED && run.cancelled {
             let _ = sender.output(TransactionOutput::Ended { changed, ending: None });
             pages.idle();
             let _ = sender.output(TransactionOutput::Leave);
@@ -823,8 +858,7 @@ impl TransactionDialog {
         {
             let _ = sender.output(TransactionOutput::Ended { changed, ending: None });
             pages.idle();
-            pages::locked(Some(path), root, sender.input_sender());
-            let _ = sender.output(TransactionOutput::Leave);
+            let _ = sender.output(TransactionOutput::Locked(Some(path.clone())));
             return;
         }
         if outcome == piko_dbus::outcome::COMMITTED
@@ -878,15 +912,10 @@ impl TransactionDialog {
     }
 
     /// Ends the transaction because the service could not be asked, or stopped answering.
-    fn fail(
-        &mut self,
-        pages: &Pages,
-        failure: &Failure,
-        sender: &ComponentSender<Self>,
-        root: &adw::Dialog,
-    ) {
+    fn fail(&mut self, pages: &Pages, failure: &Failure, sender: &ComponentSender<Self>) {
         let queued = self.replan.take();
         let Some(run) = self.run.take() else { return };
+        self.withdraw_prompt();
         // A service that stops in the middle of its work leaves what it did.
         let changed = run.unattended();
         if run.dismissed {
@@ -898,8 +927,11 @@ impl TransactionDialog {
             return;
         }
         // A dismissed authentication dialog of a request is the user's choice: nothing to show.
-        if *failure == Failure::Dismissed {
-            let _ = sender.output(TransactionOutput::Ended { changed: false, ending: None });
+        // So is a cancel before the commit: the service can end the transaction before its
+        // `Start` comes, which then fails.
+        let given_up = run.cancelled && queued.is_none() && run.committed.is_none();
+        if *failure == Failure::Dismissed || given_up {
+            let _ = sender.output(TransactionOutput::Ended { changed, ending: None });
             pages.idle();
             let _ = sender.output(TransactionOutput::Leave);
             return;
@@ -907,11 +939,10 @@ impl TransactionDialog {
         if *failure == Failure::Busy {
             let _ = sender.output(TransactionOutput::Ended { changed: false, ending: None });
             pages.idle();
-            pages::locked(None, root, sender.input_sender());
-            let _ = sender.output(TransactionOutput::Leave);
+            let _ = sender.output(TransactionOutput::Locked(None));
             return;
         }
-        let ending = pages.failed(failure);
+        let ending = pages.failed(failure, &run.notices, &run.refreshed, &run.failed_scriptlets);
         let _ = sender.output(TransactionOutput::Ended { changed, ending: Some(ending) });
     }
 }

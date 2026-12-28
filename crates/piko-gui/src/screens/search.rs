@@ -26,6 +26,8 @@ pub(crate) struct Search {
     list: PackageList,
     /// The number of the last search asked for. A result of an older search is dropped.
     generation: u64,
+    /// The name of the repository whose results the filters keep, or `None` for every one.
+    repository: Option<String>,
     /// The results beside the details of the selected one.
     pane: SidePane,
     entry: gtk::SearchEntry,
@@ -142,7 +144,15 @@ impl Component for Search {
 
         root.append(pane.widget());
         ComponentParts {
-            model: Self { system: None, list, generation: 0, pane, entry, filters },
+            model: Self {
+                system: None,
+                list,
+                generation: 0,
+                repository: None,
+                pane,
+                entry,
+                filters,
+            },
             widgets: SearchWidgets { states, chips, count },
         }
     }
@@ -156,7 +166,14 @@ impl Component for Search {
     ) {
         match input {
             SearchInput::Loaded(Ok(system)) => {
-                fill_chips(&widgets.chips, &system, &sender);
+                // The filter stays on its repository, which can have another index now.
+                let repositories = system
+                    .repositories
+                    .iter()
+                    .map(|repository| (repository.name.as_str(), repository.database.is_ok()));
+                let repository = kept_repository(self.repository.as_deref(), repositories);
+                self.set_repository(&system, repository);
+                fill_chips(&widgets.chips, &system, repository, &sender);
                 self.pane.reload(&system);
                 self.system = Some(system);
                 // The system is read again after a transaction: the query runs again over it.
@@ -190,7 +207,9 @@ impl Component for Search {
                 }
             }
             SearchInput::Repository(repository) => {
-                self.list.set_repository(repository);
+                if let Some(system) = self.system.clone() {
+                    self.set_repository(&system, repository);
+                }
                 self.show(widgets);
             }
             SearchInput::InstalledOnly(installed) => {
@@ -216,16 +235,19 @@ impl Component for Search {
 }
 
 impl Search {
+    /// Keeps the results of the repository of `system` at this index, or every result.
+    fn set_repository(&mut self, system: &System, repository: Option<usize>) {
+        self.repository = repository
+            .and_then(|index| system.repositories.get(index))
+            .map(|repository| repository.name.clone());
+        self.list.set_repository(repository);
+    }
+
     /// Shows the results the filters keep. The details stay as they are until another result
     /// is selected.
     fn show(&self, widgets: &SearchWidgets) {
-        let visible = self.list.visible();
-        widgets.count.set_label(&tr!("gui-search-count", count = visible));
-        if visible == 0 {
-            widgets.states.empty(&tr!("gui-search-none"), None);
-        } else {
-            widgets.states.content();
-        }
+        widgets.count.set_label(&tr!("gui-search-count", count = self.list.visible()));
+        self.list.show_in(&widgets.states);
     }
 }
 
@@ -234,14 +256,20 @@ fn start(states: &States) {
     states.empty(&tr!("gui-search-start"), None);
 }
 
-/// A filter chip for every repository, after the one that keeps them all.
-fn fill_chips(chips: &adw::WrapBox, system: &System, sender: &ComponentSender<Search>) {
+/// A filter chip for every repository, after the one that keeps them all. The chip of the
+/// repository at index `kept` is on, or the first one for `None`.
+fn fill_chips(
+    chips: &adw::WrapBox,
+    system: &System,
+    kept: Option<usize>,
+    sender: &ComponentSender<Search>,
+) {
     while let Some(child) = chips.first_child() {
         chips.remove(&child);
     }
     let all = gtk::ToggleButton::builder()
         .label(tr!("gui-search-all-repositories"))
-        .active(true)
+        .active(kept.is_none())
         .css_classes(["chip"])
         .build();
     let input = sender.input_sender().clone();
@@ -255,6 +283,7 @@ fn fill_chips(chips: &adw::WrapBox, system: &System, sender: &ComponentSender<Se
         let chip = gtk::ToggleButton::builder()
             .label(&repository.name)
             .group(&all)
+            .active(kept == Some(index))
             .sensitive(repository.database.is_ok())
             .css_classes(["chip"])
             .build();
@@ -266,6 +295,16 @@ fn fill_chips(chips: &adw::WrapBox, system: &System, sender: &ComponentSender<Se
         });
         chips.append(&chip);
     }
+}
+
+/// The index of the repository named `kept` in `repositories`, each with whether its database can
+/// be read. A repository with no chip to turn off is not kept.
+fn kept_repository<'a>(
+    kept: Option<&str>,
+    mut repositories: impl Iterator<Item = (&'a str, bool)>,
+) -> Option<usize> {
+    let kept = kept?;
+    repositories.position(|(name, usable)| usable && name == kept)
 }
 
 /// What [`compare`] orders a hit by. An installed package with no repository counts as the
@@ -354,6 +393,20 @@ fn search(system: &System, query: &str) -> Vec<PackageRow> {
 #[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 mod tests {
     use super::*;
+
+    /// The chips are built again at each read of the system, and the filter follows its
+    /// repository by name.
+    #[test]
+    fn the_filter_stays_on_its_repository_when_the_system_is_read_again() {
+        let kept = |name, repositories: &[(&'static str, bool)]| {
+            kept_repository(name, repositories.iter().copied())
+        };
+        assert_eq!(kept(Some("extra"), &[("core", true), ("extra", true)]), Some(1));
+        assert_eq!(kept(Some("extra"), &[("extra", true), ("core", true)]), Some(0));
+        assert_eq!(kept(Some("extra"), &[("core", true), ("extra", false)]), None);
+        assert_eq!(kept(Some("extra"), &[("core", true)]), None);
+        assert_eq!(kept(None, &[("core", true)]), None);
+    }
 
     #[test]
     #[ignore = "reads the system of this machine"]

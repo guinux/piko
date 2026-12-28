@@ -11,6 +11,7 @@ mod accessible;
 mod background;
 mod details;
 mod i18n;
+mod listing;
 mod package_list;
 mod preferences;
 mod screen;

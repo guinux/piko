@@ -115,6 +115,8 @@ pub(crate) struct GroupsWidgets {
     subtitle: gtk::Label,
     /// The text filter of its members.
     entry: gtk::SearchEntry,
+    /// The states of the list of its members.
+    members: States,
     /// The text filter of the groups.
     groups_entry: gtk::SearchEntry,
     /// The button that marks its members to install.
@@ -160,6 +162,7 @@ impl Component for Groups {
             title: browse.title,
             subtitle: browse.subtitle,
             entry: browse.entry,
+            members: browse.members,
             groups_entry,
             install: browse.install,
             remove: browse.remove,
@@ -239,7 +242,10 @@ impl Component for Groups {
                 *widgets.filter.borrow_mut() = text.trim().to_lowercase();
                 widgets.rows.invalidate_filter();
             }
-            GroupsInput::Filter(text) => self.list.set_text(&text),
+            GroupsInput::Filter(text) => {
+                self.list.set_text(&text);
+                self.list.show_in(&widgets.members);
+            }
             GroupsInput::Sort(sort) => {
                 self.sort = sort;
                 let rows = self.open_group().map(|group| sort::rows(&group.members, sort));
@@ -365,6 +371,8 @@ struct MembersPage {
     subtitle: gtk::Label,
     /// The text filter of the members.
     entry: gtk::SearchEntry,
+    /// The states of their list.
+    members: States,
     install: gtk::Button,
     remove: gtk::Button,
 }
@@ -441,8 +449,9 @@ fn members_page(list: &PackageList, sender: &ComponentSender<Groups>) -> Members
     let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
     widget.append(&bar);
     widget.append(&actions);
-    widget.append(list.widget());
-    MembersPage { widget, title, subtitle, entry, install, remove }
+    let members = States::new(list.widget(), "package-x-generic-symbolic");
+    widget.append(members.widget());
+    MembersPage { widget, title, subtitle, entry, members, install, remove }
 }
 
 /// Shows the members of `group` in `list`, sorted by `sort`, and its name and counts above them.
@@ -475,6 +484,7 @@ fn show_members(list: &mut PackageList, widgets: &GroupsWidgets, group: &Group, 
     widgets.remove.set_sensitive(!group.to_remove.is_empty());
     widgets.remove.set_tooltip_text(Some(&remove));
     list.set_rows(sort::rows(&group.members, sort));
+    list.show_in(&widgets.members);
 }
 
 fn fill(rows: &gtk::ListBox, groups: &[Group], sender: &ComponentSender<Groups>) {

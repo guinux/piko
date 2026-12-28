@@ -383,7 +383,7 @@ impl Component for Details {
             }
             DetailsInput::Show(system, key) => {
                 self.back.clear();
-                self.load(widgets, system, key, &sender);
+                self.open(widgets, system, key, &sender);
             }
             DetailsInput::Follow(index) => {
                 let link = usize::try_from(index).ok().and_then(|index| widgets.links.get(index));
@@ -391,7 +391,7 @@ impl Component for Details {
                     (link.cloned(), self.system.clone(), self.key.clone())
                 {
                     self.back.push(shown);
-                    self.load(widgets, system, key, &sender);
+                    self.open(widgets, system, key, &sender);
                 }
             }
             DetailsInput::Back => {
@@ -399,7 +399,7 @@ impl Component for Details {
                     && let Some(key) = self.back.pop()
                 {
                     let key = current_key(&system, key);
-                    self.load(widgets, system, key, &sender);
+                    self.open(widgets, system, key, &sender);
                 } else if self.alone {
                     sender.input(DetailsInput::Close);
                 }
@@ -493,6 +493,9 @@ impl Component for Details {
                 fill(widgets, &info, sender.input_sender());
                 show_marks(widgets, self.package.as_ref());
                 widgets.states.content();
+                if widgets.tabs.active_name().as_deref() == Some(FILES) {
+                    self.read_files(&sender);
+                }
             }
             Read::Files(generation, files) if generation == self.generation => match files {
                 Ok(paths) => {
@@ -551,8 +554,25 @@ impl Details {
         sender.spawn_oneshot_command(move || Read::Files(generation, files(&system, &key)));
     }
 
-    /// Reads `key` in `system` on a worker thread, and shows it once read. Its files are read
-    /// later, by [`Details::read_files`].
+    /// Shows another package than the one shown: `key` in `system`, from its first tab.
+    fn open(
+        &mut self,
+        widgets: &DetailsWidgets,
+        system: Arc<System>,
+        key: PackageKey,
+        sender: &ComponentSender<Self>,
+    ) {
+        widgets.tabs.set_active_name(Some(OVERVIEW));
+        widgets.pages.set_visible_child_name(OVERVIEW);
+        // The filter of the files stays for the next package: it is cleared with its field.
+        if !widgets.files_entry.text().is_empty() {
+            widgets.files_entry.set_text("");
+        }
+        self.load(widgets, system, key, sender);
+    }
+
+    /// Reads `key` in `system` on a worker thread, and shows it once read, on the tab that shows.
+    /// Its files are read later, by [`Details::read_files`].
     fn load(
         &mut self,
         widgets: &DetailsWidgets,
@@ -571,10 +591,6 @@ impl Details {
         widgets.files_entry.set_visible(false);
         self.files.clear();
         self.files_asked = false;
-        // The filter of the files stays for the next package: it is cleared with its field.
-        if !widgets.files_entry.text().is_empty() {
-            widgets.files_entry.set_text("");
-        }
         sender.spawn_oneshot_command(move || match info(&system, &key) {
             Some(info) => Read::Info(generation, Box::new(info)),
             None => Read::Gone(generation),
@@ -712,8 +728,6 @@ fn fill(widgets: &mut DetailsWidgets, info: &Info, input: &Sender<DetailsInput>)
             widgets.required_by_section.set_visible(true);
         }
     }
-    widgets.tabs.set_active_name(Some(OVERVIEW));
-    widgets.pages.set_visible_child_name(OVERVIEW);
 }
 
 /// The icon, the name, the description and the line under them of the package shown, with

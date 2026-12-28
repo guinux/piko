@@ -22,6 +22,7 @@ use relm4::typed_view::list::{RelmListItem, TypedListView};
 
 use crate::i18n::tr;
 use crate::selection::{self, Kind};
+use crate::states::States;
 
 /// The most characters a row keeps for its name. A larger value makes the row of a long name
 /// wider than a collapsed window.
@@ -444,6 +445,15 @@ impl PackageList {
     /// How many rows the filters keep.
     pub(crate) fn visible(&self) -> u32 {
         self.list.view.model().map_or(0, |model| model.n_items())
+    }
+
+    /// Shows `states`, whose content holds the list, or says that the filters keep no row.
+    pub(crate) fn show_in(&self, states: &States) {
+        if self.visible() == 0 {
+            states.empty(&tr!("gui-search-none"), None);
+        } else {
+            states.content();
+        }
     }
 
     /// Keeps the rows filed under the repository at this index, or every row for `None`.

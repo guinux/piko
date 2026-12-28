@@ -298,10 +298,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko check-updates --dbpath` dates the last refresh of the database it reads. It gave the date of the
   log of `pacman.conf`, which is about another database.
 - The columns of `piko list --groups` and of `piko history` line up when a name has accented letters.
+- The transaction dialog of `piko-gui` still answers after the dialog that says that another
+  transaction is in progress. It took no click and no key, and the window behind it was blocked. "Try
+  again" shows the transaction: it ran with nothing on the screen.
+- `piko-gui` says that a cancelled transaction stopped between two steps, and that a refresh which
+  failed changed no package. It said that nothing had changed for the first, and that the packages
+  had changed for the second.
+- The search of `piko-gui` stays on the chosen repository when the system is read again. The button of
+  all the repositories came back on, over the results of one.
+- `piko-gui` asks for the keys again after a failure or a dismissed password, the next time their
+  screen shows. It never asks for them, and for a password, while another screen shows.
+- "Remove the identical files" of `piko-gui` stops at the first password dialog that is dismissed. It
+  asked again for each file. A merge that is dismissed keeps the versions chosen, and the list of the
+  `.pacnew` files follows a transaction while it shows.
+- A package marked to be reinstalled in `piko-gui` stays marked until the transaction is done. The
+  mark was lost each time the system was read again. The mark of a group or of a virtual package goes
+  once it is installed.
+- The history and the keys of `piko-gui` fit in a narrow window: they show the list, then the details
+  of the row that is opened. The details and the close button were cut.
+- `piko-gui` says so when the service gives up a transaction, because nobody answered in time or
+  because it was asked to stop, and offers to try again. The dialog closed with no reason, under a
+  question that stayed open.
+- `piko-gui` keeps the warnings and the log of a transaction on the screen when the service stops
+  before its end.
+- A transaction of `piko-gui` that is being cancelled no longer shows its plan, a question or a
+  request for an authorization, nor an error when it ends before it starts.
+- A refresh in `piko-gui` shows one row for a repository whose name has a dot in it.
+- The sidebar of `piko-gui` counts the updates again after a transaction started from any screen.
+- `piko-gui` reads the system again when the user comes back to it after an error, such as a mistake
+  in `pacman.conf`. It had to be started again.
+- `piko-gui` shows the name of a keyring as it is, with a `<` or a `&` in it.
 - `piko history`, `piko undo` and `piko-gui` say that the log or the history cannot be read, in the
   language of the user. They said in English that it could not be written.
 - `piko undo` and `piko plan --undo` say in the language of the user why there is no undo. They said it
   in English.
+- The history of `piko-gui` says that it shows the last 200 transactions when there are more.
+- `piko-gui` says that no package matches when a filter leaves an empty list of installed packages,
+  of a repository or of a group.
+- The details of a package in `piko-gui` stay on their tab, with the filter of the files, when the
+  system is read again.
+- A screen reader names the line and the version of each choice in a conflict of a `.pacnew`.
 
 ## [1.2.1] - 2026-12-24
 

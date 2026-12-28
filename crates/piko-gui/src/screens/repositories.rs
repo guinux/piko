@@ -78,6 +78,7 @@ pub(crate) struct RepositoriesWidgets {
     subtitle: gtk::Label,
     /// The text filter of its packages.
     entry: gtk::SearchEntry,
+    /// The states of the list of its packages.
     packages: States,
 }
 
@@ -230,6 +231,8 @@ impl Component for Repositories {
                 widgets.title.set_label(&repository.name);
                 widgets.subtitle.set_label("");
                 widgets.entry.set_text("");
+                // The filter, cleared above, reports its change while the packages are read.
+                self.packages.clear();
                 widgets.packages.loading();
                 widgets.pages.set_visible_child_name(PACKAGES);
                 self.list_packages(index, &sender);
@@ -238,7 +241,12 @@ impl Component for Repositories {
                 self.open = None;
                 widgets.pages.set_visible_child_name(LIST);
             }
-            RepositoriesInput::Filter(text) => self.list.set_text(&text),
+            RepositoriesInput::Filter(text) => {
+                self.list.set_text(&text);
+                if !self.packages.is_empty() {
+                    self.list.show_in(&widgets.packages);
+                }
+            }
             RepositoriesInput::Sort(sort) => {
                 self.sort = sort;
                 self.list.set_rows(sort::rows(&self.packages, sort));
@@ -268,7 +276,7 @@ impl Component for Repositories {
             widgets.packages.empty(&tr!("gui-repositories-empty"), None);
         } else {
             self.list.set_rows(sort::rows(&self.packages, self.sort));
-            widgets.packages.content();
+            self.list.show_in(&widgets.packages);
         }
     }
 }

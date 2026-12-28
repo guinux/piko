@@ -93,6 +93,8 @@ pub(crate) struct Found {
 #[derive(Debug)]
 pub(crate) struct InstalledWidgets {
     states: States,
+    /// The states of the list alone, under the filters.
+    packages: States,
     /// The text filter.
     entry: gtk::SearchEntry,
     /// The kind filter, whose toggles show their counts.
@@ -199,7 +201,8 @@ impl Component for Installed {
         top.append(&bar);
         top.append(&orphans_unknown);
         top.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let pane = SidePane::of_packages(&list, list.widget()).with_top(&top);
+        let packages = States::new(list.widget(), "package-x-generic-symbolic");
+        let pane = SidePane::of_packages(&list, packages.widget()).with_top(&top);
         let states = States::new(pane.widget(), "package-x-generic-symbolic");
         root.append(states.widget());
         ComponentParts {
@@ -212,7 +215,14 @@ impl Component for Installed {
                 sort: Sort::Name,
                 reason: Reason::All,
             },
-            widgets: InstalledWidgets { states, entry, toggles, orphans_unknown, mark_orphans },
+            widgets: InstalledWidgets {
+                states,
+                packages,
+                entry,
+                toggles,
+                orphans_unknown,
+                mark_orphans,
+            },
         }
     }
 
@@ -235,10 +245,14 @@ impl Component for Installed {
                 self.reads.forget();
                 widgets.states.unreadable(&reason);
             }
-            InstalledInput::Filter(text) => self.list.set_text(&text),
+            InstalledInput::Filter(text) => {
+                self.list.set_text(&text);
+                self.list.show_in(&widgets.packages);
+            }
             InstalledInput::Reason(reason) => {
                 self.reason = reason;
                 self.list.set_reason(reason);
+                self.list.show_in(&widgets.packages);
                 self.show_mark_orphans(widgets);
             }
             // Each widget reports its change, which filters the list.
@@ -288,6 +302,7 @@ impl Component for Installed {
         }
         self.entries = found.entries;
         self.list.set_rows(rows(&self.entries, self.sort));
+        self.list.show_in(&widgets.packages);
         self.show_mark_orphans(widgets);
         widgets.states.content();
     }

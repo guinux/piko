@@ -22,24 +22,30 @@ pub(crate) async fn list_keys() -> Result<KeyList, Failure> {
     manager().await?.list_keys().await.map_err(failure)
 }
 
+/// The keys, when the service lists them with no password. `None` otherwise.
+pub(crate) async fn list_keys_quietly() -> Option<KeyList> {
+    if !allowed_quietly(action::LIST_KEYS).await {
+        return None;
+    }
+    list_keys().await.ok()
+}
+
 /// The pending files, and the problems met while looking for them.
 pub(crate) async fn list_pending() -> Result<(Vec<PendingEntry>, Vec<WireMessage>), Failure> {
     manager().await?.list_pending().await.map_err(failure)
 }
 
-/// How many pending files the service lists, when it lists them with no password.
-///
-/// polkit is asked first, with no interaction, whether this process may list them. A user
-/// outside an active session would otherwise see a password dialog that nothing asked for.
-/// `None` when the listing would need a password, or fails.
-pub(crate) async fn count_pending() -> Option<usize> {
+/// What [`list_pending`] gives, when the service lists the files with no password. `None`
+/// otherwise.
+pub(crate) async fn list_pending_quietly() -> Option<(Vec<PendingEntry>, Vec<WireMessage>)> {
     if !allowed_quietly(action::LIST_PENDING).await {
         return None;
     }
-    list_pending().await.ok().map(|(entries, _)| entries.len())
+    list_pending().await.ok()
 }
 
-/// Whether polkit grants `action` to this process with no authentication.
+/// Whether polkit grants `action` to this process with no authentication. A user outside an
+/// active session would otherwise see a password dialog that nothing asked for.
 async fn allowed_quietly(action: &str) -> bool {
     let Ok(connection) = zbus::Connection::system().await else { return false };
     let Ok(authority) = AuthorityProxy::new(&connection).await else { return false };

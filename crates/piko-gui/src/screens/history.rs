@@ -12,6 +12,7 @@ use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::accessible;
 use crate::i18n::{self, tr};
+use crate::side_pane::PinnedPane;
 use crate::states::States;
 use crate::system::{Loaded, Reads, System};
 use crate::transaction::{self, client::Request};
@@ -121,6 +122,8 @@ impl Counts {
 pub(crate) struct History {
     /// The transactions, newest first.
     entries: Rc<Vec<Entry>>,
+    /// Whether there are older ones, which the screen does not show.
+    older: bool,
     filter: Filter,
     /// The text a package name must hold, in lowercase. Empty keeps every transaction.
     text: String,
@@ -144,6 +147,8 @@ pub(crate) enum HistoryInput {
     Search(String),
     /// Show the details of the transaction at this index.
     Select(usize),
+    /// Show the details over the list, when the pane is too narrow for both.
+    Open,
     /// Select this transaction: another screen asks for it. The filters are cleared.
     Reveal(Key),
 }
@@ -161,8 +166,8 @@ pub(crate) struct Key {
 /// The transactions, as a worker thread reads them.
 #[derive(Debug)]
 pub(crate) enum Read {
-    /// The transactions, newest first.
-    Entries(Vec<Entry>),
+    /// The transactions, newest first, and whether there are older ones than those.
+    Entries(Vec<Entry>, bool),
     /// The history could not be read.
     Failed(String),
 }
@@ -250,6 +255,8 @@ struct DayList {
 #[derive(Debug)]
 pub(crate) struct HistoryWidgets {
     states: States,
+    /// The list of the transactions beside the details of one.
+    pane: PinnedPane,
     /// The field that filters by package name.
     entry: gtk::SearchEntry,
     /// The filter by kind.
@@ -276,7 +283,8 @@ impl Component for History {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let toggles = adw::ToggleGroup::builder().halign(gtk::Align::Center).build();
+        let toggles =
+            adw::ToggleGroup::builder().halign(gtk::Align::Center).can_shrink(true).build();
         for (name, filter) in FILTERS {
             toggles.add(adw::Toggle::builder().name(name).label(filter_label(filter)).build());
         }
@@ -319,7 +327,6 @@ impl Component for History {
         let list = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&days)
-            .width_request(320)
             .build();
         let details = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -333,25 +340,16 @@ impl Component for History {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&details)
             .width_request(320)
-            .css_classes(["view"])
             .build();
-        let paned = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .start_child(&list)
-            .end_child(&aside)
-            .shrink_start_child(false)
-            .shrink_end_child(false)
-            .position(LIST_WIDTH)
-            .vexpand(true)
-            .build();
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&bar);
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        content.append(&paned);
-        let states = States::new(&content, "document-open-recent-symbolic");
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        top.append(&bar);
+        top.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let pane = PinnedPane::new(&list, &aside, LIST_WIDTH).with_top(&top);
+        let states = States::new(pane.widget(), "document-open-recent-symbolic");
         root.append(states.widget());
         let model = Self {
             entries: Rc::new(Vec::new()),
+            older: false,
             filter: Filter::All,
             text: String::new(),
             selected: None,
@@ -360,7 +358,10 @@ impl Component for History {
             reveal: None,
             generation: Rc::new(Cell::new(0)),
         };
-        ComponentParts { model, widgets: HistoryWidgets { states, entry, toggles, days, details } }
+        ComponentParts {
+            model,
+            widgets: HistoryWidgets { states, pane, entry, toggles, days, details },
+        }
     }
 
     fn update_with_view(
@@ -396,6 +397,7 @@ impl Component for History {
                     self.show_details(widgets);
                 }
             }
+            HistoryInput::Open => widgets.pane.open(),
             HistoryInput::Reveal(key) => {
                 self.filter = Filter::All;
                 self.text.clear();
@@ -406,6 +408,7 @@ impl Component for History {
                     self.selected = Some(index);
                     self.show_details(widgets);
                     self.fill(widgets, &sender);
+                    widgets.pane.open();
                 }
                 // The read under way replaces the list, and selects the transaction again.
                 self.reveal = self.reading.then_some(key);
@@ -426,7 +429,10 @@ impl Component for History {
         self.reading = false;
         let reveal = self.reveal.take();
         let entries = match read {
-            Read::Entries(entries) => entries,
+            Read::Entries(entries, older) => {
+                self.older = older;
+                entries
+            }
             Read::Failed(reason) => {
                 widgets.states.error(&tr!("gui-history-failed"), &reason);
                 return;
@@ -437,9 +443,13 @@ impl Component for History {
             return;
         }
         self.entries = Rc::new(entries);
-        self.selected = reveal
-            .and_then(|key| self.entries.iter().position(|entry| entry.key() == key))
-            .or_else(|| self.entries.iter().position(|entry| self.shows(entry)));
+        let revealed =
+            reveal.and_then(|key| self.entries.iter().position(|entry| entry.key() == key));
+        if revealed.is_some() {
+            widgets.pane.open();
+        }
+        self.selected =
+            revealed.or_else(|| self.entries.iter().position(|entry| self.shows(entry)));
         self.show_details(widgets);
         self.fill(widgets, &sender);
         widgets.states.content();
@@ -476,11 +486,14 @@ impl History {
         let shown: Vec<usize> = (0..self.entries.len())
             .filter(|index| self.entries.get(*index).is_some_and(|entry| self.shows(entry)))
             .collect();
+        // A search that finds nothing here can find an older transaction.
+        let older = self.older.then(|| tr!("gui-history-older", count = SHOWN));
         if shown.is_empty() {
             days.append(
                 &adw::StatusPage::builder()
                     .icon_name("document-open-recent-symbolic")
                     .title(tr!("gui-history-none-kept"))
+                    .description(older.unwrap_or_default())
                     .css_classes(["compact"])
                     .vexpand(true)
                     .build(),
@@ -516,6 +529,9 @@ impl History {
                 }
             }
             if shown.as_slice().is_empty() {
+                if let Some(older) = &older {
+                    days.append(&label(older, &["dim-label", "caption"]));
+                }
                 gtk::glib::ControlFlow::Break
             } else {
                 gtk::glib::ControlFlow::Continue
@@ -636,6 +652,7 @@ fn day_group(
     let others = Rc::clone(lists);
     let rows = Rc::clone(&indices);
     let input = input.clone();
+    let opened = input.clone();
     list.connect_row_selected(move |list, row| {
         let Some(row) = row else { return };
         for other in others.borrow().iter().filter(|other| *other != list) {
@@ -646,6 +663,8 @@ fn day_group(
             input.emit(HistoryInput::Select(index));
         }
     });
+    // An arrow key only selects a row: the details open over the list with a click or Enter.
+    list.connect_row_activated(move |_, _| opened.emit(HistoryInput::Open));
     lists.borrow_mut().push(list.clone());
     (heading, list, indices)
 }
@@ -720,7 +739,7 @@ fn read(system: &System) -> Read {
             for (entry, state) in entries.iter_mut().zip(undo_states(&records, next.as_ref())) {
                 entry.undo = state;
             }
-            Read::Entries(entries)
+            Read::Entries(entries, records.len() > SHOWN)
         }
         Err(reason) => Read::Failed(reason),
     }
@@ -780,7 +799,7 @@ fn newest_entries(records: &[Record], count: usize) -> Vec<Entry> {
 fn records(system: &System) -> Result<Vec<Record>, String> {
     let store = history::store::path(&system.dbpath);
     let mut records = history::read(Some(&system.log_file), Some(&store), &Query::default())
-        .map_err(|problem| problem.to_string())?;
+        .map_err(|problem| i18n::localized(&problem))?;
     records.retain(|record| record.marked.is_empty());
     Ok(records)
 }
@@ -1070,6 +1089,7 @@ mod tests {
         assert_eq!(entry.state, None);
         let history = |filter: Filter, text: &str| History {
             entries: Rc::new(Vec::new()),
+            older: false,
             filter,
             text: text.to_owned(),
             selected: None,
@@ -1190,7 +1210,10 @@ mod tests {
     #[ignore = "reads the system of this machine"]
     fn the_history_is_read_newest_first() {
         let system = System::load().unwrap();
-        let Read::Entries(entries) = read(&system) else { panic!("the history cannot be read") };
+        let Read::Entries(entries, older) = read(&system) else {
+            panic!("the history cannot be read")
+        };
+        assert!(!older || entries.len() == SHOWN);
         assert!(!entries.is_empty());
         assert!(entries.len() <= SHOWN);
         let offered = |entry: &&Entry| matches!(entry.undo, Undo::Next | Undo::Refused(_));

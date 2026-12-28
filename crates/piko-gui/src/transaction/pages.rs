@@ -76,7 +76,7 @@ struct ServicesRow {
 /// The row of one database of a refresh.
 #[derive(Debug)]
 struct DatabaseRow {
-    /// The repository name, which the file names of its databases start with.
+    /// The name of the repository.
     name: String,
     /// What happens to it.
     state: gtk::Label,
@@ -319,6 +319,13 @@ impl Pages {
         self.waiting.set_description(Some(&tr!("gui-transaction-authorizing")));
         self.waiting_cancel.set_visible(cancellable);
         self.show(page::WAITING);
+    }
+
+    /// Shows a spinner under `title`, while the service cancels a transaction. It asks for no
+    /// authorization, and nothing can stop it.
+    pub(crate) fn cancelling(&self, title: &str) {
+        self.waiting(title, false);
+        self.waiting.set_description(None);
     }
 
     /// Says that the service plans the transaction.
@@ -662,7 +669,7 @@ impl Pages {
         if !outcome.refreshed.is_empty() {
             self.end.append(&databases(outcome.refreshed));
         }
-        for section in notice_sections(outcome, &self.offers(outcome)) {
+        for section in notice_sections(outcome.notices, &self.offers(outcome)) {
             self.end.append(&section);
         }
         if !outcome.failed_scriptlets.is_empty() {
@@ -677,21 +684,26 @@ impl Pages {
             self.optional_box.replace(Some(optional));
         }
 
-        // The log stays on the end page, so the output of the scriptlets can be read there.
-        if self.log.char_count() > 0 {
-            self.end.append(&log_expander(&self.log));
-        }
-
+        self.append_log();
         let history = outcome.outcome == piko_dbus::outcome::COMMITTED && !refresh;
-        self.end.append(&self.end_buttons(succeeded, history));
+        let retry = outcome.outcome == piko_dbus::outcome::DECLINED;
+        self.end.append(&self.end_buttons(succeeded, history, retry));
         self.show(page::END);
         let body = notification_body(outcome.outcome, detail, outcome.notices);
         Ending { body, heading, succeeded }
     }
 
+    /// Adds the log to the end page, so the output of the scriptlets can be read there.
+    fn append_log(&self) {
+        if self.log.char_count() > 0 {
+            self.end.append(&log_expander(&self.log));
+        }
+    }
+
     /// The buttons of the end page: to close it, and to show the history when `history` says so
-    /// and the transaction succeeded, or to copy the report when it did not.
-    fn end_buttons(&self, succeeded: bool, history: bool) -> gtk::Box {
+    /// and the transaction succeeded. When it did not, to copy the report if there is one, and to
+    /// ask for the same request when `retry` says so.
+    fn end_buttons(&self, succeeded: bool, history: bool, retry: bool) -> gtk::Box {
         let buttons = gtk::Box::builder().spacing(12).build();
         if succeeded {
             let done = pill(&tr!("gui-end-done"), &["suggested-action"]);
@@ -708,15 +720,23 @@ impl Pages {
                 buttons.append(&history);
             }
         } else {
+            if retry {
+                let retry = pill(&tr!("gui-failed-retry"), &["suggested-action"]);
+                let sent = self.input.clone();
+                retry.connect_clicked(move |_| sent.emit(TransactionInput::Retry));
+                buttons.append(&retry);
+            }
             let close = pill(&tr!("gui-end-close"), &[]);
             let sent = self.input.clone();
             close.connect_clicked(move |_| sent.emit(TransactionInput::Close));
-            let copy =
-                gtk::Button::builder().label(tr!("gui-end-copy")).css_classes(["flat"]).build();
-            let sent = self.input.clone();
-            copy.connect_clicked(move |_| sent.emit(TransactionInput::CopyReport));
             buttons.append(&close);
-            buttons.append(&copy);
+            if !self.report.borrow().is_empty() {
+                let copy =
+                    gtk::Button::builder().label(tr!("gui-end-copy")).css_classes(["flat"]).build();
+                let sent = self.input.clone();
+                copy.connect_clicked(move |_| sent.emit(TransactionInput::CopyReport));
+                buttons.append(&copy);
+            }
         }
         buttons
     }
@@ -884,8 +904,15 @@ impl Pages {
         offers
     }
 
-    /// Shows why the service could not be asked, or that it stopped.
-    pub(crate) fn failed(&self, failure: &Failure) -> Ending {
+    /// Shows why the service could not be asked, or that it stopped. `notices`, `refreshed` and
+    /// `failed_scriptlets` are what it said before that, as in [`Outcome`].
+    pub(crate) fn failed(
+        &self,
+        failure: &Failure,
+        notices: &[(String, String)],
+        refreshed: &[(String, String)],
+        failed_scriptlets: &[(String, String, Vec<String>)],
+    ) -> Ending {
         clear(&self.end);
         self.optional_box.replace(None);
         let (heading, detail) = match failure {
@@ -903,18 +930,20 @@ impl Pages {
             ),
             Failure::Other(reason) => (tr!("gui-failed-other"), printable(reason)),
         };
-        self.report.replace(format!("{heading}\n{detail}"));
+        self.report.replace(format!("{heading}\n{detail}\n{}", report(notices)));
+        self.services_row.replace(None);
         self.end.append(&hero("dialog-error-symbolic", "error", &heading, &detail));
-        let buttons = gtk::Box::builder().spacing(12).build();
-        let close = pill(&tr!("gui-end-close"), &[]);
-        let sent = self.input.clone();
-        close.connect_clicked(move |_| sent.emit(TransactionInput::Close));
-        let retry = pill(&tr!("gui-failed-retry"), &["suggested-action"]);
-        let sent = self.input.clone();
-        retry.connect_clicked(move |_| sent.emit(TransactionInput::Retry));
-        buttons.append(&retry);
-        buttons.append(&close);
-        self.end.append(&buttons);
+        if !refreshed.is_empty() {
+            self.end.append(&databases(refreshed));
+        }
+        for section in notice_sections(notices, &[]) {
+            self.end.append(&section);
+        }
+        if !failed_scriptlets.is_empty() {
+            self.end.append(&scriptlets(failed_scriptlets));
+        }
+        self.append_log();
+        self.end.append(&self.end_buttons(false, false, true));
         self.show(page::END);
         Ending { heading, body: detail, succeeded: false }
     }
@@ -1030,12 +1059,31 @@ pub(crate) fn failure_text(failure: &Failure) -> String {
     tr!("gui-call-failed", reason = reason)
 }
 
+/// A dialog that waits for an answer the transaction needs.
+#[derive(Debug)]
+pub(crate) struct Prompt {
+    dialog: adw::AlertDialog,
+    /// What sends the answer.
+    answer: gtk::glib::SignalHandlerId,
+}
+
+impl Prompt {
+    /// Closes the dialog, if it still shows, with no answer.
+    pub(crate) fn withdraw(self) {
+        // An alert that closes gives its close response, which would cancel the next transaction.
+        self.dialog.disconnect(self.answer);
+        if self.dialog.parent().is_some() {
+            self.dialog.force_close();
+        }
+    }
+}
+
 /// Asks the user to confirm a plan that removes the packages `HoldPkg` covers.
 pub(crate) fn confirm_held(
     held: &[String],
     parent: &impl IsA<gtk::Widget>,
     input: &Sender<TransactionInput>,
-) {
+) -> Prompt {
     let names: Vec<String> = held.iter().map(|name| printable(name)).collect();
     let dialog = adw::AlertDialog::builder()
         .heading(tr!("gui-held-confirm-title", count = held.len()))
@@ -1047,12 +1095,13 @@ pub(crate) fn confirm_held(
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
     let input = input.clone();
-    dialog.connect_response(None, move |_, response| {
+    let answer = dialog.connect_response(None, move |_, response| {
         if response == "apply" {
             input.emit(TransactionInput::ApplyHeld);
         }
     });
     dialog.present(Some(parent));
+    Prompt { dialog, answer }
 }
 
 /// A row that chooses `choice` with the check box it starts with.
@@ -1072,7 +1121,7 @@ pub(crate) fn ask(
     question: &Question,
     parent: &impl IsA<gtk::Widget>,
     input: &Sender<TransactionInput>,
-) {
+) -> Prompt {
     let subject = printable(&question.subject);
     let provider = question.kind == piko_dbus::question::PROVIDER;
     let (heading, body) = match question.kind.as_str() {
@@ -1110,7 +1159,7 @@ pub(crate) fn ask(
     dialog.set_close_response("cancel");
     let input = input.clone();
     let id = question.id;
-    dialog.connect_response(None, move |_, response| {
+    let answer = dialog.connect_response(None, move |_, response| {
         if response == "choose" {
             let chosen = buttons
                 .iter()
@@ -1124,6 +1173,7 @@ pub(crate) fn ask(
         }
     });
     dialog.present(Some(parent));
+    Prompt { dialog, answer }
 }
 
 /// The paths that refused the commit, a few at first.
@@ -1316,6 +1366,14 @@ fn headline(outcome: &Outcome<'_>) -> (&'static str, &'static str, String, Strin
             tr!("gui-end-nothing-detail"),
             true,
         ),
+        // The dialog closes with no page when the user cancels.
+        piko_dbus::outcome::DECLINED => (
+            "dialog-warning-symbolic",
+            "warning",
+            tr!("gui-end-expired"),
+            tr!("gui-end-expired-detail"),
+            false,
+        ),
         piko_dbus::outcome::REFUSED => (
             "dialog-error-symbolic",
             "error",
@@ -1413,27 +1471,24 @@ fn databases(refreshed: &[(String, String)]) -> gtk::Box {
 
 /// A section for each level of notice that `outcome` has: the errors, the facts, the remedies,
 /// the warnings and the notes. `offers` are rows that follow the remedies, in the same list.
-fn notice_sections(outcome: &Outcome<'_>, offers: &[adw::ActionRow]) -> Vec<gtk::Box> {
-    let mut remedies = rows_of(outcome.notices, piko_dbus::level::REMEDY, "go-next-symbolic");
+fn notice_sections(notices: &[(String, String)], offers: &[adw::ActionRow]) -> Vec<gtk::Box> {
+    let mut remedies = rows_of(notices, piko_dbus::level::REMEDY, "go-next-symbolic");
     for offer in offers {
         remedies.get_or_insert_with(boxed_list).append(offer);
     }
     [
+        (rows_of(notices, piko_dbus::level::ERROR, "dialog-error-symbolic"), tr!("gui-end-errors")),
         (
-            rows_of(outcome.notices, piko_dbus::level::ERROR, "dialog-error-symbolic"),
-            tr!("gui-end-errors"),
-        ),
-        (
-            rows_of(outcome.notices, piko_dbus::level::FACT, "dialog-information-symbolic"),
+            rows_of(notices, piko_dbus::level::FACT, "dialog-information-symbolic"),
             tr!("gui-end-facts"),
         ),
         (remedies, tr!("gui-end-remedies")),
         (
-            rows_of(outcome.notices, piko_dbus::level::WARNING, "dialog-warning-symbolic"),
+            rows_of(notices, piko_dbus::level::WARNING, "dialog-warning-symbolic"),
             tr!("gui-end-warnings"),
         ),
         (
-            rows_of(outcome.notices, piko_dbus::level::NOTE, "dialog-information-symbolic"),
+            rows_of(notices, piko_dbus::level::NOTE, "dialog-information-symbolic"),
             tr!("gui-end-notes"),
         ),
     ]
@@ -1613,9 +1668,10 @@ fn disk(change: Change) -> String {
     }
 }
 
-/// The repository a database file of a refresh belongs to: `core` for `core.db`.
+/// The repository a database file of a refresh belongs to: `core` for `core.db`. The name of a
+/// repository can have a dot in it.
 fn repository_of(file: &str) -> &str {
-    file.split('.').next().unwrap_or(file)
+    file.strip_suffix(".db").or_else(|| file.strip_suffix(".files")).unwrap_or(file)
 }
 
 /// The text and the style of what a database of a refresh became.
@@ -1791,9 +1847,7 @@ fn notification_body(outcome: &str, detail: String, notices: &[(String, String)]
             .iter()
             .find(|(level, _)| level == piko_dbus::level::ERROR)
             .map_or(detail, |(_, text)| text.clone()),
-        piko_dbus::outcome::PART_WAY | piko_dbus::outcome::INCOMPLETE => {
-            tr!("gui-notification-see-history")
-        }
+        piko_dbus::outcome::PART_WAY => tr!("gui-notification-see-history"),
         _ => detail,
     }
 }
@@ -1996,13 +2050,67 @@ mod tests {
         assert_eq!(plain(disk(Change::Grows(0))), "No change");
     }
 
+    /// A cancelled commit ran some of its steps, and a refresh that failed changed no package.
+    #[test]
+    fn the_end_page_says_what_changed_as_the_outcome_does() {
+        let summary = Summary::default();
+        let detail = |outcome, request| {
+            let (_, _, _, detail, succeeded) = headline(&Outcome {
+                outcome,
+                request,
+                summary: &summary,
+                planned: None,
+                hooks: 0,
+                notices: &[],
+                refreshed: &[],
+                failed_scriptlets: &[],
+                duration: None,
+                conflicts: (&[], 0),
+                overwrite: false,
+                cascade: false,
+                broken_links: false,
+                left: &[],
+                restart: &[],
+                stale: &[],
+            });
+            assert!(!succeeded, "{outcome}");
+            detail
+        };
+        let install = Request::Install(vec!["vim".to_owned()]);
+        let nothing = "Nothing changed on the system.";
+        assert_eq!(detail(piko_dbus::outcome::REFUSED, &install), nothing);
+        assert_eq!(detail(piko_dbus::outcome::UNCHANGED, &install), nothing);
+        let cancelled = detail(piko_dbus::outcome::CANCELLED, &install);
+        assert!(cancelled.contains("changes that ran before it stopped"), "{cancelled}");
+        // The service gave up: the user cancelled nothing.
+        let expired = detail(piko_dbus::outcome::DECLINED, &install);
+        assert!(expired.contains("No package changed"), "{expired}");
+        for request in [&install, &Request::Refresh { force: false }] {
+            let incomplete = detail(piko_dbus::outcome::INCOMPLETE, request);
+            assert!(incomplete.contains("No package changed"), "{incomplete}");
+        }
+    }
+
+    #[test]
+    fn a_database_belongs_to_its_repository_whose_name_can_have_a_dot() {
+        for (file, repository) in [
+            ("core.db", "core"),
+            ("core.files", "core"),
+            ("my.repo.db", "my.repo"),
+            ("x.files.files", "x.files"),
+        ] {
+            assert_eq!(repository_of(file), repository);
+        }
+    }
+
     #[test]
     fn a_notification_points_to_the_history_instead_of_the_messages_of_the_end_page() {
         let detail = || "Nothing changed on the system.".to_owned();
         let body = |outcome| notification_body(outcome, detail(), &[]);
         let history = tr!("gui-notification-see-history");
         assert_eq!(body(piko_dbus::outcome::PART_WAY), history);
-        assert_eq!(body(piko_dbus::outcome::INCOMPLETE), history);
+        // No history records a refresh.
+        assert_eq!(body(piko_dbus::outcome::INCOMPLETE), detail());
         assert_eq!(body(piko_dbus::outcome::COMMITTED), detail());
         assert_eq!(body(piko_dbus::outcome::REFUSED), detail());
     }

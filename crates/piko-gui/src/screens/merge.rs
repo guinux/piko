@@ -9,6 +9,8 @@
 //! starts a program for a caller. A merge goes with the bytes it was made from, so the service refuses
 //! it when a file changed since.
 
+use std::ops::ControlFlow;
+
 use piko_db::{printable, printable_lines};
 use piko_dbus::{PendingContents, PendingEntry, WireMessage, decode_message, resolution, verdict};
 use piko_txn::merge::{
@@ -17,7 +19,9 @@ use piko_txn::merge::{
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
+use crate::accessible;
 use crate::i18n::{self, tr};
+use crate::listing::Listing;
 use crate::service;
 use crate::states::States;
 use crate::transaction::client::Failure;
@@ -162,14 +166,67 @@ fn render(message: &WireMessage) -> String {
         .map_or_else(|_| tr!("gui-transaction-unreadable"), |message| i18n::render(&message))
 }
 
+/// What became of the resolutions the user asked for together.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Resolutions {
+    /// The pending files the service tried to resolve, absolute: each can have changed.
+    tried: Vec<String>,
+    /// Why each one that failed failed. A dismissed authentication dialog is the user's choice,
+    /// and has nothing to say.
+    failures: Vec<String>,
+}
+
+impl Resolutions {
+    /// Takes in the answer for `pacfile`. `Break` when the service did not take the request: it
+    /// would answer the next one the same way, after another password dialog.
+    fn take(&mut self, pacfile: String, answer: Result<WireMessage, Failure>) -> ControlFlow<()> {
+        let failure = match answer {
+            Ok(message) => {
+                self.tried.push(pacfile);
+                if !message.is_empty() {
+                    self.failures.push(render(&message));
+                }
+                return ControlFlow::Continue(());
+            }
+            Err(failure) => failure,
+        };
+        match failure {
+            Failure::Dismissed => {}
+            Failure::Busy
+            | Failure::Stopping
+            | Failure::NotAuthorized
+            | Failure::Unavailable(_) => self.failures.push(failure_text(&failure)),
+            // The service can have resolved the file before it stopped answering.
+            Failure::Stopped | Failure::File(..) | Failure::Other(_) => {
+                self.tried.push(pacfile);
+                self.failures.push(failure_text(&failure));
+            }
+        }
+        ControlFlow::Break(())
+    }
+}
+
+/// Where the file shown is in `entries`, when the service still lists it as it was. Its
+/// comparison and the sides chosen then stay. The service refuses a merge made from other bytes
+/// than those of the two files, so an old comparison cannot be written. A file whose comparison
+/// failed does not stay: the user can then select it again, which reads it again.
+fn kept(
+    shown: Option<&Entry>,
+    comparison: Option<&Comparison>,
+    entries: &[Entry],
+) -> Option<usize> {
+    if matches!(comparison, Some(Comparison::Failed(_))) {
+        return None;
+    }
+    let shown = shown?;
+    entries.iter().position(|entry| entry == shown)
+}
+
 #[derive(Debug)]
 pub(crate) struct Merge {
-    /// Whether the list is to be asked for again the next time the screen is shown.
-    stale: bool,
-    /// The number of the last listing. An answer of an older one is dropped.
-    generation: u64,
+    listing: Listing,
     entries: Vec<Entry>,
-    /// The file to show once the list comes, absolute.
+    /// The file to read and show once the list comes, absolute.
     wanted: Option<String>,
     /// The file shown.
     selected: Option<usize>,
@@ -185,10 +242,11 @@ pub(crate) struct Merge {
 
 #[derive(Debug)]
 pub(crate) enum MergeInput {
-    /// The screen is shown: list the files, the first time and after a change.
+    /// The screen is shown: list the files the first time, after a change and after a failure.
     Shown,
-    /// A transaction ended: the list is to be asked for again.
-    Reload,
+    /// The system was read again: a transaction can have left a file. `shown` when this screen
+    /// shows.
+    Reload { shown: bool },
     /// List the files again, and show this one, absolute, once listed.
     Reveal(String),
     /// Show the file at this index.
@@ -206,16 +264,19 @@ pub(crate) enum MergeInput {
 /// What a worker task reports.
 #[derive(Debug)]
 pub(crate) enum MergeCommand {
-    /// The list of this number.
+    /// The files of the request of this number.
     Listed(u64, Result<(Vec<PendingEntry>, Vec<WireMessage>), Failure>),
+    /// The files of the quiet request of this number, if the service listed them with no
+    /// password.
+    ListedQuietly(u64, Option<(Vec<PendingEntry>, Vec<WireMessage>)>),
     /// The pair of the read of this number, read.
     Read(u64, Result<PendingContents, Failure>),
     /// The pair of the read of this number, compared.
     Compared(u64, Comparison),
-    /// Each resolution is done: why each one that failed failed.
-    Resolved(Vec<String>),
-    /// The number of pending files of the count of this number, if the service listed them
-    /// with no password.
+    /// The resolutions are done.
+    Resolved(Resolutions),
+    /// The number of pending files, for the quiet request of this number, if the service listed
+    /// them with no password.
     Counted(u64, Option<usize>),
 }
 
@@ -333,8 +394,7 @@ impl Component for Merge {
         root.append(&banner);
         root.append(states.widget());
         let model = Self {
-            stale: true,
-            generation: 0,
+            listing: Listing::default(),
             entries: Vec::new(),
             wanted: None,
             selected: None,
@@ -367,23 +427,30 @@ impl Component for Merge {
         _root: &Self::Root,
     ) {
         match input {
-            MergeInput::Shown if self.stale => self.list(widgets, &sender),
-            MergeInput::Shown => {}
-            MergeInput::Reload => {
-                self.stale = true;
-                self.count(&sender);
+            MergeInput::Shown => {
+                if let Some(number) = self.listing.shown() {
+                    list(number, widgets, &sender);
+                }
+            }
+            MergeInput::Reload { shown } => {
+                if let Some(number) = self.listing.changed() {
+                    if shown {
+                        list_quietly(number, &sender);
+                    } else {
+                        count(number, &sender);
+                    }
+                }
             }
             // The list is asked for again even when it is not stale: the transaction that left
             // the file can end before the window reads the system again.
             MergeInput::Reveal(pacfile) => {
                 self.wanted = Some(pacfile);
-                self.list(widgets, &sender);
+                list(self.listing.ask(), widgets, &sender);
             }
             MergeInput::Open(index) => {
-                if self.selected == Some(index) && self.comparison.is_some() {
-                    return;
+                if self.selected != Some(index) {
+                    self.open(widgets, index, &sender);
                 }
-                self.open(widgets, index, &sender);
             }
             MergeInput::Choose(index, side) => {
                 if let Some(choice) = self.choices.get_mut(index) {
@@ -416,15 +483,15 @@ impl Component for Merge {
                     .collect();
                 self.start_resolving(widgets);
                 sender.oneshot_command(async move {
-                    let mut failures = Vec::new();
+                    let mut resolutions = Resolutions::default();
                     for pacfile in identical {
-                        if let Some(failure) =
-                            resolved(service::resolve_pending(pacfile, resolution::REMOVE).await)
-                        {
-                            failures.push(failure);
+                        let answer =
+                            service::resolve_pending(pacfile.clone(), resolution::REMOVE).await;
+                        if resolutions.take(pacfile, answer).is_break() {
+                            break;
                         }
                     }
-                    MergeCommand::Resolved(failures)
+                    MergeCommand::Resolved(resolutions)
                 });
             }
         }
@@ -438,14 +505,31 @@ impl Component for Merge {
         root: &Self::Root,
     ) {
         match command {
-            MergeCommand::Listed(generation, listed) if generation == self.generation => {
-                self.listed(widgets, listed);
-                if !self.stale {
-                    // The sidebar is gone only when the window is.
-                    let _ = sender.output(self.entries.len());
+            MergeCommand::Listed(number, listed) if self.listing.is_last(number) => {
+                if let Some(number) = self.listing.answered(listed.is_ok()) {
+                    list_quietly(number, &sender);
+                }
+                match listed {
+                    Ok((entries, problems)) => {
+                        let wanted = self.wanted.take();
+                        self.listed(widgets, entries, &problems, wanted, &sender);
+                    }
+                    Err(failure) => {
+                        widgets.banner.set_revealed(false);
+                        widgets
+                            .states
+                            .error(&tr!("gui-merge-unavailable"), &failure_text(&failure));
+                    }
                 }
             }
-            MergeCommand::Counted(generation, Some(count)) if generation == self.generation => {
+            MergeCommand::ListedQuietly(number, Some((entries, problems)))
+                if self.listing.is_last(number) =>
+            {
+                self.listing.answered(true);
+                self.listed(widgets, entries, &problems, None, &sender);
+            }
+            MergeCommand::Counted(number, Some(count)) if self.listing.is_last(number) => {
+                // The sidebar is gone only when the window is.
                 let _ = sender.output(count);
             }
             MergeCommand::Read(read, contents) if read == self.read => match contents {
@@ -469,7 +553,7 @@ impl Component for Merge {
                 self.comparison = Some(comparison);
                 self.show(widgets, &sender);
             }
-            MergeCommand::Resolved(failures) => {
+            MergeCommand::Resolved(Resolutions { tried, failures }) => {
                 self.resolving = false;
                 widgets.detail.set_sensitive(true);
                 widgets.bar.set_sensitive(true);
@@ -482,58 +566,72 @@ impl Component for Merge {
                     dialog.add_response("close", &tr!("gui-end-close"));
                     dialog.present(Some(root));
                 }
-                self.list(widgets, &sender);
+                // A request the service did not take changed nothing: the comparison and the
+                // sides chosen stay.
+                if !tried.is_empty() {
+                    let shown = self.selected.and_then(|index| self.entries.get(index));
+                    self.wanted = shown
+                        .map(|entry| entry.pacfile.clone())
+                        .filter(|file| tried.contains(file));
+                    list(self.listing.ask(), widgets, &sender);
+                }
             }
             _ => {}
         }
     }
 }
 
+/// Asks the service for the pending files.
+fn list(number: u64, widgets: &MergeWidgets, sender: &ComponentSender<Merge>) {
+    widgets.states.loading();
+    sender.oneshot_command(
+        async move { MergeCommand::Listed(number, service::list_pending().await) },
+    );
+}
+
+/// Asks the service for the pending files again, if it lists them with no password.
+fn list_quietly(number: u64, sender: &ComponentSender<Merge>) {
+    sender.oneshot_command(async move {
+        MergeCommand::ListedQuietly(number, service::list_pending_quietly().await)
+    });
+}
+
+/// Counts the pending files for the sidebar, if the service lists them with no password. The
+/// list itself is asked for only when the screen is shown.
+fn count(number: u64, sender: &ComponentSender<Merge>) {
+    sender.oneshot_command(async move {
+        let listed = service::list_pending_quietly().await;
+        MergeCommand::Counted(number, listed.map(|(entries, _)| entries.len()))
+    });
+}
+
 impl Merge {
-    /// Counts the pending files for the sidebar, if the service lists them with no password.
-    /// The list itself is asked for only when the screen is shown.
-    fn count(&mut self, sender: &ComponentSender<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        sender.oneshot_command(async move {
-            MergeCommand::Counted(generation, service::count_pending().await)
-        });
-    }
-
-    /// Asks the service for the pending files.
-    fn list(&mut self, widgets: &MergeWidgets, sender: &ComponentSender<Self>) {
-        self.stale = false;
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        widgets.states.loading();
-        sender.oneshot_command(async move {
-            MergeCommand::Listed(generation, service::list_pending().await)
-        });
-    }
-
-    /// Shows the pending files the service listed.
+    /// Shows the pending files the service listed. `wanted` is a file to read again and show.
     fn listed(
         &mut self,
         widgets: &MergeWidgets,
-        listed: Result<(Vec<PendingEntry>, Vec<WireMessage>), Failure>,
+        entries: Vec<PendingEntry>,
+        problems: &[WireMessage],
+        wanted: Option<String>,
+        sender: &ComponentSender<Self>,
     ) {
-        let (entries, problems) = match listed {
-            Ok(listed) => listed,
-            Err(failure) => {
-                self.stale = true;
-                widgets.banner.set_revealed(false);
-                widgets.bar.set_revealed(false);
-                widgets.states.error(&tr!("gui-merge-unavailable"), &failure_text(&failure));
-                return;
-            }
+        let entries: Vec<Entry> = entries.into_iter().map(Entry::from_entry).collect();
+        let shown = self.selected.and_then(|index| self.entries.get(index));
+        let index = match &wanted {
+            Some(pacfile) => entries.iter().position(|entry| entry.pacfile == *pacfile),
+            None => kept(shown, self.comparison.as_ref(), &entries),
         };
-        // The file asked for from the end of a transaction, or else the file shown before.
-        let shown = self.wanted.take().or_else(|| {
-            self.selected.and_then(|index| self.entries.get(index)).map(|e| e.pacfile.clone())
-        });
-        self.entries = entries.into_iter().map(Entry::from_entry).collect();
+        self.entries = entries;
+        self.selected = if wanted.is_none() { index } else { None };
+        if self.selected.is_none() {
+            // The answer to a read under way is for a file that shows no more.
+            self.read = self.read.wrapping_add(1);
+            self.comparison = None;
+        }
+        // The sidebar is gone only when the window is.
+        let _ = sender.output(self.entries.len());
         clear(&widgets.problems);
-        for problem in &problems {
+        for problem in problems {
             let label = gtk::Label::builder()
                 .label(render(problem))
                 .xalign(0.0)
@@ -553,22 +651,17 @@ impl Merge {
         widgets.banner.set_title(&tr!("gui-merge-identical", count = identical));
         widgets.banner.set_revealed(identical > 0);
         if self.entries.is_empty() {
-            self.selected = None;
             widgets.bar.set_revealed(false);
             widgets.states.empty(&tr!("gui-merge-none"), Some(&tr!("gui-merge-none-detail")));
             return;
         }
         widgets.states.content();
-        self.selected = None;
-        self.comparison = None;
         // Reading a file asks for a password, so no file is opened until the user selects one.
-        // The file shown before stays shown: its password was just given. A file the end of a
-        // transaction asked for opens too: the user chose it there.
-        let index = shown
-            .and_then(|pacfile| self.entries.iter().position(|entry| entry.pacfile == pacfile));
+        // A file the end of a transaction asked for opens: the user chose it there. So does the
+        // file of a resolution that failed: its password was just given.
         let row = index.and_then(|index| widgets.list.row_at_index(i32::try_from(index).ok()?));
         match row {
-            // Selecting the row opens it, through the list's signal.
+            // Selecting the row opens it, through the list's signal, unless it shows already.
             Some(row) => widgets.list.select_row(Some(&row)),
             None => {
                 clear(&widgets.detail);
@@ -722,10 +815,12 @@ impl Merge {
         self.start_resolving(widgets);
         sender.oneshot_command(async move {
             let answer = match merge {
-                Some((pair, merged)) => service::merge_pending(pacfile, pair, merged).await,
-                None => service::resolve_pending(pacfile, chosen).await,
+                Some((pair, merged)) => service::merge_pending(pacfile.clone(), pair, merged).await,
+                None => service::resolve_pending(pacfile.clone(), chosen).await,
             };
-            MergeCommand::Resolved(resolved(answer).into_iter().collect())
+            let mut resolutions = Resolutions::default();
+            let _ = resolutions.take(pacfile, answer);
+            MergeCommand::Resolved(resolutions)
         });
     }
 
@@ -734,15 +829,6 @@ impl Merge {
         widgets.detail.set_sensitive(false);
         widgets.bar.set_sensitive(false);
         widgets.banner.set_sensitive(false);
-    }
-}
-
-/// Why a resolution failed, or `None` when it succeeded.
-fn resolved(answer: Result<WireMessage, Failure>) -> Option<String> {
-    match answer {
-        Ok(message) if message.is_empty() => None,
-        Ok(message) => Some(render(&message)),
-        Err(failure) => Some(failure_text(&failure)),
     }
 }
 
@@ -1039,6 +1125,7 @@ fn conflict_card(
                 .active(chosen == Some(side))
                 .valign(gtk::Align::Center)
                 .build();
+            accessible::label(&check, &tr!("gui-merge-choose-side", line = line, side = label));
             check.set_group(group.as_ref());
             group.get_or_insert_with(|| check.clone());
             let input = input.clone();
@@ -1406,6 +1493,49 @@ mod tests {
         assert!(can_apply(Some(resolution::MERGE), &[]));
         assert_eq!(sides(&[Some(Side::Theirs)]), Some(vec![Side::Theirs]));
         assert_eq!(sides(&[Some(Side::Theirs), None]), None);
+    }
+
+    /// A dismissed password dialog, or a service that is busy, ends a removal of several files:
+    /// the next file would ask again. A file the service could not resolve does not.
+    #[test]
+    fn a_request_the_service_does_not_take_ends_the_resolutions() {
+        let file = |name: &str| format!("/etc/{name}.pacnew");
+        let refused = piko_dbus::encode_message(&piko_i18n::Message::new("txn-error-other"));
+        let mut resolutions = Resolutions::default();
+        assert!(resolutions.take(file("a"), Ok(WireMessage::new())).is_continue());
+        assert!(resolutions.take(file("b"), Ok(refused)).is_continue());
+        assert_eq!(resolutions.failures.len(), 1);
+        assert!(resolutions.take(file("c"), Err(Failure::Dismissed)).is_break());
+        assert_eq!(resolutions.tried, [file("a"), file("b")]);
+        assert_eq!(resolutions.failures.len(), 1);
+
+        let after = |failure| {
+            let mut resolutions = Resolutions::default();
+            assert!(resolutions.take(file("a"), Err(failure)).is_break());
+            (resolutions.tried.len(), resolutions.failures.len())
+        };
+        assert_eq!(after(Failure::Dismissed), (0, 0));
+        assert_eq!(after(Failure::Busy), (0, 1));
+        assert_eq!(after(Failure::NotAuthorized), (0, 1));
+        // The service can have resolved the file before it stopped.
+        assert_eq!(after(Failure::Stopped), (1, 1));
+    }
+
+    #[test]
+    fn the_file_shown_keeps_its_choices_while_the_service_lists_it_unchanged() {
+        let other = Entry { pacfile: "/etc/a.pacnew".to_owned(), ..entry("pacnew", "") };
+        let shown = entry("pacnew", verdict::DIFFERS);
+        let pair = Pair { target: None, pacfile: None };
+        let read = Comparison::Read { target_found: true, merged: None, pair };
+        let entries = [other, shown.clone()];
+        assert_eq!(kept(Some(&shown), Some(&read), &entries), Some(1));
+        // The pair is still being read.
+        assert_eq!(kept(Some(&shown), None, &entries), Some(1));
+        let updated = Entry { version: "2-1".to_owned(), ..shown.clone() };
+        assert_eq!(kept(Some(&updated), Some(&read), &entries), None);
+        let failed = Comparison::Failed(String::new());
+        assert_eq!(kept(Some(&shown), Some(&failed), &entries), None);
+        assert_eq!(kept(None, None, &entries), None);
     }
 
     /// The preview numbers the lines of the merged file, not those of the installed one, and a
