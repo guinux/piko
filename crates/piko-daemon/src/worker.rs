@@ -39,6 +39,7 @@ use piko_txn::{
 
 use crate::authority::Authority;
 use crate::emitter::Emitter;
+use crate::inhibit::{self, AwakeLock};
 use crate::service::{Reservation, Service};
 use crate::transaction::{Control, Phase, SharedPhase, TransactionObject};
 
@@ -657,6 +658,18 @@ impl Worker {
         self.execute(system, plan, &source, check_space, request, &problems_shown)
     }
 
+    /// The lock that refuses a shutdown and a suspend, or `None` when logind gives none.
+    fn keep_awake(&self) -> Option<AwakeLock> {
+        if !self.service.config.keep_awake {
+            return None;
+        }
+        inhibit::keep_awake(&self.connection)
+            .inspect_err(|error| {
+                eprintln!("piko-daemon: a shutdown can interrupt this transaction: {error}");
+            })
+            .ok()
+    }
+
     /// Runs `plan` through `piko_txn::session::execute`, and names its outcome.
     fn execute(
         &self,
@@ -686,7 +699,9 @@ impl Worker {
             .cancel(self.cancel.clone());
 
         let mut observer = Signals { emitter: &self.emitter, hook: String::new(), problems_shown };
+        let awake = self.keep_awake();
         let executed = session::execute(transaction, source, &mut observer);
+        drop(awake);
         if let Some(error) = &executed.lock_not_removed {
             self.emitter.notice(level::WARNING, &with_cause(error));
         }

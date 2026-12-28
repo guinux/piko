@@ -1,4 +1,4 @@
-//! The service on a real bus: a private `dbus-daemon`, with a stand-in for polkit on it.
+//! The service on a real bus: a private `dbus-daemon`, with stand-ins for polkit and logind on it.
 //!
 //! The socket-pair tests cannot hold what needs a bus: a sender on each message, signals that go
 //! to one name, `NameOwnerChanged`, and a bus that closes the connection of a malformed message. These tests start `/usr/bin/dbus-daemon`, which is not
@@ -8,7 +8,7 @@
 #![expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -22,7 +22,7 @@ use zbus::{MatchRule, MessageStream, OwnedVariant, interface};
 
 use crate::authority::Authority;
 use crate::emitter::Emitter;
-use crate::service::Service;
+use crate::service::{Config, Service};
 use crate::tests::{Guard, System, config, next};
 
 /// A private bus, stopped when this is dropped.
@@ -136,7 +136,7 @@ fn serve_polkit(bus: &Bus, system: &System, stand_in: Polkit) -> Served {
     })
     .unwrap();
 
-    let service = Service::new(config(system.conf()));
+    let service = Service::new(Config { keep_awake: true, ..config(system.conf()) });
     let connection = bus.connect();
     let (authority, departures) = zbus::block_on(async {
         let authority = Arc::new(Authority::polkit(&connection).await?);
@@ -290,6 +290,78 @@ fn a_caller_that_leaves_frees_the_service() {
     assert!(system.installed());
     let next_caller = bus.connect();
     assert!(zbus::block_on(remove_foo(&next_caller)).is_ok());
+}
+
+/// Removes `foo` through a transaction of `caller`, and returns its outcome.
+fn commit_removal(caller: &zbus::Connection) -> String {
+    zbus::block_on(async {
+        let transaction = transaction(caller, remove_foo(caller).await.unwrap()).await;
+        let mut planned = transaction.receive_planned().await.unwrap();
+        let mut finished = transaction.receive_finished().await.unwrap();
+        transaction.start().await.unwrap();
+        next(&mut planned).await;
+        transaction.commit().await.unwrap();
+        next(&mut finished).await.args().unwrap().outcome
+    })
+}
+
+/// A stand-in for logind: what each `Inhibit` asked for, whether `foo` was still installed then,
+/// and the other end of the descriptor it gave, which reads the end of file once the lock is
+/// released.
+struct Logind {
+    entry: std::path::PathBuf,
+    asked: Arc<Mutex<Vec<(String, String, bool)>>>,
+    held: Arc<Mutex<Option<std::io::PipeReader>>>,
+}
+
+#[interface(name = "org.freedesktop.login1.Manager")]
+impl Logind {
+    async fn inhibit(
+        &self,
+        what: String,
+        _who: String,
+        _why: String,
+        mode: String,
+    ) -> zbus::OwnedFd {
+        self.asked.lock().unwrap().push((what, mode, self.entry.exists()));
+        let (reader, writer) = std::io::pipe().unwrap();
+        *self.held.lock().unwrap() = Some(reader);
+        std::os::fd::OwnedFd::from(writer).into()
+    }
+}
+
+/// A commit takes the lock of logind before its first step and releases it before `Finished`. With
+/// no logind on the bus, it runs without the lock.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_commit_keeps_the_machine_on_until_it_ends() {
+    let _guard = Guard::new();
+    let (bus, system) = (Bus::start(), System::new());
+    let _served = serve(&bus, &system, true);
+    assert_eq!(commit_removal(&bus.connect()), outcome::COMMITTED);
+    assert!(!system.installed());
+
+    let (bus, system) = (Bus::start(), System::new());
+    let logind = Logind {
+        entry: system.root().join("var/lib/pacman/local/foo-1.0.0-1"),
+        asked: Arc::default(),
+        held: Arc::default(),
+    };
+    let (asked, held) = (Arc::clone(&logind.asked), Arc::clone(&logind.held));
+    let login1 = bus.connect();
+    zbus::block_on(async {
+        login1.object_server().at("/org/freedesktop/login1", logind).await?;
+        login1.request_name("org.freedesktop.login1").await
+    })
+    .unwrap();
+    let _served = serve(&bus, &system, true);
+    assert_eq!(commit_removal(&bus.connect()), outcome::COMMITTED);
+
+    let asked_for = ("shutdown:sleep".to_owned(), "block".to_owned(), true);
+    assert_eq!(*asked.lock().unwrap(), [asked_for]);
+    let mut reader = held.lock().unwrap().take().unwrap();
+    // The end of file comes only when no descriptor of the lock is left. `Guard` ends a wait.
+    assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 0);
 }
 
 /// The bus closes the connection of a service that sends a NUL, which would stop the commit that

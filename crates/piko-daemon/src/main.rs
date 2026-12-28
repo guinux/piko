@@ -27,6 +27,7 @@ mod background;
 #[cfg(test)]
 mod bus_tests;
 mod emitter;
+mod inhibit;
 mod keys;
 mod manager;
 mod pending;

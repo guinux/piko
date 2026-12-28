@@ -91,6 +91,7 @@ pub(crate) fn config(pacman_conf: PathBuf) -> Config {
         ownership: piko_txn::extract::Ownership::Inherit,
         staging: std::env::temp_dir()
             .join(format!("piko-daemon-test-{}-{number}", std::process::id())),
+        keep_awake: false,
     }
 }
 

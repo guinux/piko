@@ -57,6 +57,9 @@ pub(crate) struct Config {
     /// creates it with mode 0700 for each copy, and removes it after. Not in `/run`, which a
     /// tmpfs holds in memory: a copy can be as large as a package file.
     pub(crate) staging: PathBuf,
+    /// Whether a commit asks logind to refuse a shutdown and a suspend. Always in the service; a
+    /// test on a socket pair has no logind to answer it.
+    pub(crate) keep_awake: bool,
 }
 
 impl Config {
@@ -68,6 +71,7 @@ impl Config {
             zone: LocalZone::capture(),
             ownership: Ownership::FromArchive,
             staging: PathBuf::from("/var/cache/piko-daemon"),
+            keep_awake: true,
         }
     }
 }
@@ -400,6 +404,7 @@ mod tests {
             zone: LocalZone::UTC,
             ownership: Ownership::Inherit,
             staging: PathBuf::from("/nonexistent"),
+            keep_awake: false,
         })
     }
 

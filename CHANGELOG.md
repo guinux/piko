@@ -54,6 +54,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   install the keyring package of the distribution first, or add and locally sign the key of another
   repository. `piko-gui` shows it under "What to do". The refusal of the signature of a package names
   its repository.
+- While a transaction of `piko-gui` changes the system, logind refuses a shutdown, a restart and a
+  suspend, and names piko as the reason. This holds for root too: an administrator must authenticate
+  to ignore the lock. Closing the lid can still suspend the machine: `LidSwitchIgnoreInhibited` of
+  `logind.conf` decides it.
 - `piko-gui` shows, with the plan, what the command prints: the updates that `IgnorePkg` and `IgnoreGroup`
   hold back, the replacements that are not made, the broken dependencies of the installed packages,
   the dependency cycles, and the choices where pacman would have tried another package first. An
