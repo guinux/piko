@@ -208,6 +208,9 @@ txn-record-log = impossible d'écrire le journal des transactions dans { $path }
 txn-record-store = impossible d'écrire l'historique des transactions dans { $path }{"\u00A0"}: { $reason }
 txn-record-sync = impossible d'écrire l'enregistrement des bases rafraîchies dans { $path }{"\u00A0"}: { $reason }
 
+# The log or the history could not be read. $reason is English text.
+txn-record-unreadable = impossible de lire l'historique des transactions dans { $path }{"\u00A0"}: { $reason }
+
 # The stash keeps a copy of each file a transaction destroys that no package holds. $reason is one
 # of the four messages that follow, or what the system answered.
 txn-stash-not-kept = aucune copie de { $path } n'est gardée{"\u00A0"}: { $reason }

@@ -515,6 +515,7 @@ impl Localize for RecordProblem {
             Self::Log { path, reason } => ("txn-record-log", path, reason),
             Self::Store { path, reason } => ("txn-record-store", path, reason),
             Self::Sync { path, reason } => ("txn-record-sync", path, reason),
+            Self::Unreadable { path, reason } => ("txn-record-unreadable", path, reason),
         };
         Message::new(id).arg("path", shown(path)).arg("reason", said(reason))
     }
@@ -1182,7 +1183,8 @@ mod tests {
         let records = [
             RecordProblem::Log { path: path(), reason: reason.clone() },
             RecordProblem::Store { path: path(), reason: reason.clone() },
-            RecordProblem::Sync { path: path(), reason },
+            RecordProblem::Sync { path: path(), reason: reason.clone() },
+            RecordProblem::Unreadable { path: path(), reason },
         ];
         let mut all: Vec<(String, Message)> =
             space.iter().map(|each| (each.to_string(), each.message())).collect();

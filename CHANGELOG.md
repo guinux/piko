@@ -136,6 +136,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     earlier one. Code that builds a `Record` must add it. `pacnew` and `pacsave` now also name the
     files that a transaction of pacman left;
   - `piko_txn::hook::Problem` has `NotRun`, and `piko_txn::space::Problem` has `NotListed`;
+  - `piko_txn::history::Problem` has `Unreadable`, which `piko_txn::history::read` returns in place of
+    `Log` and `Store`. Those two are now about a write alone;
   - `piko_txn::session::Catalog` has `unopened`, the repositories whose database could not be opened.
     Code that builds a `Catalog` must fill it: `piko_txn::session::RepositorySet::new` sorts what
     `open_repositories` returns. The refusal is `PrepareFailure::Repositories`, and

@@ -322,10 +322,11 @@ impl Outcome {
     }
 }
 
-/// A problem writing one of the records.
+/// A problem with one of the records.
 ///
-/// Returned on [`crate::Report`] rather than raised, because neither record may fail a
-/// transaction. See this module's documentation.
+/// A problem writing one is returned on [`crate::Report`] rather than raised, because neither
+/// record may fail a transaction. See this module's documentation. [`read`] returns the only
+/// problem of a read, [`Problem::Unreadable`].
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Problem {
@@ -350,6 +351,14 @@ pub enum Problem {
     #[error("cannot write the record of the refreshed databases at {}: {reason}", path.display())]
     Sync {
         /// The record that was tried.
+        path: PathBuf,
+        /// The underlying failure.
+        reason: String,
+    },
+    /// The `LogFile` or the history store exists, and could not be read.
+    #[error("cannot read the transaction history in {}: {reason}", path.display())]
+    Unreadable {
+        /// The file that was tried.
         path: PathBuf,
         /// The underlying failure.
         reason: String,
@@ -525,22 +534,21 @@ pub struct Query {
 ///
 /// # Errors
 ///
-/// [`Problem`] if a file exists but cannot be read.
+/// [`Problem::Unreadable`] if a file exists but cannot be read.
 pub fn read(
     log: Option<&Path>,
     store: Option<&Path>,
     query: &Query,
 ) -> Result<Vec<Record>, Problem> {
+    let unreadable = |path: &Path, error: &std::io::Error| Problem::Unreadable {
+        path: path.to_path_buf(),
+        reason: piko_db::with_causes(error),
+    };
     let sessions = match log {
         Some(path) => match pacman_log::read(path) {
             Ok(lines) => pacman_log::sessions(&lines),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                return Err(Problem::Log {
-                    path: path.to_path_buf(),
-                    reason: piko_db::with_causes(&error),
-                });
-            }
+            Err(error) => return Err(unreadable(path, &error)),
         },
         None => Vec::new(),
     };
@@ -548,11 +556,8 @@ pub fn read(
     let entries = match store {
         // The limit is applied after merging, so the store is read whole up to its own tail
         // bound. Trimming here would drop detail for a session the log still shows.
-        Some(path) => {
-            store::read_last(path, usize::MAX, store::DEFAULT_TAIL_BYTES).map_err(|error| {
-                Problem::Store { path: path.to_path_buf(), reason: piko_db::with_causes(&error) }
-            })?
-        }
+        Some(path) => store::read_last(path, usize::MAX, store::DEFAULT_TAIL_BYTES)
+            .map_err(|error| unreadable(path, &error))?,
         None => Vec::new(),
     };
 
@@ -1033,6 +1038,20 @@ mod tests {
 
     fn entry(raw: &str) -> EntryName {
         EntryName::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_names_its_file_and_a_missing_one_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let (unusable, missing) = (dir.path(), dir.path().join("missing"));
+        for (log, store) in [(unusable, missing.as_path()), (missing.as_path(), unusable)] {
+            let problem = read(Some(log), Some(store), &Query::default()).unwrap_err();
+            assert!(
+                matches!(&problem, Problem::Unreadable { path, .. } if path == unusable),
+                "{problem}"
+            );
+        }
+        assert!(read(Some(&missing), Some(&missing), &Query::default()).unwrap().is_empty());
     }
 
     #[test]
