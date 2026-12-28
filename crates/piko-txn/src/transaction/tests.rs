@@ -379,11 +379,7 @@ fn a_transaction_that_breaks_a_repository_package_is_refused() {
 
     let local = LocalDatabase::open(db.path().join("local")).unwrap();
     let installed = local.iter().map(|package| (package.name().clone(), package.entry().clone()));
-    let undoes = crate::plan::Undoing {
-        id: "1".to_owned(),
-        installed: installed.collect(),
-        reasons: HashMap::new(),
-    };
+    let undoes = crate::plan::Undoing { id: "1".to_owned(), installed: installed.collect() };
     let undo = Transaction { undoes: Some(undoes), ..transaction() };
     assert_eq!(undo.verify(&lock, &source).unwrap().link_problems(), problems);
     let allowed = transaction().allow_broken_links(true).verify(&lock, &source).unwrap();

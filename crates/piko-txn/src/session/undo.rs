@@ -73,9 +73,6 @@ pub struct Undo {
     /// The install reason of each file in [`Undo::files`] that the history holds, by name. A
     /// package whose reason changed since is left out.
     reasons: HashMap<String, PackageInstallReason>,
-    /// The install reason that each installed package of the undo had when [`Undo::reasons`] was
-    /// decided, by name.
-    found_reasons: HashMap<String, Option<PackageInstallReason>>,
 }
 
 impl Undo {
@@ -280,7 +277,8 @@ impl Selected<'_> {
             return false;
         };
         let left = next.former.iter().find(|former| former.entry.name_str() == name);
-        left.is_none_or(|left| crate::plan::recorded_reason(package) != Some(left.reason))
+        let now = package.eager().ok().and_then(|eager| eager.recorded_install_reason());
+        left.is_none_or(|left| now != Some(left.reason))
     }
 
     /// Whether a transaction before this one installed `name` at `date`.
@@ -523,12 +521,8 @@ pub fn find_undo(
     let mut removals = Vec::new();
     let mut wanted = Vec::new();
     let mut reasons = HashMap::new();
-    let mut found_reasons = HashMap::new();
     let mut assumed_explicit = Vec::new();
     for change in &selected.changes {
-        if let Some(package) = local.get_str(change.name) {
-            found_reasons.insert(change.name.to_owned(), crate::plan::recorded_reason(package));
-        }
         let Some(before) = change.before else {
             removals.push(change.name.to_owned());
             continue;
@@ -581,7 +575,6 @@ pub fn find_undo(
             .cloned()
             .collect(),
         reasons,
-        found_reasons,
     })
 }
 
@@ -682,7 +675,6 @@ impl PreparedUndo<'_> {
         let undoes = Undoing {
             id: self.undo.id.clone(),
             installed: installed.map(|entry| (entry.name().clone(), entry.clone())).collect(),
-            reasons: self.undo.found_reasons.clone(),
         };
         Ok(plan.undoing(undoes, &self.undo.reasons))
     }

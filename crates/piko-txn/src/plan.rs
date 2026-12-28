@@ -15,7 +15,6 @@ use alpm_types::{Architecture, PackageFileName, PackageInstallReason};
 use piko_db::EntryName;
 use piko_db::compression;
 use piko_db::config::RepositoryConfig;
-use piko_db::local::LocalPackage;
 use piko_db::repo::RepoName;
 use piko_db::solve::{Origin, Plan, SolvableId, Step as SolveStep, Universe};
 use piko_sig::Policy;
@@ -102,6 +101,8 @@ pub struct TransactionPlan {
     named: HashMap<String, PathBuf>,
     verification: Verification,
     undoes: Option<Undoing>,
+    /// See [`reasons_read`].
+    reasons_read: HashMap<String, PackageInstallReason>,
     /// The installed and named packages that no repository holds. `None` when the plan was solved
     /// over no repository.
     foreign: Option<BTreeSet<String>>,
@@ -116,13 +117,6 @@ pub(crate) struct Undoing {
     pub(crate) id: String,
     /// Every package that was installed, by name.
     pub(crate) installed: HashMap<alpm_types::Name, EntryName>,
-    /// The [`recorded_reason`] of each installed package that a step replaces or removes, by name.
-    pub(crate) reasons: HashMap<String, Option<PackageInstallReason>>,
-}
-
-/// The install reason in the entry of `package`, or `None` when it cannot be read.
-pub(crate) fn recorded_reason(package: &LocalPackage) -> Option<PackageInstallReason> {
-    package.eager().ok().and_then(|eager| eager.recorded_install_reason())
 }
 
 /// A [`TransactionPlan`] taken apart, for [`crate::Transaction::from_plan`].
@@ -133,6 +127,7 @@ pub(crate) struct Parts {
     pub(crate) policies: HashMap<String, Policy>,
     pub(crate) verification: Verification,
     pub(crate) undoes: Option<Undoing>,
+    pub(crate) reasons_read: HashMap<String, PackageInstallReason>,
     pub(crate) foreign: Option<BTreeSet<String>>,
     pub(crate) updates_system: bool,
 }
@@ -190,6 +185,7 @@ impl TransactionPlan {
             named,
             verification,
             undoes: None,
+            reasons_read: reasons_read(universe, built, targets, reasons),
             foreign: foreign(universe),
             updates_system: false,
         })
@@ -210,6 +206,7 @@ impl TransactionPlan {
             named: HashMap::new(),
             verification: Verification::Disabled,
             undoes: None,
+            reasons_read: HashMap::new(),
             foreign: None,
             updates_system: false,
         }
@@ -237,6 +234,13 @@ impl TransactionPlan {
             entries.push(solvable.entry().clone());
         }
         Ok(Self::removal(entries, no_save))
+    }
+
+    /// This removal as one that swept the dependencies nothing needs any more, which `plan` names. A
+    /// package that was marked as explicit since is not one of them, so its transaction refuses.
+    pub(crate) fn sweeping(mut self, universe: &Universe<'_>, plan: &Plan) -> Self {
+        self.reasons_read = reasons_read(universe, plan, &[], ReasonPolicy::AsResolved);
+        self
     }
 
     /// This plan as the undo that `undoes` describes: with the install reason of each package
@@ -333,6 +337,7 @@ impl TransactionPlan {
             policies: self.policies,
             verification: self.verification,
             undoes: self.undoes,
+            reasons_read: self.reasons_read,
             foreign: self.foreign,
             updates_system: self.updates_system,
         }
@@ -411,6 +416,30 @@ fn install_steps(
         }
     }
     Ok(steps)
+}
+
+/// The install reason of each installed package whose reason decides what a step does, by name.
+///
+/// An upgraded package keeps its reason, a package that replaces another takes it over, and a sweep
+/// removes only dependencies. A named target is explicit whatever it was, and an override reads no
+/// reason at all.
+fn reasons_read(
+    universe: &Universe<'_>,
+    built: &Plan,
+    targets: &[SolvableId],
+    reasons: ReasonPolicy,
+) -> HashMap<String, PackageInstallReason> {
+    if reasons != ReasonPolicy::AsResolved {
+        return HashMap::new();
+    }
+    let read = built.steps().iter().filter_map(|step| match step {
+        SolveStep::Remove { package } => Some(*package),
+        SolveStep::Change { from, to, .. } => (!targets.contains(to)).then_some(*from),
+        SolveStep::Install { .. } => None,
+    });
+    read.filter_map(|id| universe.get(id))
+        .filter_map(|package| Some((package.name().to_string(), package.install_reason()?)))
+        .collect()
 }
 
 /// What the plan says each incoming package is, keyed by the cache file name its step installs.

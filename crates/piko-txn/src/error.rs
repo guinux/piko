@@ -774,8 +774,10 @@ pub enum Error {
         installed: Option<String>,
     },
 
-    /// The install reason of a package changed between the plan of an undo and `verify`, which holds
-    /// `db.lck`.
+    /// The install reason of a package changed between the plan and `verify`, which holds `db.lck`.
+    ///
+    /// An upgrade would write the reason that the plan read over the new one, and a removal of
+    /// unneeded dependencies would take a package that is not a dependency any more.
     #[error("the install reason of {name} changed since the plan; plan again")]
     ReasonStale {
         /// The package name.

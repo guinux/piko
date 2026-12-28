@@ -393,6 +393,11 @@ pub fn prepare_removal<'a>(
                 // The solved removal set, so a `-c` cascade that reaches a held package
                 // without naming it is caught.
                 let names = solve::removal_names(&universe, &plan);
+                let transaction = if request.recursive {
+                    transaction.sweeping(&universe, &plan)
+                } else {
+                    transaction
+                };
                 Ok(Removable {
                     held: held(&names, hold_pkg),
                     names,

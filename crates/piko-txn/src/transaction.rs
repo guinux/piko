@@ -754,6 +754,9 @@ pub struct Transaction<S> {
     hook_dirs: Vec<PathBuf>,
     recording: Recording,
     undoes: Option<crate::plan::Undoing>,
+    /// The install reasons that the plan read, by package name. The steps hold what follows from
+    /// them.
+    reasons_read: HashMap<String, PackageInstallReason>,
     /// The installed and incoming packages that no repository holds, when they are known.
     foreign: Option<BTreeSet<String>>,
     /// Whether the transaction updates the whole system.
@@ -791,6 +794,7 @@ impl<S> Transaction<S> {
             hook_dirs: self.hook_dirs,
             recording: self.recording,
             undoes: self.undoes,
+            reasons_read: self.reasons_read,
             foreign: self.foreign,
             updates_system: self.updates_system,
             allow_broken_links: self.allow_broken_links,
@@ -831,6 +835,7 @@ impl Transaction<Planned> {
             .published(parts.published);
         Self {
             undoes: parts.undoes,
+            reasons_read: parts.reasons_read,
             foreign: parts.foreign,
             updates_system: parts.updates_system,
             ..planned
@@ -866,6 +871,7 @@ impl Transaction<Planned> {
             // Records nothing by default, like `scriptlets`. A library caller opts in.
             recording: Recording::default(),
             undoes: None,
+            reasons_read: HashMap::new(),
             foreign: None,
             updates_system: false,
             allow_broken_links: false,
@@ -1106,8 +1112,9 @@ impl Transaction<Planned> {
         let local = LocalDatabase::open(self.dbpath.join("local"))
             .map_err(|error| Error::local_db(self.dbpath.join("local"), error))?;
         if let Some(undoes) = &self.undoes {
-            self::check_undone_set(&local, undoes)?;
+            self::check_installed_set(&local, &undoes.installed)?;
         }
+        self::check_reasons(&local, &self.reasons_read)?;
 
         let Checked { mut packages, targets, doomed: mut doomed_entries } =
             self.check_packages(&local, source, progress)?;
@@ -1590,25 +1597,43 @@ fn check_installed<'a>(
 /// needs what an older transaction installed. So a package installed while the user reads the plan
 /// stops the undo, also when no step names it.
 ///
-/// The plan holds the install reason that each step writes. So a package marked while the user reads
-/// the plan stops the undo too, or the step would write the old reason over the new one.
+/// # Errors
+///
+/// As [`check_installed`], for the first package that differs.
+fn check_installed_set(
+    local: &LocalDatabase,
+    planned: &HashMap<alpm_types::Name, EntryName>,
+) -> Result<()> {
+    for package in local.iter() {
+        self::check_installed(local, package.name(), planned.get(package.name()))?;
+    }
+    for (name, entry) in planned {
+        self::check_installed(local, name, Some(entry))?;
+    }
+    Ok(())
+}
+
+/// Refuses a transaction when an install reason is not the one that the plan `read`.
+///
+/// The steps follow from these reasons. So for a package marked while the user reads the plan, an
+/// upgrade would write the old reason over the new one, and a sweep would remove a package the user
+/// chose to keep. A package that is gone is left to [`check_installed`].
 ///
 /// # Errors
 ///
-/// As [`check_installed`], for the first package that differs, and [`Error::ReasonStale`].
-fn check_undone_set(local: &LocalDatabase, undoes: &crate::plan::Undoing) -> Result<()> {
-    for package in local.iter() {
-        self::check_installed(local, package.name(), undoes.installed.get(package.name()))?;
+/// [`Error::ReasonStale`] naming the first package, in the order of the names.
+fn check_reasons(
+    local: &LocalDatabase,
+    read: &HashMap<String, PackageInstallReason>,
+) -> Result<()> {
+    let changed = read.iter().filter(|(name, reason)| {
+        let eager = local.get_str(name).and_then(|package| package.eager().ok());
+        eager.is_some_and(|eager| eager.install_reason() != **reason)
+    });
+    match changed.map(|(name, _)| name).min() {
+        Some(name) => Err(Error::ReasonStale { name: name.clone() }),
+        None => Ok(()),
     }
-    for (name, entry) in &undoes.installed {
-        self::check_installed(local, name, Some(entry))?;
-    }
-    for (name, planned) in &undoes.reasons {
-        if local.get_str(name).and_then(crate::plan::recorded_reason) != *planned {
-            return Err(Error::ReasonStale { name: name.clone() });
-        }
-    }
-    Ok(())
 }
 
 /// Fails unless the archive at `path` holds the package the plan named: by name and version,

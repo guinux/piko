@@ -3880,10 +3880,16 @@ impl Sandbox {
 
     /// Runs `piko undo`, and answers its prompt with yes once `meanwhile` returned.
     fn undo_while(&self, meanwhile: impl FnOnce()) -> Output {
+        self.run_while(&["undo"], meanwhile)
+    }
+
+    /// As [`Sandbox::undo_while`], for any transaction. `args` starts with the subcommand.
+    fn run_while(&self, args: &[&str], meanwhile: impl FnOnce()) -> Output {
         use std::io::{Read as _, Write as _};
 
         let mut child = piko_command()
-            .args(["undo", "--config"])
+            .args(args)
+            .arg("--config")
             .arg(self.path("pacman.conf"))
             .arg("--root")
             .arg(self.path("root"))
@@ -4124,6 +4130,70 @@ fn a_package_marked_while_the_undo_asks_stops_it() {
     sandbox.undone();
     let desc = std::fs::read_to_string(sandbox.path("db/local/foo-1.0.0-1/desc")).unwrap();
     assert!(!desc.contains("%REASON%"), "{desc}");
+}
+
+/// Each transaction upgrades `foo`, a dependency, which keeps the reason that the plan read. Written
+/// over the mark, it would let `foo` be removed as an orphan.
+#[test]
+fn a_package_marked_while_an_upgrade_asks_stops_it() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package(&cache, "1.0.0-1", None);
+    write_package(&cache, "2.0.0-1", None);
+    write_package_depending_on(&cache, "app", "1.0.0-1", &["foo=2.0.0-1"]);
+    assert!(sandbox.install("1.0.0-1", &["--asdeps"]).status.success());
+    sandbox.write_repo(&[("foo", "2.0.0-1", &[]), ("app", "1.0.0-1", &["foo=2.0.0-1"])]);
+    let mark = |reason: &str| {
+        let marked = sandbox.run_mark(&[reason, "foo"]);
+        assert!(marked.status.success(), "{}", text(&marked));
+    };
+
+    for args in [&["update", "--norefresh"][..], &["install", "app"]] {
+        let output = sandbox.run_while(args, || mark("--asexplicit"));
+        let seen = text(&output);
+        assert!(!output.status.success(), "{args:?}: {seen}");
+        assert!(seen.contains("the install reason of foo changed since the plan"), "{seen}");
+        assert!(sandbox.path("db/local/foo-1.0.0-1/desc").is_file(), "{args:?}");
+        assert!(!sandbox.path("db/piko-journal").exists(), "{args:?}");
+        mark("--asdeps");
+    }
+
+    // The mark of a named target decides nothing: the install makes it explicit.
+    mark("--asexplicit");
+    let output = sandbox.run_while(&["install", "foo"], || mark("--asdeps"));
+    assert!(output.status.success(), "{}", text(&output));
+    let desc = std::fs::read_to_string(sandbox.path("db/local/foo-2.0.0-1/desc")).unwrap();
+    assert!(!desc.contains("%REASON%"), "{desc}");
+}
+
+/// The sweep of `-s` takes `foo` because it is a dependency. Without `-s`, no reason decides what is
+/// removed, so a mark stops nothing.
+#[test]
+fn a_package_marked_while_a_sweep_asks_stops_it() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package(&cache, "1.0.0-1", None);
+    write_package_depending_on(&cache, "app", "1.0.0-1", &["foo"]);
+    sandbox.write_repo(&[("foo", "1.0.0-1", &[]), ("app", "1.0.0-1", &["foo"])]);
+    assert!(sandbox.run_install(&["app"], &[]).status.success());
+    let mark = |reason: &str, name: &str| {
+        let marked = sandbox.run_mark(&[reason, name]);
+        assert!(marked.status.success(), "{}", text(&marked));
+    };
+
+    let output = sandbox.run_while(&["remove", "-s", "app"], || mark("--asexplicit", "foo"));
+    let seen = text(&output);
+    assert!(!output.status.success(), "{seen}");
+    assert!(seen.contains("the install reason of foo changed since the plan"), "{seen}");
+    for name in ["app", "foo"] {
+        assert!(sandbox.path(&format!("db/local/{name}-1.0.0-1/desc")).is_file(), "{name}");
+    }
+    assert!(!sandbox.path("db/piko-journal").exists());
+
+    let output = sandbox.run_while(&["remove", "app"], || mark("--asdeps", "app"));
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!sandbox.path("db/local/app-1.0.0-1").exists());
+    assert!(sandbox.path("db/local/foo-1.0.0-1/desc").is_file());
 }
 
 /// `mark` takes exactly one reason, and says which names stopped it.

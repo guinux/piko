@@ -72,6 +72,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_sig::Rejection` and `piko_net::Error` have `remedies`, and `piko_txn::Error::remedies` now
     answers for an unknown key. The D-Bus service sends them as notices of the level `remedy`, after
     a refresh too;
+  - `piko_txn::Error` has `ReasonStale`, for an install reason that changed since the plan;
   - `piko_txn::Error::SignatureRejected` has `repository`, and `piko_txn::Published::in_repository`
     sets it;
   - `piko_txn::Transaction` has `link_problems` and `allow_broken_links`, and
@@ -184,6 +185,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- An install or an update no longer writes the old install reason over one that changed while it asked
+  for a confirmation, with `piko mark` or `pacman -D`. `piko remove -s` no longer removes a package
+  marked as explicit in that time. They refuse, and nothing is changed.
 - A dependency is satisfied by an installed package, or by another package of the transaction, that
   provides its own name in the version asked for. `piko install libvirt-storage-gluster` failed with
   "nothing satisfies libvirt=12.10.0" while `libvirt 1:12.10.0-2` was installed.
