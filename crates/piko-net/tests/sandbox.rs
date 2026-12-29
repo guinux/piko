@@ -577,6 +577,12 @@ fn assert_helper_runs_as(download_user: Option<&str>, expected: &str) {
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
+        // Closing a socket that holds unread bytes resets it, and the client can lose the answer.
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) != 0 && line != "\r\n" {
+            line.clear();
+        }
         std::thread::sleep(Duration::from_secs(1));
         connection::write_closing(&mut stream, &ok_response(b"late"));
     });

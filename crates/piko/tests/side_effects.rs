@@ -3237,7 +3237,10 @@ fn merge_fails_over_a_pair_it_cannot_read() {
     std::fs::write(sandbox.path("root/etc/foo.conf"), b"edited by the user").unwrap();
     sandbox.install_with_backup("2.0.0-1", "shipped by version two");
     let pacnew = sandbox.path("root/etc/foo.conf.pacnew");
-    std::fs::set_permissions(&pacnew, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    // A symlink is unreadable for root too, unlike a file with no permission bits.
+    let outside = sandbox.path("outside.conf");
+    std::fs::rename(&pacnew, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &pacnew).unwrap();
 
     let output = sandbox.run_merge(&[], None);
 
