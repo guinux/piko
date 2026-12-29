@@ -34,10 +34,9 @@ use piko_db::solve::RemovalFailure;
 /// (`pacman.c:1300`), a blanket mute of every warning under `--print`. It is not a decision
 /// about this one. Naming the held package is what makes the refusal actionable.
 ///
-/// Returns `true` to continue. A refusal is [`ExitCode::FAILURE`] at every call site, unlike an
-/// ordinary declined prompt, which piko exits `0` for. The `noconfirm` path reaches this
-/// refusal with nobody having declined anything. Reporting success for a removal that did not
-/// happen is how a script concludes the package is gone. pacman returns 1 for both.
+/// Returns `true` to continue. A refusal is [`ExitCode::FAILURE`] at every call site, as for a
+/// declined transaction. Reporting success for a removal that did not happen is how a script
+/// concludes the package is gone. pacman returns 1 too.
 ///
 /// [`ExitCode::FAILURE`]: std::process::ExitCode::FAILURE
 pub fn hold_allows(held: &[String], noconfirm: bool, out: &mut impl std::io::Write) -> bool {

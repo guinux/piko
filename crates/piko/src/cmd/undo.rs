@@ -65,7 +65,7 @@ pub fn undo(
     emit!(out, "");
     print_limits(&found, root, out);
     if !proceed(out, options.noconfirm, &format!("{} ", tr!("undo-prompt"))) {
-        return ExitCode::SUCCESS;
+        return ExitCode::FAILURE;
     }
 
     // After the prompt, so Ctrl+C there still ends the process at once.

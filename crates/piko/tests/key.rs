@@ -120,7 +120,7 @@ fn declining_one_key_skips_only_that_key() {
     assert!(printed.contains(&format!("Skipped {first}")), "{printed}");
     assert!(printed.contains(&format!("Locally signed {second}")), "{printed}");
     assert!(!printed.contains(&format!("Locally signed {first}")), "{printed}");
-    // A decline is not a failure. `crates/piko` ends a declined transaction the same way.
+    // A decline is not a failure here, unlike a declined transaction: it answers for one key.
     assert!(output.status.success(), "{output:?}");
 }
 

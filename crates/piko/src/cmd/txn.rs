@@ -216,7 +216,7 @@ pub fn install(
         None => proceed(out, options.noconfirm, &prompt),
     };
     if !answered {
-        return ExitCode::SUCCESS;
+        return ExitCode::FAILURE;
     }
 
     // Only from here on can *this* step reach the network. A handler installed earlier would make
@@ -616,6 +616,9 @@ fn confirm(out: &mut impl std::io::Write, prompt: &str) -> bool {
 /// Whether the transaction should proceed: `true` outright under `--noconfirm`, otherwise
 /// `confirm`'s answer.
 ///
+/// A caller that gets `false` ends with [`ExitCode::FAILURE`], as pacman does. A script must not
+/// take a declined transaction for a completed one.
+///
 /// [`crate::output::confirm`] flushes `out` before it writes the prompt. That flush ordinarily
 /// guarantees the plan already printed there is visible before anything past this point runs.
 /// `--noconfirm` skips calling it entirely, and skips that flush along with it. So the explicit
@@ -814,7 +817,7 @@ fn confirmed_removal(
         }
     }
     if !proceed(out, options.noconfirm, &format!("{} ", crate::i18n::tr!("txn-prompt-remove"))) {
-        return Err(ExitCode::SUCCESS);
+        return Err(ExitCode::FAILURE);
     }
     Ok(removable.transaction)
 }

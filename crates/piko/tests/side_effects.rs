@@ -1467,7 +1467,7 @@ fn asdeps_downgrades_the_named_target_as_well() {
 }
 
 /// Without `--noconfirm`, `install` must show the plan and wait for an answer. Declining it
-/// must leave the system exactly as it was, with a clean exit rather than an error.
+/// must leave the system exactly as it was, and fail, as pacman does.
 #[test]
 fn declining_the_install_prompt_changes_nothing() {
     let sandbox = Sandbox::new();
@@ -1492,7 +1492,7 @@ fn declining_the_install_prompt_changes_nothing() {
     let output = child.wait_with_output().unwrap();
     let seen = text(&output);
 
-    assert!(output.status.success(), "declining should not be an error:\n{seen}");
+    assert_eq!(output.status.code(), Some(1), "{seen}");
     assert!(seen.contains("install   foo"), "the plan was not shown before asking:\n{seen}");
     assert!(seen.contains("Proceed with installation?"), "no prompt was shown:\n{seen}");
     assert!(!sandbox.path("root/usr/bin/foo").exists(), "the package was installed anyway");
@@ -1527,7 +1527,7 @@ fn declining_the_remove_prompt_changes_nothing() {
     let output = child.wait_with_output().unwrap();
     let seen = text(&output);
 
-    assert!(output.status.success(), "declining should not be an error:\n{seen}");
+    assert_eq!(output.status.code(), Some(1), "{seen}");
     assert!(seen.contains("remove    foo"), "the plan was not shown before asking:\n{seen}");
     assert!(seen.contains("Do you want to remove these packages?"), "no prompt was shown:\n{seen}");
     assert!(sandbox.path("root/usr/bin/foo").exists(), "the package was removed anyway");
@@ -4089,6 +4089,32 @@ fn an_undo_takes_the_last_transaction_when_the_clock_went_back() {
     assert_eq!(sandbox.state(), with_old);
     sandbox.undone();
     assert_eq!(sandbox.state(), empty);
+}
+
+/// A declined undo changes nothing, and fails as a declined install does. A closed stdin declines.
+#[test]
+fn declining_the_undo_prompt_changes_nothing() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    assert!(sandbox.install("1.0.0-1", &[]).status.success());
+    let before = sandbox.state();
+
+    let output = piko_command()
+        .arg("undo")
+        .arg("--config")
+        .arg(sandbox.path("pacman.conf"))
+        .arg("--root")
+        .arg(sandbox.path("root"))
+        .arg("--dbpath")
+        .arg(sandbox.path("db"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let seen = text(&output);
+
+    assert!(seen.contains("[Y/n]"), "no prompt was shown:\n{seen}");
+    assert_eq!(output.status.code(), Some(1), "{seen}");
+    assert_eq!(sandbox.state(), before);
 }
 
 /// Another package manager can run while the user reads the plan. The undo takes the lock after

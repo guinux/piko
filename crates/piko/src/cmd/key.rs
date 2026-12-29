@@ -491,7 +491,7 @@ enum Decision {
     Proceed(String),
     /// The user declined this key. The caller continues with the next key, because each key
     /// is a separate question. A decline is not an error, so this carries no exit code. A
-    /// declined transaction also ends with `ExitCode::SUCCESS`.
+    /// declined transaction does fail, because its one answer stops the whole command.
     Declined,
     /// piko could not resolve the key. The caller stops. pacman-key's `check_keyids_exist`
     /// does the same, and refuses the whole command rather than part of it.
