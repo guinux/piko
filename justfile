@@ -1,12 +1,15 @@
 # Tasks that the cargo commands do not cover. Run `just --list` to see them.
 #
-# `install` installs the `piko` command to /usr/bin, its manual pages, its shell completions and
-# the system unit that deletes the modules of a kernel that does not run any more.
-# Its messages are compiled into it. The daemon recipes install `piko-daemon` and its system files where a package puts them. Use
-# them on a test machine: the service runs as root and changes the system.
-# The updates recipes install `piko-updates`, which runs as the user, and its user units.
-# The gui recipes install `piko-gui`, its desktop file and its icons. Its messages are compiled
-# into it too.
+# `build`, `install`, `copy` and `uninstall` act on everything. The same recipes with a prefix act
+# on one part. The messages of each program are compiled into it.
+#
+# - `piko-`: the `piko` command, its manual pages and its shell completions.
+# - `daemon-`: `piko-daemon` and its system files. Use them on a test machine: the service runs as
+#   root and changes the system.
+# - `updates-`: `piko-updates`, which runs as the user, and its user units.
+# - `gui-`: `piko-gui`, its desktop file and its icons.
+#
+# A `copy` recipe installs what is already built: a package builds first, then copies.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -17,18 +20,18 @@ destdir := ""
 absolute_destdir := if destdir == "" { "" } else { absolute_path(destdir) }
 sudo := if destdir == "" { "sudo" } else { "" }
 
-data := "crates/piko-daemon/data"
 piko_data := "crates/piko/data"
-gui_data := "crates/piko-gui/data"
+daemon_data := "crates/piko-daemon/data"
 updates_data := "crates/piko-updates/data"
-binary := "target/release/piko-daemon"
+gui_data := "crates/piko-gui/data"
+applications := "/usr/share/applications"
+icons := "/usr/share/icons/hicolor"
 
 # Lists the recipes.
 default:
     @just --list
 
-# Builds the `piko` command, the service, the check for updates and the graphical frontend in one cargo run, as the
-# user who runs `just`.
+# Builds everything in one cargo run, as the user who runs `just`.
 build *args:
     cargo build --release {{args}} -p piko -p piko-daemon -p piko-gui -p piko-updates
 
@@ -36,16 +39,18 @@ build *args:
 translations:
     PIKO_WRITE_TRANSLATIONS=1 cargo test -q -p piko --test translations the_system_files_hold_their_translations
 
-# Installs the `piko` command, the service and the check for updates with their system files, and
-# the graphical frontend.
-install: build _piko-copy _daemon-copy _updates-copy _gui-copy
+# Builds and installs everything.
+install: build copy
+
+# Copies what `build` made.
+copy: piko-copy daemon-copy updates-copy gui-copy
 
 # Builds the `piko` command, as the user who runs `just`.
 piko-build *args:
     cargo build --release {{args}} -p piko
 
-# Installs the `piko` command, its manual pages, its shell completions and its system unit.
-piko-install: piko-build _piko-copy
+# Installs the `piko` command, its manual pages and its shell completions.
+piko-install: piko-build piko-copy
 
 # The built `piko` command prints the manual pages and the bash completions. With `LC_ALL=C`, the
 # machine that builds does not change them. The fish and zsh files ask the installed `piko` for the
@@ -65,10 +70,11 @@ piko-assets:
         LC_ALL=C "$piko" __generate page "$page" > "$share/man/man8/$page.8"
     done
 
+# `xargs` fails when one `install` fails, and `find -exec` does not.
 # Copies the built `piko` command and its files. The recipes above build it first.
-_piko-copy: piko-assets
-    {{sudo}} install -Dm755 target/release/piko {{destdir}}/usr/bin/piko
-    cd target/share && find . -type f -exec {{sudo}} install -Dm644 {} {{absolute_destdir}}/usr/share/{} \;
+piko-copy: piko-assets
+    {{sudo}} install -Dm755 target/release/piko "{{destdir}}/usr/bin/piko"
+    cd target/share && find . -type f -print0 | xargs -0 -I{} {{sudo}} install -Dm644 {} "{{absolute_destdir}}/usr/share/{}"
 
 # Removes what `piko-install` installed.
 piko-uninstall:
@@ -78,7 +84,7 @@ piko-uninstall:
         /usr/share/zsh/site-functions/_piko \
         /usr/share/man/man8/piko.8* /usr/share/man/man8/piko-*.8*
 
-# Removes the `piko` command, the service, the check for updates and the graphical frontend.
+# Removes what `install` installed.
 uninstall: piko-uninstall updates-uninstall daemon-uninstall gui-uninstall
 
 # Builds the graphical frontend, as the user who runs `just`.
@@ -86,32 +92,32 @@ gui-build *args:
     cargo build --release {{args}} -p piko-gui
 
 # Installs the graphical frontend, its desktop file and its icons.
-gui-install: gui-build _gui-copy
+gui-install: gui-build gui-copy
 
 # Copies the built frontend, its desktop file and its icons. `gui-install` builds it first.
-_gui-copy:
-    {{sudo}} install -Dm755 target/release/piko-gui {{destdir}}/usr/bin/piko-gui
-    {{sudo}} install -Dm644 {{gui_data}}/org.manjaro.Piko.desktop {{destdir}}/usr/share/applications/org.manjaro.Piko.desktop
-    {{sudo}} install -Dm644 {{gui_data}}/org.manjaro.Piko.service {{destdir}}/usr/share/dbus-1/services/org.manjaro.Piko.service
-    {{sudo}} install -Dm644 {{gui_data}}/icons/org.manjaro.Piko.svg {{destdir}}/usr/share/icons/hicolor/scalable/apps/org.manjaro.Piko.svg
-    {{sudo}} install -Dm644 {{gui_data}}/icons/org.manjaro.Piko-symbolic.svg {{destdir}}/usr/share/icons/hicolor/symbolic/apps/org.manjaro.Piko-symbolic.svg
-    {{sudo}} install -Dm644 {{gui_data}}/icons/org.manjaro.Piko-updates-symbolic.svg {{destdir}}/usr/share/icons/hicolor/symbolic/apps/org.manjaro.Piko-updates-symbolic.svg
+gui-copy:
+    {{sudo}} install -Dm755 target/release/piko-gui "{{destdir}}/usr/bin/piko-gui"
+    {{sudo}} install -Dm644 {{gui_data}}/org.manjaro.Piko.desktop "{{destdir}}{{applications}}/org.manjaro.Piko.desktop"
+    {{sudo}} install -Dm644 {{gui_data}}/org.manjaro.Piko.service "{{destdir}}/usr/share/dbus-1/services/org.manjaro.Piko.service"
+    {{sudo}} install -Dm644 {{gui_data}}/icons/org.manjaro.Piko.svg "{{destdir}}{{icons}}/scalable/apps/org.manjaro.Piko.svg"
+    {{sudo}} install -Dm644 {{gui_data}}/icons/org.manjaro.Piko-symbolic.svg "{{destdir}}{{icons}}/symbolic/apps/org.manjaro.Piko-symbolic.svg"
+    {{sudo}} install -Dm644 {{gui_data}}/icons/org.manjaro.Piko-updates-symbolic.svg "{{destdir}}{{icons}}/symbolic/apps/org.manjaro.Piko-updates-symbolic.svg"
     @if [ -z "{{destdir}}" ]; then just gui-reload; fi
 
 # A package gets this from the pacman hooks of `desktop-file-utils` and `gtk-update-icon-cache`.
 # Makes the desktop read the desktop files and the icons again.
 gui-reload:
-    sudo update-desktop-database -q /usr/share/applications
-    sudo gtk-update-icon-cache -qtf /usr/share/icons/hicolor
+    sudo update-desktop-database -q {{applications}}
+    sudo gtk-update-icon-cache -qtf {{icons}}
 
 # Removes what `gui-install` installed.
 gui-uninstall:
     sudo rm -f /usr/bin/piko-gui \
-        /usr/share/applications/org.manjaro.Piko.desktop \
+        {{applications}}/org.manjaro.Piko.desktop \
         /usr/share/dbus-1/services/org.manjaro.Piko.service \
-        /usr/share/icons/hicolor/scalable/apps/org.manjaro.Piko.svg \
-        /usr/share/icons/hicolor/symbolic/apps/org.manjaro.Piko-symbolic.svg \
-        /usr/share/icons/hicolor/symbolic/apps/org.manjaro.Piko-updates-symbolic.svg
+        {{icons}}/scalable/apps/org.manjaro.Piko.svg \
+        {{icons}}/symbolic/apps/org.manjaro.Piko-symbolic.svg \
+        {{icons}}/symbolic/apps/org.manjaro.Piko-updates-symbolic.svg
     just gui-reload
 
 # Builds the check for updates, as the user who runs `just`.
@@ -119,20 +125,20 @@ updates-build *args:
     cargo build --release {{args}} -p piko-updates
 
 # Installs the check for updates and its user units. `gui-install` installs its icon.
-updates-install: updates-build _updates-copy
+updates-install: updates-build updates-copy
 
 # Copies the built check for updates and its files. The recipes above build it first.
-_updates-copy:
-    {{sudo}} install -Dm755 target/release/piko-updates {{destdir}}/usr/lib/piko/piko-updates
-    {{sudo}} install -Dm644 {{updates_data}}/org.manjaro.Piko.Updates1.service {{destdir}}/usr/share/dbus-1/services/org.manjaro.Piko.Updates1.service
-    {{sudo}} install -Dm644 {{updates_data}}/piko-updates.service {{destdir}}/usr/lib/systemd/user/piko-updates.service
-    {{sudo}} install -Dm644 {{updates_data}}/piko-updates-check.service {{destdir}}/usr/lib/systemd/user/piko-updates-check.service
-    {{sudo}} install -Dm644 {{updates_data}}/piko-updates-check.timer {{destdir}}/usr/lib/systemd/user/piko-updates-check.timer
+updates-copy:
+    {{sudo}} install -Dm755 target/release/piko-updates "{{destdir}}/usr/lib/piko/piko-updates"
+    {{sudo}} install -Dm644 {{updates_data}}/org.manjaro.Piko.Updates1.service "{{destdir}}/usr/share/dbus-1/services/org.manjaro.Piko.Updates1.service"
+    {{sudo}} install -Dm644 {{updates_data}}/piko-updates.service "{{destdir}}/usr/lib/systemd/user/piko-updates.service"
+    {{sudo}} install -Dm644 {{updates_data}}/piko-updates-check.service "{{destdir}}/usr/lib/systemd/user/piko-updates-check.service"
+    {{sudo}} install -Dm644 {{updates_data}}/piko-updates-check.timer "{{destdir}}/usr/lib/systemd/user/piko-updates-check.timer"
     @if [ -z "{{destdir}}" ]; then just updates-reload; fi
 
-# Makes systemd and the session bus of the user read their files again, and stops the program of
-# the last install, which runs while updates are available. Then enables the timer of the check,
-# which starts the new one.
+# The program of the last install runs while updates are available, so it is stopped. The timer of
+# the check starts the new one.
+# Makes systemd and the session bus of the user read their files again, and enables the timer.
 updates-reload:
     systemctl --user daemon-reload
     -systemctl --user stop piko-updates
@@ -155,15 +161,15 @@ daemon-build *args:
     cargo build --release {{args}} -p piko-daemon
 
 # Installs the service and its four system files, then reloads systemd and the bus.
-daemon-install: daemon-build _daemon-copy
+daemon-install: daemon-build daemon-copy
 
 # Copies the built service and its system files. The recipes above build it first.
-_daemon-copy:
-    {{sudo}} install -Dm755 {{binary}} {{destdir}}/usr/lib/piko/piko-daemon
-    {{sudo}} install -Dm644 {{data}}/org.manjaro.Piko1.conf {{destdir}}/usr/share/dbus-1/system.d/org.manjaro.Piko1.conf
-    {{sudo}} install -Dm644 {{data}}/org.manjaro.Piko1.service {{destdir}}/usr/share/dbus-1/system-services/org.manjaro.Piko1.service
-    {{sudo}} install -Dm644 {{data}}/piko-daemon.service {{destdir}}/usr/lib/systemd/system/piko-daemon.service
-    {{sudo}} install -Dm644 {{data}}/org.manjaro.Piko1.policy {{destdir}}/usr/share/polkit-1/actions/org.manjaro.Piko1.policy
+daemon-copy:
+    {{sudo}} install -Dm755 target/release/piko-daemon "{{destdir}}/usr/lib/piko/piko-daemon"
+    {{sudo}} install -Dm644 {{daemon_data}}/org.manjaro.Piko1.conf "{{destdir}}/usr/share/dbus-1/system.d/org.manjaro.Piko1.conf"
+    {{sudo}} install -Dm644 {{daemon_data}}/org.manjaro.Piko1.service "{{destdir}}/usr/share/dbus-1/system-services/org.manjaro.Piko1.service"
+    {{sudo}} install -Dm644 {{daemon_data}}/piko-daemon.service "{{destdir}}/usr/lib/systemd/system/piko-daemon.service"
+    {{sudo}} install -Dm644 {{daemon_data}}/org.manjaro.Piko1.policy "{{destdir}}/usr/share/polkit-1/actions/org.manjaro.Piko1.policy"
     @if [ -z "{{destdir}}" ]; then just daemon-reload; fi
 
 # Makes systemd and the bus read their files again. polkit reads its actions on its own.
@@ -191,3 +197,12 @@ daemon-check:
 # Shows the service's log, and follows it.
 daemon-log:
     journalctl -u piko-daemon -f
+
+# The oldest Rust version and the tests that need a real ALPM system are not checked here.
+# Runs the checks to pass before a commit.
+check:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --locked
+    cargo doc --workspace --no-deps --locked
+    cargo deny check
