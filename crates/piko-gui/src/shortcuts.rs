@@ -12,11 +12,11 @@ use crate::screen::Screen;
 
 /// The action that shows the search screen and puts the focus in its field.
 pub(crate) const SEARCH: &str = "search";
-/// The action that refreshes the repositories.
+/// The action that checks for updates, with no password. It is disabled while a check runs.
+pub(crate) const CHECK: &str = "check";
+/// The action of the menu that refreshes the databases of the system and downloads every one, as
+/// `pacman -Syy` does. No accelerator starts it: it asks for a password.
 pub(crate) const REFRESH: &str = "refresh";
-/// The action of the menu that refreshes the repositories and downloads every database, as
-/// `pacman -Syy` does. No accelerator starts it.
-pub(crate) const FORCE_REFRESH: &str = "force-refresh";
 /// The action that installs or removes the packages of the selection.
 pub(crate) const APPLY_SELECTION: &str = "apply-selection";
 /// The action that asks for package files to install.
@@ -44,7 +44,7 @@ pub(crate) const ABOUT: &str = "about";
 pub(crate) fn all() -> Vec<(String, Vec<&'static str>)> {
     let mut shortcuts = vec![
         (format!("win.{SEARCH}"), vec!["<Control>f"]),
-        (format!("win.{REFRESH}"), vec!["<Control>r", "F5"]),
+        (format!("win.{CHECK}"), vec!["<Control>r", "F5"]),
         (format!("win.{INSTALL_FILES}"), vec!["<Control>o"]),
         (format!("win.{APPLY_SELECTION}"), vec!["<Control>Return"]),
         (format!("win.{PREFERENCES}"), vec!["<Control>comma"]),
@@ -93,7 +93,7 @@ fn described() -> Vec<(String, Vec<(String, Keys)>)> {
     let action = |name: &str| Keys::Action(format!("win.{name}"));
     let general = vec![
         (tr!("gui-shortcut-search"), action(SEARCH)),
-        (tr!("gui-refresh"), action(REFRESH)),
+        (tr!("gui-check"), action(CHECK)),
         (tr!("gui-shortcut-install-files"), action(INSTALL_FILES)),
         (tr!("gui-preferences"), action(PREFERENCES)),
         (tr!("gui-shortcuts"), action(SHORTCUTS)),

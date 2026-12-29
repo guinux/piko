@@ -9,11 +9,15 @@
 
 mod accessible;
 mod background;
+mod check;
 mod details;
 mod i18n;
 mod listing;
 mod package_list;
 mod preferences;
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "a failing assertion in a test should abort it loudly")]
+mod private_bus;
 mod screen;
 mod screens;
 mod selection;

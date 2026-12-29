@@ -28,7 +28,12 @@ impl Published {
     /// Starts a check, and answers at once.
     fn check(&self, metered: bool) {
         // The receiver is gone only when the program exits.
-        let _ = self.events.send(Event::Check { metered });
+        let _ = self.events.send(Event::Check { metered, quiet: false });
+    }
+
+    /// Starts a check whose result the client shows, and answers at once.
+    fn check_quietly(&self, metered: bool) {
+        let _ = self.events.send(Event::Check { metered, quiet: true });
     }
 
     /// How many updates are available.

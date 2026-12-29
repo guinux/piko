@@ -13,6 +13,7 @@ use relm4::{
 
 use crate::accessible;
 use crate::background::{self, Unattended};
+use crate::check::{self, Ending};
 use crate::i18n::tr;
 use crate::preferences;
 use crate::screen::Screen;
@@ -124,6 +125,10 @@ pub(crate) enum WindowInput {
     /// Show the window and the available updates, as the disk has them now: the icon of the
     /// panel asks for it, after a check that the window has not read.
     ShowUpdates,
+    /// Check for updates: a button or a shortcut asks for it.
+    Check,
+    /// The check for updates ended.
+    Checked(Ending),
     /// Show the members of the group of this name: a link of the details asks for it.
     ShowGroup(String),
     /// The user came back to the window: another tool can have changed the system since.
@@ -161,6 +166,8 @@ pub(crate) struct WindowWidgets {
     selection: SelectionBar,
     /// The overlay that shows a toast over the window.
     toasts: adw::ToastOverlay,
+    /// The toast that shows while a check for updates runs.
+    checking: Option<adw::Toast>,
     /// The dialog that shows the transaction, until it closes.
     transaction: Option<adw::Dialog>,
 }
@@ -319,6 +326,7 @@ impl Component for Window {
                 content_view,
                 selection: selection_bar,
                 toasts,
+                checking: None,
                 transaction: None,
             },
         }
@@ -359,6 +367,23 @@ impl Component for Window {
                 let changed = matches!(&self.latest, Some(Ok(system)) if system.stamp != stamp);
                 if changed && self.reads.is_last(read) {
                     read_system(&mut self.reads, &sender);
+                }
+            }
+            WindowInput::Check => start_check(widgets, &sender),
+            WindowInput::Checked(ending) => {
+                end_check(widgets);
+                match ending {
+                    // The files of the system did not change, so no date tells the window.
+                    Ending::Complete => read_system(&mut self.reads, &sender),
+                    Ending::Incomplete => {
+                        read_system(&mut self.reads, &sender);
+                        say(widgets, &tr!("gui-check-incomplete"));
+                    }
+                    // Without `piko-updates`, only the service can download the databases.
+                    Ending::Missing => transaction::ask(Request::Refresh { force: false }),
+                    Ending::Failed(reason) => {
+                        say(widgets, &tr!("gui-check-failed", reason = reason));
+                    }
                 }
             }
             WindowInput::ShowGroup(name) => {
@@ -419,10 +444,7 @@ impl Component for Window {
                 widgets.toasts.add_toast(toast);
             }
             WindowInput::Selection(selection::Event::Full) => {
-                let title = tr!("gui-selection-full", count = piko_dbus::MAX_TARGETS);
-                widgets
-                    .toasts
-                    .add_toast(adw::Toast::builder().title(title).use_markup(false).build());
+                say(widgets, &tr!("gui-selection-full", count = piko_dbus::MAX_TARGETS));
             }
         }
     }
@@ -589,6 +611,44 @@ fn leave_transaction(widgets: &mut WindowWidgets) {
     }
 }
 
+/// Shows `title` in a toast over the window.
+fn say(widgets: &WindowWidgets, title: &str) {
+    widgets.toasts.add_toast(adw::Toast::builder().title(title).use_markup(false).build());
+}
+
+/// Asks `piko-updates` for a check, and says that it runs. The action that starts a check is
+/// disabled until the end, and the buttons that start it with it.
+fn start_check(widgets: &mut WindowWidgets, sender: &ComponentSender<Window>) {
+    if widgets.checking.is_some() {
+        return;
+    }
+    enable_check(widgets, false);
+    // No timeout: the end of the check removes the toast.
+    let toast =
+        adw::Toast::builder().title(tr!("gui-check-runs")).use_markup(false).timeout(0).build();
+    widgets.toasts.add_toast(toast.clone());
+    widgets.checking = Some(toast);
+    let input = sender.input_sender().clone();
+    gtk::glib::spawn_future_local(async move {
+        // The window has gone when nothing receives the ending.
+        let _ = input.send(WindowInput::Checked(check::run().await));
+    });
+}
+
+fn end_check(widgets: &mut WindowWidgets) {
+    if let Some(toast) = widgets.checking.take() {
+        toast.dismiss();
+    }
+    enable_check(widgets, true);
+}
+
+fn enable_check(widgets: &WindowWidgets, enabled: bool) {
+    let action = widgets.window.lookup_action(shortcuts::CHECK);
+    if let Some(action) = action.and_downcast::<gtk::gio::SimpleAction>() {
+        action.set_enabled(enabled);
+    }
+}
+
 /// Reads the system on a worker thread. The window drops the result of a read started before
 /// another one.
 fn read_system(reads: &mut Reads, sender: &ComponentSender<Window>) {
@@ -676,13 +736,14 @@ fn add_actions(window: &adw::ApplicationWindow, sender: &ComponentSender<Window>
     search.connect_activate(move |_, _| input.emit(WindowInput::Select(Screen::Search)));
     window.add_action(&search);
 
-    let refresh = gtk::gio::SimpleAction::new(shortcuts::REFRESH, None);
-    refresh.connect_activate(|_, _| transaction::ask(Request::Refresh { force: false }));
-    window.add_action(&refresh);
+    let check = gtk::gio::SimpleAction::new(shortcuts::CHECK, None);
+    let input = sender.input_sender().clone();
+    check.connect_activate(move |_, _| input.emit(WindowInput::Check));
+    window.add_action(&check);
 
-    let force_refresh = gtk::gio::SimpleAction::new(shortcuts::FORCE_REFRESH, None);
-    force_refresh.connect_activate(|_, _| transaction::ask(Request::Refresh { force: true }));
-    window.add_action(&force_refresh);
+    let refresh = gtk::gio::SimpleAction::new(shortcuts::REFRESH, None);
+    refresh.connect_activate(|_, _| transaction::ask(Request::Refresh { force: true }));
+    window.add_action(&refresh);
 
     let apply = gtk::gio::SimpleAction::new(shortcuts::APPLY_SELECTION, None);
     apply.connect_activate(|_, _| {
@@ -765,7 +826,7 @@ fn main_menu() -> gtk::MenuButton {
         Some(&tr!("gui-menu-install-files")),
         Some(&format!("win.{}", shortcuts::INSTALL_FILES)),
     );
-    system.append(Some(&tr!("gui-refresh")), Some(&format!("win.{}", shortcuts::FORCE_REFRESH)));
+    system.append(Some(&tr!("gui-refresh")), Some(&format!("win.{}", shortcuts::REFRESH)));
     let help = gtk::gio::Menu::new();
     help.append(Some(&tr!("gui-preferences")), Some(&format!("win.{}", shortcuts::PREFERENCES)));
     help.append(Some(&tr!("gui-shortcuts")), Some(&format!("win.{}", shortcuts::SHORTCUTS)));

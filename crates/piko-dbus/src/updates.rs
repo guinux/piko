@@ -61,6 +61,15 @@ pub trait Updates {
     /// the installed packages with what the last check downloaded.
     fn check(&self, metered: bool) -> zbus::Result<()>;
 
+    /// `Check`, for a client whose window shows the result: no icon appears, and no notification is
+    /// sent. An icon that shows already gets the new count, and a notification whose count is no
+    /// longer true is removed. When `Check` is called too while the check runs, its result is
+    /// shown as usual.
+    ///
+    /// A `piko-updates` that an upgrade of piko replaced can still run, and not know this method:
+    /// it answers `org.freedesktop.DBus.Error.UnknownMethod`.
+    fn check_quietly(&self, metered: bool) -> zbus::Result<()>;
+
     /// How many updates are available, apart from those `IgnorePkg` and `IgnoreGroup` hold back.
     #[zbus(property)]
     fn count(&self) -> zbus::Result<u32>;

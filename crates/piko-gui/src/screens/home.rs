@@ -135,8 +135,8 @@ struct Status {
     dated: gtk::Label,
     /// The button that shows the updates.
     see: gtk::Button,
-    /// The button that refreshes the repositories, when there is no update to see.
-    refresh: gtk::Button,
+    /// The button that checks for updates, when there is no update to see.
+    check: gtk::Button,
 }
 
 impl Component for Home {
@@ -354,9 +354,9 @@ impl Status {
             .css_classes(["pill", "suggested-action"])
             .build();
         connect(&see, sender, HomeOutput::Show(Screen::Updates));
-        let refresh = gtk::Button::builder()
-            .label(tr!("gui-refresh"))
-            .action_name(format!("win.{}", shortcuts::REFRESH))
+        let check = gtk::Button::builder()
+            .label(tr!("gui-check"))
+            .action_name(format!("win.{}", shortcuts::CHECK))
             .valign(gtk::Align::Center)
             .css_classes(["pill"])
             .build();
@@ -365,10 +365,10 @@ impl Status {
             adw::WrapBox::builder().child_spacing(16).line_spacing(12).hexpand(true).build();
         content.append(&state);
         content.append(&see);
-        content.append(&refresh);
+        content.append(&check);
         let card = gtk::Box::builder().css_classes(["card", "tile"]).build();
         card.append(&content);
-        Self { card, icon, title, summary, dated, see, refresh }
+        Self { card, icon, title, summary, dated, see, check }
     }
 
     /// Says whether the system is up to date, and `dated`, when its repositories were last
@@ -402,7 +402,7 @@ impl Status {
         self.dated.set_visible(!dated.is_empty());
         let available = updates.as_ref().is_ok_and(|totals| totals.count > 0);
         self.see.set_visible(available);
-        self.refresh.set_visible(!available);
+        self.check.set_visible(!available);
     }
 }
 

@@ -46,7 +46,7 @@ impl Menu {
         let event = match id {
             SHOW => Event::Open(None),
             // The user asks for it now, so a metered connection does not stop it.
-            CHECK => Event::Check { metered: true },
+            CHECK => Event::Check { metered: true, quiet: false },
             HIDE => Event::Hide,
             ROOT => return true,
             _ => return false,
@@ -225,7 +225,7 @@ mod tests {
         assert!(menu.act(HIDE, "clicked"));
         assert!(matches!(received.try_recv(), Ok(Event::Hide)));
         assert!(menu.act(CHECK, "clicked"));
-        assert!(matches!(received.try_recv(), Ok(Event::Check { metered: true })));
+        assert!(matches!(received.try_recv(), Ok(Event::Check { metered: true, quiet: false })));
         assert!(!menu.act(9, "clicked"));
     }
 }

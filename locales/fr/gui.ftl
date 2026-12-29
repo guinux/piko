@@ -41,7 +41,13 @@ gui-selection-holds-removals = La sélection contient des paquets à supprimer. 
 gui-selection-replace = Remplacer la sélection
 gui-selection-full = La sélection contient { $count } paquets. Une transaction ne peut pas en contenir plus.
 
-# Le bouton qui rafraîchit les dépôts.
+# Le bouton qui vérifie les mises à jour, sans mot de passe. Il ne change pas le système.
+gui-check = Vérifier les mises à jour
+gui-check-runs = Vérification des mises à jour…
+gui-check-incomplete = La vérification des mises à jour est incomplète. Des mises à jour peuvent manquer dans la liste.
+gui-check-failed = La vérification des mises à jour n'a pas démarré{"\u00A0"}: { $reason }
+
+# L'élément du menu principal qui rafraîchit les bases du système, avec un mot de passe.
 gui-refresh = Rafraîchir les dépôts
 
 # L'écran d'accueil : l'état du système, ce qui attend l'utilisateur, les dernières transactions
@@ -133,8 +139,8 @@ gui-updates-dated = { $days ->
    *[other] La base de dépôt la plus récente date du { $date }, il y a { $days } jours.
 }
 gui-updates-stale = { $count ->
-    [one] La base de { $names } a plus de { $days } jours. Rafraîchissez les dépôts pour voir les mises à jour récentes.
-   *[other] Les bases de { $names } ont plus de { $days } jours. Rafraîchissez les dépôts pour voir les mises à jour récentes.
+    [one] La base de { $names } a plus de { $days } jours. Vérifiez les mises à jour pour voir les plus récentes.
+   *[other] Les bases de { $names } ont plus de { $days } jours. Vérifiez les mises à jour pour voir les plus récentes.
 }
 gui-updates-future = { $count ->
     [one] La base de { $names } est datée dans le futur. Vérifiez l'horloge du système.
@@ -934,7 +940,7 @@ gui-broken-links-button = Continuer et réessayer
 # Replaces txn-remedy-update, which names a command. $screen is gui-screen-updates.
 gui-remedy-update = Le remède habituel est de mettre à jour tout le système, depuis l'écran «{" "}{ $screen }{" "}»
 # Replaces txn-remedy-refresh, which names a command. $action is gui-refresh.
-gui-remedy-refresh = Choisissez «{" "}{ $action }{" "}» pour télécharger ce qui manque ou ce qui est endommagé
+gui-remedy-refresh = Choisissez «{" "}{ $action }{" "}» dans le menu principal pour télécharger ce qui manque ou ce qui est endommagé
 gui-merge-choose = Choisissez un fichier
 gui-merge-choose-detail = Un paquet a livré une nouvelle version d'un fichier de configuration que vous avez modifié. Choisissez un fichier pour comparer les deux versions et décider quoi garder. Lire les deux fichiers demande une authentification administrateur.
 

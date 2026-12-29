@@ -71,6 +71,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `piko_dbus::Error` has `Stopping`, for a service that exits: call again. It has `Failed`, for a
     fault of the service. Both were `Busy`;
   - `piko_dbus::without_nul` makes a text that a D-Bus string can hold;
+  - `org.manjaro.Piko.Updates1` has the method `CheckQuietly`, for a client that shows the result
+    itself: `piko-updates` shows no icon and sends no notification for it;
   - `piko_sig::Rejection` and `piko_net::Error` have `remedies`, and `piko_txn::Error::remedies` now
     answers for an unknown key. The D-Bus service sends them as notices of the level `remedy`, after
     a refresh too;
@@ -155,6 +157,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `piko-gui` checks for updates with no password. The button "Check for updates", Ctrl+R and F5 take
+  the place of "Refresh the repositories", and ask `piko-updates`, which does not change the system.
+  "Update all" then refreshes and updates with one password. It took two. "Refresh the repositories"
+  stays in the main menu, with a password. Without `piko-updates`, the button refreshes as before.
 - Every crate needs Rust 1.93 to build, as `piko-gui` already did. The libraries and the command built
   with Rust 1.90.
 - `piko install`, `piko update`, `piko plan` and `piko-gui` refuse a transaction when the database of a

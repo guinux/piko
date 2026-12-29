@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 use piko_db::fixture::{PackageSpec, Scenario};
 use piko_dbus::updates::{BUS_NAME, CHECK_TIMER, INTERFACE, PATH, SERVICE, UpdatesProxy};
 use piko_txn::session::UpdateCheck;
+use zbus::export::futures_core::Stream as _;
 use zbus::{OwnedVariant, interface};
 
 use crate::icon::WATCHER;
@@ -410,6 +412,59 @@ fn gnome_shell_gets_the_notification_again_when_the_count_changes() {
     });
     system.install("nano", "2.0.0-1");
     until("the notification is removed", || shell.get("title").is_none());
+    until("the program exits", || program.is_finished());
+    program.join().unwrap().unwrap();
+}
+
+/// A client that shows the result itself gets it published, with no icon and no notification. A
+/// notification that is there goes when its count is no longer true, and only then.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_quiet_check_publishes_its_result_and_shows_nothing() {
+    let (bus, system) = (Bus::start(), System::with(&["nano", "vim"]));
+    let (panel, server) = (Panel::default(), Server::default());
+    let host = bus.connect();
+    zbus::block_on(async {
+        host.object_server().at("/StatusNotifierWatcher", panel.clone()).await?;
+        host.object_server().at(SERVER_PATH, server.clone()).await?;
+        host.request_name(WATCHER).await?;
+        host.request_name(SERVER).await
+    })
+    .unwrap();
+    let mut settings = system.settings(&bus, Duration::from_secs(3600));
+    // The watch sees no change here: only the check compares again.
+    settings.interval = Duration::from_secs(3600);
+    let program = std::thread::spawn(move || program::run(settings));
+    until("the name is owned", || bus.has(BUS_NAME));
+    let client = bus.connect();
+    let updates = zbus::block_on(UpdatesProxy::new(&client)).unwrap();
+    let mut ended = zbus::block_on(updates.receive_checked()).unwrap();
+    let mut check = |quiet: bool| {
+        zbus::block_on(async {
+            if quiet { updates.check_quietly(true).await } else { updates.check(true).await }
+                .unwrap();
+            // The signal comes after everything the check shows.
+            std::future::poll_fn(|context| Pin::new(&mut ended).poll_next(context)).await.unwrap();
+            updates.count().await.unwrap()
+        })
+    };
+
+    assert_eq!(check(true), 2);
+    assert!(panel.0.lock().unwrap().is_empty() && server.sent().is_empty());
+
+    assert_eq!(check(false), 2);
+    assert_eq!(server.sent(), ["2 updates are available"]);
+    until("the icon is registered", || panel.0.lock().unwrap().len() == 1);
+    assert_eq!(check(true), 2);
+    assert!(server.removed().is_empty(), "the count is still true");
+
+    system.install("vim", "2.0.0-1");
+    assert_eq!(check(true), 1);
+    assert_eq!((server.sent().len(), server.removed()), (1, vec![1]));
+    let icon = panel.0.lock().unwrap().clone();
+    assert!(icon.len() == 1 && bus.has(icon.first().unwrap()), "the icon stays");
+
+    drop(bus);
     until("the program exits", || program.is_finished());
     program.join().unwrap().unwrap();
 }

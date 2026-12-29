@@ -503,12 +503,11 @@ pub(crate) fn unavailable(error: zbus::Error) -> Failure {
 mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
     use std::task::{Context, Waker};
     use std::time::Duration;
 
     use super::*;
+    use crate::private_bus::Bus;
 
     /// A stream that yields what it holds, then waits for ever.
     struct Queue<T>(VecDeque<T>);
@@ -566,33 +565,6 @@ mod tests {
         assert!(rule.matches(&finished(":1.7", "/org/manjaro/Piko1/Transaction/1")).unwrap());
         assert!(!rule.matches(&finished(":1.99", "/org/manjaro/Piko1/Transaction/1")).unwrap());
         assert!(!rule.matches(&finished(":1.7", "/org/manjaro/Piko1/Transaction/2")).unwrap());
-    }
-
-    /// A private bus, stopped when this is dropped.
-    struct Bus(Child, String);
-
-    impl Bus {
-        fn start() -> Self {
-            let mut daemon = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut address = String::new();
-            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
-            Self(daemon, address.trim().to_owned())
-        }
-
-        fn connect(&self) -> zbus::Connection {
-            zbus::block_on(zbus::connection::Builder::address(self.1.as_str()).build()).unwrap()
-        }
-    }
-
-    impl Drop for Bus {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
     }
 
     const TRANSACTION: &str = "/org/manjaro/Piko1/Transaction/1";

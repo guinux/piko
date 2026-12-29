@@ -25,8 +25,9 @@ use crate::{desktop, notification, watch};
 
 #[derive(Debug)]
 pub(crate) enum Event {
-    /// Check for updates. Without `metered`, a metered connection downloads nothing.
-    Check { metered: bool },
+    /// Check for updates. Without `metered`, a metered connection downloads nothing. A `quiet`
+    /// check makes no icon appear and sends no notification: the client that asks shows its result.
+    Check { metered: bool, quiet: bool },
     /// The check ended, and every repository was checked or not.
     Checked { complete: bool },
     /// The local database or the system's repository databases changed, and no transaction runs.
@@ -194,11 +195,16 @@ impl Program {
 
     fn take(&mut self, event: Event) {
         match event {
-            Event::Check { metered } => self.check(metered),
+            Event::Check { metered, quiet } => self.check(metered, quiet),
             Event::Checked { complete } => {
-                self.state.check_ended();
+                let before = self.state.found.count();
+                let tells = self.state.check_ended();
                 self.compare();
-                self.notify();
+                if tells {
+                    self.notify();
+                } else if self.notified_of_updates() && self.state.found.count() != before {
+                    self.withdraw();
+                }
                 log(zbus::block_on(published::announce(&self.published, complete)));
             }
             Event::DatabasesChanged => {
@@ -206,8 +212,7 @@ impl Program {
                 self.compare();
                 // The notification gives the count: it is sent again with the new one, or
                 // removed with the last update.
-                let notified = self.notified || self.popup.is_some();
-                if notified && self.state.found.count() != before {
+                if self.notified_of_updates() && self.state.found.count() != before {
                     self.notify();
                 }
             }
@@ -239,8 +244,8 @@ impl Program {
     }
 
     /// Starts a check on a thread of its own, when none runs.
-    fn check(&mut self, metered: bool) {
-        if self.state.checking {
+    fn check(&mut self, metered: bool, quiet: bool) {
+        if !self.state.ask(quiet) {
             return;
         }
         let settings = self.settings.clone();
@@ -267,19 +272,37 @@ impl Program {
         self.show();
     }
 
+    /// Whether a notification was sent, not removed since.
+    const fn notified_of_updates(&self) -> bool {
+        self.notified || self.popup.is_some()
+    }
+
+    /// Removes the notification.
+    fn withdraw(&mut self) {
+        let Self { connection, popup, .. } = self;
+        let last = popup.take();
+        self.notified = false;
+        log(zbus::block_on(async {
+            if let Some(last) = last {
+                last.withdraw(connection).await;
+            }
+            notification::withdraw(connection).await
+        }));
+    }
+
     /// Sends the notification in place of the last one, or only removes that one when nothing is
     /// left to update.
     fn notify(&mut self) {
-        let Self { connection, events, popup, .. } = self;
         let count = self.state.found.count();
+        if count == 0 {
+            self.withdraw();
+            return;
+        }
+        let Self { connection, events, popup, .. } = self;
         let last = popup.take();
         let shown = zbus::block_on(async {
             if let Some(last) = last {
                 last.withdraw(connection).await;
-            }
-            if count == 0 {
-                notification::withdraw(connection).await?;
-                return Ok((false, None));
             }
             if notification::show(connection, count).await? {
                 return Ok((true, None));

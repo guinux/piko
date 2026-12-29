@@ -92,7 +92,8 @@ where
     connection.call_method(Some(SYSTEMD), MANAGER_PATH, Some(MANAGER), method, body).await
 }
 
-fn is(error: &zbus::Error, name: &str) -> bool {
+/// Whether `error` is the D-Bus error `name`.
+pub(crate) fn is(error: &zbus::Error, name: &str) -> bool {
     match error {
         zbus::Error::MethodError(each, ..) => each.as_str() == name,
         // zbus gives the standard errors a type of their own.

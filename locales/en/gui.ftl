@@ -41,7 +41,13 @@ gui-selection-holds-removals = The selection holds packages to remove. Apply it 
 gui-selection-replace = Replace the selection
 gui-selection-full = The selection holds { $count } packages. One transaction cannot hold more.
 
-# The button that refreshes the repositories.
+# The button that checks for updates, with no password. It does not change the system.
+gui-check = Check for updates
+gui-check-runs = Checking for updates…
+gui-check-incomplete = The check for updates is incomplete. Updates can be missing from the list.
+gui-check-failed = The check for updates did not start: { $reason }
+
+# The item of the main menu that refreshes the databases of the system, with a password.
 gui-refresh = Refresh the repositories
 
 # The home screen: the state of the system, what waits for the user, the last transactions, and
@@ -131,8 +137,8 @@ gui-updates-dated = { $days ->
    *[other] The newest repository database dates from { $date }, { $days } days ago.
 }
 gui-updates-stale = { $count ->
-    [one] The database of { $names } is more than { $days } days old. Refresh the repositories to see the recent updates.
-   *[other] The databases of { $names } are more than { $days } days old. Refresh the repositories to see the recent updates.
+    [one] The database of { $names } is more than { $days } days old. Check for updates to see the recent ones.
+   *[other] The databases of { $names } are more than { $days } days old. Check for updates to see the recent ones.
 }
 gui-updates-future = { $count ->
     [one] The database of { $names } is dated in the future. Check the clock of the system.
@@ -906,7 +912,7 @@ gui-broken-links-button = Continue and retry
 # Replaces txn-remedy-update, which names a command. $screen is gui-screen-updates.
 gui-remedy-update = The usual remedy is to update the whole system from the “{ $screen }” screen
 # Replaces txn-remedy-refresh, which names a command. $action is gui-refresh.
-gui-remedy-refresh = Choose “{ $action }” to download what is missing or damaged
+gui-remedy-refresh = Choose “{ $action }” in the main menu to download what is missing or damaged
 gui-merge-choose = Choose a file
 gui-merge-choose-detail = A package shipped a new version of a configuration file you changed. Choose a file to compare the two versions and decide what to keep. Reading the two files asks for an administrator password.
 

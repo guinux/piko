@@ -237,14 +237,14 @@ impl Component for Updates {
             .build();
 
         // The empty state says the system is up to date, which holds only as far as the
-        // repository databases are recent: it offers to refresh them.
-        let refresh = gtk::Button::builder()
-            .label(tr!("gui-refresh"))
-            .action_name(format!("win.{}", shortcuts::REFRESH))
+        // repository databases are recent: it offers to check for updates.
+        let check = gtk::Button::builder()
+            .label(tr!("gui-check"))
+            .action_name(format!("win.{}", shortcuts::CHECK))
             .halign(gtk::Align::Center)
             .css_classes(["pill"])
             .build();
-        let states = States::new(&scrolled, "object-select-symbolic").empty_child(&refresh);
+        let states = States::new(&scrolled, "object-select-symbolic").empty_child(&check);
         let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
         top.append(&banner);
         top.append(&freshness);
