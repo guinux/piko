@@ -153,12 +153,30 @@ piko-dbus = { path = "crates/piko-dbus", version = "1.2.1" }
 # A package manager runs as root; keep overflow checks on in release builds.
 overflow-checks = true
 codegen-units = 1
-lto = "fat"
+# A compromise between build time, size and speed.
+lto = "off"
+opt-level = "s"
+
+# The crates that read, decode, hash and solve.
+[profile.release.package]
+piko-db.opt-level = 3
+piko-db-write.opt-level = 3
+piko-sig.opt-level = 3
+piko-txn.opt-level = 3
+alpm-mtree.opt-level = 3
+alpm-types.opt-level = 3
+flate2.opt-level = 3
+lzma-rust2.opt-level = 3
+memchr.opt-level = 3
+miniz_oxide.opt-level = 3
+sha2.opt-level = 3
+tar.opt-level = 3
+winnow.opt-level = 3
+zstd.opt-level = 3
+zstd-safe.opt-level = 3
+zstd-sys.opt-level = 3
 
 # The solver is the one piece of this workspace whose test cost is dominated by how fast the
-# code runs. `plan_real_system` solves real removal cascades : a `-Rc` of a package can be
-# one 17-second call unoptimized. Optimizing this crate alone takes that test from 225 s to
-# 33 s, with the same sample and the same assertions.
-# `debug-assertions` stays on, and with it `overflow-checks`.
+# code runs.
 [profile.dev.package.piko-db]
 opt-level = 2
