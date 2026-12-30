@@ -281,6 +281,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   list of revoked keys could not be read, a new key that it names was imported, and could be valid.
 - A local user can no longer cut `piko-daemon` off from the system bus with one message whose header
   has an unknown field (RUSTSEC-2026-0724).
+- A local user can no longer cut `piko-daemon` off from the system bus with one invalid message, or
+  make it use up to 3 GiB of memory with one method call (RUSTSEC-2026-0740).
 - The memory that a repository database can take is bounded whatever it holds. One of a few kilobytes
   could take more than 1 GB.
 

@@ -125,7 +125,7 @@ fluent-syntax = "0.12"
 unic-langid = "0.9"
 # The D-Bus service and its client side. Pure Rust, with its own runtime: no Tokio. Each crate
 # turns on the half it uses, `proxy` or `service`.
-zbus = { version = "6.9", default-features = false, features = ["default-rt"] }
+zbus = { version = "6.10", default-features = false, features = ["default-rt"] }
 # The structs of the D-Bus interface, each serialized as the tuple of its fields. zbus already
 # depends on it, with `derive`.
 serde = { version = "1.0.200", features = ["derive"] }
