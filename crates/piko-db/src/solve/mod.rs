@@ -69,4 +69,5 @@ pub(crate) use solver::{Outcome, Unsatisfiable};
 pub use universe::IgnoredCandidate;
 pub use universe::{Origin, Solvable, SolvableId, Universe, UniverseOptions};
 pub use why::Dependents;
+pub use why::Unreadable;
 pub use why::{DependentsIndex, WhyResult, dependents, explain_why_installed, orphans};

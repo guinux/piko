@@ -87,6 +87,8 @@ help-owns-long-about =
     La racine d'installation vient du `RootDir` de pacman.conf, comme pour `check`. Un chemin hors de cette racine appartient à la base d'une autre racine, donc la réponse ne nomme aucun propriétaire.
 
     Un répertoire nomme chaque paquet qui le possède, puisque des paquets qui partagent un répertoire, c'est ordinaire. Un fichier ne nomme que le premier propriétaire. Un chemin que rien ne possède est signalé sur stderr, et les chemins restants sont quand même traités. Le code de sortie n'est un échec que si un chemin n'avait pas de propriétaire.
+
+    Un paquet dont la liste de fichiers est illisible est nommé dans un avertissement quand il pourrait posséder l'un des chemins.
 help-owns-arg-paths =
     Les chemins de fichiers dont nommer le paquet propriétaire
 help-owns-arg-quiet =
@@ -103,6 +105,8 @@ help-info-long-about =
     Les deux formes affichent des champs différents, comme `pacman -Qi` et `-Si`. Un paquet de dépôt ajoute `Taille du téléchargement`, et son `Validé par` nomme la somme de contrôle et la signature que publie son dépôt. Un paquet installé ajoute `Requis par`, `Optionnel pour`, `Date d'installation`, `Motif d'installation` et `Script d'installation`, et son `Validé par` nomme la façon dont il a été vérifié à l'installation.
 
     Plusieurs paquets affichent chaque entrée à son tour, séparées par une ligne vide. Un nom introuvable, ou dont le `desc` est illisible, est signalé sur stderr. Les autres sont quand même traités. Le code de sortie n'est un échec que si quelque chose manquait ou était illisible.
+
+    Un paquet installé dont le `desc` est illisible est absent de `Requis par` et de `Optionnel pour`, et nommé dans un avertissement.
 help-info-arg-packages =
     Les noms des paquets
 help-info-arg-installed =

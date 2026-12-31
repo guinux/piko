@@ -1,34 +1,35 @@
 //! The reverse file lookup: which installed package owns this path?
 //!
-//! Two callers ask it, for different reasons. File-conflict detection asks about a path a
-//! transaction is about to write ([`crate::conflict`]). A user asks about a path already on the
-//! system, which is `pacman -Qo`. Both questions reduce to one scan of the installed set, so
-//! [`Owners`] serves both.
+//! Two callers ask it, and what each one asks decides what it reads.
+//!
+//! - A user asks about a few paths already on the system, which is `pacman -Qo`. [`query`] walks
+//!   the installed packages once for all of them, and parses only a file list whose text holds one:
+//!   169 ms -> 38 ms for a path that no package owns, over 1330 packages.
+//! - File-conflict detection ([`crate::conflict`]) asks about any path of a transaction, one at a
+//!   time. `Owners` serves it.
 //!
 //! # The index
 //!
-//! [`Owners`] holds every installed package's file list, in database order, with a name index
-//! beside it. It is built on the first query rather than in the constructor, because building it
-//! reads every installed package's `files` file. Most transactions never reach a rule that needs
-//! one. See [`crate::conflict`]'s "What it costs" note for the measurement behind the name index.
-//!
-//! Build one [`Owners`] per command, not one per path. The scan is linear, but the read behind it
-//! is what costs, and it happens once.
+//! `Owners` holds every installed package's file list, in database order, with a name index
+//! beside it. It is built on the first question about a path rather than in the constructor,
+//! because building it reads every installed package's `files` file. Most transactions never reach
+//! a rule that needs one. See [`crate::conflict`]'s "What it costs" note for the measurement
+//! behind the name index.
 //!
 //! # Resolving a path before asking
 //!
 //! `%FILES%` spells a path relative to the installation root, with a trailing `/` on a directory.
-//! A user types an absolute path, a relative one, or a bare program name. [`Owners::query`]
-//! bridges the two, transcribing `query_fileowner` (pacman's `query.c:138`). The order of its
-//! steps decides which key is searched, so it belongs here rather than in a front end: a second
-//! front end must reach the same answer without re-deriving it.
+//! A user types an absolute path, a relative one, or a bare program name. [`query`] bridges the
+//! two, transcribing `query_fileowner` (pacman's `query.c:138`). The order of its steps decides
+//! which key is searched, so it belongs here rather than in a front end: a second front end must
+//! reach the same answer without re-deriving it.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
 
-use piko_db::{local::LocalDatabase, local::LocalPackage};
+use piko_db::{SharedError, local::LocalDatabase, local::LocalPackage};
 
 use crate::{
     conflict::filelist::FileList,
@@ -51,7 +52,7 @@ struct Installed {
 
 /// Who owns what, loaded from the local database only once something asks.
 #[derive(Debug)]
-pub struct Owners<'db> {
+pub(crate) struct Owners<'db> {
     local: &'db LocalDatabase,
     loaded: Option<Installed>,
     /// File lists that [`Owners::files_of`] read one package at a time, before anything built
@@ -61,8 +62,7 @@ pub struct Owners<'db> {
 
 impl<'db> Owners<'db> {
     /// An index over `local`, reading nothing yet.
-    #[must_use]
-    pub fn new(local: &'db LocalDatabase) -> Self {
+    pub(crate) fn new(local: &'db LocalDatabase) -> Self {
         Self { local, loaded: None, single: HashMap::new() }
     }
 
@@ -86,19 +86,19 @@ impl<'db> Owners<'db> {
     }
 
     /// Every installed package and its file list, in database order.
-    pub fn all(&mut self) -> &[(String, FileList)] {
+    pub(crate) fn all(&mut self) -> &[(String, FileList)] {
         &self.installed().packages
     }
 
     /// The first installed package owning `path` exactly, as `_alpm_find_file_owner` does.
     ///
     /// `path` is relative to the installation root, with a trailing `/` if it is a directory.
-    pub fn owner_of(&mut self, path: &str) -> Option<String> {
+    pub(crate) fn owner_of(&mut self, path: &str) -> Option<String> {
         self.all().iter().find(|(_, files)| files.contains(path)).map(|(name, _)| name.clone())
     }
 
     /// Every installed package owning `path` exactly.
-    pub fn owners_of(&mut self, path: &str) -> Vec<String> {
+    pub(crate) fn owners_of(&mut self, path: &str) -> Vec<String> {
         self.all()
             .iter()
             .filter(|(_, files)| files.contains(path))
@@ -107,7 +107,7 @@ impl<'db> Owners<'db> {
     }
 
     /// Whether any installed package owns `path` exactly.
-    pub fn anyone_owns(&mut self, path: &str) -> bool {
+    pub(crate) fn anyone_owns(&mut self, path: &str) -> bool {
         self.all().iter().any(|(_, files)| files.contains(path))
     }
 
@@ -128,34 +128,6 @@ impl<'db> Owners<'db> {
             .entry(name.to_owned())
             .or_insert_with(|| local.get_str(name).map(file_list_of))
             .as_ref()
-    }
-
-    /// Resolves `target` and names every installed package that owns it.
-    ///
-    /// `root` is the installation root. `search_path` is consulted only for a target that holds
-    /// no `/` and does not exist as given — the caller supplies the `PATH` entries, in order,
-    /// because reading the environment is a front end's decision and not this crate's.
-    ///
-    /// A file names its first owner only, and a directory names all of them. That is pacman's
-    /// loop condition. The two cases differ because two packages sharing a directory is
-    /// ordinary, while two packages owning one file is a broken database.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::EmptyOwnerTarget`] for an empty target. Nothing else fails. Three outcomes
-    /// return an [`Answer`] with no owners instead: a path outside `root`, a path that does
-    /// not exist, and a path nothing ships. Each one answers the question that was asked.
-    pub fn query(&mut self, root: &Path, target: &str, search_path: &[PathBuf]) -> Result<Answer> {
-        let query = resolve(root, target, search_path)?;
-        let owners = if query.relative.is_empty() {
-            // The root itself, which no package lists.
-            Vec::new()
-        } else if query.is_directory {
-            self.owners_of(&query.relative)
-        } else {
-            self.owner_of(&query.relative).into_iter().collect()
-        };
-        Ok(Answer { query, owners })
     }
 }
 
@@ -196,8 +168,120 @@ pub struct Query {
 pub struct Answer {
     /// What the target resolved to.
     pub query: Query,
-    /// The owning packages, in database order. Empty when nothing owns the path.
+    /// The owning packages, in database order. Empty when no file list that piko can read holds
+    /// the path.
+    ///
+    /// A file names its first owner only, and a directory names all of them. That is pacman's
+    /// loop condition. The two cases differ because two packages sharing a directory is
+    /// ordinary, while two packages owning one file is a broken database.
     pub owners: Vec<String>,
+    /// Whether no other package can own the path. `false` when a package of [`Answers::unread`]
+    /// can: the path has no owner here, or it is a directory, which names all of its owners.
+    pub complete: bool,
+}
+
+/// What [`query`] found.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Answers {
+    /// One answer for each target, in the order given.
+    ///
+    /// [`Error::EmptyOwnerTarget`] for an empty target. Nothing else fails. Three outcomes
+    /// give an [`Answer`] with no owners instead: a path outside the root, a path that does
+    /// not exist, and a path nothing ships. Each one answers the question that was asked.
+    pub answers: Vec<Result<Answer>>,
+    /// The packages whose file list could not be read, in database order.
+    ///
+    /// A list that is read and holds none of the paths is not parsed, so a malformed one is not
+    /// here: no line of it is a path that was asked about.
+    pub unread: Vec<UnreadFiles>,
+}
+
+/// An installed package whose file list could not be read, so it owns nothing in an answer.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct UnreadFiles {
+    /// The package.
+    pub package: String,
+    /// Why its `files` could not be read.
+    pub error: SharedError,
+}
+
+/// Resolves each of `targets` and names the installed packages that own it.
+///
+/// `root` is the installation root. `search_path` is consulted only for a target that holds
+/// no `/` and does not exist as given — the caller supplies the `PATH` entries, in order,
+/// because reading the environment is a front end's decision and not this crate's.
+///
+/// The installed packages are walked once for all the targets, so a caller with several gives
+/// them together. The walk stops when each target has its answer.
+#[must_use]
+pub fn query<S: AsRef<str>>(
+    local: &LocalDatabase,
+    root: &Path,
+    targets: &[S],
+    search_path: &[PathBuf],
+) -> Answers {
+    let queries: Vec<Result<Query>> =
+        targets.iter().map(|target| resolve(root, target.as_ref(), search_path)).collect();
+
+    // The paths that still need an owner, and whether each is a directory. An empty one is the
+    // root itself, which no package lists, or a path outside it. An ordered map, because to hash
+    // each line of each list costs more than to compare it with a few paths: 47 ms against 38 ms.
+    let mut open: BTreeMap<&str, bool> = queries
+        .iter()
+        .flatten()
+        .filter(|query| !query.relative.is_empty())
+        .map(|query| (query.relative.as_str(), query.is_directory))
+        .collect();
+    let mut found: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut unread = Vec::new();
+    for package in local {
+        if open.is_empty() {
+            break;
+        }
+        if !package.files_may_list(|line| open.contains_key(line)) {
+            continue;
+        }
+        let paths = match package.file_list() {
+            Ok(paths) => paths,
+            Err(error) => {
+                unread.push(UnreadFiles { package: package.name().to_string(), error });
+                continue;
+            }
+        };
+        for path in paths {
+            let Some((&path, &is_directory)) = open.get_key_value(path) else { continue };
+            let owners = found.entry(path).or_default();
+            // A malformed list can hold one path twice.
+            if owners.last().is_none_or(|last| last != package.name().as_ref()) {
+                owners.push(package.name().to_string());
+            }
+            if !is_directory {
+                open.remove(path);
+            }
+        }
+    }
+
+    let owners: Vec<Vec<String>> = queries
+        .iter()
+        .map(|query| {
+            let path = query.as_ref().map_or("", |query| query.relative.as_str());
+            found.get(path).cloned().unwrap_or_default()
+        })
+        .collect();
+    let answers = queries
+        .into_iter()
+        .zip(owners)
+        .map(|(query, owners)| {
+            query.map(|query| {
+                let answered =
+                    query.relative.is_empty() || (!query.is_directory && !owners.is_empty());
+                Answer { complete: answered || unread.is_empty(), owners, query }
+            })
+        })
+        .collect();
+    Answers { answers, unread }
 }
 
 /// Resolves `target` to the key `%FILES%` would spell for it.
@@ -354,8 +438,17 @@ mod tests {
 
     /// The owners of one absolute path, with no `PATH` to fall back on.
     fn owners_of_path(local: &LocalDatabase, root: &Path, target: &Path) -> Vec<String> {
-        let mut owners = Owners::new(local);
-        owners.query(root, &target.to_string_lossy(), &[]).unwrap().owners
+        ask(local, root, &target.to_string_lossy(), &[]).unwrap().owners
+    }
+
+    /// The answer to one target.
+    fn ask(
+        local: &LocalDatabase,
+        root: &Path,
+        target: &str,
+        search_path: &[PathBuf],
+    ) -> Result<Answer> {
+        query(local, root, &[target], search_path).answers.remove(0)
     }
 
     #[test]
@@ -399,11 +492,10 @@ mod tests {
     fn a_trailing_slash_changes_nothing() {
         let (_keep, local) = database(&[("foo-1.0.0-1", &["usr/", "usr/bin/"])]);
         let root = root(&["usr/bin/"]);
-        let mut owners = Owners::new(&local);
         let plain = format!("{}/usr/bin", root.path().display());
         let slashed = format!("{plain}/");
-        let first = owners.query(root.path(), &plain, &[]).unwrap();
-        let second = owners.query(root.path(), &slashed, &[]).unwrap();
+        let first = ask(&local, root.path(), &plain, &[]).unwrap();
+        let second = ask(&local, root.path(), &slashed, &[]).unwrap();
         assert_eq!(first.owners, ["foo"]);
         assert_eq!(first.query.relative, "usr/bin/");
         assert_eq!(first.query, second.query);
@@ -441,9 +533,8 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("foo"), b"").unwrap();
 
-        let answer = Owners::new(&local)
-            .query(root.path(), &outside.path().join("foo").to_string_lossy(), &[])
-            .unwrap();
+        let answer =
+            ask(&local, root.path(), &outside.path().join("foo").to_string_lossy(), &[]).unwrap();
         assert!(answer.owners.is_empty());
         assert!(answer.query.relative.is_empty());
     }
@@ -453,8 +544,7 @@ mod tests {
     fn the_root_itself_has_no_owner() {
         let (_keep, local) = database(&[("foo-1.0.0-1", &["usr/", "usr/bin/"])]);
         let root = root(&["usr/"]);
-        let answer =
-            Owners::new(&local).query(root.path(), &root.path().to_string_lossy(), &[]).unwrap();
+        let answer = ask(&local, root.path(), &root.path().to_string_lossy(), &[]).unwrap();
         assert!(answer.owners.is_empty());
         assert!(answer.query.relative.is_empty());
     }
@@ -472,7 +562,7 @@ mod tests {
             root.path().join("usr/bin/"),
         ];
 
-        let answer = Owners::new(&local).query(root.path(), "foo", &search).unwrap();
+        let answer = ask(&local, root.path(), "foo", &search).unwrap();
         assert_eq!(answer.owners, ["foo"]);
         assert_eq!(answer.query.relative, "usr/bin/foo");
         assert_eq!(answer.query.named, root.path().join("usr/bin/foo").to_string_lossy());
@@ -489,10 +579,7 @@ mod tests {
         let root = root(&["usr/sbin/foo", "usr/bin/foo"]);
         let search = vec![root.path().join("usr/sbin"), root.path().join("usr/bin")];
 
-        assert_eq!(
-            Owners::new(&local).query(root.path(), "foo", &search).unwrap().owners,
-            ["early"]
-        );
+        assert_eq!(ask(&local, root.path(), "foo", &search).unwrap().owners, ["early"]);
     }
 
     /// The search path is consulted only for a target with no `/` in it. A relative path that
@@ -503,7 +590,7 @@ mod tests {
         let root = root(&["usr/bin/foo"]);
         let search = vec![root.path().join("usr/bin")];
 
-        let answer = Owners::new(&local).query(root.path(), "./foo", &search).unwrap();
+        let answer = ask(&local, root.path(), "./foo", &search).unwrap();
         assert!(answer.owners.is_empty());
     }
 
@@ -511,10 +598,7 @@ mod tests {
     fn an_empty_target_is_the_one_failure() {
         let (_keep, local) = database(&[("foo-1.0.0-1", &["usr/"])]);
         let root = root(&["usr/"]);
-        assert!(matches!(
-            Owners::new(&local).query(root.path(), "", &[]),
-            Err(Error::EmptyOwnerTarget)
-        ));
+        assert!(matches!(ask(&local, root.path(), "", &[]), Err(Error::EmptyOwnerTarget)));
     }
 
     /// A package whose `files` cannot be read owns nothing, rather than owning everything or
@@ -560,26 +644,81 @@ mod tests {
         );
     }
 
-    /// The index is read once, however many targets are asked about. A rebuild would allocate
-    /// a new package list while the old one is still alive, so the list's address shows it.
+    /// A file list that cannot be read makes an answer incomplete only where its package can own
+    /// the path: a path with no owner, and a directory.
     #[test]
-    fn the_index_is_built_once_for_many_targets() {
-        let (_keep, local) = database(&[("foo-1.0.0-1", &["usr/", "usr/bin/", "usr/bin/foo"])]);
-        let root = root(&["usr/bin/foo"]);
-        let target = root.path().join("usr/bin/foo").to_string_lossy().into_owned();
-        let mut owners = Owners::new(&local);
-        assert!(owners.loaded.is_none());
+    fn an_unread_file_list_makes_an_answer_incomplete() {
+        let (fixture, local) = database(&[
+            ("bad-1.0.0-1", &["usr/"]),
+            ("foo-1.0.0-1", &["usr/", "usr/bin/", "usr/bin/foo"]),
+        ]);
+        std::fs::write(fixture.path().join("bad-1.0.0-1/files"), b"%FILES%\n\xff\n").unwrap();
+        let root = root(&["usr/bin/foo", "usr/bin/tool"]);
+        let targets = ["usr/bin/tool", "usr/bin", "usr/bin/foo", ""]
+            .map(|path| root.path().join(path).to_string_lossy().into_owned());
 
-        owners.query(root.path(), &target, &[]).unwrap();
-        let first = owners.loaded.as_ref().map(|installed| installed.packages.as_ptr());
-        assert!(first.is_some(), "the first query must build the index");
-        for _ in 0..3 {
-            owners.query(root.path(), &target, &[]).unwrap();
-            assert_eq!(
-                owners.loaded.as_ref().map(|installed| installed.packages.as_ptr()),
-                first,
-                "a later query must reuse the index"
-            );
+        let found = query(&local, root.path(), &targets, &[]);
+        let answers: Vec<(Vec<String>, bool)> = found
+            .answers
+            .into_iter()
+            .map(|answer| answer.map(|answer| (answer.owners, answer.complete)).unwrap())
+            .collect();
+        let foo = || vec!["foo".to_owned()];
+        // The last target is the root, which no package lists.
+        assert_eq!(
+            answers,
+            [(Vec::new(), false), (foo(), false), (foo(), true), (Vec::new(), true)]
+        );
+        let unread: Vec<&str> = found.unread.iter().map(|each| each.package.as_str()).collect();
+        assert_eq!(unread, ["bad"]);
+    }
+
+    /// A malformed file list is an error only when it holds a path that was asked about. No line
+    /// of another one is the path, so its package cannot be the owner.
+    #[test]
+    fn a_malformed_file_list_counts_only_when_it_holds_the_path() {
+        let fixture = DbFixture::new();
+        fixture.package("bad-1.0.0-1").with_defaults().files("usr/bin/tool\n").build();
+        let local = LocalDatabase::open(fixture.path()).unwrap();
+        assert!(local.get_str("bad").unwrap().file_list().is_err(), "a path with no section");
+        // A fresh database: the list above is parsed already.
+        let local = LocalDatabase::open(fixture.path()).unwrap();
+        let root = root(&["usr/bin/tool", "usr/bin/stray"]);
+
+        for (path, complete) in [("usr/bin/stray", true), ("usr/bin/tool", false)] {
+            let target = root.path().join(path).to_string_lossy().into_owned();
+            let found = query(&local, root.path(), &[target], &[]);
+            assert_eq!(found.unread.is_empty(), complete, "{path}");
+            let answer = found.answers.into_iter().next().unwrap().unwrap();
+            assert_eq!((answer.owners, answer.complete), (Vec::new(), complete), "{path}");
         }
+    }
+
+    /// Only a file list that holds a path is parsed, and the walk stops once each file has its
+    /// owner. Several targets, the same one twice included, are answered in their order.
+    #[test]
+    fn only_the_lists_that_hold_a_path_are_parsed() {
+        let (_keep, local) = database(&[
+            ("aaa-1.0.0-1", &["usr/", "usr/bin/", "usr/bin/aaa"]),
+            ("bbb-1.0.0-1", &["usr/", "usr/bin/", "usr/bin/bbb"]),
+            ("ccc-1.0.0-1", &["usr/", "usr/bin/", "usr/bin/ccc"]),
+            ("ddd-1.0.0-1", &["usr/", "usr/bin/", "usr/bin/ccc"]),
+        ]);
+        let root = root(&["usr/bin/aaa", "usr/bin/ccc"]);
+        let targets = ["usr/bin/ccc", "usr/bin/aaa", "usr/bin/ccc"]
+            .map(|path| root.path().join(path).to_string_lossy().into_owned());
+
+        let owners: Vec<Vec<String>> = query(&local, root.path(), &targets, &[])
+            .answers
+            .into_iter()
+            .map(|answer| answer.unwrap().owners)
+            .collect();
+        assert_eq!(owners, [["ccc"], ["aaa"], ["ccc"]]);
+        let parsed: Vec<&str> = local
+            .iter()
+            .filter(|package| package.is_files_loaded())
+            .map(|package| package.name().as_ref())
+            .collect();
+        assert_eq!(parsed, ["aaa", "ccc"]);
     }
 }

@@ -22,8 +22,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use alpm_types::{Name, OptionalDependency, RelationOrSoname};
 
+use crate::SharedError;
 use crate::local::LocalDatabase;
-use crate::solve::{Solvable, SolvableId, Universe, UniverseOptions};
+use crate::solve::{Solvable, SolvableId, Universe};
 
 /// Why an installed package is present, in increasing order of "nobody meant to keep this".
 #[derive(Clone, Debug)]
@@ -217,19 +218,31 @@ pub struct Dependents {
     pub required_by: Vec<Name>,
     /// Installed packages whose `%OPTDEPENDS%` names the target.
     pub optional_for: Vec<Name>,
-    /// What could not be read while `optional_for` was built: a package whose `desc` is
-    /// unreadable, or one invalid `%OPTDEPENDS%` line. Each may name the target, so
+    /// The invalid `%OPTDEPENDS%` lines of the installed packages. Each may name the target, so
     /// `optional_for` is complete only when this is empty.
     pub unread: Vec<Unread>,
+    /// The installed packages whose `desc` cannot be read. Each may name the target in either
+    /// way, so both lists are complete only when this is empty.
+    pub unreadable: Vec<Unreadable>,
 }
 
-/// An installed package, or one line of it, that [`dependents`] could not read.
+/// One `%OPTDEPENDS%` line of an installed package that [`dependents`] could not read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Unread {
     /// The package.
     pub package: Name,
-    /// Why it could not be read.
+    /// Why the line could not be read.
     pub reason: String,
+}
+
+/// An installed package whose `desc` [`dependents`] could not read.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Unreadable {
+    /// The package.
+    pub package: Name,
+    /// Why its `desc` could not be read.
+    pub error: SharedError,
 }
 
 /// [`Dependents`] of `target`, among installed packages.
@@ -239,7 +252,7 @@ pub struct Unread {
 ///
 /// # Errors
 ///
-/// If the local database cannot be scanned.
+/// As for [`DependentsIndex::build`].
 pub fn dependents(local: &LocalDatabase, target: &str) -> crate::Result<Dependents> {
     Ok(DependentsIndex::build(local)?.get(target))
 }
@@ -255,17 +268,20 @@ pub fn dependents(local: &LocalDatabase, target: &str) -> crate::Result<Dependen
 /// [`orphans`] use. So the caller needs nothing but the local database, never
 /// `Universe`/`UniverseOptions` directly.
 ///
-/// `optional_for` matches through [`Universe::satisfiers`], as `required_by` does. It walks
-/// [`LocalDatabase::iter`] rather than the universe, so a package whose `desc` cannot be read
-/// is reported in `unread` rather than skipped.
+/// `optional_for` matches through [`Universe::satisfiers`], as `required_by` does.
+///
+/// A package whose `desc` cannot be read is left out and reported in [`Dependents::unreadable`]. A
+/// plan refuses there, but this index only describes: one broken entry must not hide the others.
 #[derive(Clone, Debug, Default)]
 pub struct DependentsIndex {
     /// Every installed package, by name, with what requires it and what names it optionally.
     ///
     /// Keyed by the name's text, so [`Self::get`] looks a `&str` up without parsing it.
     by_target: HashMap<String, (Vec<Name>, Vec<Name>)>,
-    /// What could not be read while the optional dependents were collected.
+    /// The `%OPTDEPENDS%` lines that could not be read.
     unread: Vec<Unread>,
+    /// The packages left out of `by_target`, because their `desc` cannot be read.
+    unreadable: Vec<Unreadable>,
 }
 
 impl DependentsIndex {
@@ -273,9 +289,10 @@ impl DependentsIndex {
     ///
     /// # Errors
     ///
-    /// If the local database cannot be scanned.
+    /// [`TooManySolvables`](crate::Error::TooManySolvables) if more packages are installed than
+    /// [`Limits::solve_max_solvables`](crate::Limits::solve_max_solvables) allows.
     pub fn build(local: &LocalDatabase) -> crate::Result<Self> {
-        let universe = Universe::build(local, [], UniverseOptions::new())?;
+        let (universe, unreadable) = Universe::of_readable(local)?;
 
         let mut by_target: HashMap<String, (Vec<Name>, Vec<Name>)> = universe
             .iter()
@@ -298,16 +315,8 @@ impl DependentsIndex {
         // not paid for one section.
         let mut unread = Vec::new();
         for package in local.iter() {
-            let desc = match package.eager() {
-                Ok(desc) => desc,
-                Err(error) => {
-                    unread.push(Unread {
-                        package: package.name().clone(),
-                        reason: error.to_string(),
-                    });
-                    continue;
-                }
-            };
+            // `unreadable` already names a package that fails here.
+            let Ok(desc) = package.eager() else { continue };
             let mut optdeps = Vec::new();
             for optdep in desc.optional_depends_each() {
                 match optdep {
@@ -328,20 +337,24 @@ impl DependentsIndex {
             }
         }
 
-        Ok(Self { by_target, unread })
+        Ok(Self { by_target, unread, unreadable })
     }
 
     /// The [`Dependents`] of `target`: both lists empty, and nothing unread, for a target that
-    /// is not installed.
+    /// is not installed. A target whose own `desc` cannot be read has empty lists too, and is one
+    /// of its [`Dependents::unreadable`].
     #[must_use]
     pub fn get(&self, target: &str) -> Dependents {
-        let Some((required_by, optional_for)) = self.by_target.get(target) else {
+        let lists = self.by_target.get(target);
+        if lists.is_none() && !self.unreadable.iter().any(|each| each.package.as_ref() == target) {
             return Dependents::default();
-        };
+        }
+        let (required_by, optional_for) = lists.cloned().unwrap_or_default();
         Dependents {
-            required_by: required_by.clone(),
-            optional_for: optional_for.clone(),
+            required_by,
+            optional_for,
             unread: self.unread.clone(),
+            unreadable: self.unreadable.clone(),
         }
     }
 }
@@ -543,6 +556,33 @@ mod tests {
         assert!(found.unread.is_empty(), "{:?}", found.unread);
     }
 
+    /// A package whose `desc` cannot be read costs the others nothing but its own place in their
+    /// lists, and is named. The target itself can be that package.
+    #[test]
+    fn an_unreadable_package_is_named_and_the_others_are_still_listed() {
+        let db = crate::fixture::DbFixture::new();
+        db.package("lib-1.0.0-1").with_defaults().build();
+        let app = crate::fixture::MINIMAL_DESC_V1
+            .replacen("%NAME%\nfoo", "%NAME%\napp", 1)
+            .replacen("%ARCH%", "%DEPENDS%\nlib\n\n%ARCH%", 1);
+        db.package("app-1.0.0-1").desc(&app).files(crate::fixture::MINIMAL_FILES).build();
+        db.package("bad-1.0.0-1").with_defaults().build();
+        std::fs::write(db.path().join("bad-1.0.0-1/desc"), b"%NAME%\n\xff\n").unwrap();
+        let local = LocalDatabase::open(db.path()).unwrap();
+        assert!(Universe::build(&local, [], UniverseOptions::new()).is_err(), "a plan refuses");
+
+        let index = DependentsIndex::build(&local).unwrap();
+        for (target, required_by) in [("lib", vec!["app"]), ("bad", Vec::new())] {
+            let found = index.get(target);
+            assert_eq!(as_strs(&found.required_by), required_by, "{target}");
+            assert!(found.unread.is_empty(), "{:?}", found.unread);
+            let named: Vec<&str> =
+                found.unreadable.iter().map(|each| each.package.as_ref()).collect();
+            assert_eq!(named, ["bad"], "{target}");
+        }
+        assert!(index.get("absent").unreadable.is_empty());
+    }
+
     /// The dependents of `target` computed alone, by a scan of the whole installed set: the
     /// reference [`DependentsIndex`] must agree with for every package.
     fn one_by_one(local: &LocalDatabase, target: &str) -> Dependents {
@@ -580,7 +620,7 @@ mod tests {
         }
         let unread =
             unread.into_iter().map(|package| Unread { package, reason: String::new() }).collect();
-        Dependents { required_by, optional_for, unread }
+        Dependents { required_by, optional_for, unread, unreadable: Vec::new() }
     }
 
     /// One index answers every package as a scan for that package alone does: the same

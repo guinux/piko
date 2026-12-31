@@ -958,7 +958,7 @@ pub enum Error {
 
     /// An owner query was given an empty path.
     ///
-    /// The one way [`crate::owner::Owners::query`] can fail. Every other outcome, including a
+    /// The one way a target of [`crate::owner::query`] can fail. Every other outcome, including a
     /// path outside the installation root, is an answer that names no owner.
     #[error("an owner query needs a path, and was given an empty string")]
     EmptyOwnerTarget,

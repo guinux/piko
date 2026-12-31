@@ -32,7 +32,7 @@ use std::{
 };
 
 use piko_db::local::LocalDatabase;
-use piko_txn::owner::Owners;
+use piko_txn::owner::{Answer, query};
 
 const LOCAL_DB: &str = "/var/lib/pacman/local";
 const ROOT: &str = "/";
@@ -63,6 +63,11 @@ fn open_local_db() -> Option<LocalDatabase> {
         return None;
     }
     LocalDatabase::open(LOCAL_DB).ok()
+}
+
+/// The answer to one target.
+fn ask(local: &LocalDatabase, target: &str, search_path: &[PathBuf]) -> Answer {
+    query(local, Path::new(ROOT), &[target], search_path).answers.remove(0).unwrap()
 }
 
 /// Real, owned, regular files spread across packages, as absolute paths.
@@ -109,10 +114,9 @@ fn every_probed_file_names_an_owner_pacman_also_names() {
         return;
     }
 
-    let mut owners = Owners::new(&local);
     let mut disagreements = Vec::new();
     for path in &probes {
-        let answer = owners.query(Path::new(ROOT), path, &[]).unwrap();
+        let answer = ask(&local, path, &[]);
         let Some(expected) = pacman_owners(path) else { continue };
         if expected.is_empty() {
             continue;
@@ -146,7 +150,6 @@ fn a_shared_directory_names_exactly_the_owners_pacman_names() {
         return;
     }
 
-    let mut owners = Owners::new(&local);
     let mut checked = 0;
     for directory in SHARED_DIRECTORIES {
         if !Path::new(directory).is_dir() {
@@ -156,7 +159,7 @@ fn a_shared_directory_names_exactly_the_owners_pacman_names() {
         if expected.is_empty() {
             continue;
         }
-        let answer = owners.query(Path::new(ROOT), directory, &[]).unwrap();
+        let answer = ask(&local, directory, &[]);
         let named: BTreeSet<String> = answer.owners.into_iter().collect();
         assert_eq!(
             named,
@@ -176,14 +179,13 @@ fn a_shared_directory_names_exactly_the_owners_pacman_names() {
 #[ignore = "requires a real pacman database"]
 fn a_directory_answers_the_same_with_and_without_its_trailing_slash() {
     let Some(local) = open_local_db() else { return };
-    let mut owners = Owners::new(&local);
 
     for directory in SHARED_DIRECTORIES {
         if !Path::new(directory).is_dir() {
             continue;
         }
-        let slashed = owners.query(Path::new(ROOT), directory, &[]).unwrap();
-        let plain = owners.query(Path::new(ROOT), directory.trim_end_matches('/'), &[]).unwrap();
+        let slashed = ask(&local, directory, &[]);
+        let plain = ask(&local, directory.trim_end_matches('/'), &[]);
         assert_eq!(slashed, plain, "{directory} answered differently without its slash");
         assert!(slashed.query.is_directory);
         assert!(slashed.query.relative.ends_with('/'));
@@ -207,11 +209,10 @@ fn a_bare_program_name_resolves_through_the_search_path() {
         return;
     }
 
-    let mut owners = Owners::new(&local);
     let mut checked = 0;
     // Programs every Arch system has, from packages that always ship them.
     for name in ["ls", "sh", "pacman"] {
-        let answer = owners.query(Path::new(ROOT), name, &search).unwrap();
+        let answer = ask(&local, name, &search);
         if answer.owners.is_empty() {
             continue;
         }

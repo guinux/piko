@@ -338,6 +338,7 @@ gui-details-show-group = Show the group { $group }
 gui-details-depends = Depends on
 gui-details-optional = Optional dependencies
 gui-details-required-by = Required by
+gui-details-required-by-incomplete = This list may be incomplete
 gui-details-provides = Provides
 gui-details-download-size = Download size
 gui-details-installed-size = Installed size

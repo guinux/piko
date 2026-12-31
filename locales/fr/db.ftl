@@ -32,7 +32,7 @@ db-error-too-many-lookups = la planification examinerait plus de { $max } paquet
 db-error-too-many-clauses = la planification produirait plus de { $max } clauses
 db-error-solve-budget-exhausted = la résolution des dépendances a abandonné après { $max } conflits
 db-error-solve-inconsistent = la résolution des dépendances a produit une sélection qui viole la clause { $clause }{"\u00A0"}; ceci est un bogue
-db-error-plan-local-desc = planification impossible{"\u00A0"}: impossible de lire le paquet installé { $name }
+db-error-plan-local-desc = impossible de lire le paquet installé { $name }
 db-error-update-local-desc = impossible de lire le paquet installé { $name }
 db-error-plan-repo-depends = planification impossible{"\u00A0"}: impossible de lire les dépendances de { $name }
 

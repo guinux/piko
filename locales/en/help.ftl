@@ -87,6 +87,8 @@ help-owns-long-about =
     The installation root comes from `RootDir` in pacman.conf, as `check`'s does. A path outside it belongs to another root's database, so the answer names no owner.
 
     A directory names every package that owns it, since packages sharing a directory is ordinary. A file names the first owner only. A path nothing owns is reported to stderr and the remaining paths are still processed. The exit code is a failure only once something was unowned.
+
+    A package whose file list cannot be read is named in a warning when it could own one of the paths.
 help-owns-arg-paths =
     The file path(s) whose owning package to name
 help-owns-arg-quiet =
@@ -103,6 +105,8 @@ help-info-long-about =
     The two forms print different field sets, as `pacman -Qi` and `-Si` do. A repository package adds `Download Size`, and its `Validated By` names the checksum and the signature its repository publishes. An installed package adds `Required By`, `Optional For`, `Install Date`, `Install Reason` and `Install Script`, and its `Validated By` names how it was checked when it was installed.
 
     More than one package prints each entry in turn, separated by a blank line. A name that cannot be found, or whose `desc` cannot be read, is reported to stderr. The rest are still processed. The exit code is a failure only once something was missing or unreadable.
+
+    An installed package whose `desc` cannot be read is left out of `Required By` and `Optional For`, and named in a warning.
 help-info-arg-packages =
     The package name(s)
 help-info-arg-installed =

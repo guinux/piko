@@ -206,6 +206,9 @@ pub enum Command {
     /// ordinary. A file names the first owner only. A path nothing owns is reported to stderr and
     /// the remaining paths are still processed. The exit code is a failure only once something was
     /// unowned.
+    ///
+    /// A package whose file list cannot be read is named in a warning when it could own one of the
+    /// paths.
     Owns {
         /// The file path(s) whose owning package to name.
         #[arg(required = true)]
@@ -238,6 +241,9 @@ pub enum Command {
     /// cannot be found, or whose `desc` cannot be read, is reported to stderr. The rest are
     /// still processed. The exit code is a failure only once something was missing or
     /// unreadable.
+    ///
+    /// An installed package whose `desc` cannot be read is left out of `Required By` and
+    /// `Optional For`, and named in a warning.
     #[command(visible_alias = "if")]
     Info {
         /// The package name(s).

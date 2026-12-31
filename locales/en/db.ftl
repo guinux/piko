@@ -33,7 +33,7 @@ db-error-too-many-lookups = planning would look up more than { $max } packages f
 db-error-too-many-clauses = planning would emit more than { $max } clauses
 db-error-solve-budget-exhausted = dependency solving gave up after { $max } conflicts
 db-error-solve-inconsistent = dependency solving produced a selection that breaks clause { $clause }; this is a bug
-db-error-plan-local-desc = cannot plan: failed to read the installed package { $name }
+db-error-plan-local-desc = failed to read the installed package { $name }
 db-error-update-local-desc = failed to read the installed package { $name }
 db-error-plan-repo-depends = cannot plan: failed to read the dependencies of { $name }
 

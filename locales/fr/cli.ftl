@@ -139,6 +139,7 @@ info-validation-md5 = Somme MD5
 info-validation-sha256 = Somme SHA-256
 info-validation-signature = Signature
 info-optional-incomplete = { $package }{"\u00A0"}: les dépendances optionnelles marquées { $mark } peuvent être incomplètes{"\u00A0"}: { $reason }
+info-dependents-incomplete = « Requis par » et « Optionnel pour » peuvent être incomplets{"\u00A0"}: les métadonnées de { $package } sont illisibles
 info-optional-for-incomplete = « Optionnel pour » peut être incomplet{"\u00A0"}: { $package }{"\u00A0"}: { $reason }
 
 ## Signaux.
@@ -206,6 +207,7 @@ check-altered =
 
 owns-owned-by = { $path } appartient à { $name } { $version }
 owns-no-owner = Aucun paquet ne possède { $path }
+owns-unread-files = Un propriétaire peut manquer{"\u00A0"}: la liste de fichiers de { $package } est illisible
 
 ## piko why.
 

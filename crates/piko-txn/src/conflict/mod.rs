@@ -22,7 +22,7 @@
 //! # What it costs
 //!
 //! Two of the rules ask the whole local database who owns a path, which reads every installed
-//! package's `files`. [`crate::owner::Owners`] defers that to the first query that needs it. A
+//! package's `files`. `crate::owner::Owners` defers that to the first query that needs it. A
 //! transaction whose packages ship no backup files and hit no conflicts never pays it.
 //!
 //! What each target owns is asked for every path, so both lookups are indexed. A scan in their

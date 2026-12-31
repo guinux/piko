@@ -129,7 +129,15 @@ pub(crate) struct Info {
     depends: Vec<Link>,
     optional: Vec<Optional>,
     /// The installed packages that depend on this one, or why they cannot be read.
-    required_by: Result<Vec<Link>, String>,
+    required_by: Result<RequiredBy, String>,
+}
+
+/// The installed packages that depend on one package.
+#[derive(Debug, Default)]
+struct RequiredBy {
+    links: Vec<Link>,
+    /// Why each package that can be missing from `links` could not be read.
+    unreadable: Vec<String>,
 }
 
 /// The package the details show, as the button that marks it reads it.
@@ -716,12 +724,17 @@ fn fill(widgets: &mut DetailsWidgets, info: &Info, input: &Sender<DetailsInput>)
 
     widgets.required_by.remove_all();
     match &info.required_by {
-        Ok(links) => {
+        Ok(RequiredBy { links, unreadable }) => {
             for link in links {
                 let row = name_row(link, &mut widgets.links);
                 widgets.required_by.append(&row);
             }
-            widgets.required_by_section.set_visible(!links.is_empty());
+            if !unreadable.is_empty() {
+                let title = tr!("gui-details-required-by-incomplete");
+                widgets.required_by.append(&property(&title, &unreadable.join("\n")));
+            }
+            let shown = !links.is_empty() || !unreadable.is_empty();
+            widgets.required_by_section.set_visible(shown);
         }
         Err(reason) => {
             widgets.required_by.append(&property(&tr!("gui-details-unreadable"), reason));
@@ -1312,7 +1325,7 @@ fn list<T: std::fmt::Display>(values: &[T]) -> String {
 
 impl Info {
     /// The details of `name` before its database is read.
-    fn new(name: String, installed: bool, required_by: Result<Vec<Link>, String>) -> Self {
+    fn new(name: String, installed: bool, required_by: Result<RequiredBy, String>) -> Self {
         Self {
             name,
             description: String::new(),
@@ -1341,9 +1354,16 @@ fn web_page(url: &Url) -> Option<String> {
 
 /// The installed packages whose `%DEPENDS%` requires `name`, as `pacman -Qi` lists them under
 /// "Required By", or why the local database cannot be read. None, for a package not installed.
-fn required_by(system: &System, name: &str) -> Result<Vec<Link>, String> {
+fn required_by(system: &System, name: &str) -> Result<RequiredBy, String> {
     let dependents = system.dependents().map_err(str::to_owned)?.get(name);
-    Ok(dependents.required_by.iter().map(|each| Link::installed(each.as_ref())).collect())
+    Ok(RequiredBy {
+        links: dependents.required_by.iter().map(|each| Link::installed(each.as_ref())).collect(),
+        unreadable: dependents
+            .unreadable
+            .iter()
+            .map(|each| i18n::localized(&*each.error))
+            .collect(),
+    })
 }
 
 /// Why the installed package `name` is installed, or `None` when the local database cannot

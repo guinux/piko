@@ -28,15 +28,17 @@
 //! entry. But a transaction planned against an installed set that is only partly readable is
 //! planned against the wrong system: an unreadable entry is indistinguishable from an absent one,
 //! when that difference decides whether a package is installed, upgraded, or left alone.
+//! `Universe::of_readable` leaves such an entry out, for a report that plans nothing.
 
 use std::collections::{HashMap, HashSet};
 
 use alpm_types::{FullVersion, Name, PackageRelation, RelationOrSoname};
 
 use crate::{
-    EntryName, Error, Limits, Result, config::DbUsage, depcmp, local::EagerView,
+    EntryName, Error, Limits, Result, SharedError, config::DbUsage, depcmp, local::EagerView,
     local::LocalDatabase, local::LocalPackage, repo::RepoDatabase, repo::RepoName,
     repo::RepoPackage, resolve::IgnoreList, resolve::IgnoreReason, solve::FilePackage,
+    solve::Unreadable,
 };
 
 /// A dense identifier for one candidate package within a [`Universe`].
@@ -515,6 +517,34 @@ impl<'a> Universe<'a> {
         repos: impl IntoIterator<Item = (DbUsage, &'a RepoDatabase)>,
         options: UniverseOptions<'a>,
     ) -> Result<Self> {
+        Self::build_with(local, repos, options, |package, source| {
+            Err(Error::PlanLocalDescUnreadable { name: package.name().clone(), source })
+        })
+    }
+
+    /// The installed packages alone, without those whose `desc` cannot be read, which are
+    /// returned beside it. Only for a report: a plan needs [`Universe::build`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooManySolvables`], as for [`Universe::build`].
+    pub(crate) fn of_readable(local: &'a LocalDatabase) -> Result<(Self, Vec<Unreadable>)> {
+        let mut unreadable = Vec::new();
+        let universe = Self::build_with(local, [], UniverseOptions::new(), |package, error| {
+            unreadable.push(Unreadable { package: package.name().clone(), error });
+            Ok(())
+        })?;
+        Ok((universe, unreadable))
+    }
+
+    /// [`Universe::build`], where `on_unreadable` decides whether an installed package whose
+    /// `desc` cannot be read is left out or stops the build.
+    fn build_with(
+        local: &'a LocalDatabase,
+        repos: impl IntoIterator<Item = (DbUsage, &'a RepoDatabase)>,
+        options: UniverseOptions<'a>,
+        mut on_unreadable: impl FnMut(&LocalPackage, SharedError) -> Result<()>,
+    ) -> Result<Self> {
         let admitted: Vec<(DbUsage, &'a RepoDatabase)> =
             repos.into_iter().filter(|(usage, _)| admits(*usage, options.usage)).collect();
 
@@ -531,11 +561,10 @@ impl<'a> Universe<'a> {
 
         let mut sources: Vec<Source<'a>> = Vec::with_capacity(total);
         for package in local {
-            let eager = package.eager().map_err(|source| Error::PlanLocalDescUnreadable {
-                name: package.name().clone(),
-                source,
-            })?;
-            sources.push(Source::Local { package, eager });
+            match package.eager() {
+                Ok(eager) => sources.push(Source::Local { package, eager }),
+                Err(error) => on_unreadable(package, error)?,
+            }
         }
         // Between the installed set and the repositories: see `UniverseOptions::files`.
         for (index, package) in options.files.iter().enumerate() {

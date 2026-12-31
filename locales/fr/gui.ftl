@@ -365,6 +365,7 @@ gui-details-show-group = Afficher le groupe { $group }
 gui-details-depends = Dépend de
 gui-details-optional = Dépendances optionnelles
 gui-details-required-by = Requis par
+gui-details-required-by-incomplete = Cette liste peut être incomplète
 gui-details-provides = Fournit
 gui-details-download-size = Taille du téléchargement
 gui-details-installed-size = Taille installée

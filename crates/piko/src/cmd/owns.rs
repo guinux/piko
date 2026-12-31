@@ -6,6 +6,9 @@
 //!
 //! It continues past a target nothing owns, the same as `files` does. Each miss goes to stderr,
 //! the run keeps going, and the failure comes at the end.
+//!
+//! A file list that cannot be read is a warning, given only when its package can own a target:
+//! "No package owns" would otherwise state what piko does not know.
 
 use std::{
     path::{Path, PathBuf},
@@ -13,9 +16,9 @@ use std::{
 };
 
 use piko_db::local::LocalDatabase;
-use piko_txn::owner::Owners;
+use piko_txn::owner::query;
 
-use crate::output::{emit, report};
+use crate::output::{emit, report, warn_caused_by};
 
 /// The `PATH` entries, in order, for a target that holds no `/`.
 ///
@@ -48,8 +51,7 @@ fn owner_line(path: &str, name: impl std::fmt::Display, version: &str, quiet: bo
 
 /// `piko owns <path>...`: the installed package that owns each path.
 ///
-/// Builds one [`Owners`] index and asks it about every target. That index reads every installed
-/// package's `files` file, so a second index would pay the same cost again.
+/// Asks [`query`] about every target at once, because each call walks the installed packages.
 pub fn owns(
     db: &LocalDatabase,
     root: &Path,
@@ -57,12 +59,12 @@ pub fn owns(
     quiet: bool,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
-    let mut owners = Owners::new(db);
-    let search_path = search_path();
+    let found = query(db, root, targets, &search_path());
     let mut ok = true;
+    let mut warned = false;
 
-    for target in targets {
-        let answer = match owners.query(root, target, &search_path) {
+    for answer in found.answers {
+        let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 report(&error);
@@ -70,6 +72,16 @@ pub fn owns(
                 continue;
             }
         };
+
+        if !answer.complete && !warned {
+            warned = true;
+            for unread in &found.unread {
+                warn_caused_by(
+                    crate::i18n::tr!("owns-unread-files", package = unread.package.to_string()),
+                    &*unread.error,
+                );
+            }
+        }
 
         if answer.owners.is_empty() {
             // The refused target is the one the resolution settled on, not the resolved path.

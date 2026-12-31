@@ -4,7 +4,10 @@
 //! `list`, `search`, and `files`' installed-side file listing live in [`crate::cmd::list`],
 //! [`crate::cmd::search`], and [`crate::cmd::files`], which also read repositories.
 
-use std::{cell::OnceCell, process::ExitCode};
+use std::{
+    cell::{Cell, OnceCell},
+    process::ExitCode,
+};
 
 use alpm_types::{PackageInstallReason, PackageValidation};
 use piko_db::{local::LocalDatabase, local::LocalPackage, repo::RepoName, solve::DependentsIndex};
@@ -89,12 +92,14 @@ fn yes_no(value: bool) -> String {
 pub struct Installed<'a> {
     local: &'a LocalDatabase,
     dependents: OnceCell<piko_db::Result<DependentsIndex>>,
+    /// Whether the unreadable packages are named already. They are the same for each package shown.
+    warned: Cell<bool>,
 }
 
 impl<'a> Installed<'a> {
     /// The installed database `local`, with no index built yet.
     pub const fn new(local: &'a LocalDatabase) -> Self {
-        Self { local, dependents: OnceCell::new() }
+        Self { local, dependents: OnceCell::new(), warned: Cell::new(false) }
     }
 
     pub const fn local(&self) -> &'a LocalDatabase {
@@ -183,6 +188,14 @@ pub fn info(
             mark = tr!("info-installed-mark"),
             reason = crate::output::describe(&error)
         ));
+    }
+    if !dependents.unreadable.is_empty() && !installed.warned.replace(true) {
+        for unreadable in &dependents.unreadable {
+            crate::output::warn_caused_by(
+                tr!("info-dependents-incomplete", package = unreadable.package.to_string()),
+                &*unreadable.error,
+            );
+        }
     }
     for unread in &dependents.unread {
         crate::output::warn(tr!(

@@ -81,6 +81,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `Finished`, `Progress` of the phase `links`, and notices of the levels `warning`, `note` and
     `remedy`;
   - `CheckQuietly` of `org.manjaro.Piko.Updates1` checks with no icon and no notification;
+  - unreadable packages: `piko_db::solve::Dependents` has `unreadable`, the installed packages that
+    can be missing from its two lists. `piko_txn::owner::Answer` has `complete`, and
+    `piko_txn::owner::Answers::unread` names the packages that can make an answer incomplete;
   - helpers: `piko_dbus::without_nul`, `piko_db::with_causes` and `piko_db::fs_util::directory_of`;
   - new variants: `NotUtf8` in `piko_db::DescFieldError` and `piko_db::meta::files::FilesError`,
     `TooLong` in `piko_db::EntryNameError`, `RepoDescs` in `piko_db::Limit`, `NoResult` in
@@ -113,6 +116,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `piko update --force --norefresh` is refused. `--force` did nothing.
 - The page of a refusal in `piko-gui` has a short title, and the reason is under "Errors".
 - The file lists of a repository take less memory: 39 MiB less for `extra`.
+- `piko owns` is faster. With 1330 packages installed, it names the owner of `/usr/bin/bash` in 16 ms
+  and the owners of `/usr/bin` in 108 ms, where each took 170 ms.
 - The first `piko key populate` of the Arch Linux keyring takes 5 s, where it took 10 s.
 - For a frontend, code that must follow:
   - `piko_txn::history::Record` has `former`, `marked`, `undoes`, `set_before`, `destroyed` and
@@ -133,6 +138,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     since;
   - `piko_txn::merge::find_base` takes the version to find, and `base_contents` takes the root and
     the history. `BaseContents::NoBase` has the version, and `UnknownVersion` is new;
+  - `piko_txn::owner::query` replaces `piko_txn::owner::Owners`. It takes every path at once, and
+    gives one `Answer` for each;
   - `piko_db::solve::describe_candidate` returns a `CandidateLabel` in place of a `String`, and the
     packages in `Fact`, `Shape`, `Remedy` and `TargetResolutionFailure::NotFound` are of this type.
     `Display` writes the English text, and its message is translated;
@@ -178,6 +185,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - a repository database dated further in the future than the system can represent no longer stops
     its updates;
   - `piko search` finds a package whose metadata cannot be read by a part of its name;
+  - one installed package whose metadata cannot be read no longer makes `piko info` fail for every
+    installed package, nor hides "Required by" in `piko-gui`. Both name that package, because the
+    list can lack it;
+  - `piko owns` names the packages whose file list cannot be read when one of them could own the
+    path. It said "No package owns" with no warning;
+  - `piko why` and `piko list --orphans` no longer say "cannot plan" when they refuse because an
+    installed package cannot be read;
   - a package that names one group twice is listed once in that group;
   - `piko_db_write::AtomicFile` and `piko_db_write::ResumableFile` accept a bare file name as the
     destination. They wrote the file, then returned an error.

@@ -30,8 +30,14 @@ pub fn report(error: &(dyn std::error::Error + 'static)) {
 pub fn write_report(out: &mut impl std::io::Write, failure: &(dyn std::error::Error + 'static)) {
     let text = piko_db::printable_lines(&describe(failure));
     let _ = writeln!(out, "{}", error(&text));
+    write_causes(out, failure.source());
+}
 
-    let mut source = failure.source();
+/// Writes a "Caused by" line for `source` and for each cause under it.
+fn write_causes(
+    out: &mut impl std::io::Write,
+    mut source: Option<&(dyn std::error::Error + 'static)>,
+) {
     while let Some(cause) = source {
         let text = piko_db::printable_lines(&describe(cause));
         let _ = writeln!(out, "  {}", caused_by(&text));
@@ -105,6 +111,12 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
 /// these is text piko wrote.
 pub fn warn(message: impl std::fmt::Display) {
     eprintln!("{}", warning(&piko_db::printable_lines(&message.to_string())));
+}
+
+/// [`warn`], followed by `cause` and its whole cause chain.
+pub fn warn_caused_by(message: impl std::fmt::Display, cause: &(dyn std::error::Error + 'static)) {
+    warn(message);
+    write_causes(&mut std::io::stderr().lock(), Some(cause));
 }
 
 /// `text`, followed by the spaces that bring it to `width` displayed columns.

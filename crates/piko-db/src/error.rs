@@ -247,7 +247,10 @@ pub enum Error {
     /// installed set that cannot be read in full. An unreadable entry then looks exactly like
     /// an absent one. That is the moment the difference decides whether a package is
     /// installed, upgraded, or left alone.
-    #[error("cannot plan: failed to read the installed package {name}")]
+    ///
+    /// The message does not name a plan: a report over the whole installed set, such as the
+    /// orphans, refuses with this error too.
+    #[error("failed to read the installed package {name}")]
     PlanLocalDescUnreadable {
         /// The installed package whose `desc` could not be read.
         name: Name,

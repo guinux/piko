@@ -475,6 +475,20 @@ impl Sandbox {
         command.output().unwrap()
     }
 
+    /// Runs `command`, which only reads, over the databases of the sandbox.
+    fn run_read(&self, command: &[&str], names: &[&str]) -> Output {
+        piko_command()
+            .args(command)
+            .arg("--config")
+            .arg(self.path("pacman.conf"))
+            .arg("--dbpath")
+            .arg(self.path("db"))
+            .args(names)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
     /// Adds a `HoldPkg` directive to `[options]`, as `/etc/pacman.conf` ships with.
     ///
     /// Rewritten rather than appended. `[options]` is the first section in the file
@@ -687,6 +701,16 @@ impl Sandbox {
         self.write_repo(&[("foo", version, &[])]);
         self.run_install(&["foo"], extra)
     }
+}
+
+/// Adds the installed package `name`, whose `member` is not UTF-8.
+fn write_unreadable_entry(sandbox: &Sandbox, name: &str, member: &str) {
+    let entry = sandbox.path(&format!("db/local/{name}-1.0.0-1"));
+    std::fs::create_dir(&entry).unwrap();
+    let desc = format!("%NAME%\n{name}\n\n%VERSION%\n1.0.0-1\n\n%ARCH%\nany\n\n");
+    std::fs::write(entry.join("desc"), desc).unwrap();
+    std::fs::write(entry.join("files"), "%FILES%\nusr/\n").unwrap();
+    std::fs::write(entry.join(member), b"%NAME%\n\xff\n").unwrap();
 }
 
 fn text(output: &Output) -> String {
@@ -3167,6 +3191,74 @@ fn owns_continues_past_a_path_nothing_owns() {
         String::from_utf8_lossy(&output.stderr).contains(&format!("No package owns {stray}")),
         "{seen}"
     );
+}
+
+/// A file list that cannot be read is named once, when its package can own one of the paths. The
+/// owner of another path is still answered, with no warning.
+#[test]
+fn owns_names_an_unreadable_file_list_when_it_can_hold_the_path() {
+    let sandbox = Sandbox::new();
+    sandbox.set_root_dir();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    let seen = text(&sandbox.install("1.0.0-1", &[]));
+    let owned = sandbox.path("root/usr/bin/foo").to_str().unwrap().to_owned();
+    assert!(Path::new(&owned).exists(), "{seen}");
+    write_unreadable_entry(&sandbox, "bad", "files");
+
+    let output = sandbox.run_owns(&[&owned], &["--quiet"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(output.stderr.is_empty(), "the answer does not depend on bad: {}", text(&output));
+
+    let stray = sandbox.path("root/usr/bin/stray").to_str().unwrap().to_owned();
+    let output = sandbox.run_owns(&[&stray, &stray, &owned], &["--quiet"]);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "foo");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("the file list of bad cannot be read").count(), 1, "{stderr}");
+    assert!(stderr.contains("bad-1.0.0-1/files"), "the cause is named: {stderr}");
+}
+
+/// One `desc` that cannot be read costs `piko info` that package alone. The others are shown, and
+/// a warning says once that their dependents can be incomplete.
+#[test]
+fn info_shows_the_other_packages_when_one_cannot_be_read() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    let seen = text(&sandbox.install("1.0.0-1", &[]));
+    assert!(sandbox.path("root/usr/bin/foo").exists(), "{seen}");
+    write_unreadable_entry(&sandbox, "bad", "desc");
+    let info = |names: &[&str]| sandbox.run_read(&["info", "--installed"], names);
+
+    let output = info(&["foo", "foo"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("Required By").count(), 2, "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("the metadata of bad cannot be read").count(), 1, "{stderr}");
+    assert!(!stderr.contains("cannot plan"), "{stderr}");
+
+    let output = info(&["bad", "foo"]);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Required By"), "{}", text(&output));
+}
+
+/// A report over the whole installed set refuses when one package cannot be read: an orphan list
+/// that misses a dependent invites a wrong removal. It names the package, and no plan.
+#[test]
+fn a_report_that_needs_every_package_refuses_without_naming_a_plan() {
+    let sandbox = Sandbox::new();
+    write_package(&sandbox.path("cache"), "1.0.0-1", None);
+    let seen = text(&sandbox.install("1.0.0-1", &[]));
+    assert!(sandbox.path("root/usr/bin/foo").exists(), "{seen}");
+    write_unreadable_entry(&sandbox, "bad", "desc");
+
+    for (command, names) in [(&["why"][..], &["foo"][..]), (&["list", "--orphans"], &[])] {
+        let output = sandbox.run_read(command, names);
+        assert!(!output.status.success(), "{command:?}: {}", text(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("failed to read the installed package bad"), "{stderr}");
+        assert!(!stderr.contains("cannot plan"), "{command:?}: {stderr}");
+    }
 }
 
 /// An upgrade that leaves a `.pacnew` says so once the transaction is over, and `piko merge`
