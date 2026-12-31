@@ -521,6 +521,8 @@ fn run(cli: &Cli, zone: piko_txn::history::LocalZone) -> Result<ExitCode, Error>
                 global_flags(cli),
                 context::configured_hook_dirs(cli, &config),
                 &context::cache_dirs(&config, cli),
+                // Without a configuration, no repository offers a package.
+                || context::open_all_repos(cli, &config).unwrap_or_default(),
                 &mut out,
             )
         }

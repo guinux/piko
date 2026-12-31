@@ -2360,6 +2360,60 @@ fn a_report_names_the_hooks_that_did_not_run() {
     assert!(matches!(commands.as_slice(), [only] if only.ends_with(" --asexplicit foo")), "{seen}");
 }
 
+/// An interrupted install is finished with the file it was installing. By name, a repository that
+/// holds another version would leave the files of the cut one with no owner. A package that the
+/// repository still offers goes by name, so a damaged file is downloaded again.
+#[test]
+fn a_report_names_the_file_that_a_repository_does_not_offer() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package_with(&cache, "foo", "1.0.0-1", None, &[("usr/share/only-old", "1.0.0")]);
+    write_package_with(&cache, "foo", "2.0.0-1", None, &[]);
+    write_package_with(&cache, "bar", "1.0.0-1", None, &[]);
+    sandbox.write_repo(&[("foo", "2.0.0-1", &[]), ("bar", "1.0.0-1", &[])]);
+    assert!(sandbox.run_install(&["foo"], &[]).status.success());
+    // What a kill leaves: a file already in place, and another one that waited to take its own.
+    let share = sandbox.path("root/usr/share");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("only-old"), "cut").unwrap();
+    std::fs::write(share.join(".only-old.piko-new"), "cut").unwrap();
+    let journal = sandbox.path("db/piko-journal");
+    std::fs::write(
+        &journal,
+        format!(
+            "piko-journal 1\nroot {}\ndbpath {}\n\
+             step 0 install foo-1.0.0-1-x86_64.pkg.tar\nreason 0 explicit\n\
+             step 1 install bar-1.0.0-1-x86_64.pkg.tar\nreason 1 depend\nbegin\n",
+            sandbox.path("root").display(),
+            sandbox.path("db").display()
+        ),
+    )
+    .unwrap();
+
+    let report = piko_command()
+        .args(["report", "--config"])
+        .arg(sandbox.path("pacman.conf"))
+        .arg("--dbpath")
+        .arg(sandbox.path("db"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let seen = text(&report);
+    let commands: Vec<&str> = seen.lines().filter(|line| line.contains("  piko ")).collect();
+    let file = cache.join("foo-1.0.0-1-x86_64.pkg.tar").display().to_string();
+    let [cut, unstarted] = commands.as_slice() else { panic!("{seen}") };
+    assert!(cut.ends_with(&format!(" --asexplicit --overwrite '*' {file}")), "{seen}");
+    assert!(unstarted.ends_with(" --asdeps bar"), "{seen}");
+
+    std::fs::remove_file(journal).unwrap();
+    let finished = sandbox.run_install(&[&file], &["--asexplicit", "--overwrite", "*"]);
+    assert!(finished.status.success(), "{}", text(&finished));
+    assert!(sandbox.path("db/local/foo-1.0.0-1").exists());
+    assert_eq!(std::fs::read_to_string(share.join("only-old")).unwrap(), "1.0.0");
+    assert!(!share.join(".only-old.piko-new").exists());
+}
+
 /// The whole sequence, with a working chroot.
 ///
 /// `#[ignore]`d because it needs unprivileged user and mount namespaces, plus a `/bin/sh` and

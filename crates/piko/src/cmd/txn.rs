@@ -5,8 +5,10 @@ use std::{
     process::ExitCode,
 };
 
-use alpm_types::PackageInstallReason;
+use alpm_types::{Name, PackageInstallReason};
+use piko_db::config::DbUsage;
 use piko_db::local::LocalDatabase;
+use piko_db::repo::RepoDatabase;
 use piko_db::solve::{
     Ambiguity, GroupChoice, GroupTarget, InstallQuestions, PlanNote, Reach, ResolutionNotes,
     SolvableId, Universe,
@@ -1279,12 +1281,14 @@ fn report_side_effects(report: &piko_txn::Report) {
 ///
 /// `flags` holds the `--config` and the `--dbpath` the user gave. The commands repeat them, so
 /// they act on the database this report read. `hook_dirs` is the configured `HookDir` list, and
-/// `cache_dirs` holds the packages of an undo.
+/// `cache_dirs` holds the files of the packages to install again. `open_repositories` is called
+/// only when a package is to install by name.
 pub fn report(
     dbpath: &Path,
     flags: GlobalFlags<'_>,
     hook_dirs: &[PathBuf],
     cache_dirs: &[PathBuf],
+    open_repositories: impl FnOnce() -> Vec<(DbUsage, RepoDatabase)>,
     out: &mut impl std::io::Write,
 ) -> ExitCode {
     // `join` normalizes a `dbpath` the caller spelled with a trailing separator, which a
@@ -1408,8 +1412,20 @@ pub fn report(
         emit!(out, "{}", crate::i18n::tr!("report-finish-undo"));
         undo_commands(&record, &missed.packages, cache_dirs, flags, &leftovers)
     } else {
+        let installs = [&recovery.interrupted, &recovery.install, &missed.packages];
+        let repositories = if installs.iter().all(|targets| targets.is_empty()) {
+            Vec::new()
+        } else {
+            open_repositories()
+        };
+        let target = |name: &Name| {
+            record.file_to_reinstall(name, cache_dirs, &repositories).map_or_else(
+                || name.to_string(),
+                |file| shell_word(&file.to_string_lossy()).into_owned(),
+            )
+        };
         emit!(out, "{}", crate::i18n::tr!("report-finish"));
-        recovery_commands(&recovery, &missed.packages, &record.root, flags, &leftovers)
+        recovery_commands(&recovery, &missed.packages, &target, &record.root, flags, &leftovers)
     };
     for command in commands {
         emit!(out, "  {command}");
@@ -1502,10 +1518,11 @@ impl Leftovers {
 /// cut installs, apart from the others so that `--overwrite` covers nothing else. Then the
 /// removals, then the installs. `for_hooks` comes last: the packages to install again so that the
 /// hooks the transaction did not reach run over a finished system. Each list of installs takes
-/// one command per install reason.
+/// one command per install reason, and `target` spells each package: its name, or its file.
 fn recovery_commands(
     recovery: &journal::Recovery,
     for_hooks: &[journal::Reinstall],
+    target: &dyn Fn(&Name) -> String,
     root: &Path,
     flags: GlobalFlags<'_>,
     leftovers: &Leftovers,
@@ -1513,8 +1530,8 @@ fn recovery_commands(
     let piko = piko_word(flags);
     let root_flag = root_flag(root);
     let installs = |targets: &[journal::Reinstall], overwrite: &str| {
-        let named = targets.iter().map(|target| (target.name.to_string(), target.reason));
-        install_commands(&piko, &root_flag, &named.collect::<Vec<_>>(), overwrite)
+        let words = targets.iter().map(|package| (target(&package.name), package.reason));
+        install_commands(&piko, &root_flag, &words.collect::<Vec<_>>(), overwrite)
     };
 
     let mut commands = leftovers.commands();
@@ -1747,6 +1764,10 @@ mod tests {
                 reinstall("linux", Some(PackageInstallReason::Explicit)),
                 reinstall("libinfo", Some(PackageInstallReason::Depend)),
             ],
+            &|name| match name.as_ref() {
+                "qux" => "'/a b/qux-1-1-any.pkg.tar'".to_owned(),
+                name => name.to_owned(),
+            },
             Path::new("/"),
             GlobalFlags::default(),
             &journal_only(JOURNAL),
@@ -1756,7 +1777,7 @@ mod tests {
             [
                 "rm /var/lib/pacman/piko-journal",
                 "piko install --asdeps --overwrite '*' libfoo",
-                "piko install --asexplicit --overwrite '*' foo qux",
+                "piko install --asexplicit --overwrite '*' foo '/a b/qux-1-1-any.pkg.tar'",
                 "piko remove --nodeps old older",
                 "piko install --asdeps libbar",
                 "piko install --asexplicit bar",
@@ -1775,6 +1796,7 @@ mod tests {
         let commands = recovery_commands(
             &recovery,
             &[],
+            &Name::to_string,
             Path::new("/mnt/new root"),
             GlobalFlags {
                 config: Some(Path::new("/mnt/pacman.conf")),
@@ -1798,6 +1820,7 @@ mod tests {
         let commands = recovery_commands(
             &Recovery::default(),
             &[],
+            &Name::to_string,
             Path::new("/"),
             GlobalFlags::default(),
             &journal_only(JOURNAL),
@@ -1822,8 +1845,14 @@ mod tests {
         std::fs::write(&lock, b"").unwrap();
         let leftovers = Leftovers::find(db.path(), &journal);
         let recovery = Recovery { remove: vec!["old".parse().unwrap()], ..Recovery::default() };
-        let commands =
-            recovery_commands(&recovery, &[], Path::new("/"), GlobalFlags::default(), &leftovers);
+        let commands = recovery_commands(
+            &recovery,
+            &[],
+            &Name::to_string,
+            Path::new("/"),
+            GlobalFlags::default(),
+            &leftovers,
+        );
         assert_eq!(
             commands,
             [

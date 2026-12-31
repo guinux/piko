@@ -71,6 +71,9 @@
 //!
 //! An undo is finished by another undo, not by name: its packages are older than the ones a
 //! repository holds, so an install by name would bring back the versions it replaces.
+//!
+//! Any other transaction is finished by name, except a package whose name now installs another
+//! file: see [`Record::file_to_reinstall`].
 
 use std::{
     fmt::Write as _,
@@ -80,7 +83,7 @@ use std::{
 };
 
 use alpm_types::{Name, PackageFileName, PackageInstallReason};
-use piko_db::{EntryName, local::LocalDatabase};
+use piko_db::{EntryName, config::DbUsage, local::LocalDatabase, repo::RepoDatabase};
 
 use crate::{
     error::{Error, IoAction, Result},
@@ -184,18 +187,52 @@ impl Record {
     /// `None` when no step installs it, or no trusted cache directory holds the file.
     #[must_use]
     pub fn cached_file(&self, package: &Name, cache_dirs: &[PathBuf]) -> Option<PathBuf> {
-        let wanted = self.steps.iter().find_map(|intent| match intent {
-            Intent::Install { package: file, .. } => {
-                file.parse::<PackageFileName>().ok().filter(|file| file.name() == package)
-            }
-            Intent::Remove { .. } | Intent::Unreadable { .. } => None,
-        })?;
+        let wanted = self.file_name(package)?;
         crate::source::cached_packages(cache_dirs, crate::source::MAX_CACHE_ENTRIES, |file| {
             *file == wanted
         })
         .into_iter()
         .next()
         .map(|(path, _)| path)
+    }
+
+    /// The cached file to install `package` from again, when its name would install another file.
+    ///
+    /// That is so when the transaction installed a file the user named, or when the repositories
+    /// changed since. Another version leaves the files that the interruption cut on disk, with no
+    /// package that owns them.
+    ///
+    /// `repositories` are the configured ones, in priority order, each with its `Usage`. `None`
+    /// when the first one that supplies `package` offers the file the step names. The name is
+    /// better then: it downloads the file again when a power loss damaged the cached one. `None`
+    /// too when [`Self::cached_file`] finds nothing, and the name is then all there is.
+    #[must_use]
+    pub fn file_to_reinstall(
+        &self,
+        package: &Name,
+        cache_dirs: &[PathBuf],
+        repositories: &[(DbUsage, RepoDatabase)],
+    ) -> Option<PathBuf> {
+        let wanted = self.file_name(package)?;
+        let supplies = DbUsage::INSTALL.union(DbUsage::UPGRADE);
+        let offered = repositories
+            .iter()
+            .filter(|(usage, _)| usage.intersects(supplies))
+            .find_map(|(_, database)| database.get(package));
+        let same = offered
+            .and_then(|offered| offered.desc().ok())
+            .is_some_and(|desc| *desc.file_name() == wanted);
+        if same { None } else { self.cached_file(package, cache_dirs) }
+    }
+
+    /// The name of the file a step installs `package` from.
+    fn file_name(&self, package: &Name) -> Option<PackageFileName> {
+        self.steps.iter().find_map(|intent| match intent {
+            Intent::Install { package: file, .. } => {
+                file.parse::<PackageFileName>().ok().filter(|file| file.name() == package)
+            }
+            Intent::Remove { .. } | Intent::Unreadable { .. } => None,
+        })
     }
 
     /// The steps that did not complete.

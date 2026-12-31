@@ -81,6 +81,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `Finished`, `Progress` of the phase `links`, and notices of the levels `warning`, `note` and
     `remedy`;
   - `CheckQuietly` of `org.manjaro.Piko.Updates1` checks with no icon and no notification;
+  - an interrupted transaction: `piko_txn::journal::Record::file_to_reinstall` gives the cached file
+    to install a package from when its name would install another one;
   - unreadable packages: `piko_db::solve::Dependents` has `unreadable`, the installed packages that
     can be missing from its two lists. `piko_txn::owner::Answer` has `complete`, and
     `piko_txn::owner::Answers::unread` names the packages that can make an answer incomplete;
@@ -110,6 +112,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   gives the whole command that shows what it left.
 - `piko report` says that `piko undo` can undo the steps of a cancelled transaction, once the journal
   is removed.
+- `piko report` finishes an interrupted downgrade with the version it was installing, from the package
+  cache. It installed the version of the repository, and the files of the other one stayed on the disk
+  with no owner.
 - `piko history` and `piko-gui` show the `.pacnew` and `.pacsave` files that a transaction of pacman
   left too.
 - The progress of a package that goes back to an older version says "Downgrading", not "Updating".
