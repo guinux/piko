@@ -4124,7 +4124,7 @@ impl Sandbox {
 }
 
 /// Each undo leads back to the state before one more transaction: the files, the versions and the
-/// install reasons. `foo` was a dependency, and `piko install foo` made it explicit.
+/// install reasons. `foo` was a dependency, and `piko install --asexplicit foo` made it explicit.
 #[test]
 fn successive_undos_lead_back_through_each_state() {
     let sandbox = Sandbox::new();
@@ -4136,7 +4136,7 @@ fn successive_undos_lead_back_through_each_state() {
     let empty = sandbox.state();
     assert!(sandbox.install("1.0.0-1", &["--asdeps"]).status.success());
     let with_foo = sandbox.state();
-    assert!(sandbox.install("2.0.0-1", &[]).status.success());
+    assert!(sandbox.install("2.0.0-1", &["--asexplicit"]).status.success());
     let upgraded = sandbox.state();
     sandbox.write_repo(&[("bar", "1.0.0-1", &[])]);
     assert!(sandbox.run_install(&["bar"], &[]).status.success());
@@ -4177,8 +4177,8 @@ fn an_undo_keeps_the_reason_of_a_package_marked_since() {
     assert!(!desc.contains("%REASON%"), "{desc}");
 }
 
-/// `piko install foo` made the dependency explicit and brought no version, so the undo passes over
-/// it. The reason it chose must stay, as after `piko mark`.
+/// `piko install --asexplicit foo` made the dependency explicit and brought no version, so the undo
+/// passes over it. The reason it chose must stay, as after `piko mark`.
 #[test]
 fn an_undo_keeps_the_reason_that_a_reinstall_chose() {
     let sandbox = Sandbox::new();
@@ -4187,7 +4187,7 @@ fn an_undo_keeps_the_reason_that_a_reinstall_chose() {
     write_package(&cache, "2.0.0-1", None);
     assert!(sandbox.install("1.0.0-1", &["--asdeps"]).status.success());
     assert!(sandbox.install("2.0.0-1", &["--asdeps"]).status.success());
-    assert!(sandbox.install("2.0.0-1", &[]).status.success());
+    assert!(sandbox.install("2.0.0-1", &["--asexplicit"]).status.success());
     assert!(sandbox.history().contains("reinstalled foo 2.0.0-1\n"), "{}", sandbox.history());
 
     sandbox.undone();
@@ -4323,7 +4323,7 @@ fn a_package_marked_while_an_upgrade_asks_stops_it() {
         assert!(marked.status.success(), "{}", text(&marked));
     };
 
-    for args in [&["update", "--norefresh"][..], &["install", "app"]] {
+    for args in [&["update", "--norefresh"][..], &["install", "app"], &["install", "foo"]] {
         let output = sandbox.run_while(args, || mark("--asexplicit"));
         let seen = text(&output);
         assert!(!output.status.success(), "{args:?}: {seen}");
@@ -4333,12 +4333,38 @@ fn a_package_marked_while_an_upgrade_asks_stops_it() {
         mark("--asdeps");
     }
 
-    // The mark of a named target decides nothing: the install makes it explicit.
-    mark("--asexplicit");
-    let output = sandbox.run_while(&["install", "foo"], || mark("--asdeps"));
+    // With `--asdeps`, the reason of the package decides nothing.
+    let output = sandbox.run_while(&["install", "--asdeps", "foo"], || mark("--asexplicit"));
     assert!(output.status.success(), "{}", text(&output));
     let desc = std::fs::read_to_string(sandbox.path("db/local/foo-2.0.0-1/desc")).unwrap();
-    assert!(!desc.contains("%REASON%"), "{desc}");
+    assert!(desc.contains("%REASON%\n1\n"), "{desc}");
+}
+
+/// A dependency that the user installs by name, or from a file, keeps its reason, as with pacman:
+/// marked as explicit, it would never be an orphan again. An explicit package stays explicit too.
+#[test]
+fn an_installed_package_keeps_its_reason_when_it_is_named() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.path("cache");
+    write_package(&cache, "1.0.0-1", None);
+    write_package(&cache, "2.0.0-1", None);
+    let file = cache.join("foo-1.0.0-1-x86_64.pkg.tar").display().to_string();
+    let is_dependency = |version: &str| {
+        let desc = sandbox.path(&format!("db/local/foo-{version}/desc"));
+        std::fs::read_to_string(desc).unwrap().contains("%REASON%\n1\n")
+    };
+
+    for (flag, dependency) in [("--asdeps", true), ("--asexplicit", false)] {
+        assert!(sandbox.install("1.0.0-1", &[flag]).status.success());
+        assert_eq!(is_dependency("1.0.0-1"), dependency, "{flag}");
+
+        assert!(sandbox.install("1.0.0-1", &[]).status.success());
+        assert_eq!(is_dependency("1.0.0-1"), dependency, "{flag}: a reinstall");
+        assert!(sandbox.install("2.0.0-1", &[]).status.success());
+        assert_eq!(is_dependency("2.0.0-1"), dependency, "{flag}: an upgrade");
+        assert!(sandbox.run_install(&[&file], &[]).status.success());
+        assert_eq!(is_dependency("1.0.0-1"), dependency, "{flag}: a downgrade from a file");
+    }
 }
 
 /// The sweep of `-s` takes `foo` because it is a dependency. Without `-s`, no reason decides what is

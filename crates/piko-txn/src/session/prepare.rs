@@ -207,14 +207,8 @@ impl PreparedInstall<'_> {
             gpg_dir: &settings.signing.gpg_dir,
             architectures: &settings.architecture,
         };
-        TransactionPlan::new(
-            &self.universe,
-            &self.plan.plan,
-            &self.plan.explicit,
-            self.reasons,
-            origins,
-        )
-        .map(|plan| plan.updating_system(self.updates_system))
+        TransactionPlan::new(&self.universe, &self.plan.plan, self.reasons, origins)
+            .map(|plan| plan.updating_system(self.updates_system))
     }
 }
 

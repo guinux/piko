@@ -125,8 +125,8 @@ pub struct InstallPlan {
     pub plan: Plan,
     /// The targets named before a sysupgrade added its own.
     ///
-    /// These decide `Explicit` against `Depend`. A package `-u` pulled in on its own was not
-    /// named by anyone.
+    /// These decide `Explicit` against `Depend` for a fresh install. A package `-u` pulled in on
+    /// its own was not named by anyone.
     pub explicit: Vec<SolvableId>,
     /// The provider questions the plan answered with their defaults, because the frontend
     /// asks none. Empty when it asks.

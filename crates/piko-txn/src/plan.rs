@@ -37,8 +37,8 @@ use crate::{Error, Result, Step};
 /// line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReasonPolicy {
-    /// No flag. A named target is `Explicit`, an upgrade keeps the reason it had, and a fresh
-    /// dependency is `Depend`.
+    /// No flag. A package that is already installed keeps the reason it had, even one the user
+    /// named. A fresh install is `Explicit` when the user named it, and `Depend` otherwise.
     #[default]
     AsResolved,
     /// `--asdeps`: record every incoming package as a dependency.
@@ -136,8 +136,8 @@ impl TransactionPlan {
     /// Turns `built` into commit-engine steps, and records what each incoming package must be,
     /// where it is downloaded from, and which signature policy it is held to.
     ///
-    /// `targets` are the candidates the user named, which `reasons` records as explicit. See
-    /// [`ReasonPolicy`]. `origins` supplies the repositories and the named files.
+    /// `reasons` decides the install reason of each package. `origins` supplies the repositories
+    /// and the named files.
     ///
     /// # Errors
     ///
@@ -165,14 +165,13 @@ impl TransactionPlan {
     pub fn new(
         universe: &Universe<'_>,
         built: &Plan,
-        targets: &[SolvableId],
         reasons: ReasonPolicy,
         origins: PackageOrigins<'_>,
     ) -> Result<Self> {
         check_compression(universe, built)?;
         check_architecture(universe, built, origins.architectures)?;
         let Sources { downloads, policies, named } = sources(universe, built, origins)?;
-        let steps = install_steps(universe, built, targets, reasons)?;
+        let steps = install_steps(universe, built, reasons)?;
         let expectations = expectations(universe, built)?;
         let published = published(universe, built)?;
         let verification = verification(origins, &policies)?;
@@ -185,7 +184,7 @@ impl TransactionPlan {
             named,
             verification,
             undoes: None,
-            reasons_read: reasons_read(universe, built, targets, reasons),
+            reasons_read: reasons_read(universe, built, reasons),
             foreign: foreign(universe),
             updates_system: false,
         })
@@ -239,7 +238,7 @@ impl TransactionPlan {
     /// This removal as one that swept the dependencies nothing needs any more, which `plan` names. A
     /// package that was marked as explicit since is not one of them, so its transaction refuses.
     pub(crate) fn sweeping(mut self, universe: &Universe<'_>, plan: &Plan) -> Self {
-        self.reasons_read = reasons_read(universe, plan, &[], ReasonPolicy::AsResolved);
+        self.reasons_read = reasons_read(universe, plan, ReasonPolicy::AsResolved);
         self
     }
 
@@ -388,7 +387,6 @@ fn foreign(universe: &Universe<'_>) -> Option<BTreeSet<String>> {
 fn install_steps(
     universe: &Universe<'_>,
     built: &Plan,
-    targets: &[SolvableId],
     reasons: ReasonPolicy,
 ) -> Result<Vec<Step>> {
     let mut steps = Vec::with_capacity(built.steps().len());
@@ -410,7 +408,7 @@ fn install_steps(
             }
             SolveStep::Change { from, to, .. } => {
                 let previous = universe.get(*from).and_then(|solvable| solvable.install_reason());
-                let reason = reason_for(*to, targets, reasons, previous);
+                let reason = reason_for(reasons, previous);
                 steps.push(Step::Install { package: file_name_of(universe, *to)?, reason });
             }
         }
@@ -421,12 +419,10 @@ fn install_steps(
 /// The install reason of each installed package whose reason decides what a step does, by name.
 ///
 /// An upgraded package keeps its reason, a package that replaces another takes it over, and a sweep
-/// removes only dependencies. A named target is explicit whatever it was, and an override reads no
-/// reason at all.
+/// removes only dependencies. An override reads no reason at all.
 fn reasons_read(
     universe: &Universe<'_>,
     built: &Plan,
-    targets: &[SolvableId],
     reasons: ReasonPolicy,
 ) -> HashMap<String, PackageInstallReason> {
     if reasons != ReasonPolicy::AsResolved {
@@ -434,7 +430,7 @@ fn reasons_read(
     }
     let read = built.steps().iter().filter_map(|step| match step {
         SolveStep::Remove { package } => Some(*package),
-        SolveStep::Change { from, to, .. } => (!targets.contains(to)).then_some(*from),
+        SolveStep::Change { from, .. } => Some(*from),
         SolveStep::Install { .. } => None,
     });
     read.filter_map(|id| universe.get(id))
@@ -512,26 +508,24 @@ fn published(universe: &Universe<'_>, built: &Plan) -> Result<HashMap<String, Pu
     Ok(published)
 }
 
-/// The reason recorded for an upgrade of an installed package.
+/// The reason recorded for a package that takes the place of its installed version: an upgrade, a
+/// downgrade or a reinstall.
 ///
 /// A fresh install takes the reason its `solve::Step::Install` carries, which
 /// `piko_db::solve::Plan::assemble` decides, `%REPLACES%` included. `solve::Step::Change`
-/// carries no reason of its own. So under [`ReasonPolicy::AsResolved`] an upgrade is
-/// `Explicit` when the command line named it, as `_alpm_sync_prepare` rules (`sync.c`), and
-/// otherwise keeps whatever reason it already had, rather than falling to `Depend`.
+/// carries no reason of its own. So under [`ReasonPolicy::AsResolved`] the package keeps the reason
+/// it had, even when the command line named it (`add.c:476`). Marked as explicit, a dependency would
+/// never be an orphan again.
 ///
 /// Either override replaces that answer outright. It reaches every incoming package, and it
 /// outranks the reason an upgraded package carried.
 fn reason_for(
-    candidate: SolvableId,
-    targets: &[SolvableId],
     reasons: ReasonPolicy,
     previous: Option<PackageInstallReason>,
 ) -> PackageInstallReason {
     match reasons {
         ReasonPolicy::AllDeps => PackageInstallReason::Depend,
         ReasonPolicy::AllExplicit => PackageInstallReason::Explicit,
-        ReasonPolicy::AsResolved if targets.contains(&candidate) => PackageInstallReason::Explicit,
         ReasonPolicy::AsResolved => previous.unwrap_or(PackageInstallReason::Depend),
     }
 }
@@ -988,7 +982,7 @@ mod tests {
             gpg_dir,
             architectures: &architectures,
         };
-        TransactionPlan::new(&universe, &built, &[app], ReasonPolicy::AsResolved, origins)
+        TransactionPlan::new(&universe, &built, ReasonPolicy::AsResolved, origins)
     }
 
     /// A package is tried on every `CacheServer`, then on every `Server`, as libalpm's
@@ -1007,7 +1001,7 @@ mod tests {
     }
 
     /// A `%REPLACES%` replacement records the reason of what it replaces, as
-    /// `check_replacers` copies it. Nothing named it, so no rule about named targets reaches it.
+    /// `check_replacers` copies it.
     #[test]
     fn a_replacement_records_the_reason_of_what_it_replaces() {
         let scenario = Scenario::new()
@@ -1036,8 +1030,8 @@ mod tests {
             architectures: &[],
         };
 
-        let plan = TransactionPlan::new(&universe, &built, &[], ReasonPolicy::AsResolved, origins)
-            .unwrap();
+        let plan =
+            TransactionPlan::new(&universe, &built, ReasonPolicy::AsResolved, origins).unwrap();
 
         let reasons: Vec<PackageInstallReason> = plan
             .steps()
@@ -1277,7 +1271,7 @@ mod tests {
             architectures: &[],
         };
         let file_name = target.file_name().to_string();
-        TransactionPlan::new(&universe, &built, &[tool], ReasonPolicy::AsResolved, origins)
+        TransactionPlan::new(&universe, &built, ReasonPolicy::AsResolved, origins)
             .map(|plan| (plan, file_name, dir))
     }
 
@@ -1459,89 +1453,23 @@ mod tests {
         assert!(matches!(plan.verification(), Verification::Disabled));
     }
 
-    /// Two candidate ids: the one a command line named, and one the solver pulled in.
-    fn named_and_pulled() -> (SolvableId, SolvableId) {
-        let scenario = Scenario::new()
-            .repo("core", [PackageSpec::new("app", "1.0.0-1"), PackageSpec::new("lib", "1.0.0-1")])
-            .build();
-        let universe = Universe::build(
-            scenario.local(),
-            scenario.repos().iter().map(|db| (DbUsage::ALL, db)),
-            UniverseOptions::new().usage(DbUsage::ALL),
-        )
-        .unwrap();
-        let named = *universe.candidates_named("app").first().unwrap();
-        let pulled = *universe.candidates_named("lib").first().unwrap();
-        (named, pulled)
-    }
-
-    #[test]
-    fn a_named_target_is_explicit_and_a_pulled_dependency_is_not() {
-        let (named, pulled) = named_and_pulled();
-        let targets = [named];
-        let policy = ReasonPolicy::AsResolved;
-
-        assert_eq!(
-            reason_for(named, &targets, policy, None),
-            PackageInstallReason::Explicit,
-            "the package the user asked for"
-        );
-        assert_eq!(
-            reason_for(pulled, &targets, policy, None),
-            PackageInstallReason::Depend,
-            "a fresh package nothing named"
-        );
-    }
-
     /// `add.c:476`: an upgrade copies the reason the installed copy carried. A dependency
     /// therefore stays a dependency through an upgrade.
     #[test]
     fn an_upgrade_keeps_the_reason_it_had() {
-        let (named, pulled) = named_and_pulled();
-        let targets = [named];
-
-        assert_eq!(
-            reason_for(
-                pulled,
-                &targets,
-                ReasonPolicy::AsResolved,
-                Some(PackageInstallReason::Depend)
-            ),
-            PackageInstallReason::Depend
-        );
-        assert_eq!(
-            reason_for(
-                pulled,
-                &targets,
-                ReasonPolicy::AsResolved,
-                Some(PackageInstallReason::Explicit)
-            ),
-            PackageInstallReason::Explicit
-        );
+        for reason in [PackageInstallReason::Depend, PackageInstallReason::Explicit] {
+            assert_eq!(reason_for(ReasonPolicy::AsResolved, Some(reason)), reason);
+        }
     }
 
-    /// `add.c:499`: either override runs last and covers every incoming package. It reaches a
-    /// dependency the command line never named, and an upgrade that carried its own reason.
+    /// `add.c:499`: either override runs last, and outranks the reason an upgraded package carried.
     #[test]
-    fn an_override_covers_the_whole_transaction_and_outranks_the_previous_reason() {
-        let (named, pulled) = named_and_pulled();
-        let targets = [named];
+    fn an_override_outranks_the_previous_reason() {
+        use PackageInstallReason::{Depend, Explicit};
 
-        for candidate in [named, pulled] {
-            for previous in [None, Some(PackageInstallReason::Explicit)] {
-                assert_eq!(
-                    reason_for(candidate, &targets, ReasonPolicy::AllDeps, previous),
-                    PackageInstallReason::Depend,
-                    "--asdeps"
-                );
-            }
-            for previous in [None, Some(PackageInstallReason::Depend)] {
-                assert_eq!(
-                    reason_for(candidate, &targets, ReasonPolicy::AllExplicit, previous),
-                    PackageInstallReason::Explicit,
-                    "--asexplicit"
-                );
-            }
+        for previous in [None, Some(Depend), Some(Explicit)] {
+            assert_eq!(reason_for(ReasonPolicy::AllDeps, previous), Depend, "--asdeps");
+            assert_eq!(reason_for(ReasonPolicy::AllExplicit, previous), Explicit, "--asexplicit");
         }
     }
 

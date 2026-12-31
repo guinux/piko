@@ -273,7 +273,7 @@ struct Selected<'a> {
 
 impl Selected<'_> {
     /// Whether the install reason of `package` changed since the transaction, which left it
-    /// installed: with `piko mark`, or with a later install that named it.
+    /// installed: with `piko mark`, or with a later install that chose one.
     ///
     /// The first later transaction that touched the package recorded the reason it found, which is
     /// the one this transaction left. When it did not record it, as pacman does not, the answer is
@@ -729,13 +729,8 @@ impl PreparedUndo<'_> {
             gpg_dir: &settings.signing.gpg_dir,
             architectures: &settings.architecture,
         };
-        let plan = TransactionPlan::new(
-            &self.universe,
-            &self.plan,
-            &[],
-            ReasonPolicy::AsResolved,
-            origins,
-        )?;
+        let plan =
+            TransactionPlan::new(&self.universe, &self.plan, ReasonPolicy::AsResolved, origins)?;
         let installed = self.local.iter().map(LocalPackage::entry);
         let undoes = Undoing {
             id: self.undo.id.clone(),

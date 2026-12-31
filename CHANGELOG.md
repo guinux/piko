@@ -108,6 +108,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   package, as pacman does. It no longer proposes to remove the packages that need it. A package in a
   conflict with a target can still be removed.
 - A refusal no longer proposes to drop the only package that was asked for.
+- `piko install` of a package that is already installed keeps its install reason, as pacman does. It
+  marked a dependency as explicit, so the package was never an orphan again. `--asexplicit` and
+  `piko mark` still change the reason.
 - `piko report` has `--root`. When a transaction with `--root`, `--dbpath` or `--config` stops, piko
   gives the whole command that shows what it left.
 - `piko report` says that `piko undo` can undo the steps of a cancelled transaction, once the journal
@@ -138,6 +141,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     does without;
   - `piko_txn::conflict::FilesystemContext` has `kept_module`: code that builds one must set it;
   - `piko_txn::journal::Journal::begin` takes the id of the transaction that this one undoes;
+  - `piko_txn::TransactionPlan::new` no longer takes the targets: they decided nothing but that reason;
   - `piko_txn::merge::Action::UseMerged` has `read`, the `piko_txn::merge::Pair` that was merged:
     code that builds one must set it. `piko_txn::Error::PairChanged` refuses a pair that changed
     since;
